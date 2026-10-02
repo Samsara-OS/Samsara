@@ -1,0 +1,14 @@
+# Build outputs.
+/target
+/isodir
+/build
+*.iso
+*.o
+*.bin
+
+# grub/ holds the prebuilt boot stub, not build products, so it stays tracked
+# despite the *.o / *.bin rules above.
+!grub/**
+/7d3f9a2c
+/DONTTOUCH.md
+/scripts
