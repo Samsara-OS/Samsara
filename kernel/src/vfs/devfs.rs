@@ -75,15 +75,25 @@ impl Vnode for CharDeviceNode {
     }
 
     fn poll_park(&self, task: usize, interest: u16) -> bool {
-        // Re-check under the driver's own lock so a byte pushed between the
-        // availability probe and the registration cannot be missed.
+        // Delegate straight to the driver, and let it decide.
         //
-        // Gated on the interest: a device with data is ready to *read*, and
-        // saying so to a caller waiting only for writability is the livelock
-        // described on `Vnode::poll_park`.
-        if interest & driver_common::POLLIN != 0 && self.dev.has_data() {
-            return true;
-        }
+        // This used to probe `has_data()` here and return `true` without
+        // registering, on the reasoning that the VFS layer re-checks readiness
+        // after a park so a byte arriving in between cannot be missed. That
+        // reasoning is wrong in the direction that matters: the byte that
+        // arrives in the window has nothing to wake, because the wake it would
+        // have caused was skipped by the early return. The poll loop then parks
+        // on a descriptor that already has data in it.
+        //
+        // The symptom is a terminal whose reader never wakes. The getty reads
+        // one byte at a time, so its first `read` returns 0 -- no data, no
+        // error -- which `read_line` takes as end of file, and the login prompt
+        // loops without ever asking for a username. Every login was refused and
+        // the screen filled with `root login:` and nothing else.
+        //
+        // The drivers' own `park` implementations check for data *after*
+        // registering, so they cannot lose a wakeup. This layer adding a second,
+        // racy check in front of them is what broke it.
         self.dev.park(task, interest)
     }
 
