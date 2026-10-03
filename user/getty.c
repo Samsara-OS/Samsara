@@ -260,8 +260,22 @@ static int login_once(void)
 	 * fit is truncated rather than refused.
 	 */
 	{
-		struct passwd *any = getpwent();
 		static char label[MAX_LINE];
+
+		/* `getpwent` is a *cursor*, not a lookup. Each call returns the next
+		 * entry and advances an internal position, so the first call here
+		 * succeeds and every call after it returns NULL once the pass runs off
+		 * the end. That is why the prompt named the account exactly once and
+		 * then said `samsara` for the rest of the session: the fallback was not
+		 * a fallback at all, it was the cursor returning empty.
+		 *
+		 * `setpwent` rewinds that cursor, so each attempt starts at the top of
+		 * the file again. Called before every attempt rather than once, because
+		 * one call would be rewound once and then be exhausted again on the
+		 * second attempt.
+		 */
+		setpwent();
+		struct passwd *any = getpwent();
 		const char *acct = (any && any->pw_name) ? any->pw_name : "samsara";
 
 		if (snprintf(label, sizeof label, "%s login: ", acct) >= (int)sizeof label)
