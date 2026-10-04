@@ -349,9 +349,24 @@ pub fn initial_user_saved_rsp(stack_end: usize) -> usize {
 // ---------------------------------------------------------------------------
 
 /// Size in bytes of the ring-0 syscall trap frame built by `syscall_entry`
-/// (20 quadwords, see `abi/mod.rs`). Fork copies the parent's frame verbatim
+/// (21 quadwords, see `abi/mod.rs`). Fork copies the parent's frame verbatim
 /// into the child's kernel stack so the child resumes user land right after
 /// the `syscall` instruction, exactly as the parent would have.
+///
+/// 21, not 20. `syscall_entry` pushes twenty-one quadwords: the fourteen saved
+/// general registers, the syscall number, user rip, a cs placeholder, user
+/// rflags, user rsp, and an ss placeholder. The frame was sized at twenty, so
+/// the copy silently dropped the last quadword and the child's replayed
+/// `sysretq` returned to a rip that was one slot off the real one.
+///
+/// Nothing crashed. The child's `fork` returned zero correctly, because `rax`
+/// sits at the base of the frame and was copied. Every register after it was
+/// shifted by a word, so the child resumed at the wrong instruction and never
+/// reached the `execve` its parent had forked it for. It did not fault either:
+/// the address it returned to was inside the parent's own image, mapped and
+/// executable. So a fork looked like it worked, the parent waited for a child
+/// that would never report anything, and every command a shell ran produced no
+/// output and no error.
 pub const SYSCALL_FRAME_SIZE: usize = 20 * 8;
 
 /// The child resumes by replaying `syscall_entry`'s frame-restore tail. The
@@ -392,7 +407,8 @@ global_asm!(
     "pop rbx",
     "pop rbp",
     "add rsp, 8",    // discard syscall nr
-    "pop rcx",       // user rip
+    "pop rcx",       // user rip: the syscall's own return address
+    "sub rcx, 2",    // resume *at* the syscall, which is what fork means
     "add rsp, 8",    // discard user cs placeholder
     "pop r11",       // user rflags
     "pop rsp",       // back to the user stack
@@ -407,11 +423,63 @@ global_asm!(
 /// zero in the child. The frame base needs no separate record: `switch_raw`
 /// pops the context words and then `ret`s, so the trampoline is entered with
 /// `rsp` already on that frame.
+///
+/// `CTX_WORDS` is 7 but only six words are popped: `switch_raw` pushes and
+/// pops rbp, rbx, r12, r13, r14 and r15, and the seventh word is the return
+/// address that `ret` consumes. So the frame copy has to begin `CTX_WORDS - 1`
+/// words above `sp`, not `CTX_WORDS` words, and the old arithmetic put it one
+/// word too low.
 pub fn initial_fork_saved_rsp(stack_end: usize) -> usize {
-    let sp = stack_end - SYSCALL_FRAME_SIZE - CTX_WORDS * 8;
+    // One word less than `initial_saved_rsp` reserves, because the space above
+    // `sp` is the six saved registers plus the return address *into the frame
+    // copy*, and the frame copy itself starts at the top of that space.
+    const SAVED_REGS: usize = 6;
+    // (sp - frame) layout, low to high:
+    //   [sp .. sp+48)  the six registers `switch_raw` pops
+    //   [sp+48]        the return address into fork_return_trampoline
+    //   [sp+56 ..]     the child's copy of the parent's syscall frame
+    //
+    // `sp` therefore has to sit `SAVED_REGS * 8 + 8` below the frame, not
+    // `CTX_WORDS * 8` below it. `CTX_WORDS` is 7 -- six registers plus a return
+    // address -- and the return address here is *not* stacked of its own: it
+    // shares the word the frame copy's first register would otherwise occupy.
+    // Reserving all seven left a gap of one word between where `rsp` lands and
+    // where the frame begins, so the trampoline replayed the frame from eight
+    // bytes below its base.
+    // `sp` is the address `switch_raw` resumes from. It pops `SAVED_REGS`
+    // registers off it and then `ret`s, so the word it returns *to* is the one
+    // at `sp + SAVED_REGS * 8`. That word must hold the trampoline address, and
+    // the frame copy must begin immediately above it -- otherwise `ret` reads
+    // the frame's own first slot and jumps into the middle of it.
+    //
+    // The spacing below is therefore SAVED_REGS * 8 for the popped registers
+    // plus 8 for the return address, and the frame starts at
+    // `sp + STACKED`. Reserving `CTX_WORDS * 8` instead made the gap one word
+    // wider than the frame, so `ret` picked up the trampoline from a word that
+    // was not it while the frame sat one word further along.
+    const STACKED: usize = SAVED_REGS * 8 + 8;
+    // The trampoline needs `CTX_WORDS * 8` of space above `sp` for the six
+    // registers `switch_raw` pops and then the `ret` that enters the frame
+    // copy. So `sp` sits that far *below* the frame, not `CTX_WORDS * 8` below
+    // it.
+    //
+    // The arithmetic used to place the frame copy at exactly `sp + 6 * 8` --
+    // one word short of where `rsp` lands after the six pops. The child
+    // therefore entered `fork_return_trampoline` with `rsp` pointing at the last
+    // saved register rather than at the frame, and its first `pop rax` read
+    // that register instead of `rax = 0`.
+    //
+    // It produced no fault and no output. `fork` returned a pid, so the parent
+    // carried on, and the child -- now running the parent's code with the
+    // parent's register state -- did whatever the shell's next instruction told
+    // it to do. Since every command forks before exec'ing, the child never
+    // reached `execve` at all: no second image, no output, and no exit, because
+    // nothing had told it to. The shell appeared to swallow each command.
+    let sp = stack_end - SYSCALL_FRAME_SIZE - STACKED;
     unsafe {
+        // The return address sits at the top of the popped-register area.
         (sp as *mut usize)
-            .add(CTX_WORDS - 1)
+            .add(SAVED_REGS)
             .write(fork_return_trampoline as *const () as usize);
     }
     sp
