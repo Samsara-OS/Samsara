@@ -59,57 +59,67 @@ USER_EXAMPLES  := hello forkx exectst pipetest credtst signaltst polltest termio
 
 all: iso
 
-# The port sources, enumerated at parse time so a change to any file in a port
-# directory invalidates that port's stamp. The `build/` exclusion matters:
-# ports/mlibc/build.sh is itself a git clone of mlibc, and listing its tens of
-# thousands of files would make the dependency set enormous and unstable.
-MLIBC_INPUTS  := $(shell find ports/mlibc -type f -not -path '*/build/*' 2>/dev/null)
-FBTERM_INPUTS := $(shell find ports/fbterm -type f -not -path '*/build/*' 2>/dev/null)
-BUSYBOX_INPUTS := $(shell find ports/busybox -type f -not -path '*/build/*' 2>/dev/null)
-
-# Stamps rather than phony prerequisites, so `make` does not rebuild a libc on
-# every invocation. Both build scripts are slow and both are deterministic, so
-# re-running one whose inputs have not changed can only waste a minute.
+# Which ports to build, asked for as capabilities. `make CAPS=terminal` builds
+# the terminal and nothing else; `make CAPS=` builds no ports at all.
 #
-# fbterm depends on the mlibc stamp because it links against the sysroot: a
-# rebuilt libc invalidates every object built against the old headers, and
-# without this the link would quietly mix two libc builds.
-build/.mlibc.stamp: $(MLIBC_INPUTS)
-	./ports/mlibc/build.sh
+# The list of ports, what each needs, and what each produces lives in
+# ports/ports.conf. Naming a capability rather than a port is what lets a port be
+# added without editing this file.
+CAPS ?= terminal userland
+
+PORTS_RESOLVE := ./ports-resolve.py
+PORT_CAPS    := $(addprefix --cap ,$(CAPS))
+PORT_STAMPS  := $(shell $(PORTS_RESOLVE) stamps $(PORT_CAPS) 2>/dev/null)
+PORT_NAMES   := $(shell $(PORTS_RESOLVE) stamps $(PORT_CAPS) 2>/dev/null | sed 's|build/\.||; s|\.stamp||')
+
+# A port's own files, so editing a patch rebuilds it. The `*/build/*` exclusion
+# matters: each build.sh clones its upstream into ports/<name>/build/, and
+# listing a clone's tens of thousands of files makes the dependency set enormous.
+PORT_INPUTS = $(shell find ports/$(1) -type f -not -path '*/build/*' 2>/dev/null)
+
+# The manifest is an input to every port, so editing it invalidates them all.
+build/.ports.conf.stamp: ports/ports.conf $(PORTS_RESOLVE)
 	@mkdir -p build && touch $@
 
-build/.fbterm.stamp: $(FBTERM_INPUTS) build/.mlibc.stamp
-	./ports/fbterm/build.sh
-	@mkdir -p build && touch $@
+# One stamp rule per port the manifest selected, each depending on the ports it
+# needs. Generated because the list comes from the manifest; hand-writing one
+# rule per port put the dependency graph in two places, and they disagreed once.
+#
+# The prerequisites are resolved per port rather than taken from `$(PORT_STAMPS)`.
+# `$(PORT_STAMPS)` is the whole selection, so using it here made every port depend
+# on every other one: fbterm listed busybox, make saw the pair as a cycle and
+# dropped the edges, including the mlibc edge that is the only one load-bearing.
+# A port links against the sysroot, so a stamp built before mlibc's is a link
+# against headers that are not there yet. Asking the resolver for this one port
+# returns it and what it needs, which is the set that was wanted.
+define PORT_STAMP_RULE
+build/.$1.stamp: $$(call PORT_INPUTS,$1) build/.ports.conf.stamp $$(filter-out build/.$1.stamp,$$(shell $(PORTS_RESOLVE) stamps --port $1))
+	./ports/$1/build.sh
+	@mkdir -p build && touch $$@
+endef
 
-# busybox depends on the mlibc stamp for the same reason fbterm does: it is
-# linked against the sysroot, so a rebuilt libc invalidates every object built
-# against the old headers. It also depends on the fbterm stamp, but only
-# through ordering -- both ports exist in the same kernel image and there is no
-# reason for one to be staler than the other.
-build/.busybox.stamp: $(BUSYBOX_INPUTS) build/.mlibc.stamp
-	./ports/busybox/build.sh
-	@mkdir -p build && touch $@
+$(foreach p,$(PORT_NAMES),$(eval $(call PORT_STAMP_RULE,$(p))))
 
-# Force a rebuild of either port, ignoring the stamps. For when a build script
-# itself has to change behaviour without its own contents changing.
-.PHONY: mlibc fbterm mlibc-force fbterm-force
-mlibc mlibc-force:
-	./ports/mlibc/build.sh
-	@mkdir -p build && touch build/.mlibc.stamp
+# Force a rebuild of one port, ignoring the stamp. For when a build script has to
+# change behaviour without its own contents changing, which is exactly the case
+# the stamp cannot see.
+#
+# One rule for every port the manifest names, generated the same way the stamps
+# are. The old hand-written trio listed mlibc as a prerequisite of the other two
+# and named each port twice, and adding a port meant editing three places.
+define PORT_FORCE_RULE
+.PHONY: port-$(1) $(1)-force
+port-$(1) $(1)-force:
+	./ports/$(1)/build.sh
+	@mkdir -p build && touch build/.$(1).stamp
+endef
 
-fbterm fbterm-force: build/.mlibc.stamp
-	./ports/fbterm/build.sh
-	@mkdir -p build && touch build/.fbterm.stamp
-
-busybox busybox-force: build/.mlibc.stamp
-	./ports/busybox/build.sh
-	@mkdir -p build && touch build/.busybox.stamp
+$(foreach p,$(PORT_NAMES),$(eval $(call PORT_FORCE_RULE,$(p))))
 
 # Build fbterm into a standalone ISO without disturbing the default build.
 # Kept for bisecting: a boot that misbehaves with fbterm embedded can be compared
 # against one that only has the kernel console.
-fbterm-run: build/.fbterm.stamp
+fbterm-run: build/.fbterm.stamp   # bisecting against a kernel-console-only boot
 	@mkdir -p target/fbterm
 	cp build/fbterm-build/fbterm.elf target/user-fbterm.elf
 	cd kernel && CARGO_TARGET_DIR="$(CURDIR)/target/fbterm" cargo build --release
@@ -136,7 +146,9 @@ fbterm-run: build/.fbterm.stamp
 # fail at the include_bytes! in kernel/src/user.rs. Ordering them here means a
 # clean tree still builds with one command, at the cost of needing git, meson,
 # ninja and a freestanding clang -- which the mlibc port already required.
-user-bins: build/.mlibc.stamp build/.fbterm.stamp build/.busybox.stamp
+# Every port the manifest selected, as a prerequisite. `$(PORT_STAMPS)` is the
+# resolved set, so a configuration that asks for fewer ports builds fewer.
+user-bins: $(PORT_STAMPS)
 	cd user && CARGO_TARGET_DIR="$(CURDIR)/target/user" cargo build --release --target x86_64-unknown-none --examples --bins
 	@for b in $(USER_EXAMPLES); do cp \
 	    target/user/x86_64-unknown-none/release/examples/$$b target/user-$$b.elf; done
