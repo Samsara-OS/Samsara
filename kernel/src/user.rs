@@ -666,10 +666,6 @@ pub fn start_first_user() {
     // the pair writes its prompt where nobody is looking. That is also why it is
     // root -- it writes system state, and the getty it becomes has to be
     // privileged to admit anyone.
-    //
-    // Started before the terminal, for the same reason the getty used to be: the
-    // terminal is an unprivileged drawing program and has no business holding that
-    // privilege even briefly.
     let _ = spawn_program_on_terminal(PROG_INIT, slave.clone());
 
     // The terminal, drawing the master.
