@@ -60,10 +60,11 @@ pub const PROG_BUSYBOX: usize = 15;
 pub const PROG_MKPASSWD: usize = 13;
 /// Index of `getty`, the program that fronts a terminal and runs a login.
 pub const PROG_GETTY: usize = 14;
-/// Index of `osrelease`, which writes the system's `/etc/os-release`.
-pub const PROG_OSRELEASE: usize = 16;
 /// Index of `fastfetch`, the ported system information tool.
-pub const PROG_FASTFETCH: usize = 17;
+pub const PROG_FASTFETCH: usize = 16;
+/// Index of `init`, the first program to run: it builds the filesystem and then
+/// becomes the login prompt.
+pub const PROG_INIT: usize = 17;
 
 /// A boot-time user-space program.
 pub(crate) struct Program {
@@ -202,14 +203,6 @@ pub(crate) const PROGRAMS: [Program; 18] = [
         root: false,
         image: include_bytes!("../../target/user-busybox.elf"),
     },
-    // osrelease, which writes this system's /etc/os-release. Root, because it
-    // writes system configuration under /etc and /usr/lib.
-    Program {
-        name: "osrelease",
-        endpoint: None,
-        root: true,
-        image: include_bytes!("../../target/user-osrelease.elf"),
-    },
     // fastfetch, the ported system information tool from ports/fastfetch. Embedded
     // unconditionally, like busybox and for the same reason: a port whose image is
     // missing should fail the build, not produce a kernel whose /bin is one program
@@ -221,6 +214,18 @@ pub(crate) const PROGRAMS: [Program; 18] = [
         // in, and its whole output is a description of the machine.
         root: false,
         image: include_bytes!("../../target/fastfetch.elf"),
+    },
+    // init, the first program to run. It creates every directory and writes every
+    // configuration file, installs the applet links, and then execs the getty, so
+    // the namespace is a user space decision from end to end.
+    //
+    // Root, because all of that is writing system state under /etc, /root and
+    // /usr, and because the getty it becomes has to be privileged to admit anyone.
+    Program {
+        name: "init",
+        endpoint: None,
+        root: true,
+        image: include_bytes!("../../target/user-init.elf"),
     },
 ];
 
@@ -278,8 +283,8 @@ const _: () = {
         else if same!(n, "mkpasswd") { PROG_MKPASSWD }
         else if same!(n, "getty") { PROG_GETTY }
         else if same!(n, "busybox") { PROG_BUSYBOX }
-        else if same!(n, "osrelease") { PROG_OSRELEASE }
         else if same!(n, "fastfetch") { PROG_FASTFETCH }
+        else if same!(n, "init") { PROG_INIT }
         else { i };
         assert!(
             i == expected,
@@ -639,43 +644,6 @@ pub fn start_first_user() {
         }
     };
 
-    // Make the applet links, before anything that needs one runs.
-    //
-    // `/bin/ls` and the rest are all this one busybox image reached by name, and
-    // busybox makes the links itself: `busybox --install -s /bin` readslinks its
-    // own exec path, so spawning it as `/bin/busybox` is the whole of the
-    // wiring. The list of names lives in busybox's generated applet table, so
-    // asking busybox is the only way to get one that is not a second copy which
-    // goes stale the moment the port's config changes.
-    //
-    // Without this, `/bin` holds three real images and no commands at all, and
-    // every command a person types fails -- which is what removing the installer
-    // did, since it used to run this.
-    if let Ok(tid) = spawn_program_args_as_root(
-        PROG_BUSYBOX,
-        alloc::vec![
-            alloc::string::String::from("/bin/busybox"),
-            alloc::string::String::from("--install"),
-            alloc::string::String::from("-s"),
-            alloc::string::String::from("/bin"),
-        ],
-    ) {
-        // Reaped but not waited on: this runs once at boot and nothing else at
-        // this point depends on it having *finished*, only on it having started.
-        // The links appear as it writes them.
-        let _ = tid;
-    }
-
-    // The os-release files, written by user space. Same shape as the applet links
-    // above: the kernel starts the program and the program decides what the file
-    // says.
-    if let Ok(tid) = spawn_program_args_as_root(
-        PROG_OSRELEASE,
-        alloc::vec![alloc::string::String::from("/bin/osrelease")],
-    ) {
-        let _ = tid;
-    }
-
     // Stop the kernel console painting over the display.
     //
     // The installer used to do this as it handed the framebuffer over. Without
@@ -690,12 +658,19 @@ pub fn start_first_user() {
     // worth seeing there.
     crate::console::detach();
 
-    // The login prompt, started before the terminal and privileged.
+    // init, on the console pty slave, and the only program the kernel starts that
+    // is not a device server.
     //
-    // It has to be privileged: it becomes whoever logs in, and nothing
-    // unprivileged can start one. That is also why the kernel starts it rather
-    // than the terminal, which is an unprivileged drawing program.
-    let _ = spawn_program_on_terminal(PROG_GETTY, slave.clone());
+    // It builds the filesystem and then execs the getty, so it has to start on the
+    // slave: the getty inherits these descriptors, and a getty on the wrong end of
+    // the pair writes its prompt where nobody is looking. That is also why it is
+    // root -- it writes system state, and the getty it becomes has to be
+    // privileged to admit anyone.
+    //
+    // Started before the terminal, for the same reason the getty used to be: the
+    // terminal is an unprivileged drawing program and has no business holding that
+    // privilege even briefly.
+    let _ = spawn_program_on_terminal(PROG_INIT, slave.clone());
 
     // The terminal, drawing the master.
     //

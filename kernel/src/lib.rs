@@ -133,83 +133,6 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
         "console",
         alloc::sync::Arc::new(vfs::devfs::ConsoleDevice) as alloc::sync::Arc<dyn driver_common::CharDevice>,
     );
-
-    // Seed a small ramfs tree so the namespace is not empty.
-    let _ = vfs::create("/etc", vfs::NodeKind::Dir);
-    if let Ok(motd) = vfs::create("/etc/motd", vfs::NodeKind::File) {
-        let _ = motd.write_at(
-            0,
-            b"Welcome to Samsara/Nutcracker.\nCopyright (C) 2026 Harsh Nikarsa. GPLv3+\n",
-        );
-    }
-    // The active keyboard layout, which `inputd` reads at startup and the
-    // installer rewrites when the user picks a different one.
-    //
-    // Shipped with a real value rather than left absent. Both readers already
-    // fall back to the default layout when the file is missing, so an absent
-    // file works -- but it makes "no configuration" indistinguishable from
-    // "configuration that happens to be the default", and it means the
-    // installer's read-modify-write cycle starts from an undefined state. A
-    // system that has a settable keymap should have somewhere to keep it.
-    if let Ok(km) = vfs::create("/etc/keymap.conf", vfs::NodeKind::File) {
-        let _ = km.write_at(0, b"us\n");
-    }
-
-    // `/etc/passwd`, so there is an account to log in as.
-    //
-    // The installer wrote this before. On a system that boots into ramfs there
-    // is nothing to install and no account to ask anyone for, so the kernel
-    // seeds the one it can vouch for: `root`, with the password `root`.
-    //
-    // That is not a shortcut around the password hasher -- the hash below was
-    // produced by `crypt(3)` in userspace, and the getty compares against it
-    // with the same `crypt(3)`. It is a real hash, checked the same way, and it
-    // was made for a password that is written down in this comment anyway.
-    //
-    // It is defensible only because of what a live session is: ramfs, gone at
-    // reboot, with no filesystem behind it and nothing outside it reachable. The
-    // account is uid 0 and the hash is readable by anything running, which is
-    // the same trade every distribution's live image makes for the same reason
-    // -- being unable to log in at all would make the image useless for the one
-    // thing it is for. An image that installs to disk must set a real password
-    // and must not inherit this one.
-    // One line per entry, written as a concatenation rather than a continued
-    // string literal.
-    //
-    // A trailing backslash continues a Rust string literal onto the next line
-    // and strips *both* the newline and the indentation after it. Used here it
-    // silently removed the newline that ends the first entry, so the file was
-    // one long line with the second entry's leading whitespace eaten into it.
-    // Nothing about the write failed and the file was the right length.
-    //
-    // `fgets` then returned the entire file as a single "line", and
-    // `getpwnam` -- which parses one entry per line -- found no entry it could
-    // use. Every login was refused with "Login incorrect": a password file
-    // with no newlines in it, written by code that read as though it had them.
-    // The seven fields a passwd entry has: name, password, uid, gid, gecos,
-    // home directory, login shell. All seven are here and in that order --
-    // `getpwnam` parses by position, so an entry missing any of them is not
-    // "root with some fields unset", it is not an entry at all.
-    let passwd = concat!(
-        "root:$6$YI2UVUNzKgLmxLfg$jmzW2NRFInnlcZGLYmZnsH83BkzEaMWsMgaF6pKH.",
-        "8kb8ezuUjoVQJ8RQMyvORjhNMeEbPCymdOlUMZQO4Kh41",
-        ":0:0:root:/root:/bin/sh\n",
-        "nobody:x:65534:65534:nobody:/nonexistent:/bin/false\n",
-    )
-    .as_bytes();
-    if let Ok(pw) = vfs::create_as("/etc/passwd", vfs::NodeKind::File, 0, 0, 0o644) {
-        if let Err(e) = pw.write_at(0, passwd) {
-            log::kwarn!("seed: /etc/passwd write failed: {:?}", e);
-        }
-    }
-    // Group database, for the same reason: `setgid(0)` on a login reads it, and
-    // an absent file makes the group lookup fail for an account that exists.
-    if let Ok(g) = vfs::create_as("/etc/group", vfs::NodeKind::File, 0, 0, 0o644) {
-        let _ = g.write_at(0, b"root:x:0:\nnogroup:x:65534:\n");
-    }
-    // World-writable scratch directory (sticky, so children only create).
-    let _ = vfs::create_as("/tmp", vfs::NodeKind::Dir, 0, 0, 0o1777);
-
     // ---- the userland ------------------------------------------------------
     seed_userland();
 
@@ -249,15 +172,19 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
     task::sched::enter_scheduler();
 }
 
-/// Put the userland's one real binary at `/bin/busybox`.
+/// Put the programs the kernel carries into the filesystem.
 ///
-/// Everything else under `/bin` is a symlink to this file, made by busybox itself
-/// (`--install -s /bin`) once userspace is running. The split is not arbitrary: the
-/// image has to exist before any user program runs, and only the kernel can put
-/// it there, whereas the list of names is busybox's own and belongs to busybox. A
-/// kernel-side list would be a second copy of it, stale the moment the port's
-/// config changes -- and a stale list means `/bin/ls` missing while `busybox ls`
-/// works, which reads as a broken kernel rather than a forgotten regeneration step.
+/// This is the whole of what the kernel contributes to the namespace, and the
+/// limit is deliberate: it places the images it holds and creates the two
+/// directories they need to sit in. Everything else -- every other directory,
+/// every configuration file, every symlink, and the list of names under `/bin` --
+/// is `user/init.c`'s, because a kernel that decides what a filesystem contains
+/// is doing user space's job.
+///
+/// The two directories are not a policy decision. An image has to be somewhere,
+/// and the kernel is the only thing that exists before user space does, so it is
+/// the only thing that can put one there. `/bin` holds the userland and `/test`
+/// the self-tests.
 ///
 /// Failure is reported rather than swallowed. A kernel that boots with no
 /// `/bin/busybox` produces a system where the shell starts and then every command
@@ -265,128 +192,53 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
 /// here saves that search; a missing image means the Makefile did not copy one,
 /// which is a build problem and should read as one.
 fn seed_userland() {
-    let image = match crate::user::image(crate::user::PROG_BUSYBOX) {
-        Some(i) => i,
-        None => {
-            log::kwarn!("userland: busybox is not in the program table");
+    // One `write_at` per image, not a loop: ramfs grows the file to fit, so this
+    // is both correct and the cheapest thing available. A chunked loop would be
+    // correct too and would exist only to reimplement a copy that is already a
+    // copy.
+    fn place(image: &[u8], path: &str) {
+        if image.is_empty() {
+            log::kwarn!("userland: no image for {path}");
             return;
         }
-    };
-    // `/bin` first: `create_as` resolves the parent directory rather than
-    // creating it, so a single call for the file would fail with ENOENT on a
-    // system with no `/bin` yet -- which is exactly the state this runs in.
+        match vfs::create_as(path, vfs::NodeKind::File, 0, 0, 0o755) {
+            Ok(node) => {
+                if let Err(e) = node.write_at(0, image) {
+                    log::kwarn!("userland: {path} write failed: {:?}", e);
+                } else {
+                    log::kdebug!("userland: {path} placed, {} bytes", image.len());
+                }
+            }
+            Err(e) => log::kwarn!("userland: could not create {path}: {:?}", e),
+        }
+    }
+
+    // `create_as` resolves the parent rather than creating it, so these two come
+    // first.
     let _ = vfs::create_as("/bin", vfs::NodeKind::Dir, 0, 0, 0o755);
-    // `/usr/bin` too, because `DEFAULT_PATH` offers it and a program looking for
-    // `/usr/bin/foo` should get ENOENT from the search rather than from a
-    // directory that was never there.
-    let _ = vfs::create_as("/usr/bin", vfs::NodeKind::Dir, 0, 0, 0o755);
-    let _ = vfs::create_as("/root", vfs::NodeKind::Dir, 0, 0, 0o700);
-    // `/home` and `/etc` are created empty here and populated by the installer.
-    //
-    // The passwd database, the group database and the session user's home
-    // directory are system *configuration*, not kernel constants. Seeding them
-    // at boot meant the kernel carried a hardcoded user list that no one could
-    // change without rebuilding it, and `getpwuid` answered from a file the
-    // system had never actually set up. The installer owns them now: it runs as
-    // root, it is the first thing a user sees, and it is already the thing that
-    // decides hostname and keymap.
-    let _ = vfs::create_as("/home", vfs::NodeKind::Dir, 0, 0, 0o755);
-    let _ = vfs::create_as("/etc", vfs::NodeKind::Dir, 0, 0, 0o755);
-    match vfs::create_as("/bin/busybox", vfs::NodeKind::File, 0, 0, 0o755) {
-        Ok(node) => {
-            // One `write_at`, not a loop: ramfs grows the file to fit, so this is
-            // both correct and the cheapest thing available. A chunked loop would
-            // be correct too and would exist only to reimplement a copy that is
-            // already a copy.
-            if let Err(e) = node.write_at(0, image) {
-                log::kwarn!("userland: /bin/busybox write failed: {:?}", e);
-            } else {
-                log::kdebug!("userland: /bin/busybox seeded, {} bytes", image.len());
-            }
-        }
-        Err(e) => log::kwarn!("userland: could not create /bin/busybox: {:?}", e),
-    }
+    let _ = vfs::create_as("/test", vfs::NodeKind::Dir, 0, 0, 0o755);
 
-    // `/bin/mkpasswd`, for the same reason and because something needs it by
-    // path before the installer has populated `/bin`: the installer spawns it
-    // from the program table, but a test of the pipe protocol cannot, and a
-    // program that only exists inside the kernel is one nobody can run twice or
-    // inspect.
-    let mkpasswd = crate::user::PROGRAMS[crate::user::PROG_MKPASSWD].image;
-    if let Ok(node) = vfs::create_as("/bin/mkpasswd", vfs::NodeKind::File, 0, 0, 0o755) {
-        if let Err(e) = node.write_at(0, mkpasswd) {
-            log::kwarn!("userland: /bin/mkpasswd write failed: {:?}", e);
-        } else {
-            log::kdebug!("userland: /bin/mkpasswd seeded, {} bytes", mkpasswd.len());
-        }
-    }
+    // The one real binary the rest of the system is built on. Everything else
+    // under `/bin` is a symlink to it, and `user/init.c` asks busybox to make
+    // those links rather than the kernel keeping a list of its own: a kernel-side
+    // list would be a second copy of busybox's applet table, stale the moment the
+    // port's config changes, and a stale list means `/bin/ls` missing while
+    // `busybox ls` works -- which reads as a broken kernel rather than a
+    // forgotten regeneration step.
+    place(crate::user::PROGRAMS[crate::user::PROG_BUSYBOX].image, "/bin/busybox");
 
-    // `/bin/sh`, linked by hand like `/bin/getty` below.
-    //
-    // This port's busybox is configured with `CONFIG_SH_IS_ASH`, so the shell's
-    // name in the applet table is `ash` and it is not reported by `--list` --
-    // which is why no amount of asking the binary would produce this name. Every
-    // system expects `/bin/sh` to exist, and a login shell named in the passwd
-    // database that is not there fails with ENOENT from inside `execve`, so the
-    // symptom is a login that authenticates and then goes nowhere.
-    //
-    // It also has to exist before anything can run: the self-tests and the
-    // installer both reached `/bin/sh`, and there is nothing to install now.
-    let _ = vfs::symlink_as(
-        "/bin/sh",
-        "/bin/busybox",
-        0,
-        0,
-        0o777,
-        &crate::cred::Credentials::root(),
-    );
+    // mkpasswd and getty are this system's own programs rather than applets, so
+    // they are real images. getty in particular could not be a link: the session's
+    // login shell *is* /bin/getty, so a link would make every terminal run an
+    // applet that is not compiled in, and the symptom would be a terminal that
+    // comes up and then does nothing.
+    place(crate::user::PROGRAMS[crate::user::PROG_MKPASSWD].image, "/bin/mkpasswd");
+    place(crate::user::PROGRAMS[crate::user::PROG_GETTY].image, "/bin/getty");
 
-    // `/bin/osrelease`, which writes the system's `/etc/os-release`. It is a real
-    // image rather than a busybox applet, for the same reason getty is.
-    if let Some(image) = crate::user::image(crate::user::PROG_OSRELEASE) {
-        match vfs::create_as("/bin/osrelease", vfs::NodeKind::File, 0, 0, 0o755) {
-            Ok(node) => {
-                if let Err(e) = node.write_at(0, image) {
-                    log::kwarn!("userland: /bin/osrelease write failed: {:?}", e);
-                } else {
-                    log::kdebug!("userland: /bin/osrelease seeded, {} bytes", image.len());
-                }
-            }
-            Err(e) => log::kwarn!("userland: could not create /bin/osrelease: {:?}", e),
-        }
-    }
-
-    // `/bin/fastfetch`, the ported system information tool. A real image rather than
-    // a busybox applet, for the same reason getty is.
-    if let Some(image) = crate::user::image(crate::user::PROG_FASTFETCH) {
-        match vfs::create_as("/bin/fastfetch", vfs::NodeKind::File, 0, 0, 0o755) {
-            Ok(node) => {
-                if let Err(e) = node.write_at(0, image) {
-                    log::kwarn!("userland: /bin/fastfetch write failed: {:?}", e);
-                } else {
-                    log::kdebug!("userland: /bin/fastfetch seeded, {} bytes", image.len());
-                }
-            }
-            Err(e) => log::kwarn!("userland: could not create /bin/fastfetch: {:?}", e),
-        }
-    }
-
-    // `/bin/getty` is this system's own login program rather than a busybox
-    // applet, so it is seeded as a real image for the same reason busybox is.
-    //
-    // It has to be a real file rather than a link into busybox: the session's
-    // login shell *is* `/bin/getty` -- that is what the passwd database names --
-    // so a link would make every terminal run an applet that is not compiled in.
-    // The symptom would be a terminal that comes up and then does nothing, which
-    // reads as a broken login rather than a missing one.
-    let getty = crate::user::PROGRAMS[crate::user::PROG_GETTY].image;
-    if let Ok(node) = vfs::create_as("/bin/getty", vfs::NodeKind::File, 0, 0, 0o755) {
-        if let Err(e) = node.write_at(0, getty) {
-            log::kwarn!("userland: /bin/getty write failed: {:?}", e);
-        } else {
-            log::kdebug!("userland: /bin/getty seeded, {} bytes", getty.len());
-        }
-    }
+    // init, the first program to run: it builds the filesystem and then becomes
+    // the login prompt. fastfetch, which reports on the machine.
+    place(crate::user::PROGRAMS[crate::user::PROG_INIT].image, "/bin/init");
+    place(crate::user::PROGRAMS[crate::user::PROG_FASTFETCH].image, "/bin/fastfetch");
 
     // The self-test programs, under `/test` rather than `/bin`.
     //
@@ -409,19 +261,8 @@ fn seed_userland() {
         (crate::user::PROG_TERMIOS_TST, "termiostst"),
         (crate::user::PROG_EXECTST, "exectst"),
     ];
-    let _ = vfs::create_as("/test", vfs::NodeKind::Dir, 0, 0, 0o755);
-    {
-        for (prog, name) in tests {
-            let image = crate::user::PROGRAMS[prog].image;
-            let path = alloc::format!("/test/{}", name);
-            match vfs::create_as(&path, vfs::NodeKind::File, 0, 0, 0o755) {
-                Ok(node) => match node.write_at(0, &image) {
-                    Ok(_) => log::kdebug!("userland: {} seeded, {} bytes", path, image.len()),
-                    Err(e) => log::kwarn!("userland: {} write failed: {:?}", path, e),
-                },
-                Err(e) => log::kwarn!("userland: {} create failed: {:?}", path, e),
-            }
-        }
+    for (prog, name) in tests {
+        place(crate::user::PROGRAMS[prog].image, &alloc::format!("/test/{name}"));
     }
 }
 
