@@ -165,7 +165,7 @@ user-bins: $(PORT_STAMPS)
 	@# written this way because they do not link mlibc at all.
 	@sh user/build-chhello.sh
 	@sh user/build-mkpasswd.sh
-	@sh user/build-osrelease.sh
+	@sh user/build-init.sh
 	@sh user/build-getty.sh
 	@# fbterm is a ported C++ program built by ports/fbterm/build.sh against the
 	@# mlibc sysroot, not a cargo target, so it is copied into place here. The
