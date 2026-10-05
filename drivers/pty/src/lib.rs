@@ -538,6 +538,10 @@ impl PtyMaster {
                         n += 1;
                     }
                 }
+                // Same ordering as the slave's output path: the terminal has to
+                // be woken for what was queued before this writer starts waiting
+                // for the terminal to make room.
+                self.read_waiters.wake_all();
                 if n == echo.len() || self.closed.load(Ordering::Acquire) {
                     break;
                 }
@@ -638,84 +642,124 @@ impl PtySlave {
             return 0;
         }
         // XON/XOFF: hold output while stopped, but keep accepting it so the
-        // data is not lost — `TCXONC(TCOON)` replays it to the master.
+        // data is not lost -- `TCXONC(TCOON)` replays it to the master.
         if self.ldisc.lock().output_stopped() {
             self.ldisc.lock().hold_output(buf);
             return buf.len();
         }
-        let out = self.ldisc.lock().process_output(buf);
-        
-        let master_opt = self.master.lock();
-        if let Some(master) = master_opt.as_ref() {
-            // Every byte goes in, waiting for the terminal to read when the
-            // buffer fills.
-            //
-            // This used to stop at whatever fitted and report a short count,
-            // which silently ate output. A short write to a terminal is not an
-            // error anything checks, so a command emitting more than the buffer
-            // holds -- any real listing -- kept the first 4 KiB and exited
-            // cleanly, and the screen showed a truncated command with nothing
-            // to indicate anything was missing.
-            //
-            // Waiting is what a pty is for, and it has to be a park rather than
-            // a spin. The reader is a different task, so a spin would burn the
-            // CPU that task needs and turn a slow terminal into a hung one: two
-            // million yields is minutes of nothing. The writer registers with
-            // the master, re-checks that there is still no room (so a reader
-            // that drained in between is not waited for), and then sleeps until
-            // `PtyMaster::read` wakes it.
-            //
-            // The deadline is the escape hatch. A terminal nobody is reading
-            // must not hang a writer forever, and a process stuck in `write`
-            // looks worse than one that lost some output, because nothing about
-            // it is recoverable.
-            const WRITE_TIMEOUT_TICKS: u64 = 200;
-            let deadline = unsafe { tty_ticks() } + WRITE_TIMEOUT_TICKS;
-            let mut n = 0;
-            while n < out.len() {
-                {
-                    let mut master_out = master.output_buffer.lock();
-                    while n < out.len() && master_out.len() < BUFFER_SIZE {
-                        master_out.push_back(out[n]);
-                        n += 1;
-                    }
-                }
-                if n == out.len() {
-                    break;
-                }
-                if self.closed.load(Ordering::Acquire) || master.closed.load(Ordering::Acquire) {
-                    break;
-                }
-                // SAFETY: reached only from a user task writing to the pty.
-                let me = unsafe { tty_current_task() };
-                master.write_waiters.register(me);
-                {
-                    let master_out = master.output_buffer.lock();
-                    if master_out.len() < BUFFER_SIZE {
-                        // Drained between the push attempt and here.
-                        master.write_waiters.unregister(me);
-                        continue;
-                    }
-                }
-                // SAFETY: as above -- a user task, and `me` is this task.
-                // Bracketed by clear_timeout for the reason given at the echo
-                // site: a deadline left in the sleepers list is re-woken by the
-                // timer even after the writer has gone away.
-                unsafe { tty_clear_timeout() };
-                unsafe { tty_park(deadline) };
-                unsafe { tty_clear_timeout() };
-                master.write_waiters.unregister(me);
-                if unsafe { tty_ticks() } >= deadline {
-                    break;
+
+        // Clone the master out and drop the lock before any waiting happens.
+        //
+        // `master` is a `spin::Mutex`, and a task that parks while holding one
+        // is not paused, it is gone. Every other task that reaches the same lock
+        // then spins instead of blocking, so it never runs, so the task that
+        // would have drained the buffer never runs either. Where the spinner is
+        // reached from an interrupt -- and the timer that would have ended the
+        // park is an interrupt -- the tick stops too, and nothing in the system
+        // makes progress again.
+        //
+        // What that presents as is a terminal that stops responding partway
+        // through a program's output: the program writes more than the buffer
+        // holds, parks, and neither it nor anything else is scheduled again. No
+        // panic and no error names a cause, so the invariant is worth stating
+        // outright: no lock is held across `tty_park` in this function.
+        let master_opt = self.master.lock().clone();
+        let master = match master_opt.as_ref() {
+            Some(m) => m,
+            None => return 0,
+        };
+
+        // Every byte goes in, waiting for the terminal to read when the buffer
+        // fills.
+        //
+        // Stopping at whatever fitted and reporting a short count silently ate
+        // output. A short write to a terminal is not an error anything checks,
+        // so a command emitting more than the buffer holds -- any real listing
+        // -- kept the first 4 KiB and exited cleanly, with a truncated screen and
+        // nothing to indicate anything was missing.
+        //
+        // Waiting is what a pty is for, and it has to be a park rather than a
+        // spin: the reader is a different task, so a spin would consume the CPU
+        // that task needs and turn a terminal that is merely behind into one
+        // that has stopped. The writer registers with the master, re-checks that
+        // there is still no room, and sleeps until `PtyMaster::read` wakes it.
+        //
+        // The deadline is the escape hatch. A terminal nobody is reading must
+        // not hang a writer for ever, and a process stuck in `write` looks worse
+        // than one that lost some output, because nothing about it recovers.
+        const WRITE_TIMEOUT_TICKS: u64 = 200;
+        let deadline = unsafe { tty_ticks() } + WRITE_TIMEOUT_TICKS;
+
+        // OPOST is applied a byte at a time, and that is what makes the return
+        // value correct. `ONLCR` turns one newline into two bytes, so the number
+        // of bytes queued is not the number of bytes the caller handed over, and
+        // the two have to be counted separately.
+        //
+        // Returning the queued count instead is not a cosmetic discrepancy. A
+        // program using stdio advances its position by the count it is given, so
+        // it walks past the end of its own output and stops there -- silently,
+        // because a write that claims more than it was asked for looks like
+        // success. Here that was fastfetch printing its title and nothing else.
+        let mut pending: alloc::vec::Vec<u8> = alloc::vec::Vec::with_capacity(2);
+        let mut last_was_cr = false;
+        // `taken` counts the caller's bytes, `queued` the expanded ones.
+        let mut taken = 0;
+        let mut queued = 0;
+
+        while taken < buf.len() {
+            if queued == pending.len() {
+                pending.clear();
+                self.ldisc
+                    .lock()
+                    .expand_output_byte(buf[taken], &mut last_was_cr, &mut pending);
+                queued = 0;
+            }
+            {
+                let mut master_out = master.output_buffer.lock();
+                while queued < pending.len() && master_out.len() < BUFFER_SIZE {
+                    master_out.push_back(pending[queued]);
+                    queued += 1;
                 }
             }
-            // A terminal emulator blocked reading the master (waiting to draw
-            // what we just wrote) can run now.
+            // Wake the terminal for what was just queued, before deciding whether
+            // to wait for room. Waking only once the whole write is queued is a
+            // deadlock rather than a delay: a writer that fills the buffer parks
+            // waiting for the terminal to drain, and the terminal is parked
+            // waiting to be woken by this writer. Neither moves, and the whole
+            // write then hangs until the deadline below.
             master.read_waiters.wake_all();
-            n
-        } else {
-            0
+            if queued == pending.len() {
+                taken += 1;
+                continue;
+            }
+            if self.closed.load(Ordering::Acquire) || master.closed.load(Ordering::Acquire) {
+                break;
+            }
+            // SAFETY: reached only from a user task writing to the pty.
+            let me = unsafe { tty_current_task() };
+            master.write_waiters.register(me);
+            {
+                let master_out = master.output_buffer.lock();
+                if master_out.len() < BUFFER_SIZE {
+                    // Drained between the push attempt and here.
+                    master.write_waiters.unregister(me);
+                    continue;
+                }
+            }
+            // SAFETY: as above -- a user task, and `me` is this task.
+            // Bracketed by clear_timeout for the reason given at the echo site:
+            // a deadline left in the sleepers list is re-woken by the timer even
+            // after the writer has gone away.
+            unsafe { tty_clear_timeout() };
+            unsafe { tty_park(deadline) };
+            unsafe { tty_clear_timeout() };
+            master.write_waiters.unregister(me);
+            if unsafe { tty_ticks() } >= deadline {
+                break;
+            }
         }
+        master.read_waiters.wake_all();
+        taken
     }
     
     /// Check if data is available to read (a full line in canonical mode)
