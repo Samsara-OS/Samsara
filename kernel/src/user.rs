@@ -60,6 +60,8 @@ pub const PROG_BUSYBOX: usize = 15;
 pub const PROG_MKPASSWD: usize = 13;
 /// Index of `getty`, the program that fronts a terminal and runs a login.
 pub const PROG_GETTY: usize = 14;
+/// Index of `osrelease`, which writes the system's `/etc/os-release`.
+pub const PROG_OSRELEASE: usize = 16;
 
 /// A boot-time user-space program.
 pub(crate) struct Program {
@@ -72,7 +74,7 @@ pub(crate) struct Program {
     pub(crate) image: &'static [u8],
 }
 
-pub(crate) const PROGRAMS: [Program; 16] = [
+pub(crate) const PROGRAMS: [Program; 17] = [
     Program {
         name: "hello",
         endpoint: None,
@@ -198,6 +200,14 @@ pub(crate) const PROGRAMS: [Program; 16] = [
         root: false,
         image: include_bytes!("../../target/user-busybox.elf"),
     },
+    // osrelease, which writes this system's /etc/os-release. Root, because it
+    // writes system configuration under /etc and /usr/lib.
+    Program {
+        name: "osrelease",
+        endpoint: None,
+        root: true,
+        image: include_bytes!("../../target/user-osrelease.elf"),
+    },
 ];
 
 /// Check that every `PROG_*` constant is the index of the entry it names.
@@ -254,6 +264,7 @@ const _: () = {
         else if same!(n, "mkpasswd") { PROG_MKPASSWD }
         else if same!(n, "getty") { PROG_GETTY }
         else if same!(n, "busybox") { PROG_BUSYBOX }
+        else if same!(n, "osrelease") { PROG_OSRELEASE }
         else { i };
         assert!(
             i == expected,
@@ -637,6 +648,16 @@ pub fn start_first_user() {
         // Reaped but not waited on: this runs once at boot and nothing else at
         // this point depends on it having *finished*, only on it having started.
         // The links appear as it writes them.
+        let _ = tid;
+    }
+
+    // The os-release files, written by user space. Same shape as the applet links
+    // above: the kernel starts the program and the program decides what the file
+    // says.
+    if let Ok(tid) = spawn_program_args_as_root(
+        PROG_OSRELEASE,
+        alloc::vec![alloc::string::String::from("/bin/osrelease")],
+    ) {
         let _ = tid;
     }
 

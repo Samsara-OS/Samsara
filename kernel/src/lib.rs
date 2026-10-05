@@ -341,6 +341,21 @@ fn seed_userland() {
         &crate::cred::Credentials::root(),
     );
 
+    // `/bin/osrelease`, which writes the system's `/etc/os-release`. It is a real
+    // image rather than a busybox applet, for the same reason getty is.
+    if let Some(image) = crate::user::image(crate::user::PROG_OSRELEASE) {
+        match vfs::create_as("/bin/osrelease", vfs::NodeKind::File, 0, 0, 0o755) {
+            Ok(node) => {
+                if let Err(e) = node.write_at(0, image) {
+                    log::kwarn!("userland: /bin/osrelease write failed: {:?}", e);
+                } else {
+                    log::kdebug!("userland: /bin/osrelease seeded, {} bytes", image.len());
+                }
+            }
+            Err(e) => log::kwarn!("userland: could not create /bin/osrelease: {:?}", e),
+        }
+    }
+
     // `/bin/getty` is this system's own login program rather than a busybox
     // applet, so it is seeded as a real image for the same reason busybox is.
     //
