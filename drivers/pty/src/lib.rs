@@ -687,50 +687,34 @@ impl PtySlave {
         // The deadline is the escape hatch. A terminal nobody is reading must
         // not hang a writer for ever, and a process stuck in `write` looks worse
         // than one that lost some output, because nothing about it recovers.
+        let out = self.ldisc.lock().process_output(buf);
         const WRITE_TIMEOUT_TICKS: u64 = 200;
         let deadline = unsafe { tty_ticks() } + WRITE_TIMEOUT_TICKS;
+        let mut n = 0;
 
-        // OPOST is applied a byte at a time, and that is what makes the return
-        // value correct. `ONLCR` turns one newline into two bytes, so the number
-        // of bytes queued is not the number of bytes the caller handed over, and
-        // the two have to be counted separately.
-        //
-        // Returning the queued count instead is not a cosmetic discrepancy. A
-        // program using stdio advances its position by the count it is given, so
-        // it walks past the end of its own output and stops there -- silently,
-        // because a write that claims more than it was asked for looks like
-        // success. Here that was fastfetch printing its title and nothing else.
-        let mut pending: alloc::vec::Vec<u8> = alloc::vec::Vec::with_capacity(2);
-        let mut last_was_cr = false;
-        // `taken` counts the caller's bytes, `queued` the expanded ones.
-        let mut taken = 0;
-        let mut queued = 0;
-
-        while taken < buf.len() {
-            if queued == pending.len() {
-                pending.clear();
-                self.ldisc
-                    .lock()
-                    .expand_output_byte(buf[taken], &mut last_was_cr, &mut pending);
-                queued = 0;
-            }
+        while n < out.len() {
             {
                 let mut master_out = master.output_buffer.lock();
-                while queued < pending.len() && master_out.len() < BUFFER_SIZE {
-                    master_out.push_back(pending[queued]);
-                    queued += 1;
+                while n < out.len() && master_out.len() < BUFFER_SIZE {
+                    master_out.push_back(out[n]);
+                    n += 1;
                 }
             }
             // Wake the terminal for what was just queued, before deciding whether
-            // to wait for room. Waking only once the whole write is queued is a
-            // deadlock rather than a delay: a writer that fills the buffer parks
-            // waiting for the terminal to drain, and the terminal is parked
-            // waiting to be woken by this writer. Neither moves, and the whole
-            // write then hangs until the deadline below.
+            // to wait for room.
+            //
+            // Waking only once the whole write is queued is a deadlock rather than
+            // a delay: a writer that fills the buffer parks waiting for the
+            // terminal to drain, and the terminal is parked waiting to be woken by
+            // this writer. Neither moves, so the write hangs until the deadline.
+            //
+            // Once per batch, not once per byte. Waking per byte makes the writer
+            // and the terminal hand the buffer back and forth a byte at a time,
+            // which on a cooperative scheduler costs a context switch per byte
+            // and starves the very reader the writer is waiting on.
             master.read_waiters.wake_all();
-            if queued == pending.len() {
-                taken += 1;
-                continue;
+            if n == out.len() {
+                break;
             }
             if self.closed.load(Ordering::Acquire) || master.closed.load(Ordering::Acquire) {
                 break;
@@ -747,8 +731,8 @@ impl PtySlave {
                 }
             }
             // SAFETY: as above -- a user task, and `me` is this task.
-            // Bracketed by clear_timeout for the reason given at the echo site:
-            // a deadline left in the sleepers list is re-woken by the timer even
+            // Bracketed by clear_timeout for the reason given at the echo site: a
+            // deadline left in the sleepers list is re-woken by the timer even
             // after the writer has gone away.
             unsafe { tty_clear_timeout() };
             unsafe { tty_park(deadline) };
@@ -759,7 +743,15 @@ impl PtySlave {
             }
         }
         master.read_waiters.wake_all();
-        taken
+
+        // `out` is the length after OPOST and `n` is a count of it, so neither is
+        // the answer: the caller passed `buf.len()` bytes and its own bookkeeping
+        // is in terms of those. Reporting `n` is not a cosmetic discrepancy. A
+        // program using stdio advances by the count it is given, so it walks past
+        // the end of its own output and stops there -- silently, because a write
+        // claiming more than it was asked for looks like success. Here that was
+        // fastfetch printing its title and nothing else.
+        self.ldisc.lock().input_consumed_for(buf, n)
     }
     
     /// Check if data is available to read (a full line in canonical mode)

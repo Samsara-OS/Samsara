@@ -372,6 +372,36 @@ impl LineDiscipline {
         out
     }
 
+    /// How many of `data`'s bytes are fully represented by the first `out_len`
+    /// bytes of [`LineDiscipline::process_output`] on the same input.
+    ///
+    /// A byte is consumed once every byte it expands to has been transferred, and
+    /// not before: a `\n` that becomes `\r\n` and has only had its `\r` sent is
+    /// still owed to the caller, who must be able to hand the same input over
+    /// again. Counting it early would make a caller that retries on a short write
+    /// duplicate it.
+    pub fn input_consumed_for(&self, data: &[u8], out_len: usize) -> usize {
+        let mut scratch: Vec<u8> = Vec::with_capacity(2);
+        let mut last_was_cr = false;
+        let mut produced = 0;
+        let mut consumed = 0;
+
+        for &b in data {
+            if produced >= out_len {
+                break;
+            }
+            scratch.clear();
+            self.expand_output_byte(b, &mut last_was_cr, &mut scratch);
+            if produced + scratch.len() > out_len {
+                break;
+            }
+            produced += scratch.len();
+            consumed += 1;
+        }
+
+        consumed
+    }
+
     /// Expand a single byte of output through the OPOST flags.
     ///
     /// This is `process_output` one byte at a time, and it exists because
