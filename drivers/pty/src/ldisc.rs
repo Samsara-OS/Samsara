@@ -365,30 +365,42 @@ impl LineDiscipline {
     /// the carriage return of a `\r\n` pair, and `OLCUC` lowercases letters.
     pub fn process_output(&self, data: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(data.len());
-        if !self.is_opost() {
-            out.extend_from_slice(data);
-            return out;
-        }
-        // `ONOCR`: a `\n` that directly follows a `\r` gets no added `\r`.
         let mut last_was_cr = false;
         for &b in data {
-            if self.is_onocr() && b == b'\n' && last_was_cr {
-                out.push(b);
-            } else if self.is_onlcr() && b == b'\n' {
-                out.push(b'\r');
-                out.push(b'\n');
-            } else if self.is_ocrnl() && b == b'\r' {
-                out.push(b'\n');
-            } else if self.is_onlret() && b == b'\n' {
-                out.push(b'\r');
-            } else if self.is_olcuc() && b.is_ascii_uppercase() {
-                out.push(b.to_ascii_lowercase());
-            } else {
-                out.push(b);
-            }
-            last_was_cr = b == b'\r';
+            self.expand_output_byte(b, &mut last_was_cr, &mut out);
         }
         out
+    }
+
+    /// Expand a single byte of output through the OPOST flags.
+    ///
+    /// This is `process_output` one byte at a time, and it exists because
+    /// `PtySlave::write` has to report how much of the *caller's* buffer it
+    /// took. OPOST can turn one input byte into two -- `ONLCR` makes every `\n`
+    /// a `\r\n` -- so a count taken from an expanded buffer is not a count of
+    /// input, and returning one makes the caller's own bookkeeping wrong.
+    ///
+    /// `last_was_cr` carries `ONOCR`'s "the byte before this one was already a
+    /// CR" state between calls, so expanding a buffer one byte at a time gives
+    /// the same bytes as expanding it in one go.
+    pub fn expand_output_byte(&self, b: u8, last_was_cr: &mut bool, out: &mut Vec<u8>) {
+        if !self.is_opost() {
+            out.push(b);
+        } else if self.is_onocr() && b == b'\n' && *last_was_cr {
+            out.push(b);
+        } else if self.is_onlcr() && b == b'\n' {
+            out.push(b'\r');
+            out.push(b'\n');
+        } else if self.is_ocrnl() && b == b'\r' {
+            out.push(b'\n');
+        } else if self.is_onlret() && b == b'\n' {
+            out.push(b'\r');
+        } else if self.is_olcuc() && b.is_ascii_uppercase() {
+            out.push(b.to_ascii_lowercase());
+        } else {
+            out.push(b);
+        }
+        *last_was_cr = b == b'\r';
     }
 
     /// Feed one byte arriving from the master.
