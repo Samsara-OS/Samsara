@@ -62,6 +62,8 @@ pub const PROG_MKPASSWD: usize = 13;
 pub const PROG_GETTY: usize = 14;
 /// Index of `osrelease`, which writes the system's `/etc/os-release`.
 pub const PROG_OSRELEASE: usize = 16;
+/// Index of `fastfetch`, the ported system information tool.
+pub const PROG_FASTFETCH: usize = 17;
 
 /// A boot-time user-space program.
 pub(crate) struct Program {
@@ -74,7 +76,7 @@ pub(crate) struct Program {
     pub(crate) image: &'static [u8],
 }
 
-pub(crate) const PROGRAMS: [Program; 17] = [
+pub(crate) const PROGRAMS: [Program; 18] = [
     Program {
         name: "hello",
         endpoint: None,
@@ -208,6 +210,18 @@ pub(crate) const PROGRAMS: [Program; 17] = [
         root: true,
         image: include_bytes!("../../target/user-osrelease.elf"),
     },
+    // fastfetch, the ported system information tool from ports/fastfetch. Embedded
+    // unconditionally, like busybox and for the same reason: a port whose image is
+    // missing should fail the build, not produce a kernel whose /bin is one program
+    // short.
+    Program {
+        name: "fastfetch",
+        endpoint: None,
+        // Not root: it reads world-readable files and is run by whoever is logged
+        // in, and its whole output is a description of the machine.
+        root: false,
+        image: include_bytes!("../../target/fastfetch.elf"),
+    },
 ];
 
 /// Check that every `PROG_*` constant is the index of the entry it names.
@@ -265,6 +279,7 @@ const _: () = {
         else if same!(n, "getty") { PROG_GETTY }
         else if same!(n, "busybox") { PROG_BUSYBOX }
         else if same!(n, "osrelease") { PROG_OSRELEASE }
+        else if same!(n, "fastfetch") { PROG_FASTFETCH }
         else { i };
         assert!(
             i == expected,

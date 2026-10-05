@@ -65,7 +65,11 @@ all: iso
 # The list of ports, what each needs, and what each produces lives in
 # ports/ports.conf. Naming a capability rather than a port is what lets a port be
 # added without editing this file.
-CAPS ?= terminal userland
+#
+# `sysinfo` is on by default for the same reason the other two are: the kernel
+# embeds that image with include_bytes!, so dropping the capability without also
+# editing the program table turns a smaller build into a compile error.
+CAPS ?= terminal userland sysinfo
 
 PORTS_RESOLVE := ./ports-resolve.py
 PORT_CAPS    := $(addprefix --cap ,$(CAPS))

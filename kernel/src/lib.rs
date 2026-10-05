@@ -356,6 +356,21 @@ fn seed_userland() {
         }
     }
 
+    // `/bin/fastfetch`, the ported system information tool. A real image rather than
+    // a busybox applet, for the same reason getty is.
+    if let Some(image) = crate::user::image(crate::user::PROG_FASTFETCH) {
+        match vfs::create_as("/bin/fastfetch", vfs::NodeKind::File, 0, 0, 0o755) {
+            Ok(node) => {
+                if let Err(e) = node.write_at(0, image) {
+                    log::kwarn!("userland: /bin/fastfetch write failed: {:?}", e);
+                } else {
+                    log::kdebug!("userland: /bin/fastfetch seeded, {} bytes", image.len());
+                }
+            }
+            Err(e) => log::kwarn!("userland: could not create /bin/fastfetch: {:?}", e),
+        }
+    }
+
     // `/bin/getty` is this system's own login program rather than a busybox
     // applet, so it is seeded as a real image for the same reason busybox is.
     //
