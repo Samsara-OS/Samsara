@@ -126,15 +126,47 @@ pub fn register_defaults() {
         .into_bytes()
     }));
 
+    // `/proc/meminfo`, in the format that path is specified to have.
+    //
+    // This used to be a private format -- `total_kib`, `used_kib`, `free_kib`,
+    // `heap_mib` -- and every reader of `/proc/meminfo` anywhere expects the
+    // published one. The names here were not wrong about the numbers, they were
+    // unreadable to every program that asks this file a question: each one looks
+    // for `MemTotal:` and gets nothing. So the kernel was publishing a fact no
+    // consumer could consume.
+    //
+    // Every value is in kibibytes, as the specification requires, and each is
+    // either true or a zero that says why. There is no page cache and no buffer
+    // pool here, so `Buffers` and `Cached` are zero rather than absent; a reader
+    // that adds them up gets the right answer. There is no swap, so both swap
+    // fields are zero.
+    //
+    // `MemAvailable` is `MemFree`. On Linux it is free plus the reclaimable page
+    // cache, and the difference matters to a memory-hungry process deciding
+    // whether to ask for more; with no cache to reclaim the two are the same
+    // number, and reporting the free count under both names is the honest answer
+    // rather than the flattering one.
+    //
+    // `HeapTotal` is the one Samsara-specific field, kept from the old format
+    // because the number is real and useful and had nowhere else to live. There is
+    // no `HeapFree`: the kernel's heap is a bump allocator with no free list, so
+    // there is no such figure to report and an estimate would be a guess wearing a
+    // unit.
     add_file("meminfo", Box::new(|| {
         let (total, used) = crate::memory::pmm::stats();
-        let frames_free = total - used;
+        let free = total - used;
         alloc::format!(
-            "total_kib {}\nused_kib {}\nfree_kib {}\nheap_mib {}\n",
-            total * 4,
-            used * 4,
-            frames_free * 4,
-            crate::memory::HEAP_SIZE >> 10 >> 0
+            "MemTotal:       {total_kib} kB\n\
+             MemFree:        {free_kib} kB\n\
+             MemAvailable:   {free_kib} kB\n\
+             Buffers:             0 kB\n\
+             Cached:              0 kB\n\
+             SwapTotal:           0 kB\n\
+             SwapFree:            0 kB\n\
+             HeapTotal:      {heap_kib} kB\n",
+            total_kib = total * 4,
+            free_kib = free * 4,
+            heap_kib = crate::memory::HEAP_SIZE >> 10,
         )
         .into_bytes()
     }));
