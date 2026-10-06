@@ -41,6 +41,11 @@ pub fn init() {
         gdt::tss_addr() as *const _ as usize,
         gdt::current_ist0()
     );
+    {
+        // TEMP: mimic the baseline's long pre-sti PIT-polling delay
+        let spin = crate::io::tsc::rdtsc();
+        while crate::io::tsc::rdtsc() - spin < 150_000_000 {}
+    }
     unsafe {
         core::arch::asm!("sti", options(nomem, nostack));
     }

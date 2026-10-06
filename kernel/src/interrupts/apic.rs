@@ -288,16 +288,15 @@ pub fn init() -> bool {
     // Arm the periodic scheduler tick. Keep the initial count within 32 bits
     // by picking a larger divider if a 1 count/second divisor would overflow.
     let mut dcr = DCR_DIV1;
-    let mut count: u32 = (bus_hz / time::TIMER_HZ) as u32;
-    count = 1220738; // TEMP
-    if count > 0xFFFF_FFFFu32 {
+    let mut count = bus_hz / time::TIMER_HZ;
+    if count > 0xFFFF_FFFF {
         dcr = DCR_DIV16;
         count /= 16;
     }
     write(REG_TIMER_DCR, dcr);
     // Periodic, vector 0x20 (the kernel's timer IRQ), unmasked.
-    write(REG_LVT_TIMER, LVT_MASKED); // TEMP masked
-    write(REG_TIMER_ICR, count);
+    write(REG_LVT_TIMER, 0x20 | LVT_TIMER_PERIODIC);
+    write(REG_TIMER_ICR, count as u32);
 
     ONLINE.store(true, Ordering::Release);
     crate::log::kinfo!(
