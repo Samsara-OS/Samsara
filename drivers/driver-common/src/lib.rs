@@ -488,12 +488,15 @@ pub enum NodeKind {
     /// Symbolic link: a node whose contents are a path, resolved by the path
     /// walker rather than read by the caller.
     ///
-    /// This is the last value, appended to the ABI's node-kind numbering, and it
-    /// has to stay that way: the discriminant is passed to user space as
-    /// `st_mode`'s type bits, so inserting a variant would re-type every
-    /// existing node. Append, as the syscall table in `kernel/src/abi/mod.rs`
-    /// requires: a number that has been used keeps its meaning.
+    /// Appended to the ABI's node-kind numbering, and it has to stay at the end:
+    /// the discriminant is passed to user space as `st_mode`'s type bits, so
+    /// inserting a variant would re-type every existing node. Same rule as the
+    /// syscall table in `kernel/src/abi/mod.rs`: a number that has been used
+    /// keeps its meaning.
     Symlink = 4,
+    /// Socket: a named endpoint that a peer connects to, with no contents of its
+    /// own.
+    Socket = 5,
 }
 
 impl core::fmt::Display for NodeKind {
@@ -504,6 +507,7 @@ impl core::fmt::Display for NodeKind {
             NodeKind::CharDevice => write!(f, "char"),
             NodeKind::Pipe => write!(f, "pipe"),
             NodeKind::Symlink => write!(f, "symlink"),
+            NodeKind::Socket => write!(f, "socket"),
         }
     }
 }
@@ -556,6 +560,43 @@ pub enum FsError {
     /// elsewhere; a caller that gets `ELOOP` knows its own link chain is wrong.
     /// -1 on the wire, which is `ELOOP`'s value.
     TooManyLinks = -40,
+
+    // Socket errors, named after the POSIX error rather than after the internal
+    // cause: the name is the contract a caller branches on.
+
+    /// Not a socket (POSIX `ENOTSOCK`).
+    ///
+    /// Reported when a socket call is handed a descriptor for something else.
+    /// Distinct from [`FsError::Invalid`] because the descriptor is valid and
+    /// the object is the wrong kind.
+    NotASocket = -88,
+    /// Destination address required (POSIX `EDESTADDRREQ`).
+    DestAddressRequired = -89,
+    /// Message too long (POSIX `EMSGSIZE`).
+    MessageTooLong = -90,
+    /// Protocol does not match the socket type (POSIX `EPROTOTYPE`).
+    ProtocolType = -91,
+    /// Address family not supported (POSIX `EAFNOSUPPORT`).
+    AddressFamilyNotSupported = -97,
+    /// Address already in use (POSIX `EADDRINUSE`).
+    AddressInUse = -98,
+    /// Cannot assign the requested address (POSIX `EADDRNOTAVAIL`).
+    AddressNotAvailable = -99,
+    /// The operation exists but is not supported here (POSIX `EOPNOTSUPP`).
+    ///
+    /// Distinct from [`FsError::NotSupported`] (`ENOSYS`): the request was
+    /// understood and declined, rather than not understood at all.
+    OperationNotSupported = -95,
+    /// Socket is already connected (POSIX `EISCONN`).
+    AlreadyConnected = -106,
+    /// Socket is not connected (POSIX `ENOTCONN`).
+    NotConnected = -107,
+    /// Nothing is listening at the destination (POSIX `ECONNREFUSED`).
+    ConnectionRefused = -111,
+    /// Operation already in progress (POSIX `EALREADY`).
+    Already = -114,
+    /// Operation in progress (POSIX `EINPROGRESS`).
+    InProgress = -115,
 }
 
 /// Convenience: is this `EINTR`?

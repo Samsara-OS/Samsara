@@ -44,6 +44,7 @@ pub mod multiboot2;
 pub mod pipe;
 pub mod rtc;
 pub mod sig;
+pub mod socket;
 pub mod sync;
 pub mod task;
 pub mod time;
