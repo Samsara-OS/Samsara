@@ -33,9 +33,18 @@ const CFG_ENABLE: u32 = 1 << 0;
 /// Configuration bit: legacy-replacement routing (never enabled).
 const CFG_LEGACY_ROUTE: u32 = 1 << 1;
 /// Main counter register (low dword).
-const COUNTER_LO: usize = 0x20;
+///
+/// The main counter sits at `0xF0/0xF4`, *not* at `0x20/0x24`. `0x20` is
+/// reserved on the HPET register block: the architecturally placed timer
+/// comparators start at `0x80`, and everything between is reserved.
+///
+/// Reading `0x20/0x24` returns zero on a real HPET and on QEMU, so `counter()`
+/// reported a frozen value, the liveness probe in `tsc::calibrate_via_hpet`
+/// declared a perfectly good timer stalled, and calibration fell through to the
+/// PIT -- which is where the wrong frequency came from.
+const COUNTER_LO: usize = 0xF0;
 /// Main counter register (high dword).
-const COUNTER_HI: usize = 0x24;
+const COUNTER_HI: usize = 0xF4;
 
 struct Hpet {
     /// Mapped virtual address of the register block (kept as `usize` so the

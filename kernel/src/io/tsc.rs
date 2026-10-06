@@ -11,6 +11,11 @@
 //! Once calibrated, [`nanos`] is the primary monotonic wall clock for logging,
 //! `CLOCK_UPTIME_MS`, `/proc/uptime` and sleepers that need sub-tick
 //! precision; the scheduler itself keeps using the coarser interrupt tick.
+//!
+//! Both paths take several samples and keep the median. A single measurement
+//! here is not a measurement: each has an unquantified latency at both ends —
+//! the wrap detection polls, and the counter reads bracket the window — and one
+//! sample taken through that is off by whatever that latency happened to be.
 
 use crate::io::{hpet, inb, io_wait, outb};
 use core::arch::asm;
@@ -52,6 +57,23 @@ const PIT_BASE_HZ: u128 = 1_193_182;
 /// even count) and fast enough that a full period is ~0.86 ms.
 const PIT_CAL_RELOAD: u16 = 1024;
 
+/// How many PIT periods the calibration spans. Enough that the polling latency
+/// at each detected reload is a small fraction of the total, but still ~43 ms.
+const PIT_CAL_PERIODS: u32 = 50;
+
+/// Length of one HPET measurement window, in femtoseconds, and the number of
+/// independent windows measured.
+///
+/// Femtoseconds because that is what `period_fs` is in, so the window is
+/// converted to ticks by a single division with no unit of its own to get
+/// wrong. 2 ms is deliberate: `period_fs` is 10_000_000 (10 ns) on every
+/// current HPET, so this is 200_000 ticks -- millions of TSC counts -- and an
+/// interrupt landing inside a window is then too small to matter. The obvious
+/// `2_000_000_000` is 200 ticks, a 2 microsecond window, which is short enough
+/// that the cost of reading the counter is a visible fraction of it.
+const HPET_WINDOW_FS: u128 = 2_000_000_000_000;
+const HPET_SAMPLES: usize = 5;
+
 /// Sanity bounds for a believable TSC frequency.
 const MIN_HZ: u128 = 10_000_000;
 const MAX_HZ: u128 = 10_000_000_000;
@@ -82,10 +104,24 @@ fn calibrate_via_hpet() -> Option<u64> {
     }
 
     let period_fs = hpet::period_fs();
-    // Measure a ~10 ms window.
-    let target_ticks = (10_000_000_000u128 / period_fs).max(1) as u64;
-    let mut best: u128 = 0;
-    for _ in 0..2 {
+    let target_ticks = (HPET_WINDOW_FS / period_fs).max(1) as u64;
+
+    // Measure several independent windows and keep the median.
+    //
+    // The window used to be 1000 ticks -- `10_000_000_000 / period_fs`, where
+    // the numerator was a figure in *nanoseconds* compared against a period in
+    // *femtoseconds*. On a 10 ns HPET that is a 10 microsecond window, not the
+    // 10 ms the comment claimed, and at ~3 GHz that is only ~30000 TSC counts to
+    // divide: an interrupt landing inside the window, or the counter reads that
+    // bracket it, moved the answer far more than the sampling error alone.
+    //
+    // And only the single largest of two samples was kept. On two samples the
+    // maximum is not an estimate of anything -- it is the larger of two noises,
+    // which is biased high by construction, so the reported rate could not
+    // average out across boots even when both samples were individually good.
+    let mut samples: [u128; HPET_SAMPLES] = [0; HPET_SAMPLES];
+    let mut n = 0usize;
+    for _ in 0..HPET_SAMPLES {
         let h0 = hpet::counter();
         let t0 = rdtsc();
         let mut hend = hpet::counter();
@@ -96,54 +132,73 @@ fn calibrate_via_hpet() -> Option<u64> {
             guard += 1;
         }
         let t1 = rdtsc();
-        let actual_ns = (hend - h0) as u128 * period_fs / 1_000_000;
-        if actual_ns == 0 {
+        let elapsed_fs = (hend - h0) as u128 * period_fs;
+        if elapsed_fs == 0 {
             continue;
         }
-        let hz = (t1 - t0) as u128 * 1_000_000_000 / actual_ns;
-        if plausible(hz) && hz > best {
-            best = hz;
+        // tsc_delta / elapsed_seconds, keeping the multiply in u128.
+        let hz = (t1 - t0) as u128 * 1_000_000_000_000_000 / elapsed_fs;
+        if plausible(hz) {
+            samples[n] = hz;
+            n += 1;
         }
     }
-    if best == 0 {
+    if n == 0 {
         return None;
     }
-    crate::log::kdebug!("tsc: calibrated {} Hz against hpet", best);
+    let ordered = &mut samples[..n];
+    ordered.sort_unstable();
+    // Median: an even sample count averages the middle pair.
+    let best = if n % 2 == 1 {
+        ordered[n / 2]
+    } else {
+        (ordered[n / 2 - 1] + ordered[n / 2]) / 2
+    };
+    if !plausible(best) {
+        return None;
+    }
+    crate::log::kdebug!("tsc: calibrated {} Hz against hpet ({} samples)", best, n);
     Some(best as u64)
 }
 
 /// PIT channel-0 counter latch helper. Latching never reprograms the channel,
 /// so a running 100 Hz scheduler clock is left untouched.
+///
+/// The command byte is `0x00`: channel 0, access mode 0 (latch the count). It
+/// used to be `0xC2`, which is wrong in both halves.
+///
+/// The channel select is the top two bits, and `0xC2` has them set to `11` --
+/// the read-back command, not channel 0. It also happened to leave the mode
+/// bits at `010` and so looked plausible next to the `0x34` programmed below,
+/// which is why it survived review.
+///
+/// Worse, the read-back command latches the *status* byte as well as the count,
+/// so the first `inb` returned a status word rather than the low count byte.
+/// The two reads therefore combined a status byte with one count byte, which is
+/// a plausible-looking 16-bit number that had nothing to do with the counter:
+/// this is where the derived frequency came from, and why it moved by a factor
+/// of two between boots.
 fn read_pit_latch() -> u16 {
-    outb(0x43, 0xC2); // channel 0, counter latch command
-    // The latch is armed on the next PIT clock edge, not by the write itself, so
-    // the two reads below are issued too early without this. `pit::init` and
-    // `pic::init` both follow every `outb` to these ports with `io_wait()`; this
-    // path was the one that did not.
-    //
-    // The effect is on repeatability. Without it the derived TSC rate came out
-    // anywhere between 10 MHz and 1.5 GHz on successive boots of the same
-    // machine, which makes every timestamp, `/proc/uptime` and every timeout
-    // wrong by a factor nobody can name. With it, four boots of the same image
-    // gave 317, 309, 367 and 307 MHz.
-    //
-    // It does not make the rate correct: those four are all about half the true
-    // rate, so the clock still runs fast by roughly a factor of two. Fixing
-    // that is separate work -- see the wrap detection in `wait_reload`, which is
-    // not landing on a PIT period -- and is not attempted here.
+    outb(0x43, 0x00); // channel 0, counter latch command
+    // `pit::init` and `pic::init` both follow every `outb` to these ports with
+    // `io_wait()`, so the device has settled before the data port is read.
     io_wait();
     let lo = inb(0x40);
     let hi = inb(0x40);
     u16::from_le_bytes([lo, hi])
 }
 
-/// Wait for a PIT counter reload: the countered value jumps from a small
-/// count back up to its reload value, returning the TSC at that instant.
+/// Wait for a PIT counter reload: the counted value jumps from a small count
+/// back up to its reload value, returning the TSC at that instant.
+///
+/// Mode 2 reloads every `PIT_CAL_RELOAD` ticks, so the wrap is unambiguous:
+/// the counter is falling towards zero and a value larger than the previous one
+/// by more than half the reload value can only be the reload.
 fn wait_reload() -> Option<u64> {
     let mut last = read_pit_latch();
     for _ in 0..2_000_000 {
         let cur = read_pit_latch();
-        if cur > last && (cur as u32 - last as u32) > 512 {
+        if cur > last && (cur as u32).wrapping_sub(last as u32) > (PIT_CAL_RELOAD / 2) as u32 {
             return Some(rdtsc());
         }
         last = cur;
@@ -166,17 +221,31 @@ fn calibrate_via_pit() -> Option<u64> {
     outb(0x40, (PIT_CAL_RELOAD >> 8) as u8);
     io_wait();
 
+    // One period is ~0.86 ms and `wait_reload` notices the wrap by polling, so
+    // the two instants it returns are each late by a different, unknown amount
+    // of polling latency. A single period therefore carries up to a whole
+    // period of error -- which is a factor of two, and is why this path could
+    // report a rate that was consistently too low and never agreed with itself.
+    //
+    // Spanning several periods and dividing the total by the count means that
+    // per-boundary error is divided by the same count, so it stops being the
+    // dominant term.
     let t0 = wait_reload()?;
-    let t1 = wait_reload()?;
-    let delta = t1 - t0;
+    let t_end = (1..=PIT_CAL_PERIODS).try_fold(t0, |t, _| wait_reload().map(|n| n.max(t)))?;
+    let delta = t_end - t0;
     if delta == 0 {
         return None;
     }
-    let hz = delta as u128 * PIT_BASE_HZ / PIT_CAL_RELOAD as u128;
+    let hz = delta as u128 * PIT_BASE_HZ / (PIT_CAL_RELOAD as u128 * PIT_CAL_PERIODS as u128);
     if !plausible(hz) {
         return None;
     }
-    crate::log::kdebug!("tsc: calibrated {} Hz against pit (reload {})", hz, PIT_CAL_RELOAD);
+    crate::log::kdebug!(
+        "tsc: calibrated {} Hz against pit (reload {}, {} periods)",
+        hz,
+        PIT_CAL_RELOAD,
+        PIT_CAL_PERIODS
+    );
     Some(hz as u64)
 }
 
