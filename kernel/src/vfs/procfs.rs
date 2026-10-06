@@ -116,15 +116,29 @@ pub fn register_defaults() {
         crate::abi::KERNEL_VERSION_STRING.to_vec()
     }));
 
+    // `/proc/uptime`, in the format that path is specified to have: the uptime
+    // in seconds and the idle time in seconds, as two bare numbers and nothing
+    // else.
+    //
+    // This used to print `86.00 s (806 ticks @ 100 Hz)`. The first number was
+    // right and the rest was decoration, which is the worst shape for a file
+    // with a specified format: a reader that takes the first field is fine, and
+    // a reader that parses the pair -- which is what the format is for -- finds
+    // `s` where the idle time should be and either fails or concludes the
+    // machine has never been idle. The tick count also invited the reading that
+    // the numbers disagreed, and they did: the tick counter does not run at
+    // TIMER_HZ, so `806 ticks @ 100 Hz` claimed eight seconds beside an uptime
+    // of eighty-six.
+    //
+    // Idle is reported as zero because the kernel does not account for it. There
+    // is an idle task but nothing measures time spent in it, and inventing a
+    // figure here would be worse than admitting the gap: a reader computing busy
+    // time as `uptime - idle` gets the uptime, which overstates it, and that is a
+    // wrong number in a documented field rather than a missing file.
     add_file("uptime", Box::new(|| {
-        alloc::format!(
-            "{}.00 s ({} ticks @ {} Hz)\n",
-            crate::time::millis() / 1000,
-            crate::time::ticks(),
-            crate::time::TIMER_HZ
-        )
-        .into_bytes()
+        alloc::format!("{}.00 0.00\n", crate::time::millis() / 1000).into_bytes()
     }));
+
 
     // `/proc/meminfo`, in the format that path is specified to have.
     //
