@@ -5,6 +5,7 @@
 *.iso
 *.o
 *.bin
+*.log
 
 # grub/ holds the prebuilt boot stub, not build products, so it stays tracked
 # despite the *.o / *.bin rules above.
