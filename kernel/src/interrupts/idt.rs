@@ -87,8 +87,22 @@ extern "x86-interrupt" fn unexpected_vector(frame: InterruptFrame) {
 /// table means a stray vector lands in [`unexpected_vector`], which says so
 /// and dumps the APIC state, instead of corrupting the picture.
 fn install_default_gates() {
-    for v in 0..ENTRY_COUNT as u8 {
-        set_entry_ist(v, unexpected_vector as usize, 0);
+    // The loop bound is `ENTRY_COUNT`, not `ENTRY_COUNT as u8`.
+    //
+    // `ENTRY_COUNT` is 256 and `as u8` wraps that to 0, so `0..0` is an empty
+    // range and this function installed nothing at all: the table stayed
+    // `Entry::MISSING`, whose `selector` and `type_attr` are both 0, which is
+    // not a gate at all. Only the vectors named individually in `init` had one.
+    //
+    // Everything the doc comment above predicts then follows, and the
+    // `#GP` panic it was written to fix is the same one this loop was supposed
+    // to prevent: an interrupt on an undefined vector is a pseudo-fault, so no
+    // frame is pushed, the handler reads unrelated stack, and the faulting
+    // `rip` is reported as whatever instruction happened to be in flight --
+    // a `testb` in `kmain` that cannot fault, right after the `sti` that let
+    // the interrupt in. That is the whole of the intermittent boot death.
+    for v in 0..ENTRY_COUNT {
+        set_entry_ist(v as u8, unexpected_vector as usize, 0);
     }
 }
 
