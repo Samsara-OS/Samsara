@@ -62,9 +62,19 @@ pub fn end_of_interrupt(irq: u8) {
     }
 }
 
-/// Mask every 8259 input. Used once the LAPIC takes over delivery; the PICs
-/// stay programmed but the IO-APIC remaps their outputs to the local APIC.
+/// Mask every 8259 input.
+///
+/// Called *before* the LAPIC is enabled, not after: an APIC that is live while
+/// the 8259 can still assert is the state that produces an undeliverable
+/// vector, and the 8259 must never reach that state on this path. See the
+/// ordering note in [`crate::interrupts::init`].
+///
+/// The `io_wait()` calls are what make it a real barrier. An `outb` to the
+/// 8259 command port is posted, not completed, so without them the mask may
+/// still be in flight when the very next instruction enables the APIC.
 pub fn mask_all() {
     outb(MASTER_DATA, 0xFF);
+    io_wait();
     outb(SLAVE_DATA, 0xFF);
+    io_wait();
 }

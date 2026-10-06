@@ -135,6 +135,11 @@ pub fn register_defaults() {
     // figure here would be worse than admitting the gap: a reader computing busy
     // time as `uptime - idle` gets the uptime, which overstates it, and that is a
     // wrong number in a documented field rather than a missing file.
+    //
+    // Both fields are printed from the same millisecond count, with two decimal
+    // places, because that is the shape the path is specified to have. The first
+    // field is `millis() / 1000`, so it is the whole second the machine has been
+    // up, truncated -- which is what the format's resolution permits.
     add_file("uptime", Box::new(|| {
         alloc::format!("{}.00 0.00\n", crate::time::millis() / 1000).into_bytes()
     }));

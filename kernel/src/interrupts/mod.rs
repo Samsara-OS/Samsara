@@ -26,13 +26,34 @@ pub fn init() {
     crate::log::kdebug!("int: hpet done");
     crate::io::tsc::init();
     crate::log::kdebug!("int: tsc done");
+    // The 8259 is masked *before* the local APIC is enabled, never after.
+    //
+    // Enabling the LAPIC first leaves a window in which the APIC is live and
+    // its `SVR` says "spurious vector 0xFF", while the 8259 is still taking
+    // interrupts. Anything the firmware left pending on a PIC line then
+    // reaches the APIC: `apic_check_pic` finds the PIC output asserted while
+    // no LAPIC vector is pending, so `apic_irq_pending` returns -1, and QEMU
+    // services that -1 as `intno`. `intno * 16 + 15` runs past the IDT limit,
+    // so the delivery becomes a `#GP` whose error code is `-1 * 8 + 2 = -6` --
+    // which is exactly the `err=0xfffffffa` and the garbage frame reported,
+    // since no frame is pushed for an undeliverable vector.
+    //
+    // It only ever appeared once the clock was right: with the tick at ~820 Hz
+    // (the mis-calibrated rate) a real timer vector was pending almost
+    // immediately and won, so the spurious path was never taken. At a correct
+    // ~100 Hz there is a real gap after `sti`, and the stray PIC line fills it.
+    //
+    // Masking the 8259 first closes the window in the one place it can be
+    // closed: the PIC is never a valid source once the APIC is the interrupt
+    // controller, so it must not be able to assert at all.
+    pic::mask_all();
     let ok = apic::init();
     crate::log::kdebug!("int: apic done ok={}", ok);
     ioapic::init(ok);
-    if ok {
-        pic::mask_all();
-    } else {
-        // Timer, keyboard and mouse are the phase-current IRQ consumers.
+    if !ok {
+        // Timer, keyboard and mouse are the phase-current IRQ consumers. This
+        // re-arms the three lines `mask_all` just masked, and is the only
+        // case where the 8259 is meant to be live.
         pic::remap_and_mask(&[0, 1, 12]);
         pit::init(time::TIMER_HZ);
     }
@@ -41,11 +62,6 @@ pub fn init() {
         gdt::tss_addr() as *const _ as usize,
         gdt::current_ist0()
     );
-    {
-        // TEMP: mimic the baseline's long pre-sti PIT-polling delay
-        let spin = crate::io::tsc::rdtsc();
-        while crate::io::tsc::rdtsc() - spin < 150_000_000 {}
-    }
     unsafe {
         core::arch::asm!("sti", options(nomem, nostack));
     }
