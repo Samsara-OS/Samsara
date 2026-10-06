@@ -12,7 +12,7 @@
 //! `CLOCK_UPTIME_MS`, `/proc/uptime` and sleepers that need sub-tick
 //! precision; the scheduler itself keeps using the coarser interrupt tick.
 
-use crate::io::{hpet, inb, outb};
+use crate::io::{hpet, inb, io_wait, outb};
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -116,6 +116,22 @@ fn calibrate_via_hpet() -> Option<u64> {
 /// so a running 100 Hz scheduler clock is left untouched.
 fn read_pit_latch() -> u16 {
     outb(0x43, 0xC2); // channel 0, counter latch command
+    // The latch is armed on the next PIT clock edge, not by the write itself, so
+    // the two reads below are issued too early without this. `pit::init` and
+    // `pic::init` both follow every `outb` to these ports with `io_wait()`; this
+    // path was the one that did not.
+    //
+    // The effect is on repeatability. Without it the derived TSC rate came out
+    // anywhere between 10 MHz and 1.5 GHz on successive boots of the same
+    // machine, which makes every timestamp, `/proc/uptime` and every timeout
+    // wrong by a factor nobody can name. With it, four boots of the same image
+    // gave 317, 309, 367 and 307 MHz.
+    //
+    // It does not make the rate correct: those four are all about half the true
+    // rate, so the clock still runs fast by roughly a factor of two. Fixing
+    // that is separate work -- see the wrap detection in `wait_reload`, which is
+    // not landing on a PIT period -- and is not attempted here.
+    io_wait();
     let lo = inb(0x40);
     let hi = inb(0x40);
     u16::from_le_bytes([lo, hi])
@@ -144,8 +160,11 @@ fn wait_reload() -> Option<u64> {
 fn calibrate_via_pit() -> Option<u64> {
     // Channel 0, low+high access, mode 2, binary.
     outb(0x43, 0x34);
+    io_wait();
     outb(0x40, (PIT_CAL_RELOAD & 0xFF) as u8);
+    io_wait();
     outb(0x40, (PIT_CAL_RELOAD >> 8) as u8);
+    io_wait();
 
     let t0 = wait_reload()?;
     let t1 = wait_reload()?;
