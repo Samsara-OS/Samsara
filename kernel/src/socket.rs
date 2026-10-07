@@ -46,6 +46,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::abi::uapi_ioctl::FIONREAD;
 use crate::sync::Spinlock;
 use crate::task::TaskId;
 use driver_common::{FsError, NodeKind, Vnode, VnodeRef};
@@ -1155,6 +1156,43 @@ pub fn peername_of(core: &SocketHandle) -> SockAddr {
     peername(core).unwrap_or_else(|_| SockAddr::unnamed())
 }
 
+/// `FIONREAD`: how many bytes `recv` could return right now without blocking.
+///
+/// Reports the buffered byte count and nothing else. In particular it does
+/// **not** report 1 for end-of-file, which is the mistake this is easy to make:
+///
+///   * A caller using this to decide whether to read sees 0 and waits again, which
+///     on a hung-up peer means waiting forever. The X11 transport layer is
+///     exactly that caller -- `TRANS(SocketBytesReadable)` decides whether to block
+///     on a reply -- so reporting 0 at EOF turns a clean disconnect into a hang.
+///
+///   * Reporting 1 for EOF is what Linux does for a *terminal*, where a read at
+///     EOF really does return one byte (the terminal's EOF convention, read(2)
+///     returning 0 once the queue is drained). A socket is not a terminal: a read
+///     on a socket whose peer closed returns 0, once. So the two are deliberately
+///     different, and the terminal's behaviour is not the socket's to inherit.
+///
+/// A caller that needs to distinguish "nothing yet" from "peer is gone" should use
+/// `poll(2)`, which this layer reports `POLLHUP` alongside `POLLIN` for exactly
+/// that reason. That is the interface POSIX offers for it, and mixing the two
+/// answers into one number would leave no way to ask.
+pub fn bytes_readable(core: &SocketHandle) -> usize {
+    let g = core.inner.lock();
+    let Phase::Connected { stream, side, .. } = &g.phase else {
+        // A socket that is not connected has nothing buffered for a reader. Not a
+        // listening socket's accept queue: that is a count of connections, not of
+        // bytes, and `poll` already reports its readiness.
+        return 0;
+    };
+    let s = stream.state.lock();
+    let StreamInner { ab, ba } = &*s;
+    let rd = match side {
+        Side::A => ba,
+        Side::B => ab,
+    };
+    rd.len
+}
+
 /// `setsockopt(2)`, for the options this layer carries.
 pub fn setopt(core: &SocketHandle, level: u32, name: u32, value: &[u8]) -> Result<(), FsError> {
     // `SOL_SOCKET` is 1 on Linux and mlibc's headers; only that level has
@@ -1477,6 +1515,41 @@ impl Vnode for SocketVnode {
 
     fn poll_events(&self, interest: u16) -> u16 {
         readiness(&self.core, interest)
+    }
+
+    /// `FIONREAD`, and nothing else.
+    ///
+    /// The one request a socket answers, and the one X11 needs. The transport
+    /// layer's `TRANS(SocketBytesReadable)` is a bare
+    ///
+    ///     ioctl(ciptr->fd, FIONREAD, (char *)pend)
+    ///
+    /// which is how an X client decides whether a reply has arrived without
+    /// blocking on it.
+    ///
+    /// The request number is not repeated here. `sys_ioctl` looks it up in one
+    /// table to size the argument copy and rejects anything absent from it with
+    /// ENOTTY before any vnode is reached, so a number spelled out in a second
+    /// place would be a second thing to keep in step with no way for the first to
+    /// notice a disagreement -- the same reasoning that keeps the request numbers
+    /// out of the drivers.
+    ///
+    /// `ENOTTY` for everything else, from the `Vnode` default. That is right for a
+    /// socket: the interface queries a program may reference have no meaning on
+    /// one, and answering them would mean pretending this is a network interface.
+    fn ioctl(&self, cmd: u32, data: &mut [u8]) -> Result<(), FsError> {
+        match cmd {
+            FIONREAD => {
+                // The caller passes an `int *`. The kernel has already copied the
+                // argument into `data` and copies the result back out, so this
+                // only has to write the value.
+                let n = bytes_readable(&self.core);
+                let n = n.min(i32::MAX as usize) as i32;
+                data[..4].copy_from_slice(&n.to_ne_bytes());
+                Ok(())
+            }
+            _ => Err(FsError::NotSupported),
+        }
     }
 
     fn poll_park(&self, task: usize, interest: u16) -> bool {

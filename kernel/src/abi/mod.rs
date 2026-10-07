@@ -1695,10 +1695,24 @@ pub mod framebuffer_ioctl {
     }
 }
 
-/// Linux-compatible terminal ioctl request numbers supported by PTY slaves.
+/// Linux-compatible ioctl request numbers this kernel answers.
+///
 /// The syscall itself is Samsara ABI; these request values make existing
-/// termios-oriented userspace straightforward to port.
-mod terminal_ioctl {
+/// userspace straightforward to port.
+///
+/// Named for the request set rather than for one kind of node, because the set is
+/// not only terminals'. `FIONREAD` -- "how many bytes can be read without
+/// blocking" -- is a termios-adjacent number that Linux also defines for any
+/// descriptor, and this kernel answers it on terminals, pipes *and* sockets. A
+/// module named for terminals would invite a second copy of it for sockets, and
+/// that copy is the one most likely to drift: it would compile, and the request
+/// would fail with ENOTTY at run time.
+///
+/// Each number below is a promise about *encoding*, not about which nodes implement
+/// it. [`ioctl_arg_len`] consults this table to size the argument copy and rejects
+/// anything absent with ENOTTY before a vnode is ever reached, which is what makes
+/// `isatty` work: a program calls `TCGETS` and a non-terminal answers ENOTTY.
+pub(crate) mod uapi_ioctl {
     pub const TCGETS: u32 = 0x5401;
     pub const TCSETS: u32 = 0x5402;
     pub const TCSETSW: u32 = 0x5403;
@@ -1729,14 +1743,14 @@ mod terminal_ioctl {
     pub const TIOCSPTLCK: u32 = 0x40045431;
 }
 
-/// Return the ABI argument size for a terminal ioctl request.
+/// Return the ABI argument size for an ioctl request.
 ///
 /// An unrecognized request returns `None`, which the caller turns into
 /// `ENOTTY`. That is what makes `isatty` work the portable way: a program
 /// calls `TCGETS` and a non-terminal answers `ENOTTY` because only terminals
 /// implement it.
 fn ioctl_arg_len(cmd: u32) -> Option<usize> {
-    use terminal_ioctl::*;
+    use uapi_ioctl::*;
     use framebuffer_ioctl::*;
     let termios = core::mem::size_of::<crate::drivers::pty::Termios>();
     match cmd {
