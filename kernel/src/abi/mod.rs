@@ -125,6 +125,34 @@ pub mod errno {
     /// `EINVAL` would leave a caller with no way to tell "your name is too long"
     /// from "your arguments disagree".
     pub const ENAMETOOLONG: i64 = -36;
+
+    // Socket errors. Mirrors `driver_common::FsError`; duplicated rather than
+    // converted so the syscall layer never maps between two spellings of the
+    // same value.
+    /// Not a socket (POSIX `ENOTSOCK`).
+    pub const ENOTSOCK: i64 = -88;
+    /// Destination address required (POSIX `EDESTADDRREQ`).
+    pub const EDESTADDRREQ: i64 = -89;
+    /// Message too long (POSIX `EMSGSIZE`).
+    pub const EMSGSIZE: i64 = -90;
+    /// Protocol does not match the socket type (POSIX `EPROTOTYPE`).
+    pub const EPROTOTYPE: i64 = -91;
+    /// The operation exists but is not supported (POSIX `EOPNOTSUPP`).
+    pub const EOPNOTSUPP: i64 = -95;
+    /// Address family not supported (POSIX `EAFNOSUPPORT`).
+    pub const EAFNOSUPPORT: i64 = -97;
+    /// Address already in use (POSIX `EADDRINUSE`).
+    pub const EADDRINUSE: i64 = -98;
+    /// Socket is already connected (POSIX `EISCONN`).
+    pub const EISCONN: i64 = -106;
+    /// Socket is not connected (POSIX `ENOTCONN`).
+    pub const ENOTCONN: i64 = -107;
+    /// Nothing is listening at the destination (POSIX `ECONNREFUSED`).
+    pub const ECONNREFUSED: i64 = -111;
+    /// Operation already in progress (POSIX `EALREADY`).
+    pub const EALREADY: i64 = -114;
+    /// Operation in progress (POSIX `EINPROGRESS`).
+    pub const EINPROGRESS: i64 = -115;
 }
 
 /// Stable system call numbers. Never renumber; only append.
@@ -545,6 +573,89 @@ pub mod nr {
     /// A second name for an existing file, which is how a program publishes
     /// something that several readers can share without copying it.
     pub const LINK: u64 = 98;
+
+    // ---- sockets ------------------------------------------------------------
+    //
+    // Linux's values for `MSG_*`, `SO_*` and the `AF_*`/`SOCK_*` families are
+    // used where a program computes them from its own `<sys/socket.h>`, because
+    // these are part of a wire format rather than of this ABI: `struct
+    // sockaddr_un` has to be laid out the same way on both sides for a peer
+    // running anything else to be able to connect.
+
+    /// Create a socket: `(domain, type, protocol) -> fd`.
+    ///
+    /// The first socket call in the ABI, and the reason the numbers above it
+    /// stop here: everything after this is about a socket this one returned.
+    pub const SOCKET: u64 = 99;
+    /// Create a connected pair: `(domain, type, protocol, fds: ptr<[i32; 2]>) -> 0`.
+    ///
+    /// Two descriptors, already connected, with no name involved. The way to
+    /// get a socket pair without a filesystem, and what a parent process uses
+    /// to hand a child both ends of a channel.
+    pub const SOCKETPAIR: u64 = 100;
+    /// Claim a name: `(fd, addr: ptr<sockaddr>, addrlen) -> 0`.
+    ///
+    /// Creates a filesystem entry, so a peer finds the socket by resolving the
+    /// path rather than by a kernel-side table. Refuses a name that is already
+    /// taken, which a server re-binding after a restart has to handle by
+    /// `SO_REUSEADDR` or by unlinking the old entry.
+    pub const BIND: u64 = 101;
+    /// Start accepting: `(fd, backlog) -> 0`.
+    ///
+    /// Separate from `BIND` because publishing a name and serving on it are
+    /// different decisions, and a program may want the first without the second.
+    pub const LISTEN: u64 = 102;
+    /// Take a pending connection: `(fd, addr: ptr<sockaddr>, addrlen: ptr<u32>, flags) -> fd`.
+    ///
+    /// `flags` carries `SOCK_CLOEXEC` and `SOCK_NONBLOCK` and is zero for a
+    /// plain `accept(2)`, so one entry point serves both. The new descriptor is
+    /// installed before it is returned, and `addr` may be null when the caller
+    /// does not want the peer's name.
+    pub const ACCEPT: u64 = 103;
+    /// Connect to a named peer: `(fd, addr: ptr<sockaddr>, addrlen) -> 0`.
+    pub const CONNECT: u64 = 104;
+    /// Send: `(fd, buf, len, flags, addr, addrlen) -> sent`.
+    ///
+    /// Covers `send(2)` and `sendto(2)`: on a connected socket `addr` is null,
+    /// and on an unconnected one it says where to. `flags` includes
+    /// `MSG_NOSIGNAL`, which is the only way to ask for `EPIPE` instead of
+    /// `SIGPIPE` on a dead peer.
+    pub const SENDTO: u64 = 105;
+    /// Receive: `(fd, buf, len, flags, addr: ptr<sockaddr>, addrlen: ptr<u32>) -> got`.
+    ///
+    /// Covers `recv(2)` and `recvfrom(2)`. `flags` includes `MSG_PEEK` and
+    /// `MSG_DONTWAIT`.
+    pub const RECVFROM: u64 = 106;
+    /// The socket's own name: `(fd, addr: ptr<sockaddr>, addrlen: ptr<u32>) -> 0`.
+    ///
+    /// `addrlen` goes in as the caller's buffer size and comes back as the
+    /// length written, because the kernel cannot know how much room there is.
+    pub const GETSOCKNAME: u64 = 107;
+    /// The peer's name: `(fd, addr: ptr<sockaddr>, addrlen: ptr<u32>) -> 0`.
+    pub const GETPEERNAME: u64 = 108;
+    /// Set an option: `(fd, level, name, val: ptr<u8>, len) -> 0`.
+    pub const SETSOCKOPT: u64 = 109;
+    /// Read an option: `(fd, level, name, val: ptr<u8>, len: ptr<u32>) -> 0`.
+    pub const GETSOCKOPT: u64 = 110;
+    /// Stop part of the connection: `(fd, how) -> 0`.
+    ///
+    /// `how` is `SHUT_RD`, `SHUT_WR` or `SHUT_RDWR`. Distinct from `close`,
+    /// which ends this end's half *and* reports the disconnection; `shutdown`
+    /// lets a program say it has nothing more to send while continuing to read
+    /// whatever the peer still has.
+    pub const SHUTDOWN: u64 = 111;
+
+    /// Descriptor control: `(fd, request, arg) -> arg`.
+    ///
+    /// Only `F_GETFL` and `F_SETFL` are answered; the `F_*FD` close-on-exec
+    /// requests are refused, because a descriptor here carries no close-on-exec
+    /// bit and accepting one would promise a guarantee nothing enforces.
+    ///
+    /// Not one of the socket calls despite being numbered with them, because
+    /// `O_NONBLOCK` belongs to a descriptor rather than to a socket: a terminal
+    /// and a pipe set it too.
+    pub const FCNTL: u64 = 112;
+
     /// First number reserved for out-of-tree/experimental use.
     pub const EXPERIMENTAL_BASE: u64 = 0x8000_0000_0000_0000;
 }
@@ -853,6 +964,20 @@ pub fn register_defaults() {
     register(nr::RMDIR, sys_rmdir);
     register(nr::RENAME, sys_rename);
     register(nr::LINK, sys_link);
+    register(nr::SOCKET, sys_socket);
+    register(nr::SOCKETPAIR, sys_socketpair);
+    register(nr::BIND, sys_bind);
+    register(nr::LISTEN, sys_listen);
+    register(nr::ACCEPT, sys_accept);
+    register(nr::CONNECT, sys_connect);
+    register(nr::SENDTO, sys_sendto);
+    register(nr::RECVFROM, sys_recvfrom);
+    register(nr::GETSOCKNAME, sys_getsockname);
+    register(nr::GETPEERNAME, sys_getpeername);
+    register(nr::SETSOCKOPT, sys_setsockopt);
+    register(nr::GETSOCKOPT, sys_getsockopt);
+    register(nr::SHUTDOWN, sys_shutdown);
+    register(nr::FCNTL, sys_fcntl);
     register(nr::SHM_CREATE, sys_shm_create);
     register(nr::SHM_MAP, sys_shm_map);
     register(nr::SHM_DESTROY, sys_shm_destroy);
@@ -3497,6 +3622,628 @@ fn sys_rename(
         Err(e) => e.into(),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Socket syscalls
+// ---------------------------------------------------------------------------
+
+// Linux's values, so a program computing any of them from its own
+// `<sys/socket.h>` lands on the number the kernel tests. These belong to a wire
+// format shared with whatever runs on the other end of a connection, so unlike
+// the numbers above they are not this ABI's to choose.
+const AF_UNIX: u64 = 1;
+const SOCK_STREAM: u64 = 1;
+const SOCK_NONBLOCK: u64 = 0o4000;
+const SOCK_CLOEXEC: u64 = 0o2000000;
+
+/// Length of `sun_path` in `struct sockaddr_un`.
+///
+/// `SA_PATH_MAX` is defined in terms of that array rather than independently, so
+/// 108 is the bound. The address is copied rather than interpreted in place: a
+/// caller claiming a longer address is truncated, because the bytes past 108 are
+/// not part of any address this kernel can be connected to.
+const SA_PATH_MAX: usize = 108;
+
+/// Run a blocking socket operation, retrying when a signal asked for a restart.
+///
+/// The socket calls that can park return [`FsError::Interrupted`] having done
+/// nothing: `recv` parks before copying a byte, `send` before writing one, and
+/// `accept` and `connect` before taking a connection. A retry therefore cannot
+/// duplicate a transfer, which is what makes the same loop `sys_read` uses
+/// correct here.
+fn with_restart<T>(mut op: impl FnMut() -> Result<T, crate::vfs::FsError>) -> Result<T, i64> {
+    loop {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e) if e.is_interrupted() => {
+                if crate::sig::should_restart() {
+                    crate::sig::defer_pending();
+                    continue;
+                }
+                return Err(errno::EINTR);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// A socket address as it arrives from user space: `sa_family_t` followed by
+/// family-specific bytes.
+struct AbiSockAddr {
+    family: u16,
+    path: [u8; SA_PATH_MAX],
+    /// How many of `path` the caller actually supplied.
+    len: usize,
+}
+
+impl AbiSockAddr {
+    /// Copy an address out of the caller, bounding the read to the structure.
+    fn read(ptr: u64, addrlen: u64) -> Result<Self, i64> {
+        // Two bytes of family and nothing else is not an address.
+        if addrlen < 2 {
+            return Err(errno::EINVAL);
+        }
+        let want = (addrlen as usize).min(2 + SA_PATH_MAX);
+        let bytes = unsafe { user_bytes(ptr, want as u64) }.ok_or(errno::EFAULT)?;
+        let mut path = [0u8; SA_PATH_MAX];
+        path[..want - 2].copy_from_slice(&bytes[2..want]);
+        Ok(AbiSockAddr {
+            family: u16::from_le_bytes([bytes[0], bytes[1]]),
+            path,
+            len: want - 2,
+        })
+    }
+
+    /// Interpret the address, or name the part of it that is not understood.
+    fn decode(&self) -> Result<crate::socket::SockAddr, i64> {
+        if self.family as u64 != AF_UNIX {
+            return Err(errno::EAFNOSUPPORT);
+        }
+        let raw = &self.path[..self.len];
+        if raw.is_empty() {
+            return Err(errno::EDESTADDRREQ);
+        }
+        // Abstract namespace: the leading NUL is the marker, not part of the
+        // name.
+        if raw[0] == 0 {
+            if raw.len() == 1 {
+                return Err(errno::EDESTADDRREQ);
+            }
+            return Ok(crate::socket::SockAddr::UnixAbstract(raw[1..].to_vec()));
+        }
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        let path = core::str::from_utf8(&raw[..end]).map_err(|_| errno::EINVAL)?;
+        if path.is_empty() {
+            return Err(errno::EDESTADDRREQ);
+        }
+        Ok(crate::socket::SockAddr::UnixPath(alloc::string::String::from(path)))
+    }
+}
+
+/// Write an address back into a caller-supplied `sockaddr`.
+///
+/// `addrlen` goes in as the caller's buffer size and is overwritten with the
+/// length written, which is the contract `getsockname` and friends have. The
+/// kernel cannot know how much room there is, so a buffer too small is refused
+/// rather than truncated: a truncated address is not an address.
+fn write_addr(addr: u64, addrlen: u64, value: &crate::socket::SockAddr) -> Result<(), i64> {
+    if addr == 0 || addrlen < 2 {
+        return Err(errno::EINVAL);
+    }
+    let room = (addrlen as usize).min(2 + SA_PATH_MAX);
+    let bytes = unsafe { user_bytes(addr, room as u64) }.ok_or(errno::EFAULT)?;
+    let mut framed = [0u8; 2 + SA_PATH_MAX];
+    let written = render_addr(value, &mut framed);
+    bytes[..written.min(room)].copy_from_slice(&framed[..written.min(room)]);
+    user_write_u32(addrlen, written as u32)
+}
+
+/// Render an address into `buf`, returning the length a `sockaddr` for it needs.
+///
+/// A path address is terminated: the NUL is written and counted. A caller
+/// reaches `sun_path` as a C string far more often than it respects the length,
+/// so an unterminated path is a `printf("%s")` over whatever was on the stack
+/// next -- which is why the terminator is part of the answer rather than an
+/// extra the caller is expected to add.
+///
+/// An abstract name is a byte string, not a C string, and is written as it is.
+/// Terminating one would corrupt the name: it is compared byte for byte against
+/// what `bind` was given.
+fn render_addr(addr: &crate::socket::SockAddr, buf: &mut [u8]) -> usize {
+    buf[..2].copy_from_slice(&(AF_UNIX as u16).to_le_bytes());
+    let n = match addr {
+        crate::socket::SockAddr::UnixPath(p) => {
+            let bytes = p.as_bytes();
+            // One byte of the budget is the terminator, so a path of exactly
+            // SA_PATH_MAX bytes is truncated to fit rather than losing its NUL.
+            let n = bytes.len().min(SA_PATH_MAX - 1);
+            buf[2..2 + n].copy_from_slice(&bytes[..n]);
+            buf[2 + n] = 0;
+            n + 1
+        }
+        crate::socket::SockAddr::UnixAbstract(name) => {
+            let n = name.len().min(SA_PATH_MAX);
+            buf[2] = 0;
+            buf[3..3 + n].copy_from_slice(&name[..n]);
+            n + 1
+        }
+    };
+    2 + n
+}
+
+/// Store a `u32` into a caller-supplied pointer.
+fn user_write_u32(ptr: u64, value: u32) -> Result<(), i64> {
+    let bytes = unsafe { user_bytes(ptr, 4) }.ok_or(errno::EFAULT)?;
+    bytes[..4].copy_from_slice(&value.to_le_bytes());
+    Ok(())
+}
+
+/// The `O_NONBLOCK` status bit for a descriptor, as `socket`/`accept` set it.
+fn socket_status(flags: u64) -> u32 {
+    if flags & SOCK_NONBLOCK != 0 {
+        crate::vfs::O_NONBLOCK
+    } else {
+        0
+    }
+}
+
+/// `socket(2)`.
+fn sys_socket(domain: u64, ty: u64, _protocol: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    let task = match current_task() {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    // `type` carries flags in its upper bits, and they have to come off before it
+    // is compared: `SOCK_STREAM | SOCK_NONBLOCK` is not a socket type.
+    let base = ty & !(SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if ty & SOCK_CLOEXEC != 0 {
+        // Refused rather than ignored. There is no close-on-exec bit on a
+        // descriptor here, so accepting the flag would return a descriptor that
+        // survives an exec the caller believed it would not.
+        return errno::ENOSYS;
+    }
+    if domain != AF_UNIX {
+        return errno::EAFNOSUPPORT;
+    }
+    if base != SOCK_STREAM {
+        // The family was understood; the type was not.
+        return errno::EPROTOTYPE;
+    }
+    let (node, core) = crate::socket::create();
+    crate::vfs::fdtab::install_socket(task, node, socket_status(ty), core) as i64
+}
+
+/// `socketpair(2)`.
+fn sys_socketpair(domain: u64, ty: u64, _protocol: u64, fds: u64, _a5: u64, _a6: u64) -> i64 {
+    let task = match current_task() {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let base = ty & !(SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if ty & SOCK_CLOEXEC != 0 {
+        return errno::ENOSYS;
+    }
+    if domain != AF_UNIX {
+        return errno::EAFNOSUPPORT;
+    }
+    if base != SOCK_STREAM {
+        return errno::EPROTOTYPE;
+    }
+    if fds == 0 {
+        return errno::EINVAL;
+    }
+    let (first, second) = crate::socket::create_pair();
+    let a = crate::vfs::fdtab::install_socket(task, first.0, socket_status(ty), first.1);
+    let b = crate::vfs::fdtab::install_socket(task, second.0, socket_status(ty), second.1);
+    let out = match unsafe { user_bytes(fds, 8) } {
+        Some(b) => b,
+        None => return errno::EFAULT,
+    };
+    out[..4].copy_from_slice(&(a as u32).to_le_bytes());
+    out[4..].copy_from_slice(&(b as u32).to_le_bytes());
+    0
+}
+
+/// `bind(2)`.
+fn sys_bind(fd: u64, addr: u64, addrlen: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    let task = match current_task() {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
+        Ok(c) => c,
+        Err(e) => return e.into(),
+    };
+    let raw = match AbiSockAddr::read(addr, addrlen) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let target = match raw.decode() {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let reuse = crate::socket::reuse_requested(&core);
+
+    match &target {
+        // A filesystem name. The directory entry is the record, so the VFS
+        // publishes the node and this only tells the endpoint what it is called.
+        crate::socket::SockAddr::UnixPath(path) => {
+            if let Err(e) = crate::socket::bind_path(&core, target.clone()) {
+                return e.into();
+            }
+            let node = match crate::vfs::fdtab::node_of(task, fd as usize) {
+                Ok(n) => n,
+                Err(e) => return e.into(),
+            };
+            // Created the way `mknod` would create it, umask included. The mode
+            // is read back by the `connect` path, so a caller who tightened the
+            // umask has actually restricted who may reach the socket.
+            let cred = crate::cred::get(task);
+            let mode = 0o777 & !crate::cred::umask_of(task);
+            let _ = node.set_mode(mode);
+            let _ = node.set_owner(cred.euid, cred.egid);
+            if let Err(e) = crate::vfs::bind_checked(&task_abs_path(path), node, reuse, &cred) {
+                // The directory entry was not created, so the socket is not
+                // bound to anything and is put back to `Unbound`. Without that a
+                // retry is impossible, and the retry is what `SO_REUSEADDR` is
+                // for: a second attempt on the same socket after setting the
+                // option is the only way to take a name that is still held.
+                crate::socket::unbind(&core);
+                return e.into();
+            }
+        }
+        // No filesystem entry exists for this, so the endpoint owns the name.
+        crate::socket::SockAddr::UnixAbstract(_) => {
+            if let Err(e) = crate::socket::bind_abstract(&core, target.clone()) {
+                return e.into();
+            }
+        }
+    }
+    0
+}
+
+/// `listen(2)`.
+fn sys_listen(fd: u64, backlog: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    let task = match current_task() {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
+        Ok(c) => c,
+        Err(e) => return e.into(),
+    };
+    // A backlog is a hint about how many unaccepted connections to hold, not a
+    // count the caller depends on, so one too large to fit a signed 32-bit is
+    // clamped rather than refused.
+    let backlog = backlog.min(i32::MAX as u64) as i32;
+    match crate::socket::listen(&core, backlog) {
+        Ok(()) => 0,
+        Err(e) => e.into(),
+    }
+}
+
+/// `accept(2)` and `accept4(2)`.
+fn sys_accept(fd: u64, addr: u64, addrlen: u64, flags: u64, _a5: u64, _a6: u64) -> i64 {
+    let task = match current_task() {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
+        Ok(c) => c,
+        Err(e) => return e.into(),
+    };
+    if flags & SOCK_CLOEXEC != 0 {
+        return errno::ENOSYS;
+    }
+    if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
+        return errno::EINVAL;
+    }
+    let (node, handle) = match with_restart(|| crate::socket::accept(&core)) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let peer = crate::socket::peername_of(&handle);
+    let new_fd = crate::vfs::fdtab::install_socket(task, node, socket_status(flags), handle);
+
+    // The peer's name is optional: `addr` is null when the caller does not want
+    // it, which is most callers.
+    if addr != 0 {
+        if let Err(e) = write_addr(addr, addrlen, &peer) {
+            // The descriptor is installed before the address is written, so a
+            // failure here leaves one the caller never learns about. Retiring it
+            // is better than leaking it, but the caller's `accept` still failed
+            // and that is what it is told.
+            let _ = crate::vfs::fdtab::close(task, new_fd);
+            return e;
+        }
+    }
+    new_fd as i64
+}
+
+/// `connect(2)`.
+fn sys_connect(fd: u64, addr: u64, addrlen: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    let task = match current_task() {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
+        Ok(c) => c,
+        Err(e) => return e.into(),
+    };
+    let raw = match AbiSockAddr::read(addr, addrlen) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let target = match raw.decode() {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let cred = crate::cred::get(task);
+
+    let server = match &target {
+        crate::socket::SockAddr::UnixPath(path) => {
+            // Resolved with the caller's credentials, so the search permission on
+            // the directories leading to the socket is enforced. This is not a
+            // write check on those directories: connecting needs to find the
+            // name, not to change anything.
+            let abs = task_abs_path(path);
+            let node = match crate::vfs::resolve_checked(&abs, &cred) {
+                Ok(n) => n,
+                Err(e) => return e.into(),
+            };
+            if node.kind() != crate::vfs::NodeKind::Socket {
+                return errno::ENOTSOCK;
+            }
+            // Connecting is a write on the socket's own permissions, which is
+            // what makes a restrictive umask on the creating process mean
+            // something.
+            if !crate::cred::may_access(
+                &cred,
+                node.uid(),
+                node.gid(),
+                node.mode(),
+                crate::cred::Access::Write,
+            ) {
+                return errno::EACCES;
+            }
+            match crate::socket::handle_of(&node) {
+                Ok(c) => c,
+                Err(e) => return e.into(),
+            }
+        }
+        crate::socket::SockAddr::UnixAbstract(name) => match crate::socket::abstract_lookup(name) {
+            Some(c) => c,
+            // Nothing is bound to the name, which is the peer's absence rather
+            // than a malformed address.
+            None => return errno::ECONNREFUSED,
+        },
+    };
+
+    match with_restart(|| crate::socket::connect(&core, &server)) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// `send(2)` and `sendto(2)`.
+///
+/// `addr` is null for a connected socket, which is what `send(2)` produces. A
+/// non-null address on an unconnected socket is refused rather than routed: no
+/// datagram socket exists here, so there is nowhere to route it to.
+fn sys_sendto(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, _addrlen: u64) -> i64 {
+    let task = match current_task() {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
+        Ok(c) => c,
+        Err(e) => return e.into(),
+    };
+    if addr != 0 {
+        return errno::EISCONN;
+    }
+    let nonblock = match crate::vfs::fdtab::fd_nonblock(task, fd as usize) {
+        Ok(b) => b,
+        Err(e) => return e.into(),
+    };
+    if len > (1 << 20) {
+        // No ring holds this, and a caller asking for it in one call is either
+        // confused or hostile. Reported as a message that was too long rather
+        // than truncated to something the caller would not recognise.
+        return errno::EMSGSIZE;
+    }
+    let src = match unsafe { user_bytes(buf, len) } {
+        Some(b) => b,
+        None => return errno::EFAULT,
+    };
+    match with_restart(|| crate::socket::send(&core, src, flags as u32, nonblock)) {
+        Ok(n) => n as i64,
+        Err(e) => e,
+    }
+}
+
+/// `recv(2)` and `recvfrom(2)`.
+fn sys_recvfrom(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, addrlen: u64) -> i64 {
+    let task = match current_task() {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
+        Ok(c) => c,
+        Err(e) => return e.into(),
+    };
+    let nonblock = match crate::vfs::fdtab::fd_nonblock(task, fd as usize) {
+        Ok(b) => b,
+        Err(e) => return e.into(),
+    };
+    let dst = match unsafe { user_bytes(buf, len) } {
+        Some(b) => b,
+        None => return errno::EFAULT,
+    };
+    let n = match with_restart(|| crate::socket::recv(&core, dst, flags as u32, nonblock)) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+
+    // The source of a stream connection is always the peer, and a caller that
+    // asked for it is entitled to it. A null `addr` skips the work.
+    if addr != 0 {
+        if let Ok(peer) = crate::socket::peername(&core) {
+            // Best effort: the bytes are already read, and refusing the whole
+            // call now would discard a transfer the caller has been given.
+            let _ = write_addr(addr, addrlen, &peer);
+        }
+    }
+    n as i64
+}
+
+/// `getsockname(2)`.
+fn sys_getsockname(fd: u64, addr: u64, addrlen: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    let task = match current_task() {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
+        Ok(c) => c,
+        Err(e) => return e.into(),
+    };
+    match crate::socket::sockname(&core) {
+        Ok(name) => match write_addr(addr, addrlen, &name) {
+            Ok(()) => 0,
+            Err(e) => e,
+        },
+        Err(e) => e.into(),
+    }
+}
+
+/// `getpeername(2)`.
+fn sys_getpeername(fd: u64, addr: u64, addrlen: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    let task = match current_task() {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
+        Ok(c) => c,
+        Err(e) => return e.into(),
+    };
+    match crate::socket::peername(&core) {
+        Ok(name) => match write_addr(addr, addrlen, &name) {
+            Ok(()) => 0,
+            Err(e) => e,
+        },
+        Err(e) => e.into(),
+    }
+}
+
+/// `setsockopt(2)`.
+fn sys_setsockopt(fd: u64, level: u64, name: u64, val: u64, len: u64, _a6: u64) -> i64 {
+    let task = match current_task() {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
+        Ok(c) => c,
+        Err(e) => return e.into(),
+    };
+    if len > 1024 {
+        return errno::EINVAL;
+    }
+    let value = match unsafe { user_bytes(val, len) } {
+        Some(b) => b,
+        None => return errno::EFAULT,
+    };
+    match crate::socket::setopt(&core, level as u32, name as u32, value) {
+        Ok(()) => 0,
+        Err(e) => e.into(),
+    }
+}
+
+/// `getsockopt(2)`.
+fn sys_getsockopt(fd: u64, level: u64, name: u64, val: u64, len: u64, _a6: u64) -> i64 {
+    let task = match current_task() {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
+        Ok(c) => c,
+        Err(e) => return e.into(),
+    };
+    if len == 0 || len > 1024 {
+        return errno::EINVAL;
+    }
+    // Staged in a kernel buffer and copied out afterwards, so the option is
+    // either fully written or not written at all. Writing straight into the
+    // caller's memory would leave a partial value behind on a fault.
+    let mut buf = [0u8; 1024];
+    let want = len as usize;
+    let written = match crate::socket::getopt(&core, level as u32, name as u32, &mut buf[..want])
+    {
+        Ok(n) => n,
+        Err(e) => return e.into(),
+    };
+    let dst = match unsafe { user_bytes(val, written as u64) } {
+        Some(b) => b,
+        None => return errno::EFAULT,
+    };
+    dst[..written].copy_from_slice(&buf[..written]);
+    match user_write_u32(len, written as u32) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// `fcntl(2)`: the `F_GETFL`/`F_SETFL` half, which is all there is.
+///
+/// The request numbers are Linux's, because a program computes them from its own
+/// `<fcntl.h>`: `F_GETFL` is 3 and `F_SETFL` is 4. `F_DUPFD` is deliberately
+/// absent from here and handled entirely in the libc, which needs no kernel
+/// support for it.
+fn sys_fcntl(fd: u64, request: u64, arg: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    let task = match current_task() {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    const F_GETFL: u64 = 3;
+    const F_SETFL: u64 = 4;
+    match request {
+        // The access mode comes back too, because that is what `F_GETFL` means:
+        // a caller asking "can I write this descriptor" has to be told no when
+        // the descriptor was opened `O_RDONLY`, and a hardcoded answer would say
+        // yes.
+        F_GETFL => match crate::vfs::fdtab::fd_flags(task, fd as usize) {
+            Ok((access, status)) => (access | status) as i64,
+            Err(e) => e.into(),
+        },
+        // Only the bits in the mask are stored. The access mode is fixed when the
+        // descriptor is opened and cannot be changed afterwards, so the bits that
+        // would express it are dropped rather than applied.
+        F_SETFL => match crate::vfs::fdtab::set_fd_status(task, fd as usize, arg as u32) {
+            Ok(()) => 0,
+            Err(e) => e.into(),
+        },
+        // Not silently ignored: a caller that set `FD_CLOEXEC` and did not get
+        // it must be able to tell, because the difference is a descriptor that
+        // outlives the exec it was meant to die in.
+        _ => errno::ENOSYS,
+    }
+}
+
+/// `shutdown(2)`.
+fn sys_shutdown(fd: u64, how: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    let task = match current_task() {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
+        Ok(c) => c,
+        Err(e) => return e.into(),
+    };
+    match crate::socket::shutdown(&core, how as u32) {
+        Ok(()) => 0,
+        Err(e) => e.into(),
+    }
+}
+
 
 fn sys_link(
     oldfd: u64,

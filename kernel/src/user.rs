@@ -65,6 +65,11 @@ pub const PROG_FASTFETCH: usize = 16;
 /// Index of `init`, the first program to run: it builds the filesystem and then
 /// becomes the login prompt.
 pub const PROG_INIT: usize = 17;
+/// Index of `socktest`, the C program that exercises the socket syscalls.
+///
+/// Appended last, as every index here is: the numbers are part of the ABI,
+/// because `proc_spawn` takes one.
+pub const PROG_SOCKTEST: usize = 18;
 
 /// A boot-time user-space program.
 pub(crate) struct Program {
@@ -77,7 +82,7 @@ pub(crate) struct Program {
     pub(crate) image: &'static [u8],
 }
 
-pub(crate) const PROGRAMS: [Program; 18] = [
+pub(crate) const PROGRAMS: [Program; 19] = [
     Program {
         name: "hello",
         endpoint: None,
@@ -227,6 +232,20 @@ pub(crate) const PROGRAMS: [Program; 18] = [
         root: true,
         image: include_bytes!("../../target/user-init.elf"),
     },
+    // socktest, the socket self-test. Not spawned at boot by the normal path: it
+    // forks, binds names and waits on peers, so its result is read by whoever
+    // ran it.
+    //
+    // Root, because it runs before a session exists and has to create the
+    // directory its filesystem cases bind into. The root directory is writable
+    // only by root, so an unprivileged socktest would report EACCES for a
+    // directory that is simply not there yet.
+    Program {
+        name: "socktest",
+        endpoint: None,
+        root: true,
+        image: include_bytes!("../../target/user-socktest.elf"),
+    },
 ];
 
 /// Check that every `PROG_*` constant is the index of the entry it names.
@@ -285,6 +304,7 @@ const _: () = {
         else if same!(n, "busybox") { PROG_BUSYBOX }
         else if same!(n, "fastfetch") { PROG_FASTFETCH }
         else if same!(n, "init") { PROG_INIT }
+        else if same!(n, "socktest") { PROG_SOCKTEST }
         else { i };
         assert!(
             i == expected,
@@ -619,6 +639,13 @@ fn install_standard_fds(task: usize, node: crate::vfs::VnodeRef) {
 pub fn start_first_user() {
     let _ = spawn_program(PROG_CONSOLED);
     let _ = spawn_program(PROG_INPUTD);
+
+    // socktest, the socket self-test. Run here rather than on demand because
+    // there is currently no way to ask for one: a program in this table is
+    // reached by index through `proc_spawn`, and no libc sysdep exists for that,
+    // so a user program cannot start any of them. Spawned as the first user so
+    // its result lands on the console before anything else writes there.
+    let _ = spawn_program(PROG_SOCKTEST);
 
     // The console pty's two ends. `consoled` writes keystrokes into the master
     // and the terminal reads the master's output; the getty reads and writes the

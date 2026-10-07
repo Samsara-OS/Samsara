@@ -347,7 +347,12 @@ struct Inner {
     phase: Phase,
     options: Options,
     /// Connections taken by neither side yet.
-    pending: VecDeque<VnodeRef>,
+    ///
+    /// Handles, not vnodes: a queued connection has no descriptor yet, and the
+    /// vnode is built once `accept` hands it over. Holding a node here would
+    /// leave an indexed node with nothing referring to it the moment it was
+    /// popped.
+    pending: VecDeque<SocketHandle>,
     /// Tasks blocked in `accept`.
     accept_waiters: VecDeque<TaskId>,
     /// Tasks in `poll` waiting for `accept` to be ready.
@@ -388,6 +393,14 @@ pub type SocketHandle = Arc<SocketCore>;
 /// instead would be a leak with no way to observe it: the node would outlive
 /// every descriptor forever.
 static NODES: Spinlock<Vec<(Weak<dyn Vnode>, SocketHandle)>> = Spinlock::new(Vec::new());
+
+/// Abstract-namespace names, and the endpoint each is bound to.
+///
+/// The filesystem has a table for filesystem addresses and this is the one for
+/// the rest. A holder keeps its endpoint alive, so a name cannot outlive its
+/// socket -- which is the point of the namespace: nothing has to be cleaned up
+/// when the process that bound the name exits.
+static ABSTRACT: Spinlock<Vec<(Vec<u8>, SocketHandle)>> = Spinlock::new(Vec::new());
 
 fn register(node: &VnodeRef, core: &SocketHandle) {
     NODES.lock().push((Arc::downgrade(node), core.clone()));
@@ -446,31 +459,25 @@ impl SocketCore {
     /// Wrap `core` in a vnode and index the pair, so a node and its endpoint
     /// can be found from each other. Every socket is built through here, which
     /// is what makes the index complete.
-    fn vnode(core: &SocketHandle) -> VnodeRef {
+    ///
+    /// The handle is returned alongside the node because the descriptor table
+    /// stores both, and having the caller look one up afterwards would be a way
+    /// to get a socket installed with no handle on it.
+    fn vnode(core: &SocketHandle) -> (VnodeRef, SocketHandle) {
         let node: VnodeRef = Arc::new(SocketVnode { core: core.clone() });
         register(&node, core);
-        node
+        (node, core.clone())
     }
 }
 
 /// `socket(2)`: a new, unbound, stream endpoint.
-pub fn create() -> VnodeRef {
+pub fn create() -> (VnodeRef, SocketHandle) {
     SocketCore::vnode(&SocketCore::new())
 }
 
 /// `socketpair(2)`: two endpoints connected to each other, with no name on
 /// either side.
-pub fn create_pair() -> (VnodeRef, VnodeRef) {
-    pair(SockAddr::unnamed(), None, None)
-}
-
-/// Build two connected endpoints sharing one stream.
-///
-/// `listener_bound` is the name the listener side keeps, so that `getsockname`
-/// on an accepted socket reports the name its peer connected to. Shared by
-/// `socketpair` and the accepted half of a connection, so the two cannot drift
-/// in how a half-open pair behaves.
-fn pair(peer: SockAddr, listener_bound: Option<SockAddr>, caller_bound: Option<SockAddr>) -> (VnodeRef, VnodeRef) {
+pub fn create_pair() -> ((VnodeRef, SocketHandle), (VnodeRef, SocketHandle)) {
     let stream = Stream::new();
     let listener = SocketCore::new();
     let caller = SocketCore::new();
@@ -480,7 +487,7 @@ fn pair(peer: SockAddr, listener_bound: Option<SockAddr>, caller_bound: Option<S
         g.phase = Phase::Connected {
             stream: stream.clone(),
             side: Side::A,
-            bound: listener_bound,
+            bound: None,
             peer: SockAddr::unnamed(),
         };
     }
@@ -489,8 +496,8 @@ fn pair(peer: SockAddr, listener_bound: Option<SockAddr>, caller_bound: Option<S
         g.phase = Phase::Connected {
             stream,
             side: Side::B,
-            bound: caller_bound,
-            peer,
+            bound: None,
+            peer: SockAddr::unnamed(),
         };
     }
     (SocketCore::vnode(&listener), SocketCore::vnode(&caller))
@@ -524,47 +531,125 @@ pub fn claimable(core: &SocketHandle) -> bool {
     }
 }
 
-/// `bind(2)`. The filesystem half -- creating the directory entry -- is the
-/// caller's; this records the name and refuses a second bind.
-pub fn bind(core: &SocketHandle, addr: SockAddr, reuse: bool) -> Result<(), FsError> {
-    match &addr {
-        SockAddr::UnixPath(p) => {
-            if p.is_empty() {
-                return Err(FsError::DestAddressRequired);
-            }
-            if p.len() > MAX_NAME {
-                return Err(FsError::Invalid);
-            }
-        }
-        SockAddr::UnixAbstract(name) => {
-            if name.is_empty() {
-                return Err(FsError::DestAddressRequired);
-            }
-            if name.len() > MAX_NAME {
-                return Err(FsError::Invalid);
-            }
-        }
+/// Whether `SO_REUSEADDR` is currently set on the endpoint.
+///
+/// Read by `bind`, which is the only point at which it means anything.
+pub fn reuse_requested(core: &SocketHandle) -> bool {
+    core.inner.lock().options.reuse
+}
+
+/// `bind(2)` on a filesystem address. The directory entry is already made by
+/// the caller; this records the name on the endpoint and refuses a second bind.
+pub fn bind_path(core: &SocketHandle, addr: SockAddr) -> Result<(), FsError> {
+    let SockAddr::UnixPath(path) = &addr else {
+        return Err(FsError::Invalid);
+    };
+    if path.is_empty() {
+        return Err(FsError::DestAddressRequired);
+    }
+    if path.len() > MAX_NAME {
+        return Err(FsError::Invalid);
+    }
+    name_it(core, addr)
+}
+
+/// `bind(2)` into the abstract namespace, where no filesystem entry exists.
+///
+/// The name table is the whole of the name here, so this owns both the
+/// collision check and the insertion.
+pub fn bind_abstract(core: &SocketHandle, addr: SockAddr) -> Result<(), FsError> {
+    let SockAddr::UnixAbstract(name) = addr.clone() else {
+        return Err(FsError::Invalid);
+    };
+    let name = &name;
+    if name.is_empty() {
+        return Err(FsError::DestAddressRequired);
+    }
+    if name.len() > MAX_NAME {
+        return Err(FsError::Invalid);
     }
 
+    let reuse = {
+        let g = core.inner.lock();
+        match &g.phase {
+            Phase::Unbound => g.options.reuse,
+            _ => return Err(FsError::Invalid),
+        }
+    };
+
+    // The name is claimed before the endpoint is renamed, so a failure below
+    // leaves no entry pointing at an unbound socket. A holder keeps its handle
+    // alive, so the table cannot dangle.
+    {
+        let mut names = ABSTRACT.lock();
+        if let Some(i) = names.iter().position(|(n, _)| n == name) {
+            // Only an endpoint with nothing to lose may be taken over, so a
+            // live connection is never silently replaced.
+            if !(reuse && claimable(&names[i].1)) {
+                return Err(FsError::AddressInUse);
+            }
+            names.remove(i);
+        }
+        names.push((name.clone(), core.clone()));
+    }
+    match name_it(core, addr) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // The claim was taken and the rename refused, which would leave a
+            // name pointing at a socket that did not accept it.
+            ABSTRACT.lock().retain(|(n, _)| n.as_slice() != name.as_slice());
+            Err(e)
+        }
+    }
+}
+
+/// Put the endpoint back to `Unbound`, for a `bind` whose filesystem half
+/// failed after this recorded the name.
+///
+/// The two halves of a filesystem `bind` cannot be one atomic step: the VFS
+/// creates the directory entry and the socket records what it is called, and
+/// only the first can fail after the second has run. Leaving the endpoint
+/// `Bound` when the entry was not created makes the failure permanent -- `bind`
+/// refuses a second name on a socket that already has one, so a socket in that
+/// state can never bind again, and the retry that matters is exactly the one
+/// `SO_REUSEADDR` exists for.
+///
+/// Only the filesystem case needs this. The abstract namespace keeps its own
+/// table and has no second half to fail.
+pub fn unbind(core: &SocketHandle) {
+    let mut g = core.inner.lock();
+    if matches!(g.phase, Phase::Bound { .. }) {
+        g.phase = Phase::Unbound;
+    }
+}
+
+/// Put the endpoint into the bound state under `addr`, releasing any `connect`
+/// that was waiting for the name to start being served.
+fn name_it(core: &SocketHandle, addr: SockAddr) -> Result<(), FsError> {
     let to_wake = {
         let mut g = core.inner.lock();
         match &g.phase {
-            // POSIX makes a second bind an error, and the error is the useful
-            // one: the socket already has a name, and the caller needs to know
-            // it cannot have another.
+            // POSIX makes a second bind an error, and this is the useful one:
+            // the socket already has a name and cannot have another.
             Phase::Unbound => {}
             _ => return Err(FsError::Invalid),
         }
-        g.options.reuse = reuse;
         g.phase = Phase::Bound { addr };
-        // Anything that arrived before `listen` can proceed now, so release the
-        // tasks parked in `connect`.
         drain_pair(&mut g.connect_waiters, &mut VecDeque::new())
     };
     for t in to_wake {
         crate::task::sched::wake(t);
     }
     Ok(())
+}
+
+/// The endpoint bound to an abstract name.
+pub fn abstract_lookup(name: &[u8]) -> Option<SocketHandle> {
+    ABSTRACT
+        .lock()
+        .iter()
+        .find(|(n, _)| n.as_slice() == name)
+        .map(|(_, core)| core.clone())
 }
 
 /// `listen(2)`.
@@ -590,7 +675,12 @@ pub fn listen(core: &SocketHandle, backlog: i32) -> Result<(), FsError> {
             Phase::Closed => return Err(FsError::BadDescriptor),
         };
         g.phase = Phase::Listening { addr, backlog };
+        // Everyone parked on this socket can now proceed. Both queues, and the
+        // second is not optional: a `connect` that arrived before this call
+        // parks waiting for the socket to start listening, so leaving its waiters
+        // out here deadlocks the two halves of one connection against each other.
         let mut ready: Vec<TaskId> = g.accept_waiters.drain(..).collect();
+        ready.extend(g.connect_waiters.drain(..));
         ready.extend(g.accept_pollers.drain(..));
         ready
     };
@@ -610,8 +700,7 @@ pub fn listen(core: &SocketHandle, backlog: i32) -> Result<(), FsError> {
 /// parks until it starts listening rather than refusing. The peer has published
 /// a name it has not begun serving, and the alternative leaves the caller to
 /// poll to discover when that changes.
-pub fn connect(caller: &SocketHandle, listener: &VnodeRef, peer_addr: SockAddr) -> Result<(), FsError> {
-    let server = handle_of(listener)?;
+pub fn connect(caller: &SocketHandle, server: &SocketHandle) -> Result<(), FsError> {
     let server_addr = {
         let g = server.inner.lock();
         match &g.phase {
@@ -626,7 +715,7 @@ pub fn connect(caller: &SocketHandle, listener: &VnodeRef, peer_addr: SockAddr) 
             }
             // Not listening yet. Park until it is, or until the name goes away.
             Phase::Bound { .. } => {
-                if !wait_for_listen(&server) {
+                if !wait_for_listen(server) {
                     return Err(FsError::Interrupted);
                 }
                 // Re-checked: the socket may have closed or become connected
@@ -647,7 +736,7 @@ pub fn connect(caller: &SocketHandle, listener: &VnodeRef, peer_addr: SockAddr) 
         }
     };
     let caller_addr = bound_addr(&caller.inner.lock().phase);
-    link(&server, &server_addr, caller, caller_addr, peer_addr);
+    link(server, &server_addr, caller, caller_addr);
     Ok(())
 }
 
@@ -690,8 +779,11 @@ fn link(
     server_addr: &SockAddr,
     caller: &SocketHandle,
     caller_addr: Option<SockAddr>,
-    peer_addr: SockAddr,
 ) {
+    // The accepted endpoint's peer is whoever connected, which is unnamed unless
+    // the caller bound a name of its own.
+    let from = caller_addr.clone().unwrap_or_else(SockAddr::unnamed);
+
     let stream = Stream::new();
     let accepted = SocketCore::new();
     {
@@ -702,7 +794,7 @@ fn link(
             // Retained so `getsockname` on the accepted socket reports the name
             // its peer connected to, which is the only name it has.
             bound: Some(server_addr.clone()),
-            peer: peer_addr.clone(),
+            peer: from,
         };
     }
     {
@@ -715,10 +807,9 @@ fn link(
         };
     }
 
-    let node = SocketCore::vnode(&accepted);
     let to_wake = {
         let mut g = server.inner.lock();
-        g.pending.push_back(node);
+        g.pending.push_back(accepted.clone());
         let mut ready: Vec<TaskId> = g.accept_waiters.drain(..).collect();
         ready.extend(g.accept_pollers.drain(..));
         ready
@@ -729,14 +820,14 @@ fn link(
 }
 
 /// `accept(2)`: the oldest connection the peer has neither taken nor handed over.
-pub fn accept(listener: &SocketHandle) -> Result<VnodeRef, FsError> {
+pub fn accept(listener: &SocketHandle) -> Result<(VnodeRef, SocketHandle), FsError> {
     loop {
-        let (node, woke) = {
+        let (accepted, woke) = {
             let mut g = listener.inner.lock();
-            if let Some(node) = g.pending.pop_front() {
+            if let Some(handle) = g.pending.pop_front() {
                 // Room in the queue, so a blocked `connect` may proceed.
                 let woke = drain_pair(&mut g.connect_waiters, &mut VecDeque::new());
-                (Some(node), woke)
+                (Some(handle), woke)
             } else {
                 match &g.phase {
                     // A listener that has closed has no more connections coming,
@@ -758,8 +849,8 @@ pub fn accept(listener: &SocketHandle) -> Result<VnodeRef, FsError> {
         for t in woke {
             crate::task::sched::wake(t);
         }
-        if let Some(node) = node {
-            return Ok(node);
+        if let Some(handle) = accepted {
+            return Ok(SocketCore::vnode(&handle));
         }
         if crate::sig::deliverable_now() {
             {
@@ -843,6 +934,10 @@ pub fn send(core: &SocketHandle, buf: &[u8], flags: u32, nonblock: bool) -> Resu
     }
 
     loop {
+        // Set when the peer will never read again, and acted on after the locks
+        // are dropped. `raise_sigpipe` below is why.
+        let mut dead_peer = false;
+
         let (step, woke) = {
             let g = core.inner.lock();
             let (stream, side) = match &g.phase {
@@ -852,41 +947,45 @@ pub fn send(core: &SocketHandle, buf: &[u8], flags: u32, nonblock: bool) -> Resu
             };
             let limit = g.options.sndbuf;
             let mut s = stream.state.lock();
+            let StreamInner { ab, ba } = &mut *s;
             let d = match side {
-                Side::A => &mut s.ab,
-                Side::B => &mut s.ba,
+                Side::A => ab,
+                Side::B => ba,
             };
             if d.sink_gone {
-                // The peer is gone and will never read these bytes. Dropping
-                // the call here would be a silent data loss, so the default is
-                // the signal a write to a broken pipe has always raised, and
-                // `MSG_NOSIGNAL` is how a caller asks for the error instead.
-                if flags & msg::NOSIGNAL == 0 {
-                    if let Some(pid) = crate::task::sched::current_task_id() {
-                        crate::sig::kill(pid.0 as u64, crate::sig::SIGPIPE);
-                    }
-                }
-                return Err(FsError::BrokenPipe);
-            }
-            let space = d.space_for(limit);
-            if space == 0 {
-                if !wait {
-                    return Err(FsError::WouldBlock);
-                }
-                if let Some(cur) = crate::task::sched::current_task_id() {
-                    d.write_waiters.push_back(cur);
-                }
-                (Step::Parked, Vec::new())
+                dead_peer = true;
+                (Step::Done(0), Vec::new())
             } else {
-                let n = space.min(buf.len());
-                d.push(&buf[..n]);
-                // Bytes arrived, so a blocked receiver may proceed.
-                let woke = wake_batch(&mut d.read_waiters, &mut d.read_pollers);
-                (Step::Done(n), woke)
+                let space = d.space_for(limit);
+                if space == 0 {
+                    if !wait {
+                        return Err(FsError::WouldBlock);
+                    }
+                    if let Some(cur) = crate::task::sched::current_task_id() {
+                        d.write_waiters.push_back(cur);
+                    }
+                    (Step::Parked, Vec::new())
+                } else {
+                    let n = space.min(buf.len());
+                    d.push(&buf[..n]);
+                    // Bytes arrived, so a blocked receiver may proceed.
+                    let woke = wake_batch(&mut d.read_waiters, &mut d.read_pollers);
+                    (Step::Done(n), woke)
+                }
             }
         };
         for t in woke {
             crate::task::sched::wake(t);
+        }
+        if dead_peer {
+            // The peer is gone and will never read these bytes. Dropping the
+            // call here would be a silent data loss, so the default is the
+            // signal a write to a broken pipe has always raised, and
+            // `MSG_NOSIGNAL` is how a caller asks for the error instead.
+            if flags & msg::NOSIGNAL == 0 {
+                raise_sigpipe();
+            }
+            return Err(FsError::BrokenPipe);
         }
         match step {
             Step::Done(n) => return Ok(n),
@@ -898,6 +997,23 @@ pub fn send(core: &SocketHandle, buf: &[u8], flags: u32, nonblock: bool) -> Resu
                 crate::task::sched::block_current();
             }
         }
+    }
+}
+
+/// Raise `SIGPIPE` in the calling process, for a send to a peer that is gone.
+///
+/// Called with no socket lock held, which is why it is a function rather than an
+/// inline `sig::kill` inside `send`'s critical section.
+///
+/// `kill` decides whether the signal is delivered now, and with the default
+/// disposition the answer is *terminate*. Terminating a task while it holds a
+/// spinlock leaves that lock held for the rest of the machine's life, so
+/// anything that might terminate a task has to have dropped its locks first.
+/// Holding the endpoint and stream locks here would also mean holding them
+/// across `kill`'s scheduler and credential work.
+fn raise_sigpipe() {
+    if let Some(pid) = crate::task::sched::current_task_id() {
+        crate::sig::kill(pid.0 as u64, crate::sig::SIGPIPE);
     }
 }
 
@@ -1029,6 +1145,14 @@ pub fn peername(core: &SocketHandle) -> Result<SockAddr, FsError> {
         Phase::Closed => Err(FsError::BadDescriptor),
         _ => Err(FsError::NotConnected),
     }
+}
+
+/// The peer's name, or an unnamed address when there is no peer to name.
+///
+/// For `accept`, which installs the new descriptor before it reports the
+/// connection's two ends and must not fail on the reporting half.
+pub fn peername_of(core: &SocketHandle) -> SockAddr {
+    peername(core).unwrap_or_else(|_| SockAddr::unnamed())
 }
 
 /// `setsockopt(2)`, for the options this layer carries.
@@ -1254,7 +1378,7 @@ fn cancel(core: &SocketHandle, task: usize) {
 /// queued for `accept` are closed too, since no caller will ever take them.
 fn teardown(core: &SocketHandle) -> Vec<TaskId> {
     let mut wake;
-    let queued: Vec<VnodeRef>;
+    let queued: Vec<SocketHandle>;
     let stream: Option<(Arc<Stream>, Side)>;
 
     {
@@ -1295,10 +1419,8 @@ fn teardown(core: &SocketHandle) -> Vec<TaskId> {
     // Each queued connection. Nobody will ever accept it, so the only thing left
     // to do is report the disconnection to its peer -- the connecting side,
     // which is watching for exactly this.
-    for node in queued {
-        if let Ok(peer) = handle_of(&node) {
-            wake.extend(report_disconnected(&peer));
-        }
+    for peer in queued {
+        wake.extend(report_disconnected(&peer));
     }
     wake
 }

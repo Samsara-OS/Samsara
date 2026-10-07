@@ -456,6 +456,17 @@ pub struct FileHandle {
     /// blocking behavior are tracked; the rest of `O_*` is consumed at open
     /// time and never needs to be remembered.
     pub status: u32,
+    /// Socket state, when this descriptor is a socket.
+    ///
+    /// Present so a socket syscall can reach its endpoint from a descriptor
+    /// without consulting the node index in `crate::socket`. The alternative is
+    /// a global table keyed by vnode, and `send` is the one call in this file
+    /// that must not serialise every sender in the system behind one lock.
+    ///
+    /// Cloned along with the rest of the handle, so `dup` and `fork` propagate
+    /// it the way they propagate the cursor: both descriptors name one socket,
+    /// not two.
+    pub socket: Option<crate::socket::SocketHandle>,
 }
 
 impl FileHandle {
@@ -506,24 +517,25 @@ impl FdTable {
     /// Install `node` with an access mode and a set of status flags (see
     /// `O_*`), the pair `open` derives from its `flags` argument.
     pub fn install_full(&mut self, node: VnodeRef, access: u32, status: u32) -> usize {
-        for (i, slot) in self.fds.iter_mut().enumerate() {
-            if slot.is_none() {
-                *slot = Some(FileHandle {
-                    node,
-                    offset: Arc::new(AtomicU64::new(0)),
-                    access,
-                    status,
-                });
-                return i;
-            }
-        }
-        self.fds.push(Some(FileHandle {
+        self.install_socket(node, access, status, None)
+    }
+
+    /// Install a socket, recording the endpoint handle alongside the node.
+    pub fn install_socket(
+        &mut self,
+        node: VnodeRef,
+        access: u32,
+        status: u32,
+        socket: Option<crate::socket::SocketHandle>,
+    ) -> usize {
+        let handle = FileHandle {
             node,
             offset: Arc::new(AtomicU64::new(0)),
             access,
             status,
-        }));
-        self.fds.len() - 1
+            socket,
+        };
+        self.insert(handle)
     }
 
     /// Fetch a clone of the whole open-file description behind `fd`.
@@ -719,6 +731,59 @@ pub fn create_checked(
         return Err(FsError::AccessDenied);
     }
     dir.create_child(name, kind, uid, gid, mode)
+}
+
+/// Publish `node` at `path` as a socket, after permission checks.
+///
+/// The socket counterpart to [`create_checked`], and deliberately not the same
+/// function: `create_child` builds the node it publishes, while here the caller
+/// has already built it and needs it back to hold state.
+///
+/// `reuse` is `SO_REUSEADDR`. When it is set and the name is already held by a
+/// socket, the existing entry is removed and replaced -- which is how a server
+/// re-binds a name left behind by a previous run. The decision that the previous
+/// holder can be replaced is the caller's, because it is the one that knows what
+/// `reuse` means for the socket it built; this function only does the
+/// bookkeeping.
+///
+/// Without `reuse`, an occupied name is [`FsError::AddressInUse`] rather than
+/// `EEXIST`: a socket name is not a file name, and a caller that binds one needs
+/// to be able to tell "something is listening there" from "a file is in the way".
+pub fn bind_checked(
+    path: &str,
+    node: VnodeRef,
+    reuse: bool,
+    cred: &crate::cred::Credentials,
+) -> Result<(), FsError> {
+    let norm = normalize(path);
+    let (parent, name) = match norm.rfind('/') {
+        Some(0) => ("/", &norm[1..]),
+        Some(pos) => (&norm[..pos], &norm[pos + 1..]),
+        None => return Err(FsError::NotFound),
+    };
+    if name.is_empty() {
+        return Err(FsError::NotFound);
+    }
+    let dir = resolve_checked(parent, cred)?;
+    if dir.kind() != NodeKind::Dir {
+        return Err(FsError::NotADirectory);
+    }
+    if !crate::cred::may_access(
+        cred,
+        dir.uid(),
+        dir.gid(),
+        dir.mode(),
+        crate::cred::Access::Write,
+    ) {
+        return Err(FsError::AccessDenied);
+    }
+    if let Ok(existing) = dir.lookup(&name) {
+        if !(reuse && crate::socket::claimable(&crate::socket::handle_of(&existing)?)) {
+            return Err(FsError::AddressInUse);
+        }
+        dir.remove_child(&name)?;
+    }
+    dir.attach_child(&name, node)
 }
 
 /// Remove the entry `path` from its parent directory, after permission checks.

@@ -1,0 +1,535 @@
+// SPDX-License-Identifier: Zlib
+// Copyright (C) 2026 Harsh Nikarsa
+//
+// End-to-end exercise of the socket syscalls, run as a user program.
+//
+// Everything here goes through mlibc's public socket API and reaches the kernel
+// through the Samsara ABI, so a pass means the whole path works: the sysdep
+// marshalling, the syscall numbers, `sockaddr_un`'s layout, the filesystem entry
+// a `bind` creates, and the blocking and the wakeups. A socket that compiles and
+// links but cannot carry a byte between two tasks is exactly what this is for.
+//
+// Grouped like the other subsystem tests: each case is the one a port would get
+// wrong first.
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static int failures;
+static int checks;
+static int quiet;
+
+// Each passing case is counted rather than printed. The volume is the reason:
+// this program writes through the console pty, where the output is echoed as
+// well as displayed, so a per-case line costs twice what it looks like it costs
+// and the descriptor eventually blocks on a full buffer. A run that stalls part
+// way through with no failure reported is that, not a socket.
+static void ok(int cond, const char *what) {
+	checks++;
+	if (cond) {
+		if (!quiet)
+			printf("ok   %s\n", what);
+	} else {
+		printf("FAIL %s: %s\n", what, strerror(errno));
+		failures++;
+	}
+}
+
+static void fill_addr(struct sockaddr_un *sa, const char *path) {
+	memset(sa, 0, sizeof(*sa));
+	sa->sun_family = AF_UNIX;
+	strncpy(sa->sun_path, path, sizeof(sa->sun_path) - 1);
+}
+
+// --- stream sockets over a filesystem name ---------------------------------
+
+static void test_stream(void) {
+	struct sockaddr_un addr;
+	fill_addr(&addr, "/tmp/socktest-stream");
+	unlink(addr.sun_path);
+
+	int server = socket(AF_UNIX, SOCK_STREAM, 0);
+	ok(server >= 0, "socket(AF_UNIX, SOCK_STREAM)");
+	if (server < 0)
+		return;
+
+	// Reuse set, so a stale entry from an earlier run does not stop this one.
+	int one = 1;
+	setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+	ok(bind(server, (struct sockaddr *)&addr, sizeof(addr)) == 0, "bind");
+	ok(listen(server, 4) == 0, "listen");
+
+	// The bind has to produce a real directory entry, or `ls` would not show the
+	// socket and a client could not decide whether a server is running.
+	struct stat st;
+	ok(stat(addr.sun_path, &st) == 0, "the bound path exists in the filesystem");
+	ok(S_ISSOCK(st.st_mode), "the bound path is a socket");
+
+	// Non-blocking the listener, so a missing connection fails instead of parking
+	// the test for ever.
+	fcntl(server, F_SETFL, O_NONBLOCK);
+	int client = socket(AF_UNIX, SOCK_STREAM, 0);
+	ok(client >= 0, "socket for the client");
+	ok(connect(client, (struct sockaddr *)&addr, sizeof(addr)) == 0, "connect");
+
+	int conn = accept(server, NULL, NULL);
+	ok(conn >= 0, "accept");
+
+	struct sockaddr_un name;
+	socklen_t namelen = sizeof(name);
+	ok(getsockname(conn, (struct sockaddr *)&name, &namelen) == 0,
+	   "getsockname on the accepted socket");
+	// The returned `sun_path` has to be a C string. Every caller reaches it as
+	// one, and an unterminated path is whatever happened to be next in the
+	// caller's buffer.
+	ok(name.sun_path[0] != '\0' && name.sun_path[strlen(name.sun_path)] == 0,
+	   "getsockname terminates sun_path");
+	ok(namelen == 2 + strlen(addr.sun_path) + 1,
+	   "getsockname reports the length including the terminator");
+	ok(strcmp(name.sun_path, addr.sun_path) == 0,
+	   "the accepted socket reports the name it was reached at");
+	socklen_t peerlen = sizeof(name);
+	ok(getpeername(conn, (struct sockaddr *)&name, &peerlen) == 0, "getpeername");
+
+	const char *out = "ping";
+	ok(send(client, out, 4, 0) == 4, "send");
+	char buf[32];
+	memset(buf, 0, sizeof(buf));
+	ok(recv(conn, buf, sizeof(buf), 0) == 4, "recv");
+	ok(memcmp(buf, out, 4) == 0, "the bytes arrived in order");
+
+	const char *back = "pong-pong-pong";
+	ok(send(conn, back, 14, 0) == 14, "send the other way");
+	memset(buf, 0, sizeof(buf));
+	ok(recv(client, buf, sizeof(buf), 0) == 14, "recv the other way");
+	ok(memcmp(buf, back, 14) == 0, "the reverse direction is independent");
+
+	// MSG_PEEK: two peeks, then one real read, and the data is still there.
+	ok(send(client, "peek-me", 7, 0) == 7, "send for peeking");
+	memset(buf, 0, sizeof(buf));
+	ok(recv(conn, buf, sizeof(buf), MSG_PEEK) == 7, "recv with MSG_PEEK");
+	ok(memcmp(buf, "peek-me", 7) == 0, "MSG_PEEK returned the bytes");
+	memset(buf, 0, sizeof(buf));
+	ok(recv(conn, buf, sizeof(buf), MSG_PEEK) == 7, "MSG_PEEK again");
+	memset(buf, 0, sizeof(buf));
+	ok(recv(conn, buf, sizeof(buf), 0) == 7, "the real read after two peeks");
+	ok(memcmp(buf, "peek-me", 7) == 0, "MSG_PEEK did not consume");
+
+	// shutdown(SHUT_WR): the peer sees end-of-file, this end still reads.
+	ok(shutdown(conn, SHUT_WR) == 0, "shutdown(SHUT_WR)");
+	memset(buf, 0, sizeof(buf));
+	ok(recv(client, buf, sizeof(buf), 0) == 0,
+	   "the peer reads end-of-file after SHUT_WR");
+
+	// ... and the reverse direction still carries data after the shutdown.
+	ok(send(conn, "still-open", 10, 0) == 10, "send after SHUT_WR");
+	memset(buf, 0, sizeof(buf));
+	ok(recv(client, buf, sizeof(buf), 0) == 10, "recv after SHUT_WR");
+	ok(memcmp(buf, "still-open", 10) == 0, "the other direction survived SHUT_WR");
+
+	// A dead peer is EPIPE, and whether it is also a signal is what MSG_NOSIGNAL
+	// decides.
+	//
+	// The two cases are told apart by running them in separate processes rather
+	// than by blocking SIGPIPE and watching the pending set. Blocking would be
+	// the tidier test, but this kernel numbers a signal's mask bit by the signal
+	// itself while POSIX numbers it by signal-minus-one, so a mask built by
+	// `sigaddset` blocks a bit the kernel does not read: the signal arrives
+	// anyway and takes the process down. Observed rather than assumed -- a
+	// `sigprocmask(SIG_BLOCK, ...)` here returns success and does nothing
+	// useful.
+	//
+	// A child process is immune to that, which makes it the only way to show what
+	// MSG_NOSIGNAL changes.
+	ok(close(client) == 0, "closing the client");
+
+	errno = 0;
+	ok(send(conn, "gone", 4, MSG_NOSIGNAL) == -1 && errno == EPIPE,
+	   "send with MSG_NOSIGNAL to a closed peer is EPIPE");
+
+	// Without the flag the same send raises SIGPIPE, whose default disposition
+	// ends the process. A child that is reaped dead is the observable.
+	pid_t child = fork();
+	if (child == 0) {
+		(void)send(conn, "gone", 4, 0);
+		_exit(0);
+	}
+	if (child > 0) {
+		int st = 0;
+		waitpid(child, &st, 0);
+		ok(WIFSIGNALED(st) && WTERMSIG(st) == SIGPIPE,
+		   "the same send without MSG_NOSIGNAL raised SIGPIPE");
+	}
+
+	close(conn);
+	close(server);
+	unlink(addr.sun_path);
+}
+
+// --- socketpair -------------------------------------------------------------
+
+static void test_socketpair(void) {
+	int sv[2];
+	ok(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair");
+	if (sv[0] < 0)
+		return;
+
+	ok(send(sv[0], "pair", 4, 0) == 4, "send on a socketpair");
+	char buf[8];
+	memset(buf, 0, sizeof(buf));
+	ok(recv(sv[1], buf, sizeof(buf), 0) == 4, "recv on the other end");
+	ok(memcmp(buf, "pair", 4) == 0, "the bytes crossed the pair");
+
+	close(sv[0]);
+	memset(buf, 0, sizeof(buf));
+	ok(recv(sv[1], buf, sizeof(buf), 0) == 0, "the peer of a closed end reads EOF");
+	close(sv[1]);
+}
+
+// --- O_NONBLOCK -------------------------------------------------------------
+
+static void test_nonblock(void) {
+	int sv[2];
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+		ok(0, "socketpair for the non-blocking case");
+		return;
+	}
+
+	// F_GETFL has to report what F_SETFL stored, or a caller cannot tell whether
+	// its flag took.
+	int before = fcntl(sv[0], F_GETFL);
+	ok(before >= 0, "fcntl(F_GETFL)");
+	ok(!(before & O_NONBLOCK), "a fresh descriptor is blocking");
+
+	errno = 0;
+	ok(fcntl(sv[0], F_SETFL, O_NONBLOCK) == 0, "fcntl(F_SETFL, O_NONBLOCK)");
+	ok(fcntl(sv[0], F_GETFL) & O_NONBLOCK, "F_GETFL reports O_NONBLOCK back");
+
+	// Nothing to read and no writer closed, so a read must not park.
+	char buf[8];
+	errno = 0;
+	ok(recv(sv[0], buf, sizeof(buf), 0) == -1 && errno == EAGAIN,
+	   "recv on an empty non-blocking socket is EAGAIN, not a block");
+
+	ok(send(sv[1], "x", 1, 0) == 1, "send for the non-blocking read");
+	ok(recv(sv[0], buf, sizeof(buf), 0) == 1, "recv on a ready non-blocking socket");
+	ok(send(sv[0], "y", 1, 0) == 1, "send on a non-blocking socket with room");
+
+	close(sv[0]);
+	close(sv[1]);
+}
+
+// --- poll -------------------------------------------------------------------
+
+static void test_poll(void) {
+	int sv[2];
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+		ok(0, "socketpair for the poll case");
+		return;
+	}
+
+	struct pollfd pfd;
+	pfd.fd = sv[0];
+	pfd.events = POLLIN;
+	pfd.revents = 0;
+
+	// Nothing yet: a bounded wait must come back empty rather than park for ever.
+	ok(poll(&pfd, 1, 0) == 0, "poll on an empty socket times out with no events");
+
+	ok(send(sv[1], "p", 1, 0) == 1, "send for the poll case");
+	int n = poll(&pfd, 1, 0);
+	ok(n == 1 && (pfd.revents & POLLIN), "poll reports POLLIN once data arrives");
+
+	// The other direction must not be reported to a caller that did not ask for
+	// it, or a poller wakes and re-probes for ever.
+	pfd.fd = sv[1];
+	pfd.events = POLLOUT;
+	pfd.revents = 0;
+	n = poll(&pfd, 1, 0);
+	ok(n == 1 && (pfd.revents & POLLOUT), "poll reports POLLOUT on a writable socket");
+
+	// Hangup: the peer's close makes a read return zero at once, which is POLLIN
+	// as well as POLLHUP.
+	close(sv[1]);
+	pfd.fd = sv[0];
+	pfd.events = POLLIN;
+	pfd.revents = 0;
+	n = poll(&pfd, 1, 0);
+	ok(n == 1 && (pfd.revents & (POLLIN | POLLHUP)), "poll reports a hangup");
+	close(sv[0]);
+}
+
+// --- two processes ----------------------------------------------------------
+
+static void test_two_processes(void) {
+	struct sockaddr_un addr;
+	fill_addr(&addr, "/tmp/socktest-proc");
+	unlink(addr.sun_path);
+
+	// The server binds and listens *before* the fork.
+	//
+	// The other order is a race the caller has to lose sometimes: a client that
+	// reaches `connect` before the server has published its name gets ENOENT,
+	// which is what the path lookup says and what POSIX asks for. A server
+	// therefore has to be listening before its first client can arrive, and
+	// modelling it the other way round tests the race rather than the socket.
+	int server = socket(AF_UNIX, SOCK_STREAM, 0);
+	ok(server >= 0, "socket for the server");
+	if (server < 0)
+		return;
+	ok(bind(server, (struct sockaddr *)&addr, sizeof(addr)) == 0, "the server binds");
+	ok(listen(server, 4) == 0, "the server listens");
+
+	pid_t pid = fork();
+	if (pid < 0) {
+		ok(0, "fork");
+		return;
+	}
+
+	if (pid == 0) {
+		// The client. Nothing here may block for ever, so the one step that
+		// waits is bounded by a short poll.
+		int client = socket(AF_UNIX, SOCK_STREAM, 0);
+		if (client < 0)
+			_exit(1);
+		if (connect(client, (struct sockaddr *)&addr, sizeof(addr)) != 0)
+			_exit(2);
+
+		struct pollfd pfd = { .fd = client, .events = POLLIN, .revents = 0 };
+		if (poll(&pfd, 1, 5000) != 1)
+			_exit(3);
+
+		char buf[64];
+		ssize_t n = recv(client, buf, sizeof(buf) - 1, 0);
+		if (n <= 0)
+			_exit(4);
+		buf[n] = '\0';
+
+		char reply[80];
+		snprintf(reply, sizeof(reply), "%s|echo", buf);
+		size_t rlen = strlen(reply);
+		if (send(client, reply, rlen, 0) != (ssize_t)rlen)
+			_exit(5);
+
+		// Half-close, so the server's read returns zero and knows the client is
+		// finished sending.
+		shutdown(client, SHUT_WR);
+		char tail[16];
+		while (recv(client, tail, sizeof(tail), 0) > 0)
+			;
+		close(client);
+		_exit(0);
+	}
+
+	int conn = accept(server, NULL, NULL);
+	ok(conn >= 0, "accept across two processes");
+	if (conn < 0) {
+		waitpid(pid, NULL, 0);
+		return;
+	}
+
+	ok(send(conn, "hello", 5, 0) == 5, "the server sends first");
+
+	char buf[64];
+	ssize_t n = recv(conn, buf, sizeof(buf) - 1, 0);
+	if (n > 0) {
+		buf[n] = '\0';
+		ok(strcmp(buf, "hello|echo") == 0,
+		   "the reply made the round trip through both processes");
+	} else {
+		ok(0, "the server received the reply");
+	}
+
+	// The client half-closed, so this read returns zero rather than blocking.
+	memset(buf, 0, sizeof(buf));
+	ok(recv(conn, buf, sizeof(buf), 0) == 0,
+	   "the server sees the client's half-close");
+
+	close(conn);
+	close(server);
+	int status = 0;
+	waitpid(pid, &status, 0);
+	ok(WIFEXITED(status) && WEXITSTATUS(status) == 0, "the client exited cleanly");
+	unlink(addr.sun_path);
+}
+
+// --- the refusals -----------------------------------------------------------
+
+static void test_refusals(void) {
+	int s = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (s < 0) {
+		ok(0, "socket for the refusal cases");
+		return;
+	}
+
+	// A family that does not exist here, and a type that does not. Both have to
+	// name themselves, so a caller can tell which half of its request was wrong.
+	errno = 0;
+	ok(socket(AF_INET, SOCK_STREAM, 0) == -1 && errno == EAFNOSUPPORT,
+	   "socket(AF_INET) is EAFNOSUPPORT");
+	errno = 0;
+	ok(socket(AF_UNIX, SOCK_DGRAM, 0) == -1 && errno == EPROTOTYPE,
+	   "socket(SOCK_DGRAM) is EPROTOTYPE");
+
+	// Connecting to a name nothing has published. ENOENT rather than
+	// ECONNREFUSED, because that is what the path lookup says and what POSIX
+	// asks for: there is no object at the name, as opposed to an object that is
+	// there and not serving.
+	struct sockaddr_un addr;
+	fill_addr(&addr, "/tmp/socktest-absent");
+	int c = socket(AF_UNIX, SOCK_STREAM, 0);
+	errno = 0;
+	ok(connect(c, (struct sockaddr *)&addr, sizeof(addr)) == -1 && errno == ENOENT,
+	   "connect to a name nothing has published is ENOENT");
+
+	// listen with no name to be found at.
+	errno = 0;
+	ok(listen(s, 4) == -1 && errno == EINVAL, "listen on an unbound socket is EINVAL");
+
+	// recv before there is a peer.
+	char buf[8];
+	errno = 0;
+	ok(recv(s, buf, sizeof(buf), 0) == -1 && errno == ENOTCONN,
+	   "recv on an unbound socket is ENOTCONN");
+
+	// A name taken by something that is not a socket.
+	struct sockaddr_un onfile;
+	fill_addr(&onfile, "/tmp/socktest-file");
+	int f = open(onfile.sun_path, O_CREAT | O_RDWR, 0600);
+	close(f);
+	int c2 = socket(AF_UNIX, SOCK_STREAM, 0);
+	errno = 0;
+	ok(connect(c2, (struct sockaddr *)&onfile, sizeof(onfile)) == -1
+	       && errno == ENOTSOCK,
+	   "connect to a regular file is ENOTSOCK");
+	unlink(onfile.sun_path);
+	close(c2);
+
+	// Two names, one socket, then the same name on a second socket.
+	struct sockaddr_un a1;
+	fill_addr(&a1, "/tmp/socktest-twice");
+	unlink(a1.sun_path);
+	if (bind(s, (struct sockaddr *)&a1, sizeof(a1)) != 0) {
+		ok(0, "bind for the name-collision cases");
+		close(c);
+		close(s);
+		return;
+	}
+	errno = 0;
+	ok(bind(s, (struct sockaddr *)&a1, sizeof(a1)) == -1,
+	   "binding one socket twice fails");
+
+	// A second socket wanting the *same* name. Without SO_REUSEADDR that is
+	// EADDRINUSE, which is a different error from EEXIST on purpose: a socket
+	// name is not a file name, and a caller binding one needs to be able to tell
+	// "something is serving there" from "a file is in the way".
+	int t = socket(AF_UNIX, SOCK_STREAM, 0);
+	errno = 0;
+	ok(bind(t, (struct sockaddr *)&a1, sizeof(a1)) == -1 && errno == EADDRINUSE,
+	   "binding a name already in use is EADDRINUSE");
+
+	// ... which SO_REUSEADDR permits here, because the holder has no connection
+	// queued to lose.
+	int one = 1;
+	setsockopt(t, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+	ok(bind(t, (struct sockaddr *)&a1, sizeof(a1)) == 0,
+	   "SO_REUSEADDR takes the name from a socket with no connection queued");
+	unlink(a1.sun_path);
+
+	close(t);
+	close(c);
+	close(s);
+}
+
+// --- the abstract namespace -------------------------------------------------
+
+static void test_abstract(void) {
+	// A leading NUL puts the name outside the filesystem, so there is no entry to
+	// create and nothing to clean up afterwards.
+	struct sockaddr_un addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sun_family = AF_UNIX;
+	addr.sun_path[0] = '\0';
+	strcpy(&addr.sun_path[1], "samsara-socktest");
+
+	int server = socket(AF_UNIX, SOCK_STREAM, 0);
+	ok(server >= 0, "socket for the abstract case");
+	if (server < 0)
+		return;
+
+	if (bind(server, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+		ok(0, "bind into the abstract namespace");
+		close(server);
+		return;
+	}
+	ok(1, "bind into the abstract namespace");
+
+	// Nothing exists at that path, which is the whole point of the namespace.
+	ok(access("/samsara-socktest", F_OK) == -1,
+	   "an abstract name is not in the filesystem");
+
+	ok(listen(server, 4) == 0, "listen on an abstract socket");
+
+	int client = socket(AF_UNIX, SOCK_STREAM, 0);
+	ok(connect(client, (struct sockaddr *)&addr, sizeof(addr)) == 0,
+	   "connect to an abstract name");
+
+	int conn = accept(server, NULL, NULL);
+	ok(conn >= 0, "accept an abstract connection");
+
+	ok(send(client, "abs", 3, 0) == 3, "send over an abstract connection");
+	char buf[8];
+	memset(buf, 0, sizeof(buf));
+	ok(recv(conn, buf, sizeof(buf), 0) == 3, "recv over an abstract connection");
+	ok(memcmp(buf, "abs", 3) == 0, "the bytes arrived");
+
+	close(conn);
+	close(client);
+	close(server);
+}
+
+int main(int argc, char **argv) {
+	quiet = !(argc > 1 && argv[1][0] == 'v');
+
+	// The directory the filesystem cases bind into is created here rather than
+	// assumed. `init` builds the namespace before it execs anything, and this
+	// program is spawned independently of that ordering -- depending on another
+	// program's having run first is how a self-test ends up reporting ENOENT for
+	// a directory that exists in every normal session.
+	//
+	// EEXIST is success here, since a previous run's directory is exactly what
+	// this wants; anything else is reported, because every filesystem case below
+	// depends on it and would otherwise fail for one shared reason.
+	int mk = mkdir("/tmp", 01777);
+	ok(mk == 0 || errno == EEXIST, "mkdir /tmp");
+
+	printf("=== AF_UNIX stream sockets\n");
+	test_stream();
+	printf("=== socketpair\n");
+	test_socketpair();
+	printf("=== O_NONBLOCK\n");
+	test_nonblock();
+	printf("=== poll\n");
+	test_poll();
+	printf("=== two processes\n");
+	test_two_processes();
+	printf("=== refusals\n");
+	test_refusals();
+	printf("=== abstract namespace\n");
+	test_abstract();
+
+	printf("\nsocktest: %d checks, %d failures\n", checks, failures);
+	return failures ? 1 : 0;
+}

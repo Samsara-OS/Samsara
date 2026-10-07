@@ -159,11 +159,12 @@ user-bins: $(PORT_STAMPS)
 	@for b in $(USER_SERVERS); do cp \
 	    target/user/x86_64-unknown-none/release/$$b target/user-$$b.elf; done
 	@# Programs linked against mlibc rather than built by cargo, because they need
-	@# the C library: the self-test, the password hasher and the getty. They are
+	@# the C library: the self-tests, the password hasher and the getty. They are
 	@# not cargo targets and so are not in any of the copy loops above; each build
 	@# script writes target/user-<name>.elf directly. The Rust programs cannot be
 	@# written this way because they do not link mlibc at all.
 	@sh user/build-chhello.sh
+	@sh user/build-socktest.sh
 	@sh user/build-mkpasswd.sh
 	@sh user/build-init.sh
 	@sh user/build-getty.sh

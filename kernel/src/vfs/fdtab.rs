@@ -41,6 +41,55 @@ pub fn install_full(task: usize, node: VnodeRef, access: u32, status: u32) -> us
     fd
 }
 
+/// Install a socket for `task`, recording the endpoint handle beside the node.
+///
+/// The handle is what `recv`/`send`/`accept` resolve their descriptor through,
+/// so it is stored at install time rather than looked up from the node index on
+/// every call. See [`crate::vfs::FileHandle::socket`].
+pub fn install_socket(
+    task: usize,
+    node: VnodeRef,
+    status: u32,
+    socket: crate::socket::SocketHandle,
+) -> usize {
+    let mut tables = TABLES.lock();
+    let fd = tables
+        .entry(task)
+        .or_default()
+        .install_socket(node.clone(), super::O_RDWR, status, Some(socket));
+    node.on_open();
+    fd
+}
+
+/// The socket endpoint behind `task`'s descriptor `fd`.
+///
+/// [`FsError::NotASocket`] rather than [`FsError::BadDescriptor`] for a
+/// descriptor that is open but is not a socket: the descriptor is fine and the
+/// object is the wrong kind, and a caller that mistook that for a bad argument
+/// would go looking for a bug in its own call.
+pub fn socket_of(task: usize, fd: usize) -> Result<crate::socket::SocketHandle, FsError> {
+    let mut tables = TABLES.lock();
+    let h = tables
+        .get_mut(&task)
+        .and_then(|t| t.get_mut(fd))
+        .ok_or(FsError::BadDescriptor)?;
+    h.socket.clone().ok_or(FsError::NotASocket)
+}
+
+/// Whether `task`'s descriptor `fd` has `O_NONBLOCK` set.
+///
+/// Read by the socket syscalls, which pass it down rather than resolving
+/// blocking behaviour from the descriptor's access mode -- a descriptor opened
+/// `O_RDWR` is readable and writable, and "do not block" is orthogonal to both.
+pub fn fd_nonblock(task: usize, fd: usize) -> Result<bool, FsError> {
+    let mut tables = TABLES.lock();
+    let h = tables
+        .get_mut(&task)
+        .and_then(|t| t.get_mut(fd))
+        .ok_or(FsError::BadDescriptor)?;
+    Ok(h.status & super::O_NONBLOCK != 0)
+}
+
 /// The vnode behind `task`'s descriptor `fd`.
 ///
 /// This is `fstat(2)`'s first half: the caller needs the node, not a
