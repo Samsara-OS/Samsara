@@ -34,7 +34,7 @@ clang --target=x86_64-pc-samsara \
 	-isystem "$FREESTND" \
 	-o "$ROOT/target/user-socktest.elf" \
 	"$ROOT/user/socktest.c" "$ANCHOR/dso.c" \
-	"$LIB/crt1.o" "$LIB/libc.a" \
+	"$LIB/libz.a" "$LIB/crt1.o" "$LIB/libc.a" \
 	-Wl,--image-base=0x110000 \
 	-Wl,--defsym=syscall=__do_syscall4 \
 	-Wl,--build-id=none

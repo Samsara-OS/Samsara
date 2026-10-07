@@ -14,6 +14,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <zlib.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -798,6 +799,191 @@ static void test_mmap(void) {
 	}
 }
 
+// --- zlib -------------------------------------------------------------------
+
+// A compressor that links and computes the wrong answer is worse than one that
+// fails to build, so this is a round trip rather than a link check.
+//
+// `libXfont2` requires zlib unconditionally -- configure stops with
+// `*** zlib is required` -- and uses it for gzip-compressed bitmap font files. So
+// this is on the path between the X server and any font at all, and the only way
+// to know the codec works is to run it.
+//
+// The input is deliberately *compressible*: a run of one byte is what a bitmap
+// font's glyph padding actually looks like, and it is the case where a broken
+// Huffman or match search produces plausible-looking output of the wrong size
+// rather than an obvious failure.
+static void test_zlib(void) {
+	static unsigned char in[4096];
+	static unsigned char out[8192];
+	static unsigned char back[4096];
+	unsigned char scratch[4096];
+	uLong out_len, back_len;
+	int rc;
+
+	memset(in, 'A', sizeof(in));
+	memset(back, 0, sizeof(back));
+	memset(scratch, 0, sizeof(scratch));
+
+	// The checksum functions first: they are the least code and the most likely to
+	// be silently wrong, since they produce a number either way. These are the
+	// published test vectors, so a wrong answer is unambiguous.
+	ok(crc32(0, 0, 0) == 0, "crc32 of nothing is zero");
+
+	/* Printed rather than only compared. A checksum that comes back wrong says
+	 * nothing about *why*, and a codec has exactly one arithmetic routine -- both
+	 * of these are the same loop over the same bytes -- so seeing the value is
+	 * most of the diagnosis. One line, and unlike a per-case listing it does not
+	 * risk the pty buffer: this group prints four lines in total. */
+	// Adler-32 starts from 1, not 0. `adler32(0, buf, n)` starts from zero and is
+	// a *different* checksum -- it comes out one lower in the low half and nine
+	// lower in the high half for this input, which is a difference small enough to
+	// look like an arithmetic bug in the library and is not one. The documented
+	// way to begin is `adler32(0, Z_NULL, 0)`, which yields the 1.
+	ok(adler32(0, 0, 0) == 1, "adler32 initialises to 1");
+
+	{
+		unsigned long want_crc = 0xcbf43926UL;
+		unsigned long want_adler = 0x091e01deUL;
+		unsigned long init = adler32(0, 0, 0);
+		unsigned long got_crc = crc32(0, (const unsigned char *)"123456789", 9);
+		unsigned long got_adler =
+		    adler32(init, (const unsigned char *)"123456789", 9);
+
+		printf("       crc32   %08lx (want %08lx)  adler32 %08lx (want %08lx)\n",
+		       got_crc, want_crc, got_adler, want_adler);
+		ok(got_crc == want_crc, "crc32 of \"123456789\"");
+		ok(got_adler == want_adler, "adler32 of \"123456789\"");
+	}
+
+	// The round trip. `compress2` at level 9 against 4 KiB of one repeated byte
+	// should be far smaller than the input; requiring that is what catches a
+	// codec that "works" by storing everything uncompressed.
+	out_len = sizeof(out);
+	rc = compress2(out, &out_len, in, sizeof(in), 9);
+	ok(rc == Z_OK, "compress2 succeeds");
+	ok(out_len < sizeof(in) / 4,
+	   "and actually compresses a highly compressible input");
+
+	back_len = sizeof(back);
+	rc = uncompress(back, &back_len, out, out_len);
+	ok(rc == Z_OK, "uncompress succeeds");
+	ok(back_len == sizeof(in), "round trip returns every byte");
+	ok(memcmp(back, in, sizeof(in)) == 0, "round trip returns the right bytes");
+
+	// The one-shot API has a documented precondition: the destination must be at
+	// least compressBound(). Getting that wrong is a buffer overflow, so the
+	// bound is checked against what was actually needed.
+	ok(compressBound(sizeof(in)) >= sizeof(in),
+	   "compressBound covers the uncompressed size");
+	ok(out_len <= compressBound(sizeof(in)),
+	   "and the compressed output fits inside it");
+
+	// A corrupt stream must be *reported*, not decoded into whatever is in the
+	// destination. A codec that returns Z_OK on garbage is the worst failure mode
+	// there is, and this is where it shows.
+	memcpy(scratch, out, out_len);
+	scratch[out_len / 2] ^= 0xff;
+	back_len = sizeof(back);
+	rc = uncompress(back, &back_len, scratch, out_len);
+	ok(rc == Z_DATA_ERROR, "a corrupted stream is rejected, not decoded");
+	ok(back_len == 0, "and nothing is reported as decoded");
+
+	// Truncated, which is a different failure and a different return code.
+	back_len = sizeof(back);
+	rc = uncompress(back, &back_len, out, out_len / 2);
+	ok(rc != Z_OK, "a truncated stream is rejected");
+
+	// Streaming, because a caller that does not know its output size up front has
+	// to use it, and because the two share very little code with the one-shot
+	// path.
+	{
+		z_stream s;
+		uLong produced = 0, consumed = 0;
+
+		memset(&s, 0, sizeof(s));
+		s.next_in = in;
+		s.avail_in = sizeof(in);
+		s.next_out = out;
+		s.avail_out = sizeof(out);
+
+		ok(deflateInit(&s, 9) == Z_OK, "deflateInit");
+		do {
+			rc = deflate(&s, Z_FINISH);
+			ok(rc == Z_OK || rc == Z_STREAM_END,
+			   "deflate reaches the end of the stream");
+			produced = sizeof(out) - s.avail_out;
+			consumed = s.total_in;
+		} while (rc == Z_OK);
+		ok(deflateEnd(&s) == Z_OK, "deflateEnd");
+		ok(consumed == sizeof(in), "the stream consumed every input byte");
+		ok(produced < sizeof(in) / 4,
+		   "and produced a compressed stream, not a stored one");
+
+		memset(&s, 0, sizeof(s));
+		s.next_in = out;
+		s.avail_in = produced;
+		s.next_out = back;
+		s.avail_out = sizeof(back);
+		ok(inflateInit(&s) == Z_OK, "inflateInit");
+		do {
+			rc = inflate(&s, Z_FINISH);
+			ok(rc == Z_OK || rc == Z_STREAM_END || rc == Z_BUF_ERROR,
+			   "inflate runs to completion");
+		} while (rc == Z_OK);
+		ok(inflateEnd(&s) == Z_OK, "inflateEnd");
+		ok(s.total_out == sizeof(in), "the stream decoded to the full length");
+		ok(memcmp(back, in, sizeof(in)) == 0,
+		   "and the streaming round trip returns the right bytes");
+	}
+
+	// gzip framing, which is the case the font reader actually uses: a `.pcf.gz`
+	// is a gzip *member* around the raw font, not a bare zlib stream. If this does
+	// not work, uncompressed fonts would still render and every compressed one
+	// would fail, which is the kind of failure that looks like a missing font.
+	{
+		z_stream s;
+		uLong produced = 0;
+
+		memset(&s, 0, sizeof(s));
+		s.next_in = in;
+		s.avail_in = sizeof(in);
+		s.next_out = out;
+		s.avail_out = sizeof(out);
+		/* windowBits + 16 selects gzip framing rather than zlib's. */
+		ok(deflateInit2(&s, 9, Z_DEFLATED, 15 + 16, 8,
+		                Z_DEFAULT_STRATEGY) == Z_OK,
+		   "deflateInit2 with gzip framing");
+		do {
+			rc = deflate(&s, Z_FINISH);
+			produced = sizeof(out) - s.avail_out;
+		} while (rc == Z_OK);
+		ok(deflateEnd(&s) == Z_OK, "deflateEnd after gzip framing");
+		ok(produced > 0 && produced < sizeof(in),
+		   "a gzip member is produced");
+
+		/* And it carries the gzip magic, which is how the font reader's caller
+		 * tells a compressed font from an uncompressed one. */
+		ok(produced > 2 && out[0] == 0x1f && out[1] == 0x8b,
+		   "and it starts with the gzip magic");
+
+		memset(&s, 0, sizeof(s));
+		s.next_in = out;
+		s.avail_in = produced;
+		s.next_out = back;
+		s.avail_out = sizeof(back);
+		/* 15 + 32 asks inflate to read the gzip header and trailer itself. */
+		ok(inflateInit2(&s, 15 + 32) == Z_OK,
+		   "inflateInit2 reads gzip framing");
+		do {
+			rc = inflate(&s, Z_FINISH);
+		} while (rc == Z_OK);
+		ok(inflateEnd(&s) == Z_OK, "inflateEnd after gzip framing");
+		ok(s.total_out == sizeof(in), "the gzip member decodes to the full length");
+		ok(memcmp(back, in, sizeof(in)) == 0, "and to the right bytes");
+	}
+}
+
 int main(int argc, char **argv) {
 	quiet = !(argc > 1 && argv[1][0] == 'v');
 
@@ -831,6 +1017,8 @@ int main(int argc, char **argv) {
 	test_fionread();
 	printf("=== memory mapping\n");
 	test_mmap();
+	printf("=== zlib\n");
+	test_zlib();
 
 	printf("\nsocktest: %d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
