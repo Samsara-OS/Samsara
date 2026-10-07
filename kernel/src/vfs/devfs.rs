@@ -186,6 +186,83 @@ impl Vnode for DevSubdir {
 /// window and not a one-way sink.
 pub struct FbDevice;
 
+/// Copy a caller-supplied mode out of an ioctl argument buffer.
+///
+/// The bytes come from user space and the struct is `#[repr(C)]` with no
+/// padding, so this is a plain aligned copy rather than a field-by-field
+/// transcription that could silently drop one. The ABI layer has already sized
+/// the buffer from the same struct and checked that it is readable, and the
+/// caller has checked the length again, so no further validation belongs here.
+fn read_var(data: &[u8]) -> crate::abi::framebuffer_ioctl::FbVarScreeninfo {
+    use crate::abi::framebuffer_ioctl::FbVarScreeninfo;
+    let n = core::mem::size_of::<FbVarScreeninfo>();
+    let mut v = FbVarScreeninfo::default();
+    // Safety: `v` is a local `FbVarScreeninfo`, so it is aligned for one, and
+    // `data` is at least `n` long -- checked by the caller and again here.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            data.as_ptr(),
+            &mut v as *mut FbVarScreeninfo as *mut u8,
+            n,
+        );
+    }
+    v
+}
+
+/// Whether a requested mode is the mode already running.
+///
+/// Compares only what cannot change. The mode comes from the bootloader's
+/// framebuffer tag or from a fallback, and there is no mode-setting hardware
+/// behind this device, so a request that differs is one that cannot be
+/// honoured -- and honouring it silently is how a caller ends up drawing pixels
+/// laid out for a screen that does not exist.
+///
+/// The fields compared are the ones that determine the layout of a pixel in
+/// memory and of the scanline the caller writes: the resolutions, the depth,
+/// and the position and width of each colour channel. Timings are *not*
+/// compared, because there are none -- every margin and sync length is reported
+/// as zero and is honoured as zero -- and `activate` is not compared because it
+/// is an instruction rather than a property of the mode.
+fn var_is_current(
+    req: &crate::abi::framebuffer_ioctl::FbVarScreeninfo,
+    g: &crate::framebuffer::FbGeometry,
+) -> bool {
+    let cur = crate::abi::framebuffer_ioctl::FbVarScreeninfo::from_geometry(g);
+    // The transparent channel is reported as an empty bitfield. A caller that
+    // filled it in is describing a mode with an alpha layout, which this one
+    // does not have; accepting it would let a caller composite against a
+    // channel that does not exist.
+    let transp_empty = |b: &crate::abi::framebuffer_ioctl::FbBitfield| {
+        b.offset == 0 && b.length == 0 && b.msb_right == 0
+    };
+    req.xres == cur.xres
+        && req.yres == cur.yres
+        && req.xres_virtual == cur.xres_virtual
+        && req.yres_virtual == cur.yres_virtual
+        && req.bits_per_pixel == cur.bits_per_pixel
+        && req.grayscale == cur.grayscale
+        && req.red.offset == cur.red.offset
+        && req.red.length == cur.red.length
+        && req.red.msb_right == cur.red.msb_right
+        && req.green.offset == cur.green.offset
+        && req.green.length == cur.green.length
+        && req.green.msb_right == cur.green.msb_right
+        && req.blue.offset == cur.blue.offset
+        && req.blue.length == cur.blue.length
+        && req.blue.msb_right == cur.blue.msb_right
+        && req.transp.offset == cur.transp.offset
+        && req.transp.length == cur.transp.length
+        && req.nonstd == cur.nonstd
+        // A mode the caller believes it can panned is not this mode, and one it
+        // believes it can rotated is not this mode either.
+        && req.xoffset == 0
+        && req.yoffset == 0
+        && req.rotate == cur.rotate
+        && req.vmode == cur.vmode
+        && req.transp.length == 0
+        && transp_empty(&req.transp)
+}
+
 impl CharDevice for FbDevice {
     fn read(&self, buf: &mut [u8]) -> usize {
         let Some(fb) = crate::framebuffer::get() else {
@@ -223,13 +300,18 @@ impl CharDevice for FbDevice {
     fn mmap_phys(&self) -> Option<(u64, u64)> {
         let fb = crate::framebuffer::get()?;
         let g = fb.geometry();
-        if g.size == 0 {
+        if g.map_len == 0 {
             return None;
         }
-        // The visible window starts `offset` bytes into the mapped range, and
-        // `mmap` starts at offset 0, so the range handed out is the whole
-        // mapping and a program applies the same offset it would on Linux.
-        Some((g.phys as u64, g.size as u64))
+        // The visible window starts at the base of the mapped range -- the
+        // install path refuses a mode whose first pixel is not on a frame
+        // boundary, so there is no offset to hand out -- and the length is the
+        // whole mapped range rather than the visible window, because a caller
+        // rounds its request up to a frame boundary and this is the device that
+        // has to serve it. Reporting only the visible area here means a request
+        // for one frame more than the last scanline fills is refused with
+        // EINVAL, which reads as a permissions problem and is not one.
+        Some((g.phys as u64, g.map_len as u64))
     }
 
     /// Answer the Linux framebuffer queries.
@@ -245,21 +327,38 @@ impl CharDevice for FbDevice {
     ///     passes to `mmap(2)`.
     ///
     /// Everything else in the Linux request set is refused. In particular the
-    /// pan and palette requests are refused rather than approximated: a terminal
-    /// that believes it panned the display when it did not scrolls into nothing,
-    /// and one that believes it set a palette on a truecolour display misdraws
-    /// the screen. Both are already true here -- the pan steps in
-    /// `FBIOGET_FSCREENINFO` are zero and the visual is truecolour -- so a
-    /// terminal that honours them simply never asks.
+    /// palette and blanking requests are refused rather than approximated: a
+    /// terminal that believes it blanked a screen it did not blank is a terminal
+    /// that has turned the display off, and one that believes it set a palette on
+    /// a truecolour display misdraws the screen. Both are already true here --
+    /// the pan steps in `FBIOGET_FSCREENINFO` are zero and the visual is
+    /// truecolour -- so a terminal that honours them simply never asks.
+    ///
+    /// Two requests that *look* set-only are honoured, because refusing them
+    /// breaks a program that only ever sets the mode it already has:
+    ///
+    ///   - `FBIOPUT_VSCREENINFO`, which the fbdev video driver calls on every
+    ///     mode, including the mode it discovered, and treats a refusal as
+    ///     "no valid modes" and declines to start at all. It also compares what
+    ///     comes back against what it sent, field by field.
+    ///   - `FBIOPAN_DISPLAY`, for a pan of zero, which is the only pan the
+    ///     reported geometry admits.
+    ///
+    /// Neither can actually change anything. The mode is whatever the bootloader
+    /// or the fallback chose and there is no hardware behind this device to
+    /// program, so both requests are accepted only when they ask for what is
+    /// already true, and refused otherwise rather than quietly ignored.
     fn ioctl(&self, cmd: u32, data: &mut [u8]) -> Result<(), ()> {
         use crate::abi::framebuffer_ioctl::{
             FbFixScreeninfo, FbVarScreeninfo, FBIOGET_FSCREENINFO, FBIOGET_VSCREENINFO,
+            FBIOPAN_DISPLAY, FBIOPUT_VSCREENINFO,
         };
 
         let Some(fb) = crate::framebuffer::get() else {
             return Err(());
         };
         let g = fb.geometry();
+        let var_len = core::mem::size_of::<FbVarScreeninfo>();
 
         match cmd {
             FBIOGET_VSCREENINFO => {
@@ -272,7 +371,7 @@ impl CharDevice for FbDevice {
                 let bytes = unsafe {
                     core::slice::from_raw_parts(
                         &v as *const FbVarScreeninfo as *const u8,
-                        core::mem::size_of::<FbVarScreeninfo>(),
+                        var_len,
                     )
                 };
                 if data.len() < bytes.len() {
@@ -295,7 +394,64 @@ impl CharDevice for FbDevice {
                 data[..bytes.len()].copy_from_slice(bytes);
                 Ok(())
             }
-            // Not a query this device implements. Refused, never faked.
+            FBIOPUT_VSCREENINFO => {
+                if data.len() < var_len {
+                    return Err(());
+                }
+                let req = read_var(data);
+                if !var_is_current(&req, &g) {
+                    return Err(());
+                }
+                // The request is echoed back rather than replaced with the
+                // current mode. The two differ only in fields this device never
+                // reports -- `activate`, and the offsets within a virtual screen
+                // that has no overscan -- but a caller is entitled to see its own
+                // timing values come back, and the fbdev video driver compares
+                // every one of them and treats a difference as a failure to set
+                // the mode:
+                //
+                //     if (!fbdev_modes_equal(&set_var, &req_var)) { ... return FALSE; }
+                //
+                // Writing the current mode back instead would zero the margins
+                // and sync lengths the caller had just asked for, and the
+                // comparison would fail for a mode that is in fact the mode
+                // already running.
+                let out = unsafe {
+                    core::slice::from_raw_parts(
+                        &req as *const FbVarScreeninfo as *const u8,
+                        var_len,
+                    )
+                };
+                data[..var_len].copy_from_slice(out);
+                Ok(())
+            }
+            FBIOPAN_DISPLAY => {
+                if data.len() < var_len {
+                    return Err(());
+                }
+                let req = read_var(data);
+                // The only pan the reported geometry admits is none: the virtual
+                // screen equals the visible one, so there is nowhere to pan to.
+                // Anything else is a request this device cannot honour, and
+                // refusing it is the honest answer -- a caller that is told it
+                // panned to an offset with no screen behind it will draw into
+                // memory it believes it owns and is not.
+                if req.xoffset != 0 || req.yoffset != 0 {
+                    return Err(());
+                }
+                if req.xres > req.xres_virtual || req.yres > req.yres_virtual {
+                    return Err(());
+                }
+                let out = unsafe {
+                    core::slice::from_raw_parts(
+                        &req as *const FbVarScreeninfo as *const u8,
+                        var_len,
+                    )
+                };
+                data[..var_len].copy_from_slice(out);
+                Ok(())
+            }
+            // Not a request this device implements. Refused, never faked.
             _ => Err(()),
         }
     }

@@ -97,6 +97,8 @@ pub struct Framebuffer {
     height: usize,
     /// Native pixel layout of the display.
     format: PixelFormat,
+    /// Length of the mapped range in bytes, rounded up to a whole frame.
+    map_len: usize,
     /// Precomputed packed form of [`PALETTE_RGB`] for this mode.
     palette: [u32; 16],
 }
@@ -108,9 +110,31 @@ pub struct FbGeometry {
     /// Page-aligned physical base of the mapped range.
     pub phys: usize,
     /// Byte offset of the first visible pixel from [`FbGeometry::phys`].
+    ///
+    /// Always zero. A mode whose first pixel is not at a page boundary cannot be
+    /// described through the framebuffer character-device interface: `mmap` on
+    /// that device returns a page-aligned address and there is no field in the
+    /// interface for "and then skip this many bytes", so a caller that obeys the
+    /// reported geometry draws somewhere other than where the pixels are.
+    /// [`crate::framebuffer::install`] refuses such a mode rather than install one
+    /// it cannot describe.
     pub offset: usize,
-    /// Total mapped length in bytes.
+    /// Size of the visible window in bytes: `pitch * height`.
     pub size: usize,
+    /// Length of the mapped range in bytes, rounded up to a whole frame.
+    ///
+    /// This is the number `mmap` on `/dev/fb0` can actually hand out, and it is
+    /// what the fixed-properties block reports as the length of the memory area.
+    /// It is larger than [`FbGeometry::size] whenever the last scanline does not
+    /// end exactly on a frame boundary, which for any width that is not a
+    /// multiple of 512 pixels at 32 bits per pixel is the normal case rather than
+    /// the exception.
+    ///
+    /// A caller is entitled to round its own request up to a frame boundary -- a
+    /// mapping always covers whole frames -- so a device that reported only the
+    /// visible area would refuse such a request, and refusing it means a failure
+    /// that looks like a permissions problem rather than a rounding one.
+    pub map_len: usize,
     /// Visible width in pixels.
     pub width: usize,
     /// Visible height in pixels.
@@ -236,7 +260,20 @@ fn install(phys: usize, width: usize, height: usize, pitch: usize, format: Pixel
     };
     let base_page = phys & !(pmm::FRAME_SIZE - 1);
     let offset = phys - base_page;
+    // Refuse rather than install a mode that cannot be described. The character
+    // device reports the geometry and hands out a page-aligned mapping; there is
+    // no field anywhere in that interface for "the first pixel is this far into
+    // the mapping", so a caller that reads the geometry and obeys it draws at
+    // the wrong address, by exactly `offset` bytes, with no error anywhere.
+    // Every real source of a framebuffer address -- the bootloader's tag, and
+    // each of the fallback modes below -- reports a page-aligned one, so this
+    // refuses a case that does not arise rather than a case that should work.
+    if offset != 0 {
+        crate::log::kwarn!("framebuffer: {:#x} is not page aligned", phys);
+        return false;
+    }
     let frames = (offset + size).div_ceil(pmm::FRAME_SIZE);
+    let map_len = frames * pmm::FRAME_SIZE;
     vmm::map_physical(
         FRAMEBUFFER_VIRT,
         base_page,
@@ -260,6 +297,7 @@ fn install(phys: usize, width: usize, height: usize, pitch: usize, format: Pixel
         width,
         height,
         format,
+        map_len,
         palette,
     };
     fb.fill(0);
@@ -272,7 +310,7 @@ fn install(phys: usize, width: usize, height: usize, pitch: usize, format: Pixel
     // compositor/terminal can drive the display directly via `MAP_PHYS`.
     crate::memory::user_map::register_device_region(
         base_page as u64,
-        (frames * pmm::FRAME_SIZE) as u64,
+        map_len as u64,
     );
     crate::log::kinfo!(
         "framebuffer: {:#x} {}x{} @{}bpp, {} bytes/line",
@@ -302,6 +340,7 @@ impl Framebuffer {
             phys: self.phys,
             offset: self.offset,
             size: self.pitch * self.height,
+            map_len: self.map_len,
             width: self.width,
             height: self.height,
             pitch: self.pitch,

@@ -1472,8 +1472,68 @@ pub mod framebuffer_ioctl {
 
     /// Report the display mode. Linux's request number.
     pub const FBIOGET_VSCREENINFO: u32 = 0x4600;
+
+    // The two blocks below are handed to programs compiled against a real
+    // `<linux/fb.h>`, so their sizes are part of the interface and not an
+    // implementation detail. Asserted here because every way this can go wrong
+    // is silent: a struct that is the wrong size is written into a buffer
+    // sized from it and nobody finds out until a field reads as a value of the
+    // wrong kind.
+    //
+    // `fb_fix_screeninfo` on x86-64 is 80 bytes -- `id[16]`, then
+    // `smem_start` and `mmio_start` as 8-byte `unsigned long`, then nine
+    // 4-byte words, then `capabilities` and two reserved halves as `__u16`.
+    // The one that was wrong before is `xpanstep`: it was a `u16` where Linux
+    // has a `__u32`, which pushed `ywrapstep` and `line_length` out by four
+    // bytes and put `line_length` -- the scanline stride, the single most load-
+    // bearing number in the block -- one word further along than every caller
+    // expects. A caller that read it got `mmio_len`, which is zero.
+    const _FB_FIX_LEN: () = assert!(core::mem::size_of::<FbFixScreeninfo>() == 80);
+    const _FB_VAR_LEN: () = assert!(core::mem::size_of::<FbVarScreeninfo>() == 160);
+    // And the offsets that the offset-based arithmetic in the fbdev video
+    // driver depends on. These are the members it reads and nothing derives
+    // them from the struct: it compiles `struct fb_fix_screeninfo` from its own
+    // `<linux/fb.h>` and reads members by name, so a member that moved in this
+    // struct is read from the wrong place no matter what the size assertion
+    // says.
+    const _: () = assert!(core::mem::offset_of!(FbFixScreeninfo, smem_start) == 16);
+    const _: () = assert!(core::mem::offset_of!(FbFixScreeninfo, smem_len) == 24);
+    const _: () = assert!(core::mem::offset_of!(FbFixScreeninfo, type_) == 28);
+    const _: () = assert!(core::mem::offset_of!(FbFixScreeninfo, visual) == 36);
+    const _: () = assert!(core::mem::offset_of!(FbFixScreeninfo, line_length) == 52);
+    const _: () = assert!(core::mem::offset_of!(FbFixScreeninfo, mmio_start) == 56);
+    const _: () = assert!(core::mem::offset_of!(FbFixScreeninfo, capabilities) == 72);
+    const _: () = assert!(core::mem::offset_of!(FbVarScreeninfo, bits_per_pixel) == 24);
+    const _: () = assert!(core::mem::offset_of!(FbVarScreeninfo, grayscale) == 28);
+    const _: () = assert!(core::mem::offset_of!(FbVarScreeninfo, red) == 32);
+    const _: () = assert!(core::mem::offset_of!(FbVarScreeninfo, transp) == 68);
+    const _: () = assert!(core::mem::offset_of!(FbVarScreeninfo, activate) == 84);
+    const _: () = assert!(core::mem::offset_of!(FbVarScreeninfo, pixclock) == 100);
     /// Report the display's fixed properties. Linux's request number.
     pub const FBIOGET_FSCREENINFO: u32 = 0x4602;
+    /// Set the display mode. Linux's request number.
+    pub const FBIOPUT_VSCREENINFO: u32 = 0x4601;
+    /// Pan the display within its virtual screen. Linux's request number.
+    pub const FBIOPAN_DISPLAY: u32 = 0x4606;
+
+    /// `FB_ACTIVATE_*`, the `activate` mask bits from `linux/fb.h`.
+    ///
+    /// These describe *how* the caller wants a mode applied, not what the mode
+    /// is, and none of them change whether this device can honour a request:
+    /// there is one mode and it is already running.
+    pub const FB_ACTIVATE_NOW: u32 = 0x1;
+    /// Apply immediately rather than at the next vertical blank. The only
+    /// vertical blank is every one of them, so this is the same as the default.
+    pub const FB_ACTIVATE_NOSEEK: u32 = 0x2;
+    /// Apply only if the mode is not already active. Since it always is, this
+    /// is a no-op rather than a failure.
+    pub const FB_ACTIVATE_NOWONTEST: u32 = 0x4;
+    /// Test the mode without applying it.
+    ///
+    /// The distinction matters to a caller even though it makes no difference
+    /// here: a test is answered by whether the mode could be set, and the answer
+    /// is the same as for a real request.
+    pub const FB_ACTIVATE_TEST: u32 = 0x8;
 
     /// Pixel storage classes, from `linux/fb.h`.
     pub const FB_TYPE_PACKED_PIXELS: u32 = 0;
@@ -1571,11 +1631,20 @@ pub mod framebuffer_ioctl {
 
     /// `struct fb_fix_screeninfo` from `linux/fb.h`.
     ///
-    /// `smem_len` is deliberately named for the length it holds rather than
-    /// following modern Linux's `smem_start`. A ported fbterm reads this member
-    /// as the length argument to `mmap(2)`, so the kernel fills it with a size;
-    /// renaming the member to `smem_start` without changing that would make a
-    /// terminal map a physical address as a length.
+    /// Field-for-field and in order, so that a program compiled against a real
+    /// `linux/fb.h` reads each value where it put it. `smem_start` is the member
+    /// this block previously did not have at all, which shifted every field after
+    /// `id` by one word:
+    ///
+    ///   - `smem_len` read `type`, which is `FB_TYPE_PACKED_PIXELS`, which is
+    ///     zero, so a program checking that member saw a plausible value and
+    ///     carried on;
+    ///   - `smem_start` read the length, which is a plausible-looking number
+    ///     and entirely the wrong kind of number.
+    ///
+    /// The second is the one worth worrying about. A program that treats it as a
+    /// physical address maps wherever it is told, and the result is a mapping
+    /// that succeeds and shows nothing.
     #[repr(C)]
     #[derive(Clone, Copy)]
     pub struct FbFixScreeninfo {
@@ -1583,13 +1652,36 @@ pub mod framebuffer_ioctl {
         /// a program may print it, and a made-up name would be a false claim
         /// about which driver is in use.
         pub id: [u8; 16],
+        /// Physical address of the memory area. Always zero, and the zero is the
+        /// operative value rather than a missing one.
+        ///
+        /// Linux's framebuffer mapping path takes the start of the mapping from
+        /// this field when it is non-zero and from the device's own base
+        /// otherwise; a zero selects the second, which is the path this device
+        /// uses. It is also what makes the fixed-properties arithmetic come out
+        /// right for the fbdev video driver, which derives a linear offset and an
+        /// aperture base from this pair:
+        ///
+        /// ```c
+        /// fPtr->fboff        = (unsigned long) fix.smem_start & ~PAGE_MASK;
+        /// fPtr->fbmem_len    = (fPtr->fboff + fix.smem_len + ~PAGE_MASK) & PAGE_MASK;
+        /// pScrn->memPhysBase = (unsigned long) fix.smem_start &  PAGE_MASK;
+        /// ```
+        ///
+        /// and then draws at `mapping + fboff`. With a real physical address in
+        /// this field -- `0xfed00000`, say -- `fboff` becomes `0xfed00000`, the
+        /// driver asks `mmap` for a four-gigabyte window, and computes a draw
+        /// pointer four gigabytes past what it was given. Zero gives
+        /// `fboff == 0`, a length equal to `smem_len`, and a draw pointer equal
+        /// to the mapping itself, which is the first visible pixel.
+        pub smem_start: usize,
         /// Length in bytes of the mappable range.
         ///
-        /// Not a base address, despite the position modern Linux gives
-        /// `smem_start`: a ported terminal reads this member as the length
-        /// argument to `mmap(2)`, so a physical address here would make it try
-        /// to map a terabyte.
-        pub smem_len: usize,
+        /// The whole mapped range, rounded up to a whole frame, not the visible
+        /// window. A mapping always covers whole frames, so a caller is entitled
+        /// to round its own request up, and this is the length that has to serve
+        /// it.
+        pub smem_len: u32,
         /// Pixel storage class. `FB_TYPE_PACKED_PIXELS`.
         pub type_: u32,
         /// Auxiliary type. Zero.
@@ -1597,7 +1689,7 @@ pub mod framebuffer_ioctl {
         /// Visual type. `FB_VISUAL_TRUECOLOR`.
         pub visual: u32,
         /// Horizontal pan step in pixels. Zero: cannot pan horizontally.
-        pub xpanstep: u16,
+        pub xpanstep: u32,
         /// Vertical pan step in pixels. Zero: cannot pan vertically.
         ///
         /// The true value, not a placeholder. The bootloader's tag describes a
@@ -1605,11 +1697,11 @@ pub mod framebuffer_ioctl {
         /// non-zero step here would make a terminal believe it could scroll by
         /// shifting a window -- and it would then scroll into whatever the next
         /// page happened to hold.
-        pub ypanstep: u16,
+        pub ypanstep: u32,
         /// Vertical wrap step in lines. Zero: cannot wrap vertically.
-        pub ywrapstep: u16,
+        pub ywrapstep: u32,
         /// Bytes per scanline. May exceed `xres * bits_per_pixel / 8`.
-        pub line_length: usize,
+        pub line_length: u32,
         /// Physical base of an MMIO region. Zero: this is memory, not registers.
         pub mmio_start: usize,
         /// Length of the MMIO region. Zero: none.
@@ -1627,9 +1719,11 @@ pub mod framebuffer_ioctl {
         pub fn from_geometry(g: &FbGeometry) -> Self {
             FbFixScreeninfo {
                 id: [0; 16],
-                // The mappable range, not a base address. See the note on the
-                // field.
-                smem_len: g.size,
+                // Zero, and see the note on the field: this is what makes the
+                // driver's linear-offset arithmetic land on the first pixel
+                // rather than four gigabytes past it.
+                smem_start: 0,
+                smem_len: g.map_len as u32,
                 type_: FB_TYPE_PACKED_PIXELS,
                 type_aux: 0,
                 visual: FB_VISUAL_TRUECOLOR,
@@ -1642,7 +1736,7 @@ pub mod framebuffer_ioctl {
                 xpanstep: 0,
                 ypanstep: 0,
                 ywrapstep: 0,
-                line_length: g.pitch,
+                line_length: g.pitch as u32,
                 mmio_start: 0,
                 mmio_len: 0,
                 accel: 0,
@@ -1785,7 +1879,9 @@ fn ioctl_arg_len(cmd: u32) -> Option<usize> {
         // the kernel dereferences it only for a non-null pointer whose value
         // matches the caller's own session, checked before any read.
         TIOCSCTTY => Some(0),
-        FBIOGET_VSCREENINFO => Some(core::mem::size_of::<FbVarScreeninfo>()),
+        FBIOGET_VSCREENINFO | FBIOPUT_VSCREENINFO | FBIOPAN_DISPLAY => {
+            Some(core::mem::size_of::<FbVarScreeninfo>())
+        }
         FBIOGET_FSCREENINFO => Some(core::mem::size_of::<FbFixScreeninfo>()),
         _ => None,
     }
