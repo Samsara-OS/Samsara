@@ -655,6 +655,9 @@ pub mod nr {
     /// `O_NONBLOCK` belongs to a descriptor rather than to a socket: a terminal
     /// and a pipe set it too.
     pub const FCNTL: u64 = 112;
+    /// Map `frames` anonymous frames at virtual address `va`, discarding whatever
+    /// was there. See [`sys_map_anon_at`].
+    pub const MAP_ANON_AT: u64 = 113;
 
     /// First number reserved for out-of-tree/experimental use.
     pub const EXPERIMENTAL_BASE: u64 = 0x8000_0000_0000_0000;
@@ -978,6 +981,7 @@ pub fn register_defaults() {
     register(nr::GETSOCKOPT, sys_getsockopt);
     register(nr::SHUTDOWN, sys_shutdown);
     register(nr::FCNTL, sys_fcntl);
+    register(nr::MAP_ANON_AT, sys_map_anon_at);
     register(nr::SHM_CREATE, sys_shm_create);
     register(nr::SHM_MAP, sys_shm_map);
     register(nr::SHM_DESTROY, sys_shm_destroy);
@@ -4410,6 +4414,24 @@ fn sys_map_anon(frames: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -
     match crate::memory::user_map::map_anon(frames as usize) {
         Some(va) => va as i64,
         None => errno::ENOSYS,
+    }
+}
+
+/// `(frames, va) -> va`: an anonymous mapping at an address the caller chose.
+///
+/// This is `MAP_FIXED`, and it is a separate entry point rather than an argument
+/// to `MAP_ANON` because the two differ in a way that must not be optional: the
+/// unfixed form *picks* an address and the caller must use the one it is given,
+/// while the fixed form *is* given an address and the caller will write through
+/// it regardless of what this returns. A caller that asked for the second and got
+/// the first back would not notice, so the kernel does not do that.
+///
+/// See [`crate::memory::user_map::map_anon_at`] for what "discard what was there"
+/// means when the range is not empty.
+fn sys_map_anon_at(frames: u64, va: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    match crate::memory::user_map::map_anon_at(frames as usize, va as usize) {
+        Ok(placed) => placed as i64,
+        Err(e) => e,
     }
 }
 

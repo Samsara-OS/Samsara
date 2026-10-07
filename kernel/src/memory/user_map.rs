@@ -104,6 +104,223 @@ fn alloc_va(frames: usize) -> Option<usize> {
     Some(va)
 }
 
+/// Advance the allocation cursor past `end`, if a fixed mapping has been placed
+/// above it.
+///
+/// The cursor is a monotone bump allocator, so it is what stops two anonymous
+/// mappings from being given the same address. A `MAP_FIXED` mapping does not
+/// come from the cursor at all -- it is placed where the caller asked -- so
+/// without this the cursor would eventually walk over it and hand a later
+/// `map_anon` the same pages. The result would be two mappings sharing one set of
+/// frames, and the second caller writing through a mapping it believes is its own.
+///
+/// Only ever moves the cursor forward: a fixed mapping *below* the cursor cannot
+/// be reached by it.
+fn reserve_above(end: usize) {
+    let mut cur = NEXT_ANON_VA.load(Ordering::Relaxed);
+    while cur < end {
+        match NEXT_ANON_VA.compare_exchange_weak(cur, end, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Discard whatever occupies `[va, va + frames)` in the current address space,
+/// returning an errno if any of it belongs to somebody else.
+///
+/// This is the "silently discard" half of `MAP_FIXED`, and the grant table is
+/// flat and keyed by base address, so an overlap that straddles the start or the
+/// end of an existing grant has to split that grant in two rather than be
+/// refused. `unmap_anon` cannot do that: it requires the caller to name a
+/// mapping exactly, which is the right rule for `munmap` and the wrong one here,
+/// because the whole point of the flag is that the caller knows nothing about
+/// what is there.
+///
+/// Only grants belonging to the caller are considered. The table is one flat table
+/// for the whole system keyed by virtual address, so another process's mapping at
+/// the same address is not in this address space at all; refusing on it would make
+/// `MAP_FIXED` fail against whatever any other process happens to hold. Ownership
+/// is what makes this safe -- the sweep below is confined to this process's own
+/// page table -- so the same protection `unmap_anon` gets from rejecting the call
+/// comes here from never looking at anyone else's pages.
+fn discard_range(va: usize, frames: usize) -> Result<(), i64> {
+    let end = va + frames * FRAME_SIZE;
+    let as_root = crate::task::sched::current_as_root().ok_or(crate::abi::errno::EPERM)?;
+
+    // Everything that overlaps *in this address space*, collected first: the table
+    // is locked per call below and must not be held across the page-table work.
+    //
+    // The owner test is a filter rather than a check that can fail. `MAPPINGS` is a
+    // single flat table for the whole system and the key is a virtual address, so
+    // two processes holding unrelated mappings at the same VA is normal and
+    // expected -- and one of them is not occupying this process's address space at
+    // all. Refusing on that basis would make `MAP_FIXED` fail whenever any other
+    // process happened to map the same address, which with a monotone allocator is
+    // most addresses below the cursor.
+    //
+    // Ownership is still what makes this safe: only grants belonging to the caller
+    // are considered, and the sweep below is inherently confined to this process's
+    // own page table, so no path here can reach another process's memory.
+    let me = cur_id();
+    let overlapping: Vec<(usize, Mapping)> = MAPPINGS
+        .lock()
+        .iter()
+        .filter(|(&gva, m)| {
+            let gend = gva + m.frames * FRAME_SIZE;
+            m.owner == me && gva < end && va < gend
+        })
+        .map(|(&gva, &m)| (gva, m))
+        .collect();
+
+    let mut aspace = vmm::AddressSpace::from_root(as_root);
+
+    for (gva, m) in overlapping {
+        let gend = gva + m.frames * FRAME_SIZE;
+        let cut_lo = if va > gva { va } else { gva };
+        let cut_hi = if end < gend { end } else { gend };
+
+        // The overlapping frames, unmap then free.
+        let first = (cut_lo - gva) / FRAME_SIZE;
+        let last = (cut_hi - gva) / FRAME_SIZE;
+        for i in first..last {
+            let a = gva + i * FRAME_SIZE;
+            // SAFETY: these frames are this process's, named by a grant that is
+            // being revoked now. Unmapping before freeing is what makes a stray
+            // access in between fault rather than reach a recycled page.
+            unsafe {
+                aspace.unmap_page(a);
+                vmm::invlpg(a);
+            }
+        }
+        // A device window is a hardware range, not RAM: giving its frames back to
+        // the allocator would hand the device's memory to somebody else. It is
+        // unmapped above and that is all that may be done to it.
+        if m.kind != GrantKind::Device && m.kind != GrantKind::Dma {
+            for i in first..last {
+                pmm::free_frame(m.phys_base + i * FRAME_SIZE);
+            }
+        }
+
+        take(gva);
+
+        // Whatever survives becomes its own grant, so a mapping that was larger
+        // than the fixed region keeps working on both sides of the hole.
+        if cut_lo > gva {
+            let kept = (cut_lo - gva) / FRAME_SIZE;
+            record(gva, m.phys_base, kept, m.kind, m.owner, m.handle);
+        }
+        if cut_hi < gend {
+            let kept = (gend - cut_hi) / FRAME_SIZE;
+            record(
+                cut_hi,
+                m.phys_base + (cut_hi - gva) / FRAME_SIZE * FRAME_SIZE,
+                kept,
+                m.kind,
+                m.owner,
+                m.handle,
+            );
+        }
+    }
+
+    // Whatever is still present in the range was never a grant.
+    //
+    // The grant table is not the whole address space: a process's image is mapped
+    // by the exec path without being recorded, and a program image is exactly the
+    // kind of thing a caller might name by accident -- and 0x40000000 in
+    // particular is where an image lands. `map_page` asserts that the slot is free,
+    // so leaving these in place is a kernel panic reachable from ring 3 rather
+    // than a failed mapping.
+    //
+    // Unmapped but deliberately *not* freed. A page nobody recorded has no known
+    // owner, and returning an unknown physical frame to the allocator is how a
+    // live page becomes somebody else's. Losing the frame is the cheap direction
+    // to be wrong in.
+    let mut present: Vec<usize> = Vec::new();
+    aspace.for_each_user_leaf(&mut |a: usize, _phys: usize, _flags: u64| {
+        if va <= a && a < end {
+            present.push(a);
+        }
+    });
+    for a in present {
+        // SAFETY: the page is mapped in this process's page table at an address
+        // the caller has just been given the right to overwrite.
+        unsafe {
+            aspace.unmap_page(a);
+            vmm::invlpg(a);
+        }
+    }
+    Ok(())
+}
+
+/// Map `frames` freshly allocated anonymous pages at `va` exactly, discarding
+/// whatever was there. This is `MAP_FIXED`.
+///
+/// Without it a program cannot place a mapping at an address of its own choosing,
+/// and the things that need to do that are not exotic: a dynamic loader mapping an
+/// ELF object's segments at a load base it computed, and a relocation step
+/// needing the result to land exactly there. Returning `ENOSYS` instead would be
+/// honest but leaves the caller with nothing -- and the tempting alternative,
+/// ignoring the address and mapping somewhere else, is worse than a refusal,
+/// because the caller would go on to believe the region it asked for is in use
+/// when it is not.
+///
+/// The new pages are created read/write/no-execute and the caller applies `prot`
+/// with `mprotect` afterwards, which is how [`map_anon`] behaves too. One code
+/// path for protection changes beats two that can disagree.
+pub fn map_anon_at(frames: usize, va: usize) -> Result<usize, i64> {
+    if frames == 0 {
+        return Err(crate::abi::errno::EINVAL);
+    }
+    // A half-page address is a caller mistake, and rounding it down would map
+    // memory the caller never asked for -- possibly over something it holds.
+    if va % FRAME_SIZE != 0 {
+        return Err(crate::abi::errno::EINVAL);
+    }
+    let Some(as_root) = crate::task::sched::current_as_root() else {
+        return Err(crate::abi::errno::EPERM);
+    };
+    discard_range(va, frames)?;
+    reserve_above(va + frames * FRAME_SIZE);
+
+    let mut aspace = vmm::AddressSpace::from_root(as_root);
+    let flags = vmm::USER_ACCESSIBLE | vmm::WRITABLE | vmm::NO_EXECUTE;
+    let mut phys_base = 0usize;
+    for i in 0..frames {
+        let Some(phys) = pmm::alloc_frame() else {
+            // Undo what was already placed. A partial mapping at a caller-chosen
+            // address is worse than none: the caller was told this range is its
+            // own, and the gap in the middle would fault on first use with no way
+            // to have predicted where.
+            for j in 0..i {
+                let a = va + j * FRAME_SIZE;
+                // SAFETY: unmapping pages this call just mapped.
+                unsafe {
+                    aspace.unmap_page(a);
+                    vmm::invlpg(a);
+                }
+                pmm::free_frame(phys_base + j * FRAME_SIZE);
+            }
+            if i > 0 {
+                take(va);
+            }
+            return Err(crate::abi::errno::ENOMEM);
+        };
+        if i == 0 {
+            phys_base = phys;
+        }
+        // Zero the fresh frame before it becomes reachable.
+        unsafe {
+            core::ptr::write_bytes(phys_to_virt(phys) as *mut u8, 0, FRAME_SIZE);
+            aspace.map_page(va + i * FRAME_SIZE, phys, flags);
+            vmm::invlpg(va + i * FRAME_SIZE);
+        }
+    }
+    record(va, phys_base, frames, GrantKind::Anon, cur_id(), 0);
+    crate::log::kdebug!("umem: anon {} frames fixed at {:#x}", frames, va);
+    Ok(va)
+}
+
 /// Reserve `frames` of virtual address space for an image the loader is
 /// building, and return where it starts.
 ///
@@ -117,6 +334,10 @@ fn alloc_va(frames: usize) -> Option<usize> {
 /// mapping could also be given, and the two would silently overlap -- which for a
 /// thread block means a libc whose thread-local storage is overwritten by a
 /// `mmap` nobody thought was related.
+///
+/// [`map_anon_at`] draws on the same cursor, for the same reason: a fixed mapping
+/// placed above the cursor has to push it along, or a later `map_anon` would be
+/// handed pages the fixed mapping already holds.
 pub fn reserve_image_va(frames: usize) -> Option<usize> {
     if frames == 0 {
         return None;
