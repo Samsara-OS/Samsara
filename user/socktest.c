@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -500,6 +501,135 @@ static void test_abstract(void) {
 	close(server);
 }
 
+// --- FIONREAD --------------------------------------------------------------
+
+// "How many bytes can I read without blocking", asked of a socket.
+//
+// This is the query the X11 transport layer makes before deciding whether to read
+// or wait, so it is not an exotic request: it is on the path between an X client
+// and its server's first reply. What matters is not that it answers but *what* it
+// answers, because the two plausible answers differ in whether a disconnect looks
+// like a hang:
+//
+//   * 0 at end-of-file means a caller polling this sees nothing, waits again, and
+//     on a peer that has gone away waits forever. The transport layer is exactly
+//     such a caller.
+//   * 1 at end-of-file is what a terminal does, because a terminal's read at EOF
+//     really does return one byte. A socket is not a terminal: its read at EOF
+//     returns 0, once.
+//
+// So the expectation here is 0 at EOF, and it is asserted rather than tolerated.
+// A caller that needs to tell "nothing yet" from "peer is gone" wants poll(2),
+// which reports POLLHUP alongside POLLIN.
+static void test_fionread(void) {
+	struct sockaddr_un addr;
+	fill_addr(&addr, "/tmp/socktest-fionread");
+
+	int server = socket(AF_UNIX, SOCK_STREAM, 0);
+	ok(server >= 0, "socket for FIONREAD");
+	unlink(addr.sun_path);
+	ok(bind(server, (struct sockaddr *)&addr, sizeof(addr)) == 0,
+	   "bind for FIONREAD");
+	ok(listen(server, 1) == 0, "listen for FIONREAD");
+
+	int client = socket(AF_UNIX, SOCK_STREAM, 0);
+	ok(connect(client, (struct sockaddr *)&addr, sizeof(addr)) == 0,
+	   "connect for FIONREAD");
+
+	int conn = accept(server, NULL, NULL);
+	ok(conn >= 0, "accept for FIONREAD");
+
+	int avail = -1;
+	ok(ioctl(conn, FIONREAD, &avail) == 0, "FIONREAD on an empty socket");
+	ok(avail == 0, "FIONREAD is 0 with nothing buffered");
+
+	// One byte, then three: each count is separate so a partial read cannot be
+	// mistaken for a whole one.
+	ok(send(client, "a", 1, 0) == 1, "send one byte");
+	ok(ioctl(conn, FIONREAD, &avail) == 0, "FIONREAD after one byte");
+	ok(avail == 1, "FIONREAD counts exactly one byte");
+
+	ok(send(client, "bcd", 3, 0) == 3, "send three more");
+	ok(ioctl(conn, FIONREAD, &avail) == 0, "FIONREAD after four");
+	ok(avail == 4, "FIONREAD accumulates");
+
+	// Draining has to be visible, or the count is a running total rather than a
+	// count of what is there now.
+	char buf[8];
+	memset(buf, 0, sizeof(buf));
+	ok(recv(conn, buf, 2, 0) == 2, "recv two of the four");
+	ok(ioctl(conn, FIONREAD, &avail) == 0, "FIONREAD after a partial read");
+	ok(avail == 2, "FIONREAD drops by what was read");
+
+	// The other end must see its own count, not the peer's: the two directions
+	// are separate buffers and conflating them would make this a test of nothing.
+	avail = -1;
+	ok(ioctl(client, FIONREAD, &avail) == 0, "FIONREAD on the sending side");
+	ok(avail == 0, "the sending side has nothing to read");
+
+	// Two bytes are still buffered at this point. Closing the peer must not
+	// discard them: a sender that is allowed to go away with data in flight has
+	// its last write silently lost, and the reader sees a short file rather than
+	// a closed one.
+	ok(close(client) == 0, "close the peer with two bytes still buffered");
+	ok(ioctl(conn, FIONREAD, &avail) == 0, "FIONREAD after the peer closed");
+	ok(avail == 2, "buffered data survives the peer's close");
+
+	// Reading them out is still a real read, not an end-of-file report.
+	ok(recv(conn, buf, sizeof(buf), 0) == 2, "the last two bytes still arrive");
+	ok(memcmp(buf, "cd", 2) == 0, "and they are the right two");
+
+	// Only now is it end of file, and the count is 0 -- not the 1 a terminal
+	// would report, because a socket's read at EOF returns 0 rather than the
+	// terminal's one EOF byte. A caller deciding whether to read or wait sees 0,
+	// waits, and must be told the difference by poll(2)'s POLLHUP rather than
+	// being handed a byte that is not there.
+	ok(ioctl(conn, FIONREAD, &avail) == 0, "FIONREAD at end of file");
+	ok(avail == 0, "FIONREAD is 0 at end of file, not 1");
+
+	// A read at EOF returns 0, once, and does not block -- the whole point of
+	// the number above being 0 rather than 1.
+	ok(recv(conn, buf, sizeof(buf), 0) == 0, "read at end of file returns 0");
+
+	// And poll reports the hangup, which is the question FIONREAD cannot answer.
+	// Without this, "no bytes" and "no peer" are the same value and a client
+	// waiting for a reply waits forever.
+	struct pollfd pfd = { .fd = conn, .events = POLLIN };
+	int n = poll(&pfd, 1, 0);
+	ok(n == 1, "poll reports the closed socket is ready");
+	ok((pfd.revents & POLLIN) != 0, "a closed socket is readable");
+	ok((pfd.revents & POLLHUP) != 0, "and is hung up, which is the other half");
+
+	// An unbound socket has nothing buffered and still answers, rather than
+	// failing: a caller asking before connecting wants "nothing", not ENOTTY.
+	int lone = socket(AF_UNIX, SOCK_STREAM, 0);
+	avail = -1;
+	ok(ioctl(lone, FIONREAD, &avail) == 0, "FIONREAD on an unconnected socket");
+	ok(avail == 0, "an unconnected socket has nothing to read");
+	close(lone);
+
+	// A listening socket's accept queue is a count of connections, not of bytes.
+	// Reporting it here would be a number that changes for a reason unrelated to
+	// what the request asks.
+	avail = -1;
+	ok(ioctl(server, FIONREAD, &avail) == 0, "FIONREAD on a listening socket");
+	ok(avail == 0, "a listening socket reports bytes, not queued connections");
+
+	// Not a socket at all: ENOTTY is what makes isatty-style probing work, and
+	// it is also what a program sees for a request this kernel does not answer.
+	int null = open("/dev/zero", O_RDONLY);
+	if (null >= 0) {
+		avail = -1;
+		int r = ioctl(null, 0x1234, &avail);
+		ok(r < 0 && errno == ENOTTY, "an unknown request is ENOTTY");
+		close(null);
+	}
+
+	close(conn);
+	close(server);
+	unlink(addr.sun_path);
+}
+
 int main(int argc, char **argv) {
 	quiet = !(argc > 1 && argv[1][0] == 'v');
 
@@ -529,6 +659,8 @@ int main(int argc, char **argv) {
 	test_refusals();
 	printf("=== abstract namespace\n");
 	test_abstract();
+	printf("=== FIONREAD\n");
+	test_fionread();
 
 	printf("\nsocktest: %d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
