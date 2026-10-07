@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -630,6 +631,173 @@ static void test_fionread(void) {
 	unlink(addr.sun_path);
 }
 
+// --- Memory mapping ---------------------------------------------------------
+
+// What a dynamic loader needs in order to place an ELF object's segments.
+//
+// This exists as a question rather than an assumption. A loader maps a shared
+// object at an address it chooses, marks the result readable and executable, and
+// then tightens some of it back down -- so three capabilities decide whether it can
+// work at all, and each of them has to be answered by the kernel rather than
+// inferred from a header:
+//
+//   MAP_FIXED   place a mapping at an address rather than letting the kernel choose
+//   PROT_EXEC   mark a mapping executable
+//   mprotect    change a mapping's protection afterwards, which is what RELRO and
+//               the GOT both need
+//
+// All three fail with ENOSYS on a kernel that has not implemented them, which
+// compiles and then fails at the first dlopen. So they are asked here.
+static void test_mmap(void) {
+	const size_t len = 4096;
+	void *p;
+	void *want;
+
+	// The ordinary case: an anonymous private mapping, written to. Everything
+	// else assumes this one works.
+	p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	ok(p != MAP_FAILED, "anonymous PROT_READ|PROT_WRITE mapping");
+	if (p != MAP_FAILED) {
+		memset(p, 0xa5, len);
+		ok(((unsigned char *)p)[0] == 0xa5, "the mapping is writable");
+		ok(((unsigned char *)p)[len - 1] == 0xa5, "and the whole of it");
+	}
+
+	// PROT_EXEC. Checked on the mapping just made, by writing a known instruction
+	// through it and calling into it: a mapping that claims to be executable but
+	// is not would fail here rather than at the loader's first relocation.
+	if (p != MAP_FAILED) {
+		static const unsigned char code[] = {
+			0xb8, 0x2a, 0x00, 0x00, 0x00,  /* mov $42, %eax */
+			0xc3,                          /* ret              */
+		};
+		void *exec;
+
+		exec = mmap(p, len, PROT_READ | PROT_WRITE | PROT_EXEC,
+		            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+		ok(exec == p, "MAP_FIXED over an existing mapping");
+		if (exec == p) {
+			memcpy(p, code, sizeof(code));
+			ok(((int (*)(void))p)() == 42,
+			   "code written into a PROT_EXEC mapping runs");
+			ok(mprotect(p, len, PROT_READ) == 0, "mprotect back to read-only");
+			ok(mprotect(p, len, PROT_READ | PROT_WRITE | PROT_EXEC) == 0,
+			   "and to read-write-execute again");
+		}
+		munmap(p, len);
+	}
+
+	// A mapping at a chosen address, which is the whole point: a loader has to
+	// place segments relative to a load base it picked, not wherever the kernel
+	// feels like putting them.
+	//
+	// 0x40000000 rather than a round number below that, so an answer of "yes"
+	// cannot come from a region that happens to be free for unrelated reasons.
+	want = (void *)0x40000000;
+	p = mmap(want, len, PROT_READ | PROT_WRITE,
+	         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+	ok(p == want, "MAP_FIXED at a chosen address");
+	if (p == want) {
+		memset(p, 0x5a, len);
+		ok(((unsigned char *)want)[len / 2] == 0x5a, "and it is usable there");
+		munmap(p, len);
+	}
+
+	// MAP_FIXED is defined to destroy whatever was at the address, silently. That
+	// is what a loader relies on when a segment lands over a previous mapping, so
+	// it is checked rather than assumed: map, write, map again at the same place,
+	// and require the old contents to be gone.
+	p = mmap(want, len, PROT_READ | PROT_WRITE,
+	         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+	if (p != MAP_FAILED) {
+		memset(p, 0x11, len);
+		p = mmap(want, len, PROT_READ | PROT_WRITE,
+		         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+		ok(p == want, "MAP_FIXED again over the same address");
+		if (p == want) {
+			int clobbered = 0;
+			for (size_t i = 0; i < len; i++)
+				if (((unsigned char *)p)[i] != 0)
+					clobbered = 1;
+			ok(!clobbered, "and it replaced the previous contents");
+		}
+		munmap(p, len);
+	}
+
+	// PROT_EXEC as the *initial* protection, which is how a shared object's text
+	// segment is mapped. Separate from the MAP_FIXED case because a kernel can
+	// accept one and refuse the other.
+	want = (void *)0x41000000;
+	p = mmap(want, len, PROT_READ | PROT_EXEC,
+	         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+	ok(p == want, "MAP_FIXED with PROT_EXEC at a chosen address");
+	if (p == want) {
+		/* Writing to a read-only mapping must fault. In a child, because the
+		 * fault is *supposed* to end the process: the kernel raises SIGSEGV and
+		 * the default disposition terminates, so doing it here would take the
+		 * whole test down and take the remaining cases with it. */
+		pid_t child = fork();
+		if (child == 0) {
+			volatile unsigned char *ro = (unsigned char *)want;
+			ro[0] = 0x42;
+			/* Reached only if the store did not fault, which would mean the
+			 * page was writable after all. Exit with a status the parent can
+			 * tell apart from a fatal signal. */
+			_exit(42);
+		}
+		if (child > 0) {
+			int st = 0;
+			waitpid(child, &st, 0);
+			ok(WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV,
+			   "a PROT_EXEC-only mapping faults on write, with SIGSEGV");
+			ok(WEXITSTATUS(st) != 42,
+			   "and the store really did not happen");
+		}
+		munmap(p, len);
+	}
+
+	// A file mapping, since that is the other half of loading an object.
+	{
+		int fd = open("/dev/zero", O_RDONLY);
+		if (fd >= 0) {
+			p = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
+			ok(p != MAP_FAILED, "MAP_PRIVATE over a file");
+			if (p != MAP_FAILED) {
+				ok(((volatile unsigned char *)p)[0] == 0,
+				   "and it reads as the file does");
+				munmap(p, len);
+			}
+			close(fd);
+		}
+	}
+
+	// Two adjacent PROT_EXEC mappings. A loader maps a shared object's text and
+	// its data next to each other and then relocates between them, and a kernel
+	// with a single executable region rather than per-mapping permissions cannot
+	// express that. Asking for two of them back to back is the cheapest way to
+	// find out.
+	{
+		void *a = mmap(NULL, len, PROT_READ | PROT_EXEC,
+		               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		void *b = NULL;
+		ok(a != MAP_FAILED, "first executable mapping for an adjacency check");
+		if (a != MAP_FAILED) {
+			b = mmap((char *)a + len, len, PROT_READ | PROT_WRITE,
+			         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+			ok(b == (char *)a + len, "a second mapping immediately above it");
+			ok(a != MAP_FAILED && b != MAP_FAILED,
+			   "an executable mapping and a writable one can be adjacent");
+			if (b != MAP_FAILED) {
+				memset(b, 0x33, len);
+				ok(((unsigned char *)b)[0] == 0x33,
+				   "and the writable one really is writable");
+				munmap(b, len);
+			}
+			munmap(a, len);
+		}
+	}
+}
+
 int main(int argc, char **argv) {
 	quiet = !(argc > 1 && argv[1][0] == 'v');
 
@@ -661,6 +829,8 @@ int main(int argc, char **argv) {
 	test_abstract();
 	printf("=== FIONREAD\n");
 	test_fionread();
+	printf("=== memory mapping\n");
+	test_mmap();
 
 	printf("\nsocktest: %d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
