@@ -301,8 +301,21 @@ pub trait CharDevice: Send + Sync {
     fn unpark(&self, _task: usize) {}
     /// Perform a device-specific control request on an in-kernel byte buffer.
     /// The VFS validates and copies the caller's user buffer before dispatch.
-    fn ioctl(&self, _cmd: u32, _data: &mut [u8]) -> Result<(), ()> {
-        Err(())
+    ///
+    /// The error is an [`FsError`] rather than a bare `()` because a device has
+    /// to be able to say which of two very different things went wrong, and a
+    /// caller acts on the difference:
+    ///
+    ///   - [`FsError::NotSupported`], `ENOTTY`: this request does not exist on
+    ///     this device. A caller that gets this stops asking.
+    ///   - [`FsError::Invalid`], `EINVAL`: this request exists and the arguments
+    ///     were not acceptable. A caller that gets this is entitled to try again
+    ///     with different ones, and a device that reports `ENOTTY` for a bad
+    ///     argument has told a caller not to bother -- which is how a program
+    ///     that asks for something the hardware cannot do comes to conclude the
+    ///     device does not work at all.
+    fn ioctl(&self, _cmd: u32, _data: &mut [u8]) -> Result<(), FsError> {
+        Err(FsError::NotSupported)
     }
     /// Whether this device is a terminal. See [`Vnode::is_terminal`] for why
     /// the answer matters; a device that does not speak termios leaves this

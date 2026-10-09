@@ -41,7 +41,7 @@ impl Vnode for CharDeviceNode {
     }
 
     fn ioctl(&self, cmd: u32, data: &mut [u8]) -> Result<(), FsError> {
-        self.dev.ioctl(cmd, data).map_err(|_| FsError::NotSupported)
+        self.dev.ioctl(cmd, data)
     }
 
     fn is_terminal(&self) -> bool {
@@ -348,14 +348,17 @@ impl CharDevice for FbDevice {
     /// or the fallback chose and there is no hardware behind this device to
     /// program, so both requests are accepted only when they ask for what is
     /// already true, and refused otherwise rather than quietly ignored.
-    fn ioctl(&self, cmd: u32, data: &mut [u8]) -> Result<(), ()> {
+    fn ioctl(&self, cmd: u32, data: &mut [u8]) -> Result<(), FsError> {
         use crate::abi::framebuffer_ioctl::{
             FbFixScreeninfo, FbVarScreeninfo, FBIOGET_FSCREENINFO, FBIOGET_VSCREENINFO,
             FBIOPAN_DISPLAY, FBIOPUT_VSCREENINFO,
         };
 
         let Some(fb) = crate::framebuffer::get() else {
-            return Err(());
+            // The node exists but there is no display behind it. Not a missing
+            // request, so not `ENOTTY`: a caller asking what shape the display
+            // is deserves an answer about the display.
+            return Err(FsError::IoError);
         };
         let g = fb.geometry();
         let var_len = core::mem::size_of::<FbVarScreeninfo>();
@@ -375,7 +378,7 @@ impl CharDevice for FbDevice {
                     )
                 };
                 if data.len() < bytes.len() {
-                    return Err(());
+                    return Err(FsError::Invalid);
                 }
                 data[..bytes.len()].copy_from_slice(bytes);
                 Ok(())
@@ -389,18 +392,18 @@ impl CharDevice for FbDevice {
                     )
                 };
                 if data.len() < bytes.len() {
-                    return Err(());
+                    return Err(FsError::Invalid);
                 }
                 data[..bytes.len()].copy_from_slice(bytes);
                 Ok(())
             }
             FBIOPUT_VSCREENINFO => {
                 if data.len() < var_len {
-                    return Err(());
+                    return Err(FsError::Invalid);
                 }
                 let req = read_var(data);
                 if !var_is_current(&req, &g) {
-                    return Err(());
+                    return Err(FsError::Invalid);
                 }
                 // The request is echoed back rather than replaced with the
                 // current mode. The two differ only in fields this device never
@@ -427,7 +430,7 @@ impl CharDevice for FbDevice {
             }
             FBIOPAN_DISPLAY => {
                 if data.len() < var_len {
-                    return Err(());
+                    return Err(FsError::Invalid);
                 }
                 let req = read_var(data);
                 // The only pan the reported geometry admits is none: the virtual
@@ -437,10 +440,10 @@ impl CharDevice for FbDevice {
                 // panned to an offset with no screen behind it will draw into
                 // memory it believes it owns and is not.
                 if req.xoffset != 0 || req.yoffset != 0 {
-                    return Err(());
+                    return Err(FsError::Invalid);
                 }
                 if req.xres > req.xres_virtual || req.yres > req.yres_virtual {
-                    return Err(());
+                    return Err(FsError::Invalid);
                 }
                 let out = unsafe {
                     core::slice::from_raw_parts(
@@ -451,8 +454,10 @@ impl CharDevice for FbDevice {
                 data[..var_len].copy_from_slice(out);
                 Ok(())
             }
-            // Not a request this device implements. Refused, never faked.
-            _ => Err(()),
+            // Not a request this device implements. Refused, never faked --
+            // and reported as `ENOTTY` specifically, which tells the caller to
+            // stop asking rather than that it should try different arguments.
+            _ => Err(FsError::NotSupported),
         }
     }
 
@@ -596,7 +601,7 @@ impl CharDevice for ConsoleDevice {
         false
     }
 
-    fn ioctl(&self, cmd: u32, data: &mut [u8]) -> Result<(), ()> {
+    fn ioctl(&self, cmd: u32, data: &mut [u8]) -> Result<(), FsError> {
         // The console is a terminal, so it has to answer the terminal queries.
         // This is not cosmetic: `isatty(3)` is implemented as "does TCGETS
         // succeed", and stdio picks its buffering from the answer. A console
@@ -610,7 +615,11 @@ impl CharDevice for ConsoleDevice {
                 let ws = crate::console::winsize();
                 copy_out(data, &ws)
             }
-            _ => Err(()),
+            // The console implements a handful of terminal queries and nothing
+            // else. A caller that gets `ENOTTY` here is being told this is not a
+            // terminal for that request, which is the answer `isatty(3)` is
+            // built from.
+            _ => Err(FsError::NotSupported),
         }
     }
 
@@ -780,10 +789,13 @@ pub fn anonymous(dev: Arc<dyn CharDevice>) -> VnodeRef {
 }
 
 /// Copy `value` into an ioctl argument buffer.
-fn copy_out<T: Copy>(data: &mut [u8], value: &T) -> Result<(), ()> {
+fn copy_out<T: Copy>(data: &mut [u8], value: &T) -> Result<(), FsError> {
     let n = core::mem::size_of::<T>();
+    // The caller's buffer is the wrong size for this structure. `EINVAL` and
+    // not `ENOTTY`: the request is supported, the argument is not, and the
+    // caller can tell those apart and act on it.
     if data.len() < n {
-        return Err(());
+        return Err(FsError::Invalid);
     }
     // SAFETY: the caller validated the length, and `T` is `Copy` with no
     // padding requirements beyond its own size.

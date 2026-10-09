@@ -23,7 +23,7 @@ use spin::Mutex;
 use driver_common::{
     DriverError, DriverResult, CharDevice, DeviceInfo, DeviceClass, DeviceCapabilities,
     DriverRegistration, DriverEntry, register_char_device,
-    register_char_device_in_dir,
+    register_char_device_in_dir, FsError,
 };
 
 mod ldisc;
@@ -1038,12 +1038,12 @@ impl CharDevice for PtyMasterDevice {
 
     /// `TIOCGPTN` reports which pair this master drives, which is how a caller
     /// that opened `/dev/ptmx` finds the matching `/dev/pts<N>`.
-    fn ioctl(&self, cmd: u32, data: &mut [u8]) -> Result<(), ()> {
+    fn ioctl(&self, cmd: u32, data: &mut [u8]) -> Result<(), FsError> {
         match cmd {
             ioctl::TIOCGPTN => {
                 let n = self.master.slave.id() as i32;
                 if data.len() != core::mem::size_of::<i32>() {
-                    return Err(());
+                    return Err(FsError::Invalid);
                 }
                 data[..4].copy_from_slice(&n.to_ne_bytes());
                 Ok(())
@@ -1052,7 +1052,7 @@ impl CharDevice for PtyMasterDevice {
             // it can be opened. A pty slave here is never locked, so accept
             // the call rather than making callers special-case it.
             ioctl::TIOCSPTLCK => Ok(()),
-            _ => Err(()),
+            _ => Err(FsError::NotSupported),
         }
     }
 
@@ -1142,8 +1142,16 @@ impl CharDevice for PtySlaveDevice {
         self.slave.has_data()
     }
 
-    fn ioctl(&self, cmd: u32, data: &mut [u8]) -> Result<(), ()> {
-        self.slave.ioctl(cmd, data).map_err(|_| ())
+    fn ioctl(&self, cmd: u32, data: &mut [u8]) -> Result<(), FsError> {
+        self.slave.ioctl(cmd, data).map_err(|e| match e {
+            // Translated rather than flattened. The slave's handler already
+            // distinguishes "no such request" from "that argument is wrong", and
+            // flattening it to one error would tell a caller that asked for a
+            // termios query on a descriptor with the wrong buffer size to stop
+            // asking -- which is exactly the case where it should try again.
+            DriverError::InvalidArgument => FsError::Invalid,
+            _ => FsError::NotSupported,
+        })
     }
 
     /// This is a terminal: termios, echoing, and `ISIG` delivery. The VFS uses

@@ -1652,15 +1652,10 @@ pub mod framebuffer_ioctl {
         /// a program may print it, and a made-up name would be a false claim
         /// about which driver is in use.
         pub id: [u8; 16],
-        /// Physical address of the memory area. Always zero, and the zero is the
-        /// operative value rather than a missing one.
+        /// Physical address of the memory area. The page-aligned physical base.
         ///
-        /// Linux's framebuffer mapping path takes the start of the mapping from
-        /// this field when it is non-zero and from the device's own base
-        /// otherwise; a zero selects the second, which is the path this device
-        /// uses. It is also what makes the fixed-properties arithmetic come out
-        /// right for the fbdev video driver, which derives a linear offset and an
-        /// aperture base from this pair:
+        /// The value is used, and getting it wrong is worse than leaving it out.
+        /// The fbdev video driver derives two things from this field:
         ///
         /// ```c
         /// fPtr->fboff        = (unsigned long) fix.smem_start & ~PAGE_MASK;
@@ -1668,12 +1663,19 @@ pub mod framebuffer_ioctl {
         /// pScrn->memPhysBase = (unsigned long) fix.smem_start &  PAGE_MASK;
         /// ```
         ///
-        /// and then draws at `mapping + fboff`. With a real physical address in
-        /// this field -- `0xfed00000`, say -- `fboff` becomes `0xfed00000`, the
-        /// driver asks `mmap` for a four-gigabyte window, and computes a draw
-        /// pointer four gigabytes past what it was given. Zero gives
-        /// `fboff == 0`, a length equal to `smem_len`, and a draw pointer equal
-        /// to the mapping itself, which is the first visible pixel.
+        /// and then draws at `mapping + fboff`. The two masks are complements,
+        /// and that is what makes the pair work: `fboff` is the offset of the
+        /// framebuffer *within its first frame*, and `memPhysBase` is the frame
+        /// it starts in. x86's `PAGE_MASK` is `~(PAGE_SIZE - 1)`, so `~PAGE_MASK`
+        /// is the low twelve bits rather than a page-rounding constant -- which
+        /// is the reading that makes the same expression serve as a round-up.
+        ///
+        /// Because the install path refuses a mode whose first pixel is not on a
+        /// frame boundary, the reported address always has zero low bits, so
+        /// `fboff` is zero and the draw pointer is the mapping itself. A zero in
+        /// this field would produce the same draw pointer -- and would also report
+        /// a frame base of zero, which is wrong, because the framebuffer is at
+        /// `0xfd000000` and not at the bottom of memory.
         pub smem_start: usize,
         /// Length in bytes of the mappable range.
         ///
@@ -1719,10 +1721,10 @@ pub mod framebuffer_ioctl {
         pub fn from_geometry(g: &FbGeometry) -> Self {
             FbFixScreeninfo {
                 id: [0; 16],
-                // Zero, and see the note on the field: this is what makes the
-                // driver's linear-offset arithmetic land on the first pixel
-                // rather than four gigabytes past it.
-                smem_start: 0,
+                // The physical base, page-aligned by construction. See the
+                // note on the field for why the driver needs this to have no
+                // low bits set.
+                smem_start: g.phys,
                 smem_len: g.map_len as u32,
                 type_: FB_TYPE_PACKED_PIXELS,
                 type_aux: 0,

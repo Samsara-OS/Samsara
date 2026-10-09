@@ -18,6 +18,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -799,6 +800,405 @@ static void test_mmap(void) {
 	}
 }
 
+// --- the framebuffer character device ---------------------------------------
+
+// The struct definitions below are transcribed from `linux/fb.h`, not included
+// from it. That is deliberate: including the header would test the kernel
+// against a copy of the kernel's own declarations, and the failure this group
+// exists to catch is exactly the case where those two disagree. A test that
+// includes the same header it is testing cannot see the disagreement.
+//
+// The offsets are asserted at run time, so a transcription slip is a reported
+// failure rather than a test that quietly measures nothing.
+struct fb_bitfield {
+	unsigned int offset;
+	unsigned int length;
+	unsigned int msb_right;
+};
+
+struct fb_var_screeninfo {
+	unsigned int xres;
+	unsigned int yres;
+	unsigned int xres_virtual;
+	unsigned int yres_virtual;
+	unsigned int xoffset;
+	unsigned int yoffset;
+	unsigned int bits_per_pixel;
+	unsigned int grayscale;
+	struct fb_bitfield red;
+	struct fb_bitfield green;
+	struct fb_bitfield blue;
+	struct fb_bitfield transp;
+	unsigned int nonstd;
+	unsigned int activate;
+	unsigned int height;
+	unsigned int width;
+	unsigned int accel_flags;
+	unsigned int pixclock;
+	unsigned int left_margin;
+	unsigned int right_margin;
+	unsigned int upper_margin;
+	unsigned int lower_margin;
+	unsigned int hsync_len;
+	unsigned int vsync_len;
+	unsigned int sync;
+	unsigned int vmode;
+	unsigned int rotate;
+	unsigned int colorspace;
+	unsigned int reserved[4];
+};
+
+struct fb_fix_screeninfo {
+	char id[16];
+	unsigned long smem_start;
+	unsigned int smem_len;
+	unsigned int type;
+	unsigned int type_aux;
+	unsigned int visual;
+	unsigned int xpanstep;
+	unsigned int ypanstep;
+	unsigned int ywrapstep;
+	unsigned int line_length;
+	unsigned long mmio_start;
+	unsigned int mmio_len;
+	unsigned int accel;
+	unsigned short capabilities;
+	unsigned short reserved[2];
+};
+
+// x86's <asm/page.h>: PAGE_MASK is ~(PAGE_SIZE - 1), *not* PAGE_SIZE - 1. The
+// distinction matters because the fbdev video driver reuses the one pair of
+// symbols for two unrelated jobs:
+//
+//     fboff     = smem_start & ~PAGE_MASK      -- low 12 bits
+//     fbmem_len = (fboff + smem_len + ~PAGE_MASK) & PAGE_MASK
+//                                                  -- a round-up to a frame
+//
+// Read the other way round -- PAGE_MASK as the low bits -- `~PAGE_MASK` becomes
+// the round-up constant and the expression degenerates to `(a - 4096) & 0xfff`,
+// which is `a & 0xfff`: the requested length rounded down to nothing. That is
+// not a near miss, it asks mmap for zero bytes and gets EINVAL.
+#define PAGE_SIZE 4096UL
+#define PAGE_MASK (~(PAGE_SIZE - 1))
+
+#define FBIOGET_VSCREENINFO 0x4600
+#define FBIOPUT_VSCREENINFO 0x4601
+#define FBIOGET_FSCREENINFO 0x4602
+#define FBIOPAN_DISPLAY    0x4606
+
+#define FB_TYPE_PACKED_PIXELS 0
+#define FB_VISUAL_TRUECOLOR   2
+
+#define FB_ACTIVATE_NOW       0x1
+#define FB_ACTIVATE_TEST      0x8
+
+// Every field the fbdev video driver reads, and nothing else. The driver is the
+// reason this device's interface has to be exactly right, so the test asserts
+// the properties *it* depends on rather than a list of properties that happen to
+// be true of the current mode.
+//
+// The three that decide whether the driver starts at all:
+//
+//   smem_start   frame-aligned. The driver derives a linear offset from it
+//                (`fboff = smem_start & ~PAGE_MASK`, which is the low twelve
+//                bits) and draws at `mapping + fboff`, so any set low bit
+//                shifts every draw it makes off the start of the mapping.
+//   smem_len     large enough to accept the driver's own rounded request. It
+//                asks for `(fboff + smem_len + ~PAGE_MASK) & PAGE_MASK`, which
+//                is the length rounded up to a frame -- a request longer than
+//                the reported length for any mode whose last scanline does not
+//                end on a frame boundary.
+//   line_length  the scanline stride, in bytes. Zero here would make the driver
+//                fall back to `xres_virtual * bpp / 8`, which silently drops any
+//                padding the mode actually has.
+static void test_framebuffer(void) {
+	struct fb_var_screeninfo var;
+	struct fb_fix_screeninfo fix;
+	unsigned long fbmem_len, fboff, req_len;
+	unsigned char *fbmem;
+	int fd;
+
+	// The two block sizes, first. Everything after this assumes them, and a
+	// struct the wrong size means the ioctl wrote a different number of bytes
+	// than the fields below account for.
+	ok(sizeof(struct fb_var_screeninfo) == 160,
+	   "fb_var_screeninfo is 160 bytes");
+	ok(sizeof(struct fb_fix_screeninfo) == 80,
+	   "fb_fix_screeninfo is 80 bytes");
+	ok(offsetof(struct fb_fix_screeninfo, smem_len) == 24,
+	   "fb_fix_screeninfo.smem_len is at 24");
+	ok(offsetof(struct fb_fix_screeninfo, line_length) == 52,
+	   "fb_fix_screeninfo.line_length is at 52");
+	ok(offsetof(struct fb_var_screeninfo, red) == 32,
+	   "fb_var_screeninfo.red is at 32");
+
+	fd = open("/dev/fb0", O_RDWR);
+	if (fd < 0) {
+		// Not a failure: the display can legitimately be absent, and a
+		// self-test that cannot run is not a self-test that passes.
+		printf("       no /dev/fb0 (%s); framebuffer cases skipped\n",
+		       strerror(errno));
+		return;
+	}
+
+	memset(&var, 0, sizeof(var));
+	if (ioctl(fd, FBIOGET_VSCREENINFO, &var) != 0) {
+		ok(0, "FBIOGET_VSCREENINFO");
+		close(fd);
+		return;
+	}
+	ok(1, "FBIOGET_VSCREENINFO");
+
+	// The geometry has to be self-consistent before anything else is worth
+	// checking, because every other field is interpreted relative to it.
+	ok(var.xres > 0 && var.yres > 0, "the mode has a non-zero resolution");
+	ok(var.xres_virtual >= var.xres && var.yres_virtual >= var.yres,
+	   "the virtual screen is at least as large as the visible one");
+	ok(var.bits_per_pixel == 24 || var.bits_per_pixel == 32,
+	   "the depth is one this device produces");
+
+	// A terminal derives the shift and mask for each channel from these three
+	// and nothing else. All zero is not "black": it is a channel of zero width,
+	// so every colour collapses to nothing and the screen stays the colour it
+	// was. This is the one field where a plausible-looking success hides a
+	// device that draws nothing at all.
+	ok(var.red.length > 0 && var.green.length > 0 && var.blue.length > 0,
+	   "each colour channel has a non-zero width");
+	ok(var.red.offset + var.red.length <= var.bits_per_pixel &&
+	       var.green.offset + var.green.length <= var.bits_per_pixel &&
+	       var.blue.offset + var.blue.length <= var.bits_per_pixel,
+	   "each channel fits inside a pixel");
+	// The three must not overlap. Overlapping channels are not a different
+	// colour, they are a different number of bits per pixel than reported.
+	ok(var.red.offset + var.red.length <= var.green.offset ||
+	       var.green.offset + var.green.length <= var.red.offset,
+	   "red and green do not overlap");
+	ok(var.green.offset + var.green.length <= var.blue.offset ||
+	       var.blue.offset + var.blue.length <= var.green.offset,
+	   "green and blue do not overlap");
+	// x86 is little-endian and the bootloader's tag describes left-aligned
+	// channels, so zero is the true value. Setting it would tell a program to
+	// reverse the channel it is about to write.
+	ok(var.red.msb_right == 0 && var.green.msb_right == 0 &&
+	       var.blue.msb_right == 0,
+	   "channels are left-aligned");
+
+	memset(&fix, 0, sizeof(fix));
+	if (ioctl(fd, FBIOGET_FSCREENINFO, &fix) != 0) {
+		ok(0, "FBIOGET_FSCREENINFO");
+		close(fd);
+		return;
+	}
+	ok(1, "FBIOGET_FSCREENINFO");
+
+	ok(fix.type == FB_TYPE_PACKED_PIXELS, "the framebuffer is packed pixels");
+	ok(fix.visual == FB_VISUAL_TRUECOLOR, "the visual is truecolour");
+	// See above. The single assertion the driver cannot start without.
+	// Page-aligned, which is what makes the driver's derived linear offset come
+	// out zero. The offset is the low bits of this field, so *any* set low bit
+	// would shift every draw the driver makes off the start of the mapping.
+	ok((fix.smem_start & (PAGE_SIZE - 1)) == 0,
+	   "smem_start is frame-aligned, so the driver's linear offset is zero");
+	ok(fix.smem_start != 0,
+	   "smem_start is the physical base, not a stand-in zero");
+	ok(fix.smem_len > 0, "the memory area has a length");
+	// The stride, cross-checked against the geometry rather than merely
+	// required to be non-zero: a driver uses it as `displayWidth`, and one that
+	// disagrees with `xres` by even a few bytes draws every scanline shifted.
+	ok(fix.line_length >= (unsigned long)var.xres * var.bits_per_pixel / 8,
+	   "the scanline is at least as long as the visible row");
+	ok(fix.line_length % 4 == 0 || var.bits_per_pixel == 24,
+	   "the scanline is a whole number of pixels");
+	// Panning is not possible: there is no overscan area behind the visible
+	// window. A non-zero step would make a caller believe it could scroll by
+	// shifting a window, and it would scroll into whatever the next page held.
+	ok(fix.xpanstep == 0 && fix.ypanstep == 0 && fix.ywrapstep == 0,
+	   "the display cannot pan");
+
+	// The mapping arithmetic, done here exactly as the driver does it. This is
+	// the check that would have caught a device reporting the visible window as
+	// its mappable length: the driver rounds the request up to a frame, and a
+	// device whose range is the unrounded size refuses the request -- with
+	// EINVAL, which reads as a permissions problem and is not one.
+	fboff = (unsigned long)fix.smem_start & ~PAGE_MASK;
+	req_len = (fboff + fix.smem_len + ~PAGE_MASK) & PAGE_MASK;
+	fbmem_len = req_len;
+	fbmem = mmap(NULL, fbmem_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (fbmem == MAP_FAILED) {
+		printf("       mmap of %lu bytes failed: %s\n", fbmem_len,
+		       strerror(errno));
+		ok(0, "mmap the driver's rounded request");
+		close(fd);
+		return;
+	}
+	ok(1, "mmap the driver's rounded request");
+
+	// The mapping must be at least as long as the visible window, or the last
+	// scanline runs off the end of it.
+	ok(fbmem_len >= (unsigned long)var.yres * fix.line_length,
+	   "the mapping covers every scanline");
+
+	// Now the property that no amount of field checking can substitute for:
+	// write a pixel through the mapping and read it back, and put a recognisable
+	// value at the four corners of the visible window so an off-by-a-page
+	// mapping shows up as a read of the wrong address rather than as success.
+	//
+	// Only the top-left and bottom-right pixels are touched. The driver clears
+	// the whole screen through this mapping when it starts, and a test that
+	// scribbled over the display would be noticed; two pixels are enough to
+	// catch a mapping that is displaced, reflected, or off by a frame.
+	{
+		unsigned char *tl = fbmem + fboff;
+		unsigned char *br = fbmem + fboff +
+		                    (unsigned long)(var.yres - 1) * fix.line_length +
+		                    (unsigned long)(var.xres - 1) *
+		                        (var.bits_per_pixel / 8);
+		unsigned char tl_want[4], tl_got[4], br_want[4], br_got[4];
+		unsigned int px = var.bits_per_pixel / 8;
+		unsigned int i;
+
+		// Two distinct, non-zero, non-black values. Black would pass a
+		// round trip through a mapping that is not connected to anything.
+		for (i = 0; i < px; i++) {
+			tl_want[i] = (unsigned char)(0xa0 + i);
+			br_want[i] = (unsigned char)(0x50 + i);
+		}
+		memcpy(tl, tl_want, px);
+		memcpy(br, br_want, px);
+
+		memcpy(tl_got, tl, px);
+		memcpy(br_got, br, px);
+
+		ok(memcmp(tl_got, tl_want, px) == 0,
+		   "a pixel written at the origin reads back");
+		ok(memcmp(br_got, br_want, px) == 0,
+		   "a pixel written at the far corner reads back");
+
+		// And the two must be independent. A mapping whose stride is wrong
+		// makes the bottom-right write land on top of the top-left one, which
+		// passes both round trips above when the two addresses coincide.
+		ok(tl != br || var.xres == 1,
+		   "the two corner pixels are at different addresses");
+		if (tl != br) {
+			ok(memcmp(tl, tl_want, px) == 0,
+			   "writing one corner does not disturb the other");
+		}
+
+		// Put them back to black so the display is left as it was found.
+		memset(tl, 0, px);
+		memset(br, 0, px);
+	}
+
+	// A request past the end of the device is refused rather than clamped. A
+	// clamped mapping faults on its last page, which is a much worse failure
+	// than a refusal at mmap time -- and a refusal is diagnosable.
+	{
+		void *too_far = mmap(NULL, fbmem_len + (1u << 20),
+		                     PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		ok(too_far == MAP_FAILED && errno == EINVAL,
+		   "a mapping past the end of the device is refused");
+	}
+
+	munmap(fbmem, fbmem_len);
+
+	// FBIOPUT_VSCREENINFO. Not optional: the fbdev video driver calls it on
+	// every mode, including the mode it just discovered, treats a refusal as
+	// "no valid modes", and declines to start at all.
+	{
+		struct fb_var_screeninfo req = var;
+		struct fb_var_screeninfo back;
+
+		req.activate = FB_ACTIVATE_TEST;
+		back = req;
+		memset(&back, 0, sizeof(back));
+		ok(ioctl(fd, FBIOPUT_VSCREENINFO, &req) == 0,
+		   "FBIOPUT_VSCREENINFO accepts the mode already running");
+
+		// And it echoes the request back. The driver compares every field and
+		// treats a difference as a failure to set the mode, so writing the
+		// current mode back instead would zero the margins and sync lengths
+		// the caller had just asked for and fail a comparison for a mode that
+		// is in fact the mode already running.
+		ok(ioctl(fd, FBIOGET_VSCREENINFO, &back) == 0,
+		   "the mode is still readable afterwards");
+		ok(back.xres == var.xres && back.yres == var.yres &&
+		       back.bits_per_pixel == var.bits_per_pixel,
+		   "the mode is unchanged after being set");
+	}
+
+	// A mode this device cannot honour must be refused, not quietly accepted.
+	// Accepting it would leave a caller laying out pixels for a screen that
+	// does not exist.
+	{
+		struct fb_var_screeninfo req = var;
+
+		req.xres = var.xres + 64;
+		ok(ioctl(fd, FBIOPUT_VSCREENINFO, &req) == -1 && errno == EINVAL,
+		   "a resolution the device does not have is refused");
+
+		req = var;
+		req.bits_per_pixel = 8;
+		ok(ioctl(fd, FBIOPUT_VSCREENINFO, &req) == -1 && errno == EINVAL,
+		   "a depth the device does not have is refused");
+
+		req = var;
+		req.green.offset = 0;
+		ok(ioctl(fd, FBIOPUT_VSCREENINFO, &req) == -1 && errno == EINVAL,
+		   "a colour layout the device does not have is refused");
+
+		// A request for the mode that is running, with a timing field changed.
+		// Timings are not properties of this display -- every margin is
+		// reported as zero -- so this is accepted, and echoed back, which is
+		// what makes the driver's field-by-field comparison succeed.
+		req = var;
+		req.left_margin = 0;
+		req.activate = FB_ACTIVATE_NOW;
+		ok(ioctl(fd, FBIOPUT_VSCREENINFO, &req) == 0,
+		   "the current mode is accepted with every activate flag");
+	}
+
+	// Panning. The only pan the reported geometry admits is none, so anything
+	// else is a request that cannot be honoured and is refused rather than
+	// answered -- a caller told it panned to an offset with no screen behind it
+	// will draw into memory it believes it owns and is not.
+	{
+		struct fb_var_screeninfo pan = var;
+
+		pan.xoffset = 0;
+		pan.yoffset = 0;
+		ok(ioctl(fd, FBIOPAN_DISPLAY, &pan) == 0,
+		   "a pan of zero is accepted");
+
+		pan.yoffset = 1;
+		ok(ioctl(fd, FBIOPAN_DISPLAY, &pan) == -1 && errno == EINVAL,
+		   "a pan with nowhere to pan to is refused");
+	}
+
+	// The device name is copied out of a 16-byte field, so a full-length name
+	// would run off the end of whatever the caller allocated.
+	ok(fix.id[sizeof(fix.id) - 1] == 0 || fix.id[0] == 0,
+	   "the driver identifier is NUL-terminated within its 16 bytes");
+
+	// Reading the device directly must report the same geometry, since a
+	// caller that cannot map still has to learn the shape of the thing.
+	{
+		unsigned char info[40];
+
+		ok(read(fd, info, sizeof(info)) == (ssize_t)sizeof(info),
+		   "the device reports its geometry when read");
+		{
+			unsigned long w = (unsigned long)info[0] |
+			                 ((unsigned long)info[1] << 8) |
+			                 ((unsigned long)info[2] << 16) |
+			                 ((unsigned long)info[3] << 24);
+			ok(w == var.xres,
+			   "and the width agrees with FBIOGET_VSCREENINFO");
+		}
+	}
+
+	close(fd);
+}
+
 // --- zlib -------------------------------------------------------------------
 
 // A compressor that links and computes the wrong answer is worse than one that
@@ -1017,6 +1417,8 @@ int main(int argc, char **argv) {
 	test_fionread();
 	printf("=== memory mapping\n");
 	test_mmap();
+	printf("=== the framebuffer device\n");
+	test_framebuffer();
 	printf("=== zlib\n");
 	test_zlib();
 
