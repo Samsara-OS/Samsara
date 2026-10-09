@@ -21,6 +21,11 @@ if [ ! -f "$LIB/libc.a" ]; then
 	exit 1
 fi
 
+# The shared object the loader cases load, and its bytes compiled in. See
+# user/build-dltest.sh for why the fixture is carried inside the test rather
+# than found on the filesystem.
+sh "$ROOT/user/build-dltest.sh"
+
 ANCHOR=$(mktemp -d)
 trap 'rm -rf "$ANCHOR"' EXIT
 printf 'void *__dso_handle = 0;\n' > "$ANCHOR/dso.c"
@@ -33,10 +38,12 @@ clang --target=x86_64-pc-samsara \
 	-isystem "$SYSROOT/include" \
 	-isystem "$FREESTND" \
 	-o "$ROOT/target/user-socktest.elf" \
-	"$ROOT/user/socktest.c" "$ANCHOR/dso.c" \
+	"$ROOT/user/socktest.c" "$ROOT/target/gen/dltest-bytes.c" \
+	"$ANCHOR/dso.c" \
 	"$LIB/libz.a" "$LIB/crt1.o" "$LIB/libc.a" \
 	-Wl,--image-base=0x110000 \
 	-Wl,--defsym=syscall=__do_syscall4 \
-	-Wl,--build-id=none
+	-Wl,--build-id=none \
+	-Wl,--export-dynamic
 
 echo "socktest: built target/user-socktest.elf"

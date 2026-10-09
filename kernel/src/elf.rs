@@ -70,6 +70,20 @@ const R_X86_64_64: u64 = 1;
 const R_X86_64_GLOB_DAT: u64 = 6;
 const R_X86_64_JUMP_SLOT: u64 = 7;
 const R_X86_64_RELATIVE: u64 = 8;
+/// `R_X86_64_IRELATIVE`: an indirect function.
+///
+/// The slot holds a *resolver*; the loader calls it once and stores what it
+/// returns through the same slot, so later calls reach the chosen implementation
+/// directly and the resolver never runs again.
+const R_X86_64_IRELATIVE: u64 = 37;
+/// `R_X86_64_TPOFF64`: the offset of a thread-local symbol *from the thread
+/// pointer*, which is what `lea sym@tpoff(%rip)` expects to find in a GOT slot.
+///
+/// An image only grows one of these for a thread-local it *exports*, so it
+/// appears only once a program is linked with `--export-dynamic` -- which is
+/// exactly when a dynamically loaded object needs it to be able to reach the
+/// program's thread-local storage.
+const R_X86_64_TPOFF64: u64 = 18;
 
 // auxv tags written to the initial stack.
 const AT_NULL: u64 = 0;
@@ -162,7 +176,15 @@ impl Seg {
     }
 }
 
+/// `STT_TLS`: the symbol is thread-local storage, and its `st_value` is an
+/// offset into the image's thread-local block rather than an address.
+const STT_TLS: u8 = 6;
+
 /// Little-endian field readers over an image slice.
+#[inline]
+fn u8_at(b: &[u8], o: usize) -> Option<u8> {
+    b.get(o).copied()
+}
 #[inline]
 fn u16_at(b: &[u8], o: usize) -> Option<u16> {
     b.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]]))
@@ -418,6 +440,18 @@ fn parse_dynamic(
     Ok((rela, rela_sz, rela_ent, symtab, strtab, syment))
 }
 
+/// Read a relocated pointer back through the freshly built page tables.
+///
+/// The counterpart to [`write_addr`], and needed for `R_X86_64_IRELATIVE`: the
+/// slot's contents are an address the loader has to *call*, not merely store.
+fn read_addr(aspace: &vmm::AddressSpace, va: usize) -> Result<u64, i64> {
+    let (phys, _) = aspace.translate(va).ok_or(ENOEXEC)?;
+    // SAFETY: `phys` is a live frame of a page already mapped for this process,
+    // and the caller asks for an eight-byte load from an address it has already
+    // established is mapped -- a relocation slot is in the writable data.
+    Ok(unsafe { (phys_to_virt(phys) as *const u64).read_unaligned() })
+}
+
 /// Write a relocated pointer through the freshly built page tables.
 fn write_addr(aspace: &vmm::AddressSpace, va: usize, val: u64) -> Result<(), i64> {
     let (phys, _) = aspace.translate(va).ok_or(ENOEXEC)?;
@@ -437,6 +471,7 @@ fn relocate(
     img: &[u8],
     segs: &[Seg],
     dyn_file: usize,
+    tls_mem_sz: usize,
 ) -> Result<usize, i64> {
     let base: usize = 0; // static-PIE mapped at p_vaddr; AT_BASE = 0.
     let (rela, rela_sz, rela_ent, symtab, strtab, syment) =
@@ -448,6 +483,70 @@ fn relocate(
 
     let n = rela_sz / rela_ent;
     let mut done = 0usize;
+
+    // The address of symbol `sym`, found by name.
+    //
+    // Scans the dynamic symbol table rather than indexing it: the table is
+    // small next to the image and this runs once per program, and a scan cannot
+    // be defeated by an index that points somewhere unexpected. A match must be
+    // a *definition*, so an undefined entry of the same name -- which a table
+    // can hold alongside the definition when the image also imports something --
+    // is skipped rather than returned as an address of zero.
+    //
+    // Also requires the name to be NUL-terminated where it should be. Without
+    // that check a lookup of `memcpy` happily matches `memcpy_chk` and returns
+    // its address, which is a wrong answer that looks like a right one.
+    let symbol_entry = |sym: usize| -> Option<(u64, u8)> {
+        let s = symtab.checked_add(sym.checked_mul(syment)?)?;
+        if s + syment > img.len() {
+            return None;
+        }
+        let st_name = u32_at(img, s)? as usize;
+        let name_start = strtab.checked_add(st_name)?;
+        if name_start >= img.len() {
+            return None;
+        }
+        let name_end = img[name_start..]
+            .iter()
+            .position(|&c| c == 0)
+            .map(|n| name_start + n)?;
+        let name = &img[name_start..name_end];
+
+        let count = img.len().saturating_sub(symtab) / syment;
+        (0..count).find_map(|k| {
+            let ks = symtab + k * syment;
+            let kn = u32_at(img, ks)? as usize;
+            let km = strtab.checked_add(kn)?;
+            if km >= img.len() || img.get(km..km + name.len()) != Some(name) {
+                return None;
+            }
+            // The name must end here, not merely match here.
+            if img.get(km + name.len()) != Some(&0) {
+                return None;
+            }
+            // `st_shndx` at offset 6; `SHN_UNDEF` is zero, so a zero means this
+            // entry imports the symbol rather than defining it.
+            if u16_at(img, ks + 6).unwrap_or(0) == 0 {
+                return None;
+            }
+            let value = u64_at(img, ks + 8)?;
+            // `st_info` at offset 4: the low four bits are the type.
+            Some((value, u8_at(img, ks + 4).unwrap_or(0) & 0xf))
+        })
+    };
+
+    let symbol_value = |sym: usize| symbol_entry(sym).map(|(value, _)| value);
+
+    // Indirect-function slots, resolved after every other relocation.
+    //
+    // The order is not a preference. Under one convention the slot holds the
+    // resolver's address only once an `R_X86_64_RELATIVE` entry has filled it
+    // in, so calling the resolver before the main loop has finished would call
+    // whatever the slot happened to contain -- which, for a fresh image, is
+    // zero. The ABI requires this ordering independently: the resolver runs
+    // once, at load time, and never again.
+    // (slot address, resolver address; zero when the slot holds it instead)
+    let mut ifuncs: Vec<(usize, u64)> = Vec::new();
     for i in 0..n {
         let r = rela + i * rela_ent;
         if r + 24 > img.len() {
@@ -470,38 +569,68 @@ fn relocate(
         let value: u64 = match ty {
             R_X86_64_NONE => continue,
             R_X86_64_RELATIVE => (base as u64).wrapping_add(addend as u64),
-            R_X86_64_64 | R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT => {
-                // Read the referencing symbol's st_name, then scan the
-                // dynsym sequentially for the definition (no interposition).
-                let s = symtab
-                    .checked_add(sym * syment)
-                    .filter(|&x| x + syment <= img.len())
-                    .ok_or(ENOEXEC)?;
-                let st_name = u32_at(img, s).ok_or(ENOEXEC)? as usize;
-                let nm = strtab
-                    .checked_add(st_name)
-                    .filter(|&x| x < img.len())
-                    .ok_or(ENOEXEC)?;
-                let mut name_end = nm;
-                while name_end < img.len() && img[name_end] != 0 {
-                    name_end += 1;
+            R_X86_64_IRELATIVE => {
+                // The slot is always `r_offset`, and the resolver comes from the
+                // symbol this relocation names -- which is how lld emits it, with
+                // a zero addend and no companion `R_X86_64_RELATIVE` to put the
+                // resolver's address in the slot.
+                //
+                // Both conventions are accepted. A linker that fills the slot
+                // with an `R_X86_64_RELATIVE` instead names no symbol, and the
+                // slot then holds the resolver directly; reading it is one
+                // instruction and costs nothing when it is unused. A linker that
+                // names the symbol wins, because the slot is zero in that case and
+                // reading it would produce a call to address zero.
+                let resolver = if sym != 0 {
+                    symbol_value(sym).map(|v| (base as u64).wrapping_add(v)) 
+                } else {
+                    None
+                };
+                ifuncs.push((target, resolver.unwrap_or(0)));
+                continue;
+            }
+            R_X86_64_TPOFF64 => {
+                let (sval, ty) = symbol_entry(sym).ok_or(ENOEXEC)?;
+                if ty != STT_TLS {
+                    return Err(ENOEXEC);
                 }
-                let name = &img[nm..name_end];
-
-                let sym_val = (0..(img.len().saturating_sub(symtab)) / syment).find_map(|k| {
-                    let ks = symtab + k * syment;
-                    let kn = u32_at(img, ks).unwrap_or(0) as usize;
-                    let km = strtab.checked_add(kn).unwrap_or(img.len());
-                    (km < img.len() && img.get(km..km + name.len()) == Some(name))
-                        .then(|| u64_at(img, ks + 8))
-                        .flatten()
-                });
-                let sval = sym_val.ok_or(ENOEXEC)?;
+                // The value is relative to the *thread pointer*, and the thread
+                // block this image gets has its thread-local data at the bottom
+                // with the thread pointer `tls_mem_sz` bytes above it -- see
+                // `map_thread_block`, which is what lays it out. So the distance
+                // from the thread pointer down to a symbol at offset `sval` is
+                // `sval - tls_mem_sz`, negative for every symbol in the block,
+                // which is what `lea sym@tpoff(%rip)` adds to `%fs`.
+                let from_thread_pointer = sval as i64 - tls_mem_sz as i64;
+                (base as u64).wrapping_add(from_thread_pointer as u64)
+                    .wrapping_add(addend as u64)
+            }
+            R_X86_64_64 | R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT => {
+                let sval = symbol_value(sym).ok_or(ENOEXEC)?;
                 (base as u64).wrapping_add(sval).wrapping_add(addend as u64)
             }
             _ => return Err(ENOEXEC),
         };
         write_addr(aspace, target, value)?;
+        done += 1;
+    }
+
+    for (slot, named) in ifuncs {
+        let resolver = if named != 0 {
+            named as usize
+        } else {
+            read_addr(aspace, slot)? as usize
+        };
+        if resolver == 0 {
+            return Err(ENOEXEC);
+        }
+        // The resolver takes no arguments and returns the address of the
+        // implementation it selected -- usually by asking the CPU which one it
+        // has. Its signature is fixed by the platform rather than by us, so the
+        // transmute is the honest description of the call rather than a shortcut
+        // around a check.
+        let chosen: extern "C" fn() -> usize = unsafe { core::mem::transmute(resolver) };
+        write_addr(aspace, slot, chosen() as u64)?;
         done += 1;
     }
     Ok(done)
@@ -890,7 +1019,7 @@ pub fn load(
     if dyn_file + 16 > img.len() {
         return Err(ENOEXEC);
     }
-    let nrel = relocate(&aspace, img, &segs, dyn_file)?;
+    let nrel = relocate(&aspace, img, &segs, dyn_file, tls.map_or(0, |t| t.mem_sz))?;
 
     // Thread block, before the stack: an image with thread-local variables needs
     // `%fs` pointing at a real block from its very first instruction, and the

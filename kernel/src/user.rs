@@ -636,16 +636,70 @@ fn install_standard_fds(task: usize, node: crate::vfs::VnodeRef) {
 /// must be privileged -- it becomes whoever logs in, and nothing unprivileged
 /// can start one -- while the terminal is an unprivileged drawing program that
 /// has no business holding that privilege even briefly.
+/// Start `index`, reporting a refusal rather than discarding it.
+///
+/// A spawn that fails is otherwise silent: `start_first_user` is the only
+/// caller, it has nothing to return an error to, and the result is a system
+/// missing one of its programs with nothing in the log to say so. That is not a
+/// cosmetic gap -- a self-test that cannot start is the whole reason to notice,
+/// and the failure looks exactly like a self-test that hung.
+fn spawn_or_warn(index: usize) {
+    if let Err(e) = spawn_program(index) {
+        let name = PROGRAMS.get(index).map(|p| p.name).unwrap_or("?");
+        crate::log::kwarn!("user: could not start \"{}\": {}", name, errno_name(e));
+    }
+}
+
+/// As [`spawn_or_warn`], for a program that needs the console attached.
+fn spawn_on_terminal_or_warn(index: usize, slave: crate::vfs::VnodeRef) {
+    if let Err(e) = spawn_program_on_terminal(index, slave) {
+        let name = PROGRAMS.get(index).map(|p| p.name).unwrap_or("?");
+        crate::log::kwarn!("user: could not start \"{}\": {}", name, errno_name(e));
+    }
+}
+
+/// The name of an errno value, so a refusal is readable in the log.
+///
+/// Handed to the log as a number it is a small integer with no meaning to
+/// whoever is reading the boot output; handed over as `EINVAL` it says that the
+/// kernel did not like something, which is the difference between a diagnosis
+/// and a puzzle.
+fn errno_name(e: i32) -> &'static str {
+    use crate::abi::errno;
+    // The errno constants are `i64` and the value being named arrives as `i32`,
+    // because that is what the spawn path carries. Both are negative, so the
+    // comparison is done in the wider type rather than by casting: casting
+    // `i32` to `u32` first would make every errno a value no constant has, and
+    // the match would silently never hit.
+    match e as i64 {
+        errno::ENOENT => "ENOENT",
+        errno::ENOMEM => "ENOMEM",
+        errno::ENOEXEC => "ENOEXEC",
+        errno::EINVAL => "EINVAL",
+        errno::EFAULT => "EFAULT",
+        errno::EAGAIN => "EAGAIN",
+        errno::EACCES => "EACCES",
+        errno::EPERM => "EPERM",
+        errno::EIO => "EIO",
+        errno::ERANGE => "ERANGE",
+        errno::ENODEV => "ENODEV",
+        errno::ENOSYS => "ENOSYS",
+        _ => "an unrecognised error",
+    }
+}
+
+/// Start the programs that make up the first user session, in the order they
+/// depend on each other.
 pub fn start_first_user() {
-    let _ = spawn_program(PROG_CONSOLED);
-    let _ = spawn_program(PROG_INPUTD);
+    spawn_or_warn(PROG_CONSOLED);
+    spawn_or_warn(PROG_INPUTD);
 
     // socktest, the socket self-test. Run here rather than on demand because
     // there is currently no way to ask for one: a program in this table is
     // reached by index through `proc_spawn`, and no libc sysdep exists for that,
     // so a user program cannot start any of them. Spawned as the first user so
     // its result lands on the console before anything else writes there.
-    let _ = spawn_program(PROG_SOCKTEST);
+    spawn_or_warn(PROG_SOCKTEST);
 
     // The console pty's two ends. `consoled` writes keystrokes into the master
     // and the terminal reads the master's output; the getty reads and writes the
@@ -693,7 +747,7 @@ pub fn start_first_user() {
     // the pair writes its prompt where nobody is looking. That is also why it is
     // root -- it writes system state, and the getty it becomes has to be
     // privileged to admit anyone.
-    let _ = spawn_program_on_terminal(PROG_INIT, slave.clone());
+    spawn_on_terminal_or_warn(PROG_INIT, slave.clone());
 
     // The terminal, drawing the master.
     //
