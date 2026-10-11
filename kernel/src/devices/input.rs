@@ -22,10 +22,12 @@
 //! computes the same numbers.
 
 use alloc::collections::VecDeque;
+use alloc::vec;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use driver_common::CharDevice;
 use crate::sync::Spinlock;
+use crate::vfs::FsError;
 
 /// Size of one `struct input_event`: two `__kernel_ulong_t` (the timestamp the
 /// kernel fills in) and two `__u16`, padded to eight-byte alignment.
@@ -41,6 +43,7 @@ const SYN_REPORT: u16 = 0;
 
 const REL_X: u16 = 0x00;
 const REL_Y: u16 = 0x01;
+const REL_WHEEL: u16 = 0x08;
 
 /// The subset of `KEY_*` this device can emit, with Linux's values.
 ///
@@ -76,6 +79,10 @@ mod key {
     pub const BTN_LEFT: u16 = 0x110;
     pub const BTN_RIGHT: u16 = 0x111;
     pub const BTN_MIDDLE: u16 = 0x112;
+    /// Buttons 4 and 5 -- the "back" and "forward" pair a mouse with five
+    /// buttons reports.
+    pub const BTN_SIDE: u16 = 0x113;
+    pub const BTN_EXTRA: u16 = 0x114;
 }
 
 /// The printable-ASCII block of `KEY_*`, which is where the low codes live.
@@ -245,6 +252,8 @@ fn set_modifier(code: u16, on: bool) {
 /// translation allocates, and allocating in a PS/2 interrupt bottom half is a
 /// far worse trade than doing it when someone asks for input.
 fn pump_keyboard() {
+    // Room for several whole keystrokes. The size only bounds how many are taken
+    // per pass; the queue hands over one at a time so the size cannot split one.
     let mut chunk = [0u8; 32];
     loop {
         let n = crate::devices::keyboard::take_events(&mut chunk);
@@ -287,7 +296,9 @@ fn translate_keyboard(bytes: &[u8]) {
 
 /// Drain the mouse queue, converting as it goes.
 fn pump_mouse() {
-    let mut chunk = [0u8; 32];
+    // A whole number of records, though the queue enforces that regardless: it
+    // will not hand out half of one.
+    let mut chunk = [0u8; 30];
     loop {
         let n = crate::devices::mouse::take_events(&mut chunk);
         if n == 0 {
@@ -299,11 +310,15 @@ fn pump_mouse() {
 
 fn translate_mouse(bytes: &[u8]) {
     let mut off = 0;
-    while off + 5 <= bytes.len() {
-        let buttons = bytes[off];
-        let dx = i16::from_le_bytes([bytes[off + 1], bytes[off + 2]]);
-        let dy = i16::from_le_bytes([bytes[off + 3], bytes[off + 4]]);
-        off += 5;
+    while off + crate::devices::mouse::RECORD_LEN <= bytes.len() {
+        let rec = &bytes[off..off + crate::devices::mouse::RECORD_LEN];
+        off += crate::devices::mouse::RECORD_LEN;
+
+        let buttons = rec[0];
+        let wheel = rec[1] as i8;
+        let dx = i16::from_le_bytes([rec[2], rec[3]]);
+        let dy = i16::from_le_bytes([rec[4], rec[5]]);
+
         // evdev reports motion as relative axis events and then the button
         // state, which is what a terminal's click handling expects.
         if dx != 0 {
@@ -312,9 +327,17 @@ fn translate_mouse(bytes: &[u8]) {
         if dy != 0 {
             emit(EV_REL, REL_Y, dy as i32);
         }
+        if wheel != 0 {
+            emit(EV_REL, REL_WHEEL, i32::from(wheel));
+        }
+        // Every button's state, not just the ones that changed: evdev readers
+        // keep no history of their own, and a reader that missed the press
+        // needs the release to fix its state rather than to be left holding it.
         emit(EV_KEY, key::BTN_LEFT, i32::from(buttons & 1 != 0));
         emit(EV_KEY, key::BTN_RIGHT, i32::from(buttons & 2 != 0));
         emit(EV_KEY, key::BTN_MIDDLE, i32::from(buttons & 4 != 0));
+        emit(EV_KEY, key::BTN_SIDE, i32::from(buttons & 8 != 0));
+        emit(EV_KEY, key::BTN_EXTRA, i32::from(buttons & 16 != 0));
         sync();
     }
 }
@@ -376,10 +399,156 @@ impl CharDevice for InputDevice {
         STATE.lock().waiter = None;
     }
 
+    fn ioctl(&self, cmd: u32, data: &mut [u8]) -> Result<(), crate::vfs::FsError> {
+        evdev_ioctl(cmd, data)
+    }
+
     fn name(&self) -> &'static str {
         "samsara-input-event"
     }
 }
+
+// --- evdev ioctls --------------------------------------------------------
+//
+// An input program cannot tell what a device can do from the stream it reads:
+// the events it receives are the ones that happened, which is not the same
+// question as which axes exist. Linux answers it with `EVIOCGBIT`, and a
+// program that gets nothing back has to decide whether the device has no
+// buttons or the kernel would not say.
+//
+// That is not a hypothetical. The display server's own evdev input driver asks
+// for the capability bitmap before it will attach at all and gives up with
+// `BadMatch` when the answer is not there, so a node that streams perfect
+// events and cannot describe itself is a node no display server will open.
+//
+// The numbers are Linux's own, decoded rather than matched whole, so that an
+// `EVIOCGBIT` for a size this device was not expecting still lands on the right
+// request instead of being refused for being the wrong length.
+
+/// `_IOC` decoding: direction, size, type and number out of a request word.
+///
+/// Direction 2 is read-from-driver and 1 is write-to-driver; everything else is
+/// answered with `EINVAL`, because a request whose direction we do not know is
+/// not one we can carry out.
+fn ioc_parts(cmd: u32) -> Option<(u32, u32, u32, u32)> {
+    let dir = cmd >> 30;
+    let size = (cmd >> 16) & 0x3fff;
+    let typ = (cmd >> 8) & 0xff;
+    let nr = cmd & 0xff;
+    Some((dir, size, typ, nr))
+}
+
+/// `EVIOCGRAB`: claim the device exclusively, so nothing else reads it.
+///
+/// Linux calls `EVIOCGRAB` "take away" and uses it to stop a second reader from
+/// taking the events. This device has one reader per stream and no notion of a
+/// grab, and the request is answered as accepted rather than refused: a program
+/// that is refused a grab it did not need will close the device, whereas one
+/// that is told it has a grab it cannot enforce goes on using it. A grab that
+/// does nothing is better than a grab that makes the device unreachable, and it
+/// is honest because there is exactly one consumer of each stream.
+const EVIOCGRAB: u32 = 0x4004_4590;
+
+fn evdev_ioctl(cmd: u32, data: &mut [u8]) -> Result<(), crate::vfs::FsError> {
+    if cmd == EVIOCGRAB {
+        return Ok(());
+    }
+    let Some((dir, _size, typ, nr)) = ioc_parts(cmd) else {
+        return Err(FsError::Invalid);
+    };
+    // `_IOC_READ` for both queries below: both copy state out of the driver.
+    if dir != 2 || typ != b'E' as u32 {
+        return Err(FsError::NotSupported);
+    }
+
+    match nr {
+        // `EVIOCGBIT(ev, len)`: which codes of event type `ev` this device can
+        // produce. The number carries the type and the caller's buffer length is
+        // what it copies back, truncated to whichever is shorter.
+        0x20..=0x3f => {
+            let ev = nr - 0x20;
+            let bits = ev_bits(ev as u16);
+            let n = data.len().min(bits.len());
+            data[..n].copy_from_slice(&bits[..n]);
+            Ok(())
+        }
+        // `EVIOCGVERSION` and `EVIOCGSW` are informational. Answering them with
+        // zeros is a lie a program could act on; answering them with ENOTTY says
+        // the truth, and nothing here needs them.
+        _ => Err(FsError::NotSupported),
+    }
+}
+
+/// The capability bitmap for one event type, as many bytes as Linux uses.
+///
+/// Linux sizes these from the highest code in the type, so the answer depends on
+/// the device rather than being a constant. Lengths chosen to match what a
+/// program will ask for: the type list, and a key list long enough for the
+/// highest button code this device emits.
+fn ev_bits(ev: u16) -> Vec<u8> {
+    const EV_MAX_CODE: u16 = 0x0f;
+    const KEY_MAX_CODE: u16 = 0x2ff;
+    const REL_MAX_CODE: u16 = 0x0f;
+    const ABS_MAX_CODE: u16 = 0x3f;
+
+    let (count, max) = match ev {
+        0x00 => (EV_MAX_CODE, EV_MAX_CODE),      // EV_SYN
+        0x01 => (KEY_MAX_CODE, KEY_MAX_CODE),    // EV_KEY
+        0x02 => (REL_MAX_CODE, REL_MAX_CODE),    // EV_REL
+        0x03 => (ABS_MAX_CODE, ABS_MAX_CODE),    // EV_ABS
+        _ => return Vec::new(),
+    };
+    let bytes = ((count as usize / 8) + 1) * 8;
+    let mut out = vec![0u8; bytes];
+
+    // Set the bits for the codes this device actually emits. The list is
+    // explicit because it *is* the device's description: a program reads it to
+    // decide what it can ask for, and a code listed here that is never emitted
+    // is a small lie that costs nothing, while a code missing from it is a
+    // capability the program will not use.
+    let set = |out: &mut Vec<u8>, code: u16| {
+        let byte = (code / 8) as usize;
+        if byte < out.len() {
+            out[byte] |= 1 << (code % 8);
+        }
+    };
+    match ev {
+        // Event types present. `EV_MSC` is reported because the stream does
+        // carry synchronisation events, and a program that asks for them should
+        // be told yes and get them.
+        0x00 => {
+            for code in [0x00, 0x01, 0x02, 0x04] {
+                set(&mut out, code);
+            }
+        }
+        0x01 => {
+            for &code in KEY_CODES {
+                set(&mut out, code);
+            }
+        }
+        0x02 => {
+            for code in [REL_X, REL_Y, REL_WHEEL] {
+                set(&mut out, code);
+            }
+        }
+        _ => {}
+    }
+    let _ = max;
+    out
+}
+
+/// Every key code this device can emit, taken from the `key` module below.
+///
+/// Spelled as a list rather than derived from the emitter so that the two cannot
+/// drift apart silently: adding a code to one and not the other is exactly the
+/// kind of difference that only shows up as a key that works everywhere except
+/// in the program that asked what the device could do.
+const KEY_CODES: &[u16] = &[
+    key::ESC, key::BACKSPACE, key::TAB, key::ENTER, key::LEFTCTRL, key::LEFTSHIFT,
+    key::LEFTALT, key::SPACE, key::CAPSLOCK, key::RIGHTCTRL, key::RIGHTSHIFT,
+    key::RIGHTALT, key::UP, key::DOWN, key::LEFT, key::RIGHT, key::HOME, key::DELETE,
+    key::BTN_LEFT, key::BTN_RIGHT, key::BTN_MIDDLE, key::BTN_SIDE, key::BTN_EXTRA,
+];
 
 /// Build the `/dev/input` directory and populate it.
 pub fn register() -> Arc<crate::vfs::devfs::DevSubdir> {

@@ -19,6 +19,8 @@ use nutcracker_rt::syscall::{self, EP_CONSOLED};
 const DATA_PORT: u16 = 0x60;
 const STATUS_PORT: u16 = 0x64;
 const IRQ_KBD: u64 = 1;
+/// IRQ 12, named so the boot log can say where it went. This driver does not
+/// claim it -- see where it is mentioned below.
 const IRQ_MOUSE: u64 = 12;
 
 /// "No such file or directory", as the kernel reports it. Spelled out because
@@ -361,46 +363,6 @@ impl Kbd {
 
 static mut KBD: Kbd = Kbd::new();
 
-/// PS/2 auxiliary-channel packet decoder. Standard 3-byte protocol, same as
-/// the kernel's legacy mouse driver: overflow bits drop the packet, X/Y are
-/// 9-bit two's complement deltas, and Y is inverted so a positive delta means
-/// *down* on screen.
-struct Mouse {
-    pkt: [u8; 3],
-    len: usize,
-}
-
-impl Mouse {
-    const fn new() -> Self {
-        Mouse { pkt: [0; 3], len: 0 }
-    }
-
-    /// Feed one aux byte; returns `(buttons, dx, dy)` once a whole packet
-    /// arrived. Buttons: bit0 left, bit1 right, bit2 middle.
-    fn push(&mut self, b: u8) -> Option<(u32, i32, i32)> {
-        // Byte 0 must have bit 3 set; resynchronize otherwise.
-        if self.len == 0 && b & 0x08 == 0 {
-            return None;
-        }
-        self.pkt[self.len] = b;
-        self.len += 1;
-        if self.len < 3 {
-            return None;
-        }
-        let pkt = self.pkt;
-        self.len = 0;
-        // X/Y overflow: drop the flawed packet rather than propagate it.
-        if pkt[0] & 0xC0 != 0 {
-            return None;
-        }
-        let neg_x = pkt[0] & 0x10 != 0;
-        let neg_y = pkt[0] & 0x20 != 0;
-        let x = if neg_x { (pkt[1] as i32) - 256 } else { pkt[1] as i32 };
-        let y = if neg_y { (pkt[2] as i32) - 256 } else { pkt[2] as i32 };
-        Some(((pkt[0] & 0x07) as u32, x, -y))
-    }
-}
-
 /// Where the installer persists the active layout name (`/etc/keymap.conf`).
 const KEYMAP_CONF: &str = "/etc/keymap.conf";
 
@@ -474,31 +436,34 @@ pub extern "C" fn _start() -> ! {
     }
     println!("[inputd] waiting for key events on irq {}", IRQ_KBD);
 
-    // Claim the auxiliary channel too (the kernel's legacy PS/2 mouse handler
-    // steps aside once a user endpoint binds the line; the device is already
-    // streaming from boot). Flush stale bytes first so a leftover mouse byte
-    // cannot hold the edge asserted and swallow later packets.
+    // The auxiliary channel is deliberately not claimed.
+    //
+    // The keyboard needs this driver: a keymap is configuration that changes,
+    // it lives in a file this program reads, and translating scancodes against
+    // it is the whole reason this program exists. A mouse needs no translation
+    // at all, and its consumer is a program opening `/dev/input/event0` rather
+    // than a daemon speaking IPC.
+    //
+    // Binding IRQ 12 here would therefore have put every mouse event one IPC hop
+    // away from the device node that already publishes it, with a `println!` in
+    // between and no way for the two to be joined up again. The kernel's PS/2
+    // mouse driver keeps the line instead, decodes the packets there, and hands
+    // them to both `/dev/mouse0` and `/dev/input/event0`.
     flush_output();
-    if let Err(e) = syscall::irq_bind(IRQ_MOUSE) {
-        println!("[inputd] irq 12 bind failed: {}", e);
-        syscall::proc_exit();
-    }
-    println!("[inputd] mouse on irq {}", IRQ_MOUSE);
+    println!("[inputd] irq {} left to the kernel mouse driver", IRQ_MOUSE);
 
     // Honour a layout configured before this driver came up (e.g. persisted
     // by a previous session's installer).
     reload_keymap();
 
     let mut frame = MsgFrame::new();
-    let mut mouse = Mouse::new();
     loop {
         if let Err(e) = ipc::recv(&mut frame) {
             println!("[inputd] recv error: {}", e);
             continue;
         }
         match frame.msg_kind() {
-            ipc::Kind::Irq
-                if frame.tag == IRQ_KBD as u32 || frame.tag == IRQ_MOUSE as u32 => {}
+            ipc::Kind::Irq if frame.tag == IRQ_KBD as u32 => {}
             // The installer asks us to pick up a new /etc/keymap.conf.
             ipc::Kind::Notify if frame.args[0] == RELOAD_LAYOUT => {
                 reload_keymap();
@@ -511,19 +476,21 @@ pub extern "C" fn _start() -> ! {
         // Drain both channels on every interrupt: the i8042 serializes its
         // output buffer, so bytes from either device may be waiting.
         while let Some((byte, is_aux)) = read_data() {
+            // A byte from the auxiliary channel is the mouse's, and not ours to
+            // read. Draining it and dropping it would take a byte away from the
+            // driver that owns the line -- the output buffer holds one byte at a
+            // time from either channel, and consuming it here makes the event
+            // disappear rather than merely arrive somewhere inconvenient.
             if is_aux {
-                if let Some((buttons, dx, dy)) = mouse.push(byte) {
-                    println!("[inputd] mouse btns {} dx {} dy {}", buttons, dx, dy);
-                }
-            } else {
-                println!("[inputd] scan {:#04x}", byte);
-                if let Some((payload, n, _raw)) = kbd.handle(byte) {
-                    let mut out = MsgFrame::new();
-                    out.set_payload(&payload[..n]);
-                    match ipc::send(EP_CONSOLED, &out) {
-                        Ok(()) => println!("[inputd] fwd {:?}", &payload[..n]),
-                        Err(e) => println!("[inputd] forward to consoled failed: {}", e),
-                    }
+                continue;
+            }
+            println!("[inputd] scan {:#04x}", byte);
+            if let Some((payload, n, _raw)) = kbd.handle(byte) {
+                let mut out = MsgFrame::new();
+                out.set_payload(&payload[..n]);
+                match ipc::send(EP_CONSOLED, &out) {
+                    Ok(()) => println!("[inputd] fwd {:?}", &payload[..n]),
+                    Err(e) => println!("[inputd] forward to consoled failed: {}", e),
                 }
             }
         }

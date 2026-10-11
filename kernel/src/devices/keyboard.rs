@@ -262,7 +262,10 @@ pub fn init(available: bool) {
 /// lossless: an event removed here has been accounted for, so there is no window
 /// in which two readers could both claim it or neither could.
 pub fn take_events(buf: &mut [u8]) -> usize {
-    STATE.lock().queue.try_read(buf)
+    // One keystroke at a time, and only whole ones. See
+    // [`super::queue::ByteQueue::try_read_variable`]: a keystroke split across
+    // two reads is not a short read, it is a keystroke that never arrives.
+    STATE.lock().queue.try_read_variable(buf, 2)
 }
 
 /// Whether any input is waiting to be converted.

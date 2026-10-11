@@ -35,12 +35,22 @@ const DEV_DISABLE_SCANNING: u8 = 0xF5;
 
 /// ACK response byte for device commands.
 pub const RESP_ACK: u8 = 0xFA;
+/// "Resend that": the byte was not understood. Answered to a command *or* to a
+/// parameter, and answering it does not finish the command -- the device is
+/// still waiting for what it did not get, which is the part that has to be
+/// remembered. A driver that treats this as a failure and moves on leaves the
+/// device mid-command, and the next command it sends becomes this one's
+/// argument.
+pub const RESP_RESEND: u8 = 0xFE;
+/// "Resend failed": the device has given up on the byte. Distinct from RESEND
+/// because repeating it cannot help.
+pub const RESP_FAILED: u8 = 0xFC;
 /// Self-test passed.
 const RESP_SELF_TEST_OK: u8 = 0x55;
 /// First-port interface test OK.
 const RESP_PORT_OK: u8 = 0x00;
-/// Keyboard BAT completed.
-const RESP_BAT_OK: u8 = 0xAA;
+/// Device self-test (BAT) completed successfully. A mouse sends the same byte.
+pub const RESP_BAT_OK: u8 = 0xAA;
 
 /// Which devices the controller reports.
 #[derive(Debug, Clone, Copy)]
@@ -54,24 +64,43 @@ pub struct Detected {
 static mut CONFIG_CACHE: u8 = 0;
 
 fn wait_write() {
-    let mut guard = 100_000u32;
+    let mut guard = READ_TICKS;
     while inb(STATUS) & STATUS_INPUT_FULL != 0 {
         if guard == 0 {
             return;
         }
         guard -= 1;
-        core::hint::spin_loop();
+        io_wait();
     }
 }
 
+/// How long to wait for a device byte, in `io_wait` ticks.
+///
+/// `io_wait` is a write to a scratch port and costs on the order of a
+/// microsecond, so this is a fraction of a second -- which sounds like a great
+/// deal for a device sitting on the same bus, and is not.
+///
+/// A PS/2 device is not answered by the same processor that wrote to it. The
+/// byte goes out through the controller, and the reply comes back whenever the
+/// device gets round to it, which on an emulated machine under a host that is
+/// itself busy is not now. A wait that is too short does not fail cleanly: it
+/// returns "nothing yet", the caller moves on, and the reply turns up a moment
+/// later as the answer to the *next* command. That is how a driver ends up
+/// convinced that a device is absent because it asked too quickly twice.
+const READ_TICKS: u32 = 200_000;
+
 fn wait_read_timeout() -> Option<u8> {
-    let mut guard = 200_000u32;
+    let mut guard = READ_TICKS;
     while inb(STATUS) & STATUS_OUTPUT_FULL == 0 {
         if guard == 0 {
             return None;
         }
         guard -= 1;
-        core::hint::spin_loop();
+        // Waiting rather than spinning. A tight spin over two port reads takes
+        // microseconds and never gives the other side a chance to be scheduled;
+        // a tick on a scratch port is a real delay on real hardware and a real
+        // yield to whatever is emulating the device underneath.
+        io_wait();
     }
     Some(inb(DATA_PORT))
 }
@@ -108,6 +137,31 @@ pub fn device_command_second(cmd: u8) -> bool {
     wait_write();
     outb(DATA_PORT, cmd);
     matches!(wait_read_timeout(), Some(RESP_ACK))
+}
+
+/// Select the auxiliary port for the *next* data byte, and write that byte.
+///
+/// The split from [`device_command_second`] is the whole of what a pointing
+/// device's protocol needs: every command the mouse driver sends is a `0xD4`
+/// followed by one data byte, and the driver has to interleave its own reads of
+/// the output buffer between them. A helper that sent command and argument
+/// together could not, because the acknowledgement has to be taken before the
+/// argument goes out -- a device that receives the argument before its
+/// acknowledgement has been read has no way to pair the two replies, and the
+/// driver then reads its own acknowledgement as an identifier.
+pub fn send_to_second_port(byte: u8) {
+    send_command(0xD4);
+    wait_write();
+    outb(DATA_PORT, byte);
+}
+
+/// Read one byte from the output buffer, or `None` if none arrives.
+///
+/// The public face of [`read_data`], under a name that says what it does with
+/// the answer: a device command's reply has to be *matched*, and a caller that
+/// cannot tell a timeout from a byte cannot do that.
+pub fn read_data_timeout() -> Option<u8> {
+    wait_read_timeout()
 }
 
 /// Read one raw data byte from the first port (blocking, bounded).

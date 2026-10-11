@@ -20,17 +20,25 @@ use alloc::sync::Arc;
 pub fn init_input() {
     let detected = ps2::init();
 
-    // NB: legacy driver hooks are intentionally NOT attached. IRQ 1 will be
-    // bound to the `inputd` endpoint by its ring-3 driver. `/dev/kbd0` stays
-    // registered so kernel-side tooling can still poll, but nothing routes
-    // the interrupt into it anymore.
-    if !detected.mouse {
-        mouse::init();
-    }
+    // NB: legacy driver hooks are intentionally NOT attached for the keyboard.
+    // IRQ 1 is bound to the `inputd` endpoint by its ring-3 driver, which owns
+    // the scancode-to-keymap translation. `/dev/kbd0` stays registered so
+    // kernel-side tooling can still poll, but nothing routes the interrupt into
+    // it anymore.
+    //
+    // The mouse is the other way round, and deliberately. A keyboard needs a
+    // keymap, and a keymap is configuration that changes; a mouse needs nothing
+    // translated on the way through, and its consumer is a program reading
+    // `/dev/input/event0` rather than a daemon speaking IPC. Routing IRQ 12
+    // through userspace would put a decoded event one IPC hop away from the
+    // device node that already publishes it, and gain nothing but a place for
+    // the events to be lost. So the driver keeps the line and `inputd` is told
+    // not to claim it.
+    let mouse_kind = mouse::init();
 
     // Expose the devices through devfs.
     let _ = crate::vfs::devfs::register("kbd0", Arc::new(keyboard::KbdDevice));
-    if detected.mouse {
+    if mouse_kind != mouse::Kind::Absent {
         let _ = crate::vfs::devfs::register("mouse0", Arc::new(mouse::MouseDevice));
     }
 
@@ -43,5 +51,13 @@ pub fn init_input() {
     // Everything is routed; allow the controller to raise IRQs.
     ps2::enable_interrupts();
 
-    crate::log::kinfo!("input: keyboard online{}", if detected.mouse { ", mouse online" } else { "" });
+    crate::log::kinfo!(
+        "input: keyboard {}{}",
+        if detected.keyboard { "online" } else { "absent" },
+        match mouse_kind {
+            mouse::Kind::Absent => ", no pointing device",
+            mouse::Kind::Ps2 => ", mouse online",
+            mouse::Kind::Wheel => ", wheel mouse online",
+        }
+    );
 }
