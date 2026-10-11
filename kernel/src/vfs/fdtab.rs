@@ -12,6 +12,7 @@ use core::sync::atomic::Ordering;
 use crate::sync::Spinlock;
 use alloc::collections::BTreeMap;
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 static TABLES: Spinlock<BTreeMap<usize, Box<FdTable>>> = Spinlock::new(BTreeMap::new());
 
@@ -41,6 +42,78 @@ pub fn install_full(task: usize, node: VnodeRef, access: u32, status: u32) -> us
     fd
 }
 
+/// Install `node` for `task` with `FD_CLOEXEC` set on the new descriptor.
+///
+/// For `open(O_CLOEXEC)` and `socket(SOCK_CLOEXEC)`. The bit belongs to the
+/// descriptor being created, not to the description it names, so it is set
+/// during the install rather than after it -- there is no window in which the
+/// descriptor exists without the property the caller asked for.
+pub fn install_full_cloexec(
+    task: usize,
+    node: VnodeRef,
+    access: u32,
+    status: u32,
+    cloexec: bool,
+) -> usize {
+    let mut tables = TABLES.lock();
+    let fd = tables
+        .entry(task)
+        .or_default()
+        .install_full_cloexec(node.clone(), access, status, cloexec);
+    node.on_open();
+    fd
+}
+
+/// Whether `task`'s descriptor `fd` has `FD_CLOEXEC` set.
+pub fn fd_cloexec(task: usize, fd: usize) -> Result<bool, FsError> {
+    let tables = TABLES.lock();
+    let h = tables.get(&task).ok_or(FsError::BadDescriptor)?;
+    h.fds
+        .get(fd)
+        .and_then(|s| s.as_ref())
+        .map(|h| h.cloexec)
+        .ok_or(FsError::BadDescriptor)
+}
+
+/// Set or clear `FD_CLOEXEC` on `task`'s descriptor `fd`.
+pub fn set_fd_cloexec(task: usize, fd: usize, cloexec: bool) -> Result<(), FsError> {
+    let mut tables = TABLES.lock();
+    let h = tables
+        .get_mut(&task)
+        .and_then(|t| t.get_mut(fd))
+        .ok_or(FsError::BadDescriptor)?;
+    h.cloexec = cloexec;
+    Ok(())
+}
+
+/// Close every `FD_CLOEXEC` descriptor of `task`, for `execve`.
+///
+/// Only these, and that is the point of the flag: the descriptors that survive
+/// an exec are the ones not marked, and a program that opened a socket and then
+/// execs a long-running child must not leak that socket into the child. The
+/// `on_close` notification is made for each one, so a pipe whose only reader was
+/// close-on-exec wakes its writer with `EPIPE` in the new image rather than
+/// hanging on a descriptor nobody will ever close.
+pub fn close_cloexec(task: usize) {
+    let mut tables = TABLES.lock();
+    let Some(table) = tables.get_mut(&task) else {
+        return;
+    };
+    let mut closed: Vec<VnodeRef> = Vec::new();
+    for slot in table.fds.iter_mut() {
+        if let Some(h) = slot {
+            if h.cloexec {
+                closed.push(h.node.clone());
+                *slot = None;
+            }
+        }
+    }
+    drop(tables);
+    for node in closed {
+        node.on_close();
+    }
+}
+
 /// Install a socket for `task`, recording the endpoint handle beside the node.
 ///
 /// The handle is what `recv`/`send`/`accept` resolve their descriptor through,
@@ -52,11 +125,22 @@ pub fn install_socket(
     status: u32,
     socket: crate::socket::SocketHandle,
 ) -> usize {
+    install_socket_cloexec(task, node, status, socket, false)
+}
+
+/// As [`install_socket`], with `FD_CLOEXEC` set on the new descriptor.
+pub fn install_socket_cloexec(
+    task: usize,
+    node: VnodeRef,
+    status: u32,
+    socket: crate::socket::SocketHandle,
+    cloexec: bool,
+) -> usize {
     let mut tables = TABLES.lock();
     let fd = tables
         .entry(task)
         .or_default()
-        .install_socket(node.clone(), super::O_RDWR, status, Some(socket));
+        .install_socket_cloexec(node.clone(), super::O_RDWR, status, Some(socket), cloexec);
     node.on_open();
     fd
 }
@@ -157,7 +241,15 @@ pub fn seek(task: usize, fd: usize, offset: i64, whence: u32) -> Result<u64, FsE
 pub fn dup(task: usize, oldfd: usize) -> Result<usize, FsError> {
     let mut tables = TABLES.lock();
     let table = tables.get_mut(&task).ok_or(FsError::BadDescriptor)?;
-    let handle = table.description(oldfd)?;
+    let mut handle = table.description(oldfd)?;
+    // `dup` and `dup2` clear `FD_CLOEXEC` on the new descriptor, and only on the
+    // new one. This is what makes the flag useful at all: a program duplicates a
+    // descriptor it wants to keep across an exec *from* one marked close-on-exec
+    // *to* one that is not, and the usual reason to want the marked one is that
+    // it was created with `O_CLOEXEC` and should die if it was never duplicated.
+    // Copying the bit would make the duplicate die too, which is the opposite of
+    // what every caller wants and impossible to work around from outside.
+    handle.cloexec = false;
     Ok(table.install_description(handle))
 }
 
@@ -174,7 +266,8 @@ pub fn dup(task: usize, oldfd: usize) -> Result<usize, FsError> {
 pub fn dup_at_least(task: usize, oldfd: usize, floor: usize) -> Result<usize, FsError> {
     let mut tables = TABLES.lock();
     let table = tables.get_mut(&task).ok_or(FsError::BadDescriptor)?;
-    let handle = table.description(oldfd)?;
+    let mut handle = table.description(oldfd)?;
+    handle.cloexec = false;
     // Bounded so a caller cannot make this walk the whole descriptor space. The
     // limit is well above any real process's needs and is reported as EINVAL
     // rather than looping: a floor past it is a caller bug, not a full table.
@@ -206,7 +299,8 @@ pub fn dup2(task: usize, oldfd: usize, newfd: usize) -> Result<usize, FsError> {
     }
     let mut tables = TABLES.lock();
     let table = tables.get_mut(&task).ok_or(FsError::BadDescriptor)?;
-    let handle = table.description(oldfd)?;
+    let mut handle = table.description(oldfd)?;
+    handle.cloexec = false;
     // Replaces whatever was in the slot, and closes it. The displaced
     // descriptor's vnode is told the reference is gone, which is what lets a
     // pipe see its last reader disappear.

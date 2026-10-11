@@ -48,7 +48,20 @@ pub const HEAP_VIRT_BASE: usize = 0xFFFF_FF00_0000_0000;
 // which is a size the machine had free. The heap is virtual and grows into the
 /// physical memory that exists, so on a machine with none this reserves
 /// nothing; on one with some, it is not a cost.
-pub const HEAP_SIZE: usize = 192 * 1024 * 1024;
+///
+/// 384 rather than 192 after the display server arrived, because `execve` copies
+/// the image and several of them now run at once: the server, the keymap
+/// compiler, and the client, each 10-11 MB, and a copy of each is live while it
+/// is being loaded. At 192 the third one to start panicked in `alloc` on a size
+/// the machine had free -- the same shape as before, twice the number of copies.
+///
+/// The real fix is for the loader to read segments straight out of the file
+/// rather than into a `Vec<u8>` first, which would make the heap cost of an
+/// `execve` proportional to nothing. That is a change to every function in
+/// `kernel/src/elf.rs`, and it is worth doing, but a heap that is big enough for
+/// the programs this system runs is correct today and does not make the
+/// allocation any harder to remove later.
+pub const HEAP_SIZE: usize = 384 * 1024 * 1024;
 
 /// Base virtual address of the device MMIO window allocator.
 ///

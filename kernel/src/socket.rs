@@ -872,6 +872,10 @@ pub fn accept(listener: &SocketHandle) -> Result<(VnodeRef, SocketHandle), FsErr
 
 /// `recv(2)`.
 pub fn recv(core: &SocketHandle, buf: &mut [u8], flags: u32, nonblock: bool) -> Result<usize, FsError> {
+    recv_inner(core, buf, flags, nonblock)
+}
+
+fn recv_inner(core: &SocketHandle, buf: &mut [u8], flags: u32, nonblock: bool) -> Result<usize, FsError> {
     let peek = flags & msg::PEEK != 0;
     let wait = !nonblock && flags & msg::DONTWAIT == 0;
 
@@ -927,6 +931,10 @@ pub fn recv(core: &SocketHandle, buf: &mut [u8], flags: u32, nonblock: bool) -> 
 
 /// `send(2)`.
 pub fn send(core: &SocketHandle, buf: &[u8], flags: u32, nonblock: bool) -> Result<usize, FsError> {
+    send_inner(core, buf, flags, nonblock)
+}
+
+fn send_inner(core: &SocketHandle, buf: &[u8], flags: u32, nonblock: bool) -> Result<usize, FsError> {
     let wait = !nonblock && flags & msg::DONTWAIT == 0;
     // An empty send transfers nothing and must not block or report a dead peer:
     // it is a request to send no bytes, which is satisfiable either way.

@@ -167,6 +167,7 @@ user-bins: $(PORT_STAMPS)
 	@sh user/build-socktest.sh
 	@sh user/build-mkpasswd.sh
 	@sh user/build-init.sh
+	@sh user/build-xrootblue.sh
 	@sh user/build-getty.sh
 	@# fbterm is a ported C++ program built by ports/fbterm/build.sh against the
 	@# mlibc sysroot, not a cargo target, so it is copied into place here. The

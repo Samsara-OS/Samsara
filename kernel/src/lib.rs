@@ -246,6 +246,11 @@ fn seed_userland() {
     // a convention -- it is the string in the server's own binary.
     place(crate::user::PROGRAMS[crate::user::PROG_XKBCOMP].image, "/usr/bin/xkbcomp");
 
+    // The client that paints the root window. Under /usr/bin with the rest of
+    // this system's programs rather than as an applet, because it is one of
+    // ours and not one of busybox's.
+    place(crate::user::PROGRAMS[crate::user::PROG_XROOTBLUE].image, "/usr/bin/xrootblue");
+
     // mkpasswd and getty are this system's own programs rather than applets, so
     // they are real images. getty in particular could not be a link: the session's
     // login shell *is* /bin/getty, so a link would make every terminal run an

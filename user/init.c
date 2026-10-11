@@ -16,11 +16,13 @@
 // getty might run can be found by name.
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 // mlibc's own `environ`, which it points straight at the kernel's envp rather
@@ -144,6 +146,48 @@ static void xserver(void) {
     _exit(1);
 }
 
+// Paint the root window, once the server will accept a connection.
+//
+// Run after the server is started and retried, because the two are started
+// independently and the server needs its keyboard database compiled -- 296 files
+// read and one subprocess run -- before it binds anything. A client that ran
+// once and gave up would report a display that does not exist when what it means
+// is a display that is not ready yet, and the two produce the same message.
+//
+// Retried by *re-running the client*, not by waiting here: the wait belongs to
+// the program that is waiting, and a fork per attempt costs a process that has
+// already exited.
+static void xrootblue(void) {
+    // Forked once. The retry lives in the client, not here.
+    //
+    // The budget for waiting is the server's start-up -- it compiles its
+    // keyboard database before it binds anything, which measures around twenty
+    // seconds here -- so the wait has to be long and the loop has to be cheap.
+    // A loop here would be sixty `execve`s, and `execve` copies the whole image
+    // into the kernel heap before loading it, so sixty attempts cost sixty ten-
+    // megabyte allocations of which fifty-nine are wasted. The client is already
+    // the program that knows how to wait for a display; asking it to do so is the
+    // whole of the arrangement.
+    char* argv[] = {(char*)"/usr/bin/xrootblue", (char*)"/tmp/.X11-unix/X0", NULL};
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "init: fork for xrootblue: %s\n", strerror(errno));
+        failures++;
+        return;
+    }
+    if (pid == 0) {
+        execve("/usr/bin/xrootblue", argv, environ);
+        _exit(1);
+    }
+
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid) {
+        fprintf(stderr, "init: waitpid for xrootblue: %s\n", strerror(errno));
+        failures++;
+    }
+}
+
 static void xkb(void) {
     const char* root = "/usr/share/X11/xkb";
     mkdir2("/usr/share");
@@ -215,6 +259,8 @@ static void xkb(void) {
         // root.
         write_file(path, (const char*)&xkb_blob[f->offset], f->length, 0644);
     }
+    fprintf(stderr, "init: keyboard database written: %u files\n", xkb_file_count);
+    fflush(stderr);
 
     // One file is checked afterwards, because "no error was reported" and "the
     // file is there" are different claims and only one of them is free. A write
@@ -382,10 +428,77 @@ int main(void) {
     // startup. Those are different bugs and the file's contents say which.
     mkdirs();
     files();
-    xkb();
-    xserver();
-    shells();
+    // Before anything that starts a program which runs another one. The display
+    // server compiles its keyboard database by writing a keymap source into a
+    // pipe and running `sh -c "/usr/bin/xkbcomp ..."`, so `/bin/sh` has to exist
+    // by the time it starts -- and with it absent the server reports
+    //
+    //     XKB: Failed to compile keymap
+    //
+    // which names a data package and is in fact a missing shell.
     applets();
+    shells();
+
+    xkb();
+
+    // The directory the display server binds into, created here rather than left
+    // to it.
+    //
+    // The server creates it itself -- `trans_mkdir` in os/Xtranssock.c -- but it
+    // chooses the mode, and the mode it chooses on every configuration is 0777,
+    // because nothing anywhere defines `HAS_STICKY_DIR_BIT` and the `#ifdef` that
+    // would select 01777 is therefore never true. With the directory already
+    // present it skips the creation and warns instead:
+    //
+    //     mkdir: Mode of /tmp/.X11-unix should be set to 777
+    //     mkdir: this may cause subsequent errors
+    //
+    // which is a real complaint: without the sticky bit any process may remove
+    // another process's socket, and the server it belongs to then refuses new
+    // connections.
+    //
+    // So it is made here, with the bit the server does not ask for. 01777 like
+    // /tmp itself: any process may connect, which is the whole point of a
+    // display, and an entry may be removed only by whoever owns it.
+    mkdir2("/tmp/.X11-unix");
+
+    xserver();
+    xrootblue();
+
+    // What the display did, in one line.
+    //
+    // The client writes its own account of the connection to a file, and this
+    // copies it to the console. Two reasons it goes through a file: the console
+    // mirrors and interleaves what is written to it, so a report of several lines
+    // arrives joined together and out of order; and one write of one line comes
+    // back as one line, twice, which is readable.
+    //
+    // The client's words rather than this program's. "the display came up" said
+    // by the thing that asked whether it did is worth exactly as much as the
+    // check that produced it, and the check is a pixel read back from the server
+    // after the server painted it.
+    {
+        FILE* in = fopen("/tmp/xrootblue.out", "r");
+        if (in) {
+            char all[512];
+            size_t n = 0;
+            int c;
+            while ((c = fgetc(in)) != EOF && n < sizeof(all) - 2) {
+                all[n++] = (char)c;
+            }
+            all[n] = '\0';
+            for (size_t i = 0; i < n; i++) {
+                if (all[i] == '\n') all[i] = ' ';
+            }
+            fputs("display: ", stderr);
+            fputs(all, stderr);
+            fflush(stderr);
+            fclose(in);
+        } else {
+            fputs("display: the client wrote no report\n", stderr);
+            fflush(stderr);
+        }
+    }
     login();
 
     // Only reached if execve failed, which the message above has already said.

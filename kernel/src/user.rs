@@ -7,6 +7,7 @@
 //! by the `user/` workspace and embedded here. Each runs in its own address
 //! space; [`crate::elf`] maps the `PT_LOAD` segments, acts as the dynamic
 //! linker (resolving `.rela.dyn`/`.rela.plt`) and stages the initial stack.
+//! I believe alot of people would think this does not make samsara a micro kernel. But this file's only purpose is to hook with the userspace. I have spent alot of time on the comments so its readable and maintainable for the future.
 
 use alloc::string::String;
 use alloc::vec;
@@ -84,6 +85,8 @@ pub const PROG_XSERVER: usize = 19;
 /// Root because it runs before a session exists, and because it writes the
 /// compiled keymap into `/usr/share/X11/xkb/compiled`, which is root-owned.
 pub const PROG_XKBCOMP: usize = 20;
+/// Index of `xrootblue`, the X client that paints the root window.
+pub const PROG_XROOTBLUE: usize = 21;
 
 /// A boot-time user-space program.
 pub(crate) struct Program {
@@ -96,7 +99,7 @@ pub(crate) struct Program {
     pub(crate) image: &'static [u8],
 }
 
-pub(crate) const PROGRAMS: [Program; 21] = [
+pub(crate) const PROGRAMS: [Program; 22] = [
     Program {
         name: "hello",
         endpoint: None,
@@ -284,6 +287,16 @@ pub(crate) const PROGRAMS: [Program; 21] = [
         root: true,
         image: include_bytes!("../../target/user-xkbcomp.elf"),
     },
+    // xrootblue, the client that fills the root window with blue. It is the
+    // other half of the display server's existence: the server listening proves
+    // it bound a socket, and this proves a client can connect over it and that
+    // what it draws reaches the screen.
+    Program {
+        name: "xrootblue",
+        endpoint: None,
+        root: false,
+        image: include_bytes!("../../target/user-xrootblue.elf"),
+    },
 ];
 
 /// Check that every `PROG_*` constant is the index of the entry it names.
@@ -345,6 +358,7 @@ const _: () = {
         else if same!(n, "socktest") { PROG_SOCKTEST }
         else if same!(n, "Xfbdev") { PROG_XSERVER }
         else if same!(n, "xkbcomp") { PROG_XKBCOMP }
+        else if same!(n, "xrootblue") { PROG_XROOTBLUE }
         else { i };
         assert!(
             i == expected,

@@ -47,6 +47,13 @@ pub const O_TRUNC: u32 = 0o1000;
 /// on the right behavior. This is the only status flag Samsara tracks after
 /// `open`; everything else in `flags` is consumed during the open itself.
 pub const O_NONBLOCK: u32 = 0o4000;
+/// `O_CLOEXEC`: close this descriptor at the next `execve`.
+///
+/// Linux's value, and deliberately *not* in [`F_SETFL_MASK`]. The status flags
+/// (`F_SETFL`) and the descriptor flags (`F_SETFD`) are different words, and
+/// folding the two together is how `fcntl(F_SETFL, 0)` ends up clearing
+/// close-on-exec on every descriptor a program opened.
+pub const O_CLOEXEC: u32 = 0o2000000;
 /// Mask over the status flags `fcntl(F_SETFL)` is allowed to change.
 pub const F_SETFL_MASK: u32 = O_NONBLOCK;
 
@@ -467,6 +474,22 @@ pub struct FileHandle {
     /// it the way they propagate the cursor: both descriptors name one socket,
     /// not two.
     pub socket: Option<crate::socket::SocketHandle>,
+    /// `FD_CLOEXEC`: close this descriptor when the task execs.
+    ///
+    /// Per-descriptor, not per open file description, and that is what POSIX
+    /// says it is: `dup` clears it on the new descriptor while the original
+    /// keeps it, so a program can duplicate a descriptor it still wants to
+    /// survive an exec past one that must not.
+    ///
+    /// It exists because most library code asks for every socket and file it
+    /// opens to die at the next exec rather than trusting itself to close them.
+    /// Without the bit and without the exec-time sweep, the only honest answers
+    /// were to refuse the request or to leak, and the refusal is the one that
+    /// cannot be worked around by the caller -- libxcb opens its connection with
+    /// `SOCK_CLOEXEC` and falls back to a plain socket only when the kernel
+    /// answers `EINVAL`, so answering anything else made every X client on the
+    /// system unable to open a connection at all.
+    pub cloexec: bool,
 }
 
 impl FileHandle {
@@ -534,8 +557,40 @@ impl FdTable {
             access,
             status,
             socket,
+            cloexec: false,
         };
         self.insert(handle)
+    }
+
+    /// Install `node` with an access mode, status flags, and `FD_CLOEXEC` set.
+    ///
+    /// For the `O_CLOEXEC` and `SOCK_CLOEXEC` arguments, which are requests to
+    /// set the bit on the descriptor that is being created -- so they are folded
+    /// in here rather than set afterwards, and a caller cannot forget to.
+    pub fn install_full_cloexec(
+        &mut self,
+        node: VnodeRef,
+        access: u32,
+        status: u32,
+        cloexec: bool,
+    ) -> usize {
+        let fd = self.install_full(node, access, status);
+        self.get_mut(fd).expect("just installed").cloexec = cloexec;
+        fd
+    }
+
+    /// Install a socket with `FD_CLOEXEC` set on the new descriptor.
+    pub fn install_socket_cloexec(
+        &mut self,
+        node: VnodeRef,
+        access: u32,
+        status: u32,
+        socket: Option<crate::socket::SocketHandle>,
+        cloexec: bool,
+    ) -> usize {
+        let fd = self.install_socket(node, access, status, socket);
+        self.get_mut(fd).expect("just installed").cloexec = cloexec;
+        fd
     }
 
     /// Fetch a clone of the whole open-file description behind `fd`.

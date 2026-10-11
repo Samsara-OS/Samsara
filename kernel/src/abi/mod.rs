@@ -165,6 +165,8 @@ pub mod nr {
     pub const CLOCK_UPTIME_MS: u64 = 2;
     /// Query kernel identity/version string into a user buffer.
     pub const KERNEL_VERSION: u64 = 3;
+    /// `gethostname(2)`: `(buf, len) -> bytes written, NUL-terminated`.
+    pub const GETHOSTNAME: u64 = 201;
     /// Terminate the calling context cleanly.
     pub const EXIT: u64 = 4;
     /// Open a path: `(path: ptr<u8>, path_len, flags)` -> fd.
@@ -668,6 +670,14 @@ pub mod nr {
     /// Map `frames` anonymous frames at virtual address `va`, discarding whatever
     /// was there. See [`sys_map_anon_at`].
     pub const MAP_ANON_AT: u64 = 113;
+    /// Scatter/gather send: `(fd, msghdr, flags) -> sent`.
+    pub const SENDMSG: u64 = 114;
+    /// Scatter/gather receive: `(fd, msghdr, flags) -> got`.
+    pub const RECVMSG: u64 = 115;
+    /// Read a resource limit: `(resource, rlimit: ptr) -> 0`.
+    pub const GETRLIMIT: u64 = 116;
+    /// Write a resource limit: `(resource, rlimit: ptr) -> 0`.
+    pub const SETRLIMIT: u64 = 117;
 
     /// First number reserved for out-of-tree/experimental use.
     pub const EXPERIMENTAL_BASE: u64 = 0x8000_0000_0000_0000;
@@ -855,6 +865,44 @@ fn sys_kernel_version(buf: u64, len: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64
     safe as i64
 }
 
+/// `gethostname(2)`, on the same shape as the kernel-version request above.
+///
+/// This machine has no notion of a hostname: there is no name for it to be
+/// called by, because there is no network stack to have acquired one and no
+/// boot loader to have been told one. So the answer is the one a machine with no
+/// name gives, and it is a real answer rather than a refusal: a program that asks
+/// and gets an error has to invent a name or fail, and a program that gets one
+/// can carry on.
+///
+/// "localhost" rather than the empty string, because POSIX permits an empty name
+/// but a caller that checks the result for emptiness then has to treat a working
+/// system as a nameless one.
+fn sys_gethostname(buf: u64, len: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    const NAME: &[u8] = b"localhost";
+    // Linux truncates rather than failing when the buffer is too small, and
+    // returns the bytes it copied -- which is not the NUL-terminated string a
+    // caller asked for. Copying the NUL when there is room for it is what makes
+    // the truncation safe, so the buffer size is reduced by one unless the caller
+    // asked for nothing.
+    let want = if len == 0 {
+        0
+    } else {
+        (len as usize).min(NAME.len() + 1)
+    };
+    let safe = validate_range(buf as usize, want);
+    if safe == 0 {
+        return 0;
+    }
+    let n = safe.min(NAME.len() + 1);
+    unsafe {
+        core::ptr::copy_nonoverlapping(NAME.as_ptr(), buf as *mut u8, n);
+        if n > NAME.len() {
+            *((buf as *mut u8).add(NAME.len())) = 0;
+        }
+    }
+    n as i64
+}
+
 fn sys_exit(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> ! {
     crate::log::kwarn!("abi: EXIT called; halting machine");
     loop {
@@ -941,6 +989,7 @@ pub fn register_defaults() {
     register(nr::MAP_PHYS, sys_map_phys);
     register(nr::DMA_ALLOC, sys_dma_alloc);
     register(nr::DMA_FREE, sys_dma_free);
+    register(nr::GETHOSTNAME, sys_gethostname);
     register(nr::FORK, sys_fork);
     register(nr::CLONE, sys_clone);
     register(nr::FUTEX, sys_futex);
@@ -987,6 +1036,10 @@ pub fn register_defaults() {
     register(nr::CONNECT, sys_connect);
     register(nr::SENDTO, sys_sendto);
     register(nr::RECVFROM, sys_recvfrom);
+    register(nr::SENDMSG, sys_sendmsg);
+    register(nr::RECVMSG, sys_recvmsg);
+    register(nr::GETRLIMIT, sys_getrlimit);
+    register(nr::SETRLIMIT, sys_setrlimit);
     register(nr::GETSOCKNAME, sys_getsockname);
     register(nr::GETPEERNAME, sys_getpeername);
     register(nr::SETSOCKOPT, sys_setsockopt);
@@ -1074,6 +1127,19 @@ unsafe fn user_bytes(buf: u64, len: u64) -> Option<&'static mut [u8]> {
 pub(crate) fn user_read_u32(ptr: u64) -> Option<u32> {
     let bytes = unsafe { user_bytes(ptr, 4) }?;
     Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+/// Read a user pointer or a `size_t` out of user memory.
+fn user_read_u64(ptr: u64) -> Option<u64> {
+    user_read_ptr(ptr)
+}
+
+/// Read a user pointer out of user memory, as `msghdr`'s pointer fields are.
+fn user_read_ptr(ptr: u64) -> Option<u64> {
+    let bytes = unsafe { user_bytes(ptr, 8) }?;
+    let mut a = [0u8; 8];
+    a.copy_from_slice(&bytes[..8]);
+    Some(u64::from_le_bytes(a))
 }
 
 fn current_task() -> Result<usize, i64> {
@@ -1218,7 +1284,7 @@ fn sys_open(path: u64, path_len: u64, flags: u64, mode: u64, _a5: u64, _a6: u64)
     // The pty multiplexer allocates on open, so it is intercepted before the
     // ordinary path walk: there is no node to resolve to a terminal.
     if abs == "/dev/ptmx" {
-        return match open_ptmx(task, accmode, flags & crate::vfs::F_SETFL_MASK) {
+        return match open_ptmx(task, accmode, flags & crate::vfs::F_SETFL_MASK, flags & crate::vfs::O_CLOEXEC != 0) {
             Some(fd) => fd,
             None => errno::ENOMEM,
         };
@@ -1230,7 +1296,7 @@ fn sys_open(path: u64, path_len: u64, flags: u64, mode: u64, _a5: u64, _a6: u64)
     // reason `/dev/ptmx` is, and for the same reason the answer may be an error:
     // a session with no controlling terminal has to be told so.
     if abs == "/dev/tty" {
-        return open_ctty(task, accmode, flags & crate::vfs::F_SETFL_MASK);
+        return open_ctty(task, accmode, flags & crate::vfs::F_SETFL_MASK, flags & crate::vfs::O_CLOEXEC != 0);
     }
 
     // Whether `O_CREAT` just made this file, which decides what `O_EXCL` means
@@ -1300,11 +1366,12 @@ fn sys_open(path: u64, path_len: u64, flags: u64, mode: u64, _a5: u64, _a6: u64)
 
     acquire_controlling_tty(task, &node);
 
-    crate::vfs::fdtab::install_full(
+    crate::vfs::fdtab::install_full_cloexec(
         task,
         node,
         accmode,
         flags & crate::vfs::F_SETFL_MASK,
+        flags & crate::vfs::O_CLOEXEC != 0,
     ) as i64
 }
 
@@ -1340,7 +1407,7 @@ fn acquire_controlling_tty(task: usize, node: &crate::vfs::VnodeRef) {
 /// already has a terminal open on descriptor 0, 1 or 2. That is the case a
 /// `setsid`-ed program lands in, and it is what makes `daemon`-style code work
 /// without it having to guess a `/dev/pts/N`.
-fn open_ctty(task: usize, accmode: u32, status: u32) -> i64 {
+fn open_ctty(task: usize, accmode: u32, status: u32, cloexec: bool) -> i64 {
     let sid = crate::task::sched::current_sid();
     // The session's own terminal first, then the descriptor fallback. The
     // wrapper is built here rather than in the driver because the driver crate
@@ -1356,7 +1423,7 @@ fn open_ctty(task: usize, accmode: u32, status: u32) -> i64 {
             None => return errno::ENXIO,
         },
     };
-    crate::vfs::fdtab::install_full(task, node, accmode, status) as i64
+    crate::vfs::fdtab::install_full_cloexec(task, node, accmode, status, cloexec) as i64
 }
 
 /// The terminal on descriptor 0, 1 or 2 of `task`, if any of them is one.
@@ -1387,7 +1454,7 @@ fn terminal_from_standard_fds(task: usize) -> Option<crate::vfs::VnodeRef> {
 /// A fixed `/dev/ptmx` bound to one pair would make every program that opened
 /// it share a single terminal, and whichever reader won the race would consume
 /// the other's keystrokes.
-fn open_ptmx(task: usize, accmode: u32, status: u32) -> Option<i64> {
+fn open_ptmx(task: usize, accmode: u32, status: u32, cloexec: bool) -> Option<i64> {
     let (master, index) = crate::drivers::pty::open_ptmx()?;
     let name = alloc::format!("{}", index);
     let slave = crate::drivers::pty::slave_of(&master);
@@ -1408,7 +1475,7 @@ fn open_ptmx(task: usize, accmode: u32, status: u32) -> Option<i64> {
     let node = crate::vfs::devfs::anonymous(alloc::sync::Arc::new(
         crate::drivers::pty::PtyMasterDevice::new(master),
     ));
-    Some(crate::vfs::fdtab::install_full(task, node, accmode, status) as i64)
+    Some(crate::vfs::fdtab::install_full_cloexec(task, node, accmode, status, cloexec) as i64)
 }
 
 fn sys_close(fd: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> i64 {
@@ -3546,6 +3613,15 @@ fn sys_execve(path: u64, path_len: u64, argv: u64, envp: u64, _a5: u64, _a6: u64
     // truncated underneath, and only the second one is what got loaded.
     crate::log::kdebug!("execve: {} -> {} bytes", path_str, image.len());
 
+    // Descriptors marked close-on-exec die here, and only once the new image is
+    // known to be loadable.
+    //
+    // After the read, not before: an `execve` that fails must leave the caller's
+    // descriptors exactly as it found them. Closing them first and then failing
+    // to load would take away sockets and files the program still holds and will
+    // go on using, on the strength of an exec that never happened.
+    crate::vfs::fdtab::close_cloexec(task);
+
     match crate::task::sched::exec_path_with_env(image, args, &path_str, env) {
         // exec_path only returns on failure.
         Err(e) => e,
@@ -4079,12 +4155,6 @@ fn sys_socket(domain: u64, ty: u64, _protocol: u64, _a4: u64, _a5: u64, _a6: u64
     // `type` carries flags in its upper bits, and they have to come off before it
     // is compared: `SOCK_STREAM | SOCK_NONBLOCK` is not a socket type.
     let base = ty & !(SOCK_NONBLOCK | SOCK_CLOEXEC);
-    if ty & SOCK_CLOEXEC != 0 {
-        // Refused rather than ignored. There is no close-on-exec bit on a
-        // descriptor here, so accepting the flag would return a descriptor that
-        // survives an exec the caller believed it would not.
-        return errno::ENOSYS;
-    }
     if domain != AF_UNIX {
         return errno::EAFNOSUPPORT;
     }
@@ -4093,7 +4163,13 @@ fn sys_socket(domain: u64, ty: u64, _protocol: u64, _a4: u64, _a5: u64, _a6: u64
         return errno::EPROTOTYPE;
     }
     let (node, core) = crate::socket::create();
-    crate::vfs::fdtab::install_socket(task, node, socket_status(ty), core) as i64
+    crate::vfs::fdtab::install_socket_cloexec(
+        task,
+        node,
+        socket_status(ty),
+        core,
+        ty & SOCK_CLOEXEC != 0,
+    ) as i64
 }
 
 /// `socketpair(2)`.
@@ -4103,9 +4179,6 @@ fn sys_socketpair(domain: u64, ty: u64, _protocol: u64, fds: u64, _a5: u64, _a6:
         Err(e) => return e,
     };
     let base = ty & !(SOCK_NONBLOCK | SOCK_CLOEXEC);
-    if ty & SOCK_CLOEXEC != 0 {
-        return errno::ENOSYS;
-    }
     if domain != AF_UNIX {
         return errno::EAFNOSUPPORT;
     }
@@ -4115,9 +4188,10 @@ fn sys_socketpair(domain: u64, ty: u64, _protocol: u64, fds: u64, _a5: u64, _a6:
     if fds == 0 {
         return errno::EINVAL;
     }
+    let cloexec = ty & SOCK_CLOEXEC != 0;
     let (first, second) = crate::socket::create_pair();
-    let a = crate::vfs::fdtab::install_socket(task, first.0, socket_status(ty), first.1);
-    let b = crate::vfs::fdtab::install_socket(task, second.0, socket_status(ty), second.1);
+    let a = crate::vfs::fdtab::install_socket_cloexec(task, first.0, socket_status(ty), first.1, cloexec);
+    let b = crate::vfs::fdtab::install_socket_cloexec(task, second.0, socket_status(ty), second.1, cloexec);
     let out = match unsafe { user_bytes(fds, 8) } {
         Some(b) => b,
         None => return errno::EFAULT,
@@ -4215,9 +4289,6 @@ fn sys_accept(fd: u64, addr: u64, addrlen: u64, flags: u64, _a5: u64, _a6: u64) 
         Ok(c) => c,
         Err(e) => return e.into(),
     };
-    if flags & SOCK_CLOEXEC != 0 {
-        return errno::ENOSYS;
-    }
     if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
         return errno::EINVAL;
     }
@@ -4226,7 +4297,13 @@ fn sys_accept(fd: u64, addr: u64, addrlen: u64, flags: u64, _a5: u64, _a6: u64) 
         Err(e) => return e,
     };
     let peer = crate::socket::peername_of(&handle);
-    let new_fd = crate::vfs::fdtab::install_socket(task, node, socket_status(flags), handle);
+    let new_fd = crate::vfs::fdtab::install_socket_cloexec(
+        task,
+        node,
+        socket_status(flags),
+        handle,
+        flags & SOCK_CLOEXEC != 0,
+    );
 
     // The peer's name is optional: `addr` is null when the caller does not want
     // it, which is most callers.
@@ -4380,6 +4457,280 @@ fn sys_recvfrom(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, addrlen: u64
     n as i64
 }
 
+/// The `struct msghdr` a user program passes to `sendmsg`/`recvmsg`.
+///
+/// Copied field for field from the C layout rather than being read in place, so
+/// a program built against a different header still finds its fields where it
+/// left them. The padding words are explicit for the same reason: this is what
+/// the struct occupies, padding included.
+#[derive(Clone, Copy)]
+struct MsgHdrIn {
+    msg_name: u64,
+    msg_namelen: u32,
+    msg_iov: u64,
+    msg_iovlen: i32,
+    msg_flags: u32,
+}
+
+/// Byte offsets into `struct msghdr` for 64-bit little-endian, which is the
+/// only layout this kernel builds for.
+mod msghdr {
+    pub const MSG_NAME: u64 = 0;
+    pub const MSG_NAMELEN: u64 = 8;
+    pub const MSG_IOV: u64 = 16;
+    pub const MSG_IOVLEN: u64 = 24;
+    pub const MSG_FLAGS: u64 = 48;
+}
+
+/// Read the parts of a `msghdr` that decide where the data goes.
+unsafe fn read_msghdr(ptr: u64) -> Result<MsgHdrIn, i64> {
+    if ptr == 0 {
+        return Err(errno::EFAULT);
+    }
+    let msg_name = user_read_ptr(ptr + msghdr::MSG_NAME).ok_or(errno::EFAULT)?;
+    let msg_namelen = user_read_u32(ptr + msghdr::MSG_NAMELEN).ok_or(errno::EFAULT)?;
+    let msg_iov = user_read_ptr(ptr + msghdr::MSG_IOV).ok_or(errno::EFAULT)?;
+    let msg_iovlen = user_read_u32(ptr + msghdr::MSG_IOVLEN).ok_or(errno::EFAULT)? as i32;
+    let msg_flags = user_read_u32(ptr + msghdr::MSG_FLAGS).ok_or(errno::EFAULT)?;
+    Ok(MsgHdrIn {
+        msg_name,
+        msg_namelen,
+        msg_iov,
+        msg_iovlen,
+        msg_flags,
+    })
+}
+
+/// `MSG_PEEK`: the bytes stay queued for the next read.
+const MSG_PEEK: u32 = 0x2;
+/// `sendmsg(2)`.
+fn sys_sendmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    let task = match current_task() {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
+        Ok(c) => c,
+        Err(e) => return e.into(),
+    };
+    let nonblock = match crate::vfs::fdtab::fd_nonblock(task, fd as usize) {
+        Ok(b) => b,
+        Err(e) => return e.into(),
+    };
+    let hdr = match unsafe { read_msghdr(msg) } {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
+    // A negative count is a caller that computed it wrong; zero is a legal
+    // message with no data, and is sent as such rather than refused.
+    if hdr.msg_iovlen < 0 {
+        return errno::EINVAL;
+    }
+    if hdr.msg_iovlen == 0 {
+        return 0;
+    }
+    // `MSG_NOSIGNAL` rides in the flags rather than the header, and matters for
+    // every segment: a partial send onto a dead peer must report `EPIPE` rather
+    // than raise a signal partway through a scatter/gather write.
+    let mut sent = 0usize;
+    for i in 0..hdr.msg_iovlen as u64 {
+        let ent = hdr.msg_iov + i * 16;
+        let (Some(base), Some(len)) = (user_read_ptr(ent), user_read_u64(ent + 8)) else {
+            return if sent > 0 { sent as i64 } else { errno::EFAULT };
+        };
+        let mut left = len;
+        let mut at = base;
+        while left > 0 {
+            // `user_bytes` caps a single mapping at a megabyte, so a large
+            // segment is sent in pieces rather than refused.
+            let chunk = left.min(1 << 20) as u64;
+            let bytes = match unsafe { user_bytes(at, chunk) } {
+                Some(b) => b,
+                None => return if sent > 0 { sent as i64 } else { errno::EFAULT },
+            };
+            let n = match with_restart(|| crate::socket::send(&core, bytes, flags as u32, nonblock))
+            {
+                Ok(n) => n,
+                Err(e) => return if sent > 0 { sent as i64 } else { e },
+            };
+            if n == 0 {
+                return sent as i64;
+            }
+            sent += n;
+            at += n as u64;
+            left -= n as u64;
+            if (n as u64) < chunk {
+                // A short send means the socket is full. Returning now is what
+                // tells the caller to come back, and continuing would block on
+                // the second segment and turn a full buffer into a hang.
+                return sent as i64;
+            }
+        }
+    }
+    sent as i64
+}
+
+/// `recvmsg(2)`.
+fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    let task = match current_task() {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
+        Ok(c) => c,
+        Err(e) => return e.into(),
+    };
+    let nonblock = match crate::vfs::fdtab::fd_nonblock(task, fd as usize) {
+        Ok(b) => b,
+        Err(e) => return e.into(),
+    };
+    let hdr = match unsafe { read_msghdr(msg) } {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
+    if hdr.msg_iovlen < 0 {
+        return errno::EINVAL;
+    }
+    // The peer's name, written back before the data is read so that a caller
+    // asking for it has it even when the read ends at end-of-file.
+    if hdr.msg_name != 0 {
+        if let Ok(peer) = crate::socket::peername(&core) {
+            let _ = write_addr(hdr.msg_name, hdr.msg_namelen as u64, &peer);
+        }
+    }
+    let mut got = 0usize;
+    for i in 0..hdr.msg_iovlen as u64 {
+        let ent = hdr.msg_iov + i * 16;
+        let (Some(base), Some(len)) = (user_read_ptr(ent), user_read_u64(ent + 8)) else {
+            return if got > 0 { got as i64 } else { errno::EFAULT };
+        };
+        let mut left = len;
+        let mut at = base;
+        // Only the first segment may block. After a short read the socket has
+        // nothing more queued right now, and waiting for the *next* segment to
+        // fill would turn a message boundary into a pause: a stream peer writes
+        // one request and waits for the answer, and a reader that insisted on
+        // filling every segment would wait forever.
+        let may_block = got == 0;
+        while left > 0 {
+            let chunk = left.min(1 << 20) as u64;
+            let bytes = match unsafe { user_bytes(at, chunk) } {
+                Some(b) => b,
+                None => return if got > 0 { got as i64 } else { errno::EFAULT },
+            };
+            let r = match with_restart(|| {
+                crate::socket::recv(
+                    &core,
+                    bytes,
+                    flags as u32,
+                    // A non-peeking read past the first segment must not park the
+                    // caller; a peek is different, since peeking consumes nothing
+                    // and can be retried.
+                    if may_block { nonblock } else { true },
+                )
+            }) {
+                Ok(n) => n,
+                Err(e) => {
+                    // `EAGAIN` partway through is a normal end of what is
+                    // available, not a failure of the call: the bytes already
+                    // read are real and the caller is entitled to them.
+                    if got > 0 && e == errno::EAGAIN {
+                        return got as i64;
+                    }
+                    return if got > 0 { got as i64 } else { e };
+                }
+            };
+            if r == 0 {
+                return got as i64;
+            }
+            got += r;
+            at += r as u64;
+            left -= r as u64;
+            if (r as u64) < chunk || flags as u32 & MSG_PEEK != 0 {
+                return got as i64;
+            }
+        }
+        if flags as u32 & MSG_PEEK != 0 {
+            // Peeking past one segment would report the same bytes again.
+            return got as i64;
+        }
+    }
+    got as i64
+}
+
+/// The ceiling this kernel reports for each resource.
+///
+/// These are not enforced anywhere except as the ceiling `setrlimit` refuses to
+/// go past, and that is deliberate: reporting a limit nothing enforces would be
+/// a lie the caller acts on -- a program that measured its open descriptors
+/// against the reported `RLIMIT_NOFILE` and sized an array would be sized for a
+/// number the kernel then refuses to reach.
+///
+/// `RLIMIT_NOFILE` is the only one a real program sizes memory from, so it is
+/// also the only one with a number worth defending. The rest are reported as
+/// unlimited because nothing here consumes them: a stack that is not capped is
+/// bounded by the address space, and a core limit of zero simply means no core
+/// file, which is a property of this system's storage rather than a limit on
+/// the program.
+const RLIMIT_NOFILE_CEILING: u64 = 4096;
+
+/// `getrlimit(2)`.
+fn sys_getrlimit(resource: u64, rlim: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    if rlim == 0 {
+        return errno::EFAULT;
+    }
+    // Linux's resource numbers. Only `RLIMIT_NOFILE` has a number here; every
+    // other resource is unlimited, which is the honest answer for each of them
+    // rather than a refusal -- a program that asks about `RLIMIT_STACK` and is
+    // told `EINVAL` concludes it cannot have a stack.
+    const RLIMIT_NOFILE: u64 = 7;
+    const RLIM_INFINITY: u64 = u64::MAX;
+    let v = if resource == RLIMIT_NOFILE {
+        RLIMIT_NOFILE_CEILING
+    } else {
+        RLIM_INFINITY
+    };
+    // `struct rlimit` is two 64-bit words on this ABI.
+    let bytes = match unsafe { user_bytes(rlim, 16) } {
+        Some(b) => b,
+        None => return errno::EFAULT,
+    };
+    bytes[..8].copy_from_slice(&v.to_le_bytes());
+    bytes[8..].copy_from_slice(&v.to_le_bytes());
+    0
+}
+
+/// `setrlimit(2)`.
+fn sys_setrlimit(resource: u64, rlim: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    if rlim == 0 {
+        return errno::EFAULT;
+    }
+    let bytes = match unsafe { user_bytes(rlim, 16) } {
+        Some(b) => b,
+        None => return errno::EFAULT,
+    };
+    let mut cur = [0u8; 8];
+    let mut max = [0u8; 8];
+    cur.copy_from_slice(&bytes[..8]);
+    max.copy_from_slice(&bytes[8..]);
+    let (cur, max) = (u64::from_le_bytes(cur), u64::from_le_bytes(max));
+    // A soft limit above its own hard limit is meaningless, and Linux reports it
+    // rather than rounding it down, so that a program which miscomputed gets to
+    // find out that it miscomputed.
+    if cur > max {
+        return errno::EINVAL;
+    }
+    const RLIMIT_NOFILE: u64 = 7;
+    if resource == RLIMIT_NOFILE && max > RLIMIT_NOFILE_CEILING {
+        return errno::EPERM;
+    }
+    // Accepted and remembered by the shape of the call rather than stored: the
+    // ceiling above is the only limit this kernel has, and a program lowering its
+    // own soft limit below it is describing its own intent rather than asking
+    // the kernel for something.
+    0
+}
+
 /// `getsockname(2)`.
 fn sys_getsockname(fd: u64, addr: u64, addrlen: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     let task = match current_task() {
@@ -4451,14 +4802,41 @@ fn sys_getsockopt(fd: u64, level: u64, name: u64, val: u64, len: u64, _a6: u64) 
         Ok(c) => c,
         Err(e) => return e.into(),
     };
-    if len == 0 || len > 1024 {
+    if val == 0 {
+        return errno::EFAULT;
+    }
+    // `len` is a *pointer* to the caller's `socklen_t`, not the length itself.
+    //
+    // It was read as a length, which meant every call arrived here with a user
+    // address in the range check and was refused with `EINVAL` -- and the
+    // failure looks like nothing at all from the caller, because libxcb asks for
+    // `SO_SNDBUF` to decide whether to enlarge the send buffer and treats a
+    // failed query as "leave it alone". The option was never readable.
+    //
+    // A null `len` pointer is allowed by POSIX and means "do not report the
+    // length back", which is why it is checked rather than dereferenced
+    // unconditionally.
+    let want = if len == 0 {
+        1024
+    } else {
+        match user_read_u32(len) {
+            Some(n) => n as usize,
+            None => return errno::EFAULT,
+        }
+    };
+    // The kernel's own buffer is the ceiling. A caller asking for more than any
+    // option here occupies is asking for a length, not for that much data, and
+    // is told what the real length is rather than refused: the value is still
+    // useful, and a truncated write into a smaller buffer is what the `socklen_t`
+    // is there to let the caller find out about.
+    let want = want.min(1024);
+    if want < 4 {
         return errno::EINVAL;
     }
     // Staged in a kernel buffer and copied out afterwards, so the option is
     // either fully written or not written at all. Writing straight into the
     // caller's memory would leave a partial value behind on a fault.
     let mut buf = [0u8; 1024];
-    let want = len as usize;
     let written = match crate::socket::getopt(&core, level as u32, name as u32, &mut buf[..want])
     {
         Ok(n) => n,
@@ -4469,6 +4847,9 @@ fn sys_getsockopt(fd: u64, level: u64, name: u64, val: u64, len: u64, _a6: u64) 
         None => return errno::EFAULT,
     };
     dst[..written].copy_from_slice(&buf[..written]);
+    if len == 0 {
+        return 0;
+    }
     match user_write_u32(len, written as u32) {
         Ok(()) => 0,
         Err(e) => e,
@@ -4488,6 +4869,11 @@ fn sys_fcntl(fd: u64, request: u64, arg: u64, _a4: u64, _a5: u64, _a6: u64) -> i
     };
     const F_GETFL: u64 = 3;
     const F_SETFL: u64 = 4;
+    // Linux's `FD_CLOEXEC`, and `F_GETFD`/`F_SETFD` are the commands that read
+    // and write it.
+    const FD_CLOEXEC: u32 = 1;
+    const F_GETFD: u64 = 1;
+    const F_SETFD: u64 = 2;
     match request {
         // The access mode comes back too, because that is what `F_GETFL` means:
         // a caller asking "can I write this descriptor" has to be told no when
@@ -4504,9 +4890,24 @@ fn sys_fcntl(fd: u64, request: u64, arg: u64, _a4: u64, _a5: u64, _a6: u64) -> i
             Ok(()) => 0,
             Err(e) => e.into(),
         },
-        // Not silently ignored: a caller that set `FD_CLOEXEC` and did not get
-        // it must be able to tell, because the difference is a descriptor that
-        // outlives the exec it was meant to die in.
+        // The descriptor's own flags, which is where `FD_CLOEXEC` lives. It is
+        // a different word from the status flags above because the two are
+        // independent: `F_SETFL` says how the descriptor behaves now, `F_SETFD`
+        // says when it dies. A caller that set `FD_CLOEXEC` and did not get it
+        // has a descriptor that outlives the exec it was meant to die in, and
+        // that difference is not something the caller can detect for itself.
+        F_GETFD => match crate::vfs::fdtab::fd_cloexec(task, fd as usize) {
+            Ok(cloexec) => (if cloexec { FD_CLOEXEC } else { 0 }) as i64,
+            Err(e) => e.into(),
+        },
+        F_SETFD => match crate::vfs::fdtab::set_fd_cloexec(
+            task,
+            fd as usize,
+            arg as u32 & FD_CLOEXEC != 0,
+        ) {
+            Ok(()) => 0,
+            Err(e) => e.into(),
+        },
         _ => errno::ENOSYS,
     }
 }
