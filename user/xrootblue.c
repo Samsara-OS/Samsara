@@ -269,6 +269,49 @@ int main(int argc, char** argv) {
         note("xrootblue: cannot read the root window back\n");
     }
 
+    /* Watch the pointer for a while.
+     *
+     * A pointer that is being fed and a pointer that can be seen are two
+     * different claims, and on this system only the first is provable by looking
+     * at the screen: the server is built with no font files, and the default
+     * root cursor is a glyph, so a live pointer may simply have nothing to draw
+     * itself with. Asking the server where the pointer is settles it without
+     * depending on anything being rendered.
+     *
+     * The position is warped to a known place first, so the first reading is a
+     * known value rather than whatever the server had. Every distinct position
+     * seen after that is movement this program did not cause.
+     */
+    {
+        int screen_num = DefaultScreen(dpy);
+        Window r = RootWindow(dpy, screen_num);
+        XWarpPointer(dpy, None, r, 0, 0, 0, 0, 10, 10);
+        XSync(dpy, False);
+
+        Window qroot, qchild;
+        int rx = -1, ry = -1, wx = -1, wy = -1;
+        int mask = 0, seen = 0, first_x = -1, first_y = -1, last_x = -1, last_y = -1;
+        char pm[7];
+        for (int i = 0; i < 20; i++) {
+            if (XQueryPointer(dpy, r, &qroot, &qchild, &rx, &ry, &wx, &wy, &mask)) {
+                if (rx != last_x || ry != last_y) {
+                    if (seen == 0) {
+                        first_x = rx;
+                        first_y = ry;
+                    }
+                    last_x = rx;
+                    last_y = ry;
+                    seen++;
+                }
+            }
+            struct timespec nap = {0, 500 * 1000 * 1000};
+            nanosleep(&nap, NULL);
+        }
+        hex6(pm, (unsigned long)(last_x < 0 ? 0 : last_x));
+        note("xrootblue: pointer moved through %d positions, first (%d,%d) last (%d,%d)\n",
+             seen, first_x, first_y, last_x, last_y);
+    }
+
     XFreeGC(dpy, gc);
     XCloseDisplay(dpy);
     note("xrootblue: done\n");

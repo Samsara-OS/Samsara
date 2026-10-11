@@ -87,6 +87,11 @@ pub const PROG_XSERVER: usize = 19;
 pub const PROG_XKBCOMP: usize = 20;
 /// Index of `xrootblue`, the X client that paints the root window.
 pub const PROG_XROOTBLUE: usize = 21;
+/// Index of `mousetest`, the program that reads the pointing device's event
+/// stream.
+///
+/// Appended last, like every index here.
+pub const PROG_MOUSETEST: usize = 22;
 
 /// A boot-time user-space program.
 pub(crate) struct Program {
@@ -99,7 +104,7 @@ pub(crate) struct Program {
     pub(crate) image: &'static [u8],
 }
 
-pub(crate) const PROGRAMS: [Program; 22] = [
+pub(crate) const PROGRAMS: [Program; 23] = [
     Program {
         name: "hello",
         endpoint: None,
@@ -297,6 +302,19 @@ pub(crate) const PROGRAMS: [Program; 22] = [
         root: false,
         image: include_bytes!("../../target/user-xrootblue.elf"),
     },
+    // mousetest, which reads `/dev/mouse0` and `/dev/input/event0` and prints
+    // what arrives. Spawned at boot like socktest, and for the same reason: the
+    // driver can decode every packet correctly and still be unreachable from
+    // user space, and only a program that opens the node can tell those apart.
+    //
+    // Root, because it reads the controller's devices before a session exists
+    // and the input nodes are only reachable before the filesystem is built.
+    Program {
+        name: "mousetest",
+        endpoint: None,
+        root: true,
+        image: include_bytes!("../../target/user-mousetest.elf"),
+    },
 ];
 
 /// Check that every `PROG_*` constant is the index of the entry it names.
@@ -359,6 +377,7 @@ const _: () = {
         else if same!(n, "Xfbdev") { PROG_XSERVER }
         else if same!(n, "xkbcomp") { PROG_XKBCOMP }
         else if same!(n, "xrootblue") { PROG_XROOTBLUE }
+        else if same!(n, "mousetest") { PROG_MOUSETEST }
         else { i };
         assert!(
             i == expected,
@@ -754,6 +773,13 @@ pub fn start_first_user() {
     // so a user program cannot start any of them. Spawned as the first user so
     // its result lands on the console before anything else writes there.
     spawn_or_warn(PROG_SOCKTEST);
+
+    // mousetest, which opens the pointing device's node and reports what comes
+    // out. Same reasoning as socktest: a driver can be correct and unreachable,
+    // and the only thing that tells those apart is a program opening the node.
+    // It runs before `init` builds the filesystem, while the device nodes are
+    // the only input path there is.
+    spawn_or_warn(PROG_MOUSETEST);
 
     // The console pty's two ends. `consoled` writes keystrokes into the master
     // and the terminal reads the master's output; the getty reads and writes the

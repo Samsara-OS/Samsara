@@ -129,6 +129,35 @@ static void xserver(void) {
         (char*)"/dev/fb0",
         (char*)"-nolisten", (char*)"tcp",
         (char*)"-noreset",
+        // The input devices, named rather than left to a default that does not
+        // exist here.
+        //
+        // The server is built without the driver-module machinery -- there is no
+        // loader in it to load a driver with -- and the framebuffer driver it
+        // does have creates no input devices of its own. So without these two
+        // options the server comes up with a pointer that nothing moves and a
+        // keyboard that types nothing, and both look like a working display with
+        // an input problem rather than a display server that was never told
+        // there is input hardware.
+        //
+        // The `driver,,device=` spelling rather than a bare path, and the commas
+        // are what make it work.
+        //
+        // A bare `/dev/input/event0` does get a pointer created -- the path is
+        // taken as the driver name -- and then fails at device-init with
+        // "Couldn't find pointer driver /dev/input/event0". The server does have
+        // a rule that picks its evdev driver for any path under
+        // `/dev/input/event`, but that rule lives in the routine which reads the
+        // `key=value` options, and it is only called when the argument has any.
+        // No options, no options parser, no auto-selection: the path is taken at
+        // face value as the name of a driver to look up, and nothing is called
+        // that name.
+        //
+        // So the name is given, and the empty field between the two commas keeps
+        // the option list going long enough for the device to be named in it.
+        // That is the spelling the server's own comment documents.
+        (char*)"-mouse", (char*)"evdev,,device=/dev/input/event0",
+        (char*)"-keybd", (char*)"evdev,,device=/dev/input/event0",
         NULL,
     };
 

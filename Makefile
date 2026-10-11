@@ -165,6 +165,7 @@ user-bins: $(PORT_STAMPS)
 	@# written this way because they do not link mlibc at all.
 	@sh user/build-chhello.sh
 	@sh user/build-socktest.sh
+	@sh user/build-mousetest.sh
 	@sh user/build-mkpasswd.sh
 	@sh user/build-init.sh
 	@sh user/build-xrootblue.sh
