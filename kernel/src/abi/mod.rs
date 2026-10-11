@@ -1984,9 +1984,78 @@ fn ioctl_arg_len(cmd: u32) -> Option<usize> {
             Some(core::mem::size_of::<FbVarScreeninfo>())
         }
         FBIOGET_FSCREENINFO => Some(core::mem::size_of::<FbFixScreeninfo>()),
+        // Linux input devices, `_IO*('E', ...)`. Matched on the *type* field
+        // rather than listed, because there are a couple of dozen requests and
+        // they differ in size, and the size is the one thing the request already
+        // carries: `_IOC_SIZE` is set by whoever built the number, which is the
+        // code that knows what it is about to be handed.
+        //
+        // A rule by type is what makes the whole family reachable rather than
+        // the two requests we happened to think of. The alternative is what this
+        // table was doing, and it fails in a way that is very hard to read: the
+        // request is refused as unknown before it reaches the driver, so a
+        // program that opens an input device, reads a perfect stream of events
+        // from it and then asks what the device can do gets `ENOTTY` -- and
+        // concludes the device is broken, rather than that the answer was never
+        // on its way.
+        _ if cmd >> IOC_TYPE_SHIFT & IOC_TYPE_MASK == EVDEV_IOCTL_TYPE => {
+            // Bounded like every other length here, and for the same reason: this
+            // is how many bytes get copied between the caller and the driver.
+            Some(((cmd >> IOC_SIZE_SHIFT) & IOC_SIZE_MASK).min(4096) as usize)
+        }
         _ => None,
     }
 }
+
+/// Whether `cmd`'s argument is the value itself rather than a pointer to it.
+///
+/// Only the input-event family has any, and only in one number range: `0x90`
+/// onwards is where its "do this thing to the whole device" requests live, and
+/// they all take an `int` by value. Everything a driver has to copy in or out
+/// is below that, and stays a pointer.
+///
+/// Asked by number rather than by size, because size cannot tell them apart: a
+/// request that carries a four-byte structure through a pointer and a request
+/// that carries a four-byte integer by value are the same number on the wire,
+/// and only the caller knows which one it wrote.
+fn ioctl_arg_is_value(cmd: u32) -> bool {
+    if cmd >> IOC_TYPE_SHIFT & IOC_TYPE_MASK != EVDEV_IOCTL_TYPE {
+        return false;
+    }
+    let nr = cmd & 0xff;
+    (0x90..=0x9f).contains(&nr)
+}
+
+/// Carry out a request whose argument is a value.
+///
+/// The value is passed through as a kernel buffer of its own size, so the
+/// driver is handed it the same way as any other request and cannot tell -- which
+/// is the point: a driver that has to know whether it was given a value or a
+/// pointer is a driver that will eventually be wrong about it.
+fn dispatch_value_ioctl(task: usize, fd: u64, cmd: u32, arg: u64) -> i64 {
+    let width = ((cmd >> IOC_SIZE_SHIFT) & IOC_SIZE_MASK) as u64;
+    let width = width.clamp(1, 8) as usize;
+    let mut data = alloc::vec![0u8; width];
+    data[..width].copy_from_slice(&arg.to_le_bytes()[..width]);
+    let node = match crate::vfs::fdtab::get(task, fd as usize) {
+        Ok(node) => node,
+        Err(e) => return e.into(),
+    };
+    match node.ioctl(cmd, &mut data) {
+        Ok(()) => 0,
+        Err(crate::vfs::FsError::NotSupported) => errno::ENOTTY,
+        Err(e) => e.into(),
+    }
+}
+
+/// `_IOC` encoding, for requests that are described by their number rather than
+/// listed one at a time.
+const IOC_TYPE_SHIFT: u32 = 8;
+const IOC_TYPE_MASK: u32 = 0xff;
+const IOC_SIZE_SHIFT: u32 = 16;
+const IOC_SIZE_MASK: u32 = 0x3fff;
+/// The type letter Linux's input-event interface uses.
+const EVDEV_IOCTL_TYPE: u32 = b'E' as u32;
 
 /// Dispatch a terminal/device control request through the descriptor's vnode.
 fn sys_ioctl(fd: u64, request: u64, arg: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
@@ -2002,6 +2071,16 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64, _a4: u64, _a5: u64, _a6: u64) -> i
         Some(len) => len,
         None => return errno::ENOTTY,
     };
+    // Some requests carry their argument *in* the word rather than behind it.
+    //
+    // `ioctl(fd, EVIOCGRAB, 1)` is the spelling, and there is no address 1 in
+    // it. Every other request here takes a pointer, and a driver that is handed
+    // the raw value can read it without the kernel first trying to copy from an
+    // address that was never one -- which fails, and is reported as the request
+    // being unknown rather than as the mistake it was.
+    if ioctl_arg_is_value(cmd) {
+        return dispatch_value_ioctl(task, fd, cmd, arg);
+    }
     // Stash the raw argument for `TIOCSCTTY`, the one request that takes a
     // pointer. It has to be readable from the driver without being copied,
     // because the pointer is null in the ordinary case and copying would mean
