@@ -60,6 +60,19 @@ impl AddressSpace {
         Self { root_phys }
     }
 
+    /// The physical address backing a byte in *this* address space.
+    ///
+    /// For the futex path, which needs a physical address rather than a virtual
+    /// one: the word a thread waits on has to be comparable between two tasks,
+    /// and the two tasks have different virtual mappings for it in general.
+    ///
+    /// Returns `None` for the scheduler's own context, which has no user address
+    /// space and so has nothing to translate.
+    pub fn current_user_aspace_phys(virt: usize) -> Option<usize> {
+        let root = crate::task::sched::current_as_root()?;
+        AddressSpace::from_root(root).translate(virt).map(|(p, _)| p)
+    }
+
     /// Clone every upper-half PML4 entry (kernel mappings) from `src`.
     pub fn clone_kernel_half(&mut self, src_root_phys: usize) {
         let src = unsafe { &*(super::phys_to_virt(src_root_phys) as *const Table) };

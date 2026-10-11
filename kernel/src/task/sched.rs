@@ -960,6 +960,82 @@ pub fn with_current<F: FnOnce(&mut Task)>(f: F) {
 
 /// Physical root (CR3) of the currently executing process's address space,
 /// if it is a user process.
+/// Duplicate the current task for `clone(2)`, starting it at `child_stack` with
+/// `%fs` set to `tls`.
+///
+/// The task is otherwise identical to a `fork` child: its own copy of the address
+/// space, its own descriptor table, its own session and process identity. The
+/// name carries the parent's, because a thread is its parent's work and naming
+/// every thread after the program that made it is what makes a log readable.
+///
+/// The two things `fork` cannot do are here: the child begins at an address the
+/// caller chose, and its thread pointer is one the caller chose. Both are what
+/// make the result a thread rather than a second copy of the program, and both
+/// are ignored by a caller that only wanted another process -- which is why
+/// `clone` is refused without a stack rather than being allowed to mean `fork`.
+pub fn clone_current(child_stack: usize, tls: usize) -> Result<TaskId, i64> {
+    let cur = CURRENT_ID.load(Ordering::Relaxed);
+    if cur == SCHEDULER_ID {
+        return Err(crate::abi::errno::EPERM);
+    }
+
+    let (name, as_root, io, args, env, cwd, pgid, sid, _fs) = {
+        let g = SCHED.lock();
+        let t = g.tasks.get(&TaskId(cur)).expect("unknown running task");
+        (
+            t.name.clone(),
+            t.as_root,
+            t.io_allow,
+            t.args.clone(),
+            t.env.clone(),
+            t.cwd.clone(),
+            t.pgid,
+            t.sid,
+            t.fs_base,
+        )
+    };
+
+    let cr3 = match as_root {
+        Some(root) => crate::memory::user_map::clone_user_as(root).map_err(|e| e)?,
+        None => return Err(crate::abi::errno::EPERM),
+    };
+
+    let mut g = SCHED.lock();
+    let id = g.alloc_id();
+    let mut task = Task::new_forked(id, &name, cr3);
+    task.io_allow = io;
+    task.args = args;
+    task.env = env;
+    task.cwd = cwd;
+    task.pgid = pgid;
+    task.sid = sid;
+    // The whole point of the extra arguments: a thread's stack is the caller's,
+    // and its thread-local block is the caller's to name.
+    task.fs_base = tls;
+    task.user_stack = Some(child_stack);
+    task.is_thread = true;
+    g.tasks.insert(id, task);
+    Ok(id)
+}
+
+/// Wake tasks blocked on the futex word at physical address `phys`.
+///
+/// Kept honest by its name and not by its body: nothing sleeps on a futex in
+/// this kernel -- [`crate::abi::sys_futex`] yields instead -- so this reports
+/// zero and the distinction is that a caller reading it learns the wait side is
+/// a yield rather than a sleep. Writing a real waker here would mean writing the
+/// matching sleep first; putting the counter in without the wake would report
+/// wakeups that did not happen.
+pub fn wake_futex_waiters(_phys: usize) -> usize {
+    0
+}
+
+/// The physical page-table root of the running task's address space.
+///
+///  for the scheduler itself, which has no user half.
+/// The physical page-table root of the running task's address space.
+///
+/// None for the scheduler itself, which has no user half.
 pub fn current_as_root() -> Option<usize> {
     let id = CURRENT_ID.load(Ordering::Relaxed);
     if id == SCHEDULER_ID {

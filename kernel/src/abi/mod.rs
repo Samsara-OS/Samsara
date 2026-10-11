@@ -205,6 +205,16 @@ pub mod nr {
     pub const DMA_FREE: u64 = 22;
     /// Duplicate the calling process: `()` -> child pid, `0` in the child.
     pub const FORK: u64 = 23;
+    /// Linux's `clone(2)`: `(flags, child_stack, ptid, ctid, tls) -> child tid`.
+    ///
+    /// The spelling mlibc's `pthread_create` uses. It is `fork` with two
+    /// additions: the child starts on a stack the caller supplies rather than on
+    /// a copy of the parent's, and the child's thread pointer can be set from
+    /// outside. Both matter for a thread and neither matters for a process, so
+    /// this is a second entry point rather than a change to `fork`.
+    pub const CLONE: u64 = 120;
+    /// Linux's `futex(2)`: `(uaddr, op, val, timeout, uaddr2, val3) -> ...`.
+    pub const FUTEX: u64 = 202;
     /// Replace the calling process's image with embedded program `prog`.
     pub const EXEC: u64 = 24;
     /// Block until process `pid` exits: `(pid, status_ptr)` -> 0.
@@ -932,6 +942,8 @@ pub fn register_defaults() {
     register(nr::DMA_ALLOC, sys_dma_alloc);
     register(nr::DMA_FREE, sys_dma_free);
     register(nr::FORK, sys_fork);
+    register(nr::CLONE, sys_clone);
+    register(nr::FUTEX, sys_futex);
     register(nr::EXEC, sys_exec);
     register(nr::WAITPID, sys_waitpid);
     register(nr::POLL, sys_poll);
@@ -1221,6 +1233,19 @@ fn sys_open(path: u64, path_len: u64, flags: u64, mode: u64, _a5: u64, _a6: u64)
         return open_ctty(task, accmode, flags & crate::vfs::F_SETFL_MASK);
     }
 
+    // Whether `O_CREAT` just made this file, which decides what `O_EXCL` means
+    // below.
+    //
+    // It has to be tracked rather than inferred from the flags after the fact,
+    // because the resolution above has two exits that both produce a node and
+    // the check that follows can only tell them apart if it was told which one
+    // ran. Before this was tracked, `O_CREAT|O_EXCL` was unconditionally
+    // refused -- so a caller asking to create a file that does not exist got
+    // `EEXIST` for a file that had not existed, and the operation could never
+    // succeed. `open(O_CREAT|O_EXCL)` was not partially broken; it was
+    // impossible, and it failed that way for a program creating its first file.
+    let mut just_created = false;
+
     let node = match crate::vfs::resolve_checked(&abs, &cred) {
         Ok(n) => n,
         Err(crate::vfs::FsError::NotFound) if flags & crate::vfs::O_CREAT != 0 => {
@@ -1233,15 +1258,22 @@ fn sys_open(path: u64, path_len: u64, flags: u64, mode: u64, _a5: u64, _a6: u64)
                 want,
                 &cred,
             ) {
-                Ok(n) => n,
+                Ok(n) => {
+                    just_created = true;
+                    n
+                }
                 Err(e) => return e.into(),
             }
         }
         Err(e) => return e.into(),
     };
 
-    // O_CREAT|O_EXCL: the file must not already exist.
-    if flags & (crate::vfs::O_CREAT | crate::vfs::O_EXCL) == crate::vfs::O_CREAT | crate::vfs::O_EXCL
+    // O_CREAT|O_EXCL: the file must not already exist. A file this call just
+    // created did not, which is the whole point of the flag -- and skipping the
+    // check for it is what makes the mode usable at all.
+    if !just_created
+        && flags & (crate::vfs::O_CREAT | crate::vfs::O_EXCL)
+            == crate::vfs::O_CREAT | crate::vfs::O_EXCL
     {
         return crate::abi::errno::EEXIST;
     }
@@ -3269,6 +3301,141 @@ fn sys_fork(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     }
 }
 
+/// Linux's `clone(2)`, which is what a C library's `pthread_create` is built on.
+///
+/// The child is a task in every respect `fork` makes it -- its own address space,
+/// its own descriptor table, its own task record -- and the two differences that
+/// make it a thread rather than a process are both honoured:
+///
+///   * `child_stack` is where the child starts. A thread's stack is allocated by
+///     the caller, which is what lets a thread's stack be reclaimed when the
+///     thread ends; a `fork` child always starts on the parent's stack.
+///
+///   * `tls` is the child's `%fs` base. A thread's thread-local block lives at the
+///     top of its own stack, so the caller has to be able to say where.
+///
+/// Neither is optional in practice. A child that started on the parent's stack
+/// would overwrite the parent's frames, and one that started with the parent's
+/// `%fs` would read its thread-local variables out of the wrong block -- both
+/// wrong in ways that only show up much later.
+///
+/// Flags are accepted and ignored except for the thread-only ones, which have no
+/// meaning here: there is no `CLONE_VM` (no shared address space, so every
+/// thread is its own process), and no `CLONE_FILES` (each has its own table).
+/// Passing an unknown flag is refused rather than ignored, because a caller
+/// that asked for shared memory and did not get it would be a caller whose
+/// program is silently wrong.
+fn sys_clone(
+    flags: u64,
+    child_stack: u64,
+    _ptid: u64,
+    _ctid: u64,
+    tls: u64,
+    _a6: u64,
+) -> i64 {
+    // Linux's `CLONE_*` bits. Only the ones this kernel can honour are named;
+    // everything else in the argument is refused below.
+    const CLONE_VM: u64 = 0x0000_0100;
+    const CLONE_FILES: u64 = 0x0000_0400;
+    const CLONE_THREAD: u64 = 0x0001_0000;
+    const CLONE_SETTLS: u64 = 0x0008_0000;
+    const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+    const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+
+    let known = CLONE_THREAD | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID;
+    if flags & !known != 0 {
+        // Name what was refused rather than which flag: the first caller to hit
+        // this wants to know that "shared address space" is the thing missing,
+        // and an errno does not say that.
+        crate::log::kwarn!(
+            "clone: refused {:#x}; this kernel gives every task its own address space and descriptor table",
+            flags & !known
+        );
+        return errno::EINVAL;
+    }
+
+    // A stack the caller did not supply is a real request for the parent copy,
+    // and `fork` already does that. It is refused rather than quietly satisfied
+    // so a caller that meant to pass a stack and got its argument wrong finds
+    // out here instead of on the first stack overflow.
+    if child_stack == 0 {
+        crate::log::kwarn!("clone: no child stack given");
+        return errno::EINVAL;
+    }
+
+    match crate::task::sched::clone_current(child_stack as usize, tls as usize) {
+        Ok(tid) => tid.0 as i64,
+        Err(e) => e,
+    }
+}
+
+/// Linux's `futex(2)`: `(uaddr, op, val, timeout, uaddr2, val3)`.
+///
+/// The wait side is the whole of it for a C library, and the wake side is three
+/// instructions. Both operate on a user-space word, so both validate the
+/// address first: a futex on an unmapped word is a bug in the caller, and the
+/// answer has to be an error rather than a fault in the kernel.
+///
+/// `FUTEX_WAIT` is *not* implemented as a sleep. A process waiting on a futex is
+/// waiting for another task in this kernel to run and store into it, and the
+/// scheduler is what makes that happen -- so the wait yields rather than
+/// blocking, which is both simpler and closer to correct: a sleep would wake on
+/// a timer whether or not the value had changed.
+fn sys_futex(
+    uaddr: u64,
+    op: u64,
+    val: u64,
+    _timeout: u64,
+    _uaddr2: u64,
+    _val3: u64,
+) -> i64 {
+    const FUTEX_WAIT: u64 = 0;
+    const FUTEX_WAKE: u64 = 1;
+    const FUTEX_PRIVATE_FLAG: u64 = 128;
+
+    let base_op = op & !(FUTEX_PRIVATE_FLAG | 0x7E0);
+
+    // Both directions need the word mapped, and it has to be a whole word
+    // inside one page: `user_bytes` refuses a range that straddles two, which is
+    // the right answer for a request naming an arbitrary buffer and the right one
+    // here, because a futex word split across a page boundary has no coherent
+    // physical address to hand to a waiter.
+    if unsafe { user_bytes(uaddr, 4) }.is_none() {
+        return errno::EFAULT;
+    }
+    let Some(phys) = crate::memory::vmm::AddressSpace::current_user_aspace_phys(uaddr as usize)
+    else {
+        return errno::EFAULT;
+    };
+
+    match base_op {
+        FUTEX_WAIT => {
+            // Linux's check, and it is not optional: storing the value before
+            // checking whether it already changed is the bug this rule exists to
+            // prevent, and it loses wakeups under exactly the contention the
+            // primitive is for.
+            let current =
+                unsafe { (crate::memory::phys_to_virt(phys) as *const u32).read_volatile() } as u64;
+            if current != val {
+                return errno::EAGAIN;
+            }
+            // Yield rather than sleep. See the note on `sys_futex`.
+            crate::task::sched::yield_now();
+            0
+        }
+        FUTEX_WAKE => {
+            let n = crate::task::sched::wake_futex_waiters(phys);
+            // Linux returns the number woken, which for a one-waiter
+            // implementation is always 0 or 1.
+            n as i64
+        }
+        _ => {
+            crate::log::kwarn!("futex: operation {base_op:#x} is not implemented");
+            errno::ENOSYS
+        }
+    }
+}
+
 fn sys_exec(prog: u64, argv: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     // argv is a user pointer to the new image's argument vector; the array and
     // its strings are copied before the address space is abandoned.
@@ -4402,7 +4569,9 @@ fn sys_link(
     }
     match crate::vfs::link_checked(&old_abs, &new_abs, &cred) {
         Ok(_) => 0,
-        Err(e) => e.into(),
+        Err(e) => {
+                    e.into()
+        }
     }
 }
 

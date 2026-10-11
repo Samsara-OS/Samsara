@@ -78,6 +78,23 @@ pub struct Task {
     /// each one resumes holding somebody else's thread pointer and faults on
     /// the first `%fs:` dereference.
     pub fs_base: usize,
+
+    /// Where a `clone(2)` child begins, when it was given somewhere other than a
+    /// copy of this task's stack.
+    ///
+    /// `None` for a task that resumes on the stack it inherited, which is every
+    /// task that was not created by `clone`. The distinction is the whole of what
+    /// separates a thread from a second copy of the program: same address space
+    /// shape, same descriptors, same everything -- except that this one starts
+    /// on a stack the caller allocated and will therefore be reclaimed with it.
+    pub user_stack: Option<usize>,
+
+    /// Created by `clone(2)` rather than `fork`.
+    ///
+    /// Carried rather than inferred so the two can be told apart later. A thread
+    /// exits when its entry function returns and the kernel is then responsible
+    /// for the stack it was given, which is a different teardown from a process's.
+    pub is_thread: bool,
     /// Ring-3 entry point and stack top (user threads only).
     pub user: Option<UserState>,
     /// IPC endpoint the process answers on (see [`crate::ipc`]).
@@ -144,6 +161,8 @@ impl Task {
             started: false,
             as_root: None,
             fs_base: 0,
+            user_stack: None,
+            is_thread: false,
             user: None,
             endpoint: 0,
             parent: None,
@@ -183,6 +202,8 @@ impl Task {
             started: false,
             as_root: Some(as_root),
             fs_base: 0,
+            user_stack: None,
+            is_thread: false,
             user: Some(UserState {
                 entry,
                 stack_top,
@@ -232,6 +253,8 @@ impl Task {
             started: true,
             as_root: Some(as_root),
             fs_base: 0,
+            user_stack: None,
+            is_thread: false,
             user: None,
             endpoint: 0,
             parent: None,

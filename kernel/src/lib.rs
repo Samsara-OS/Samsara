@@ -214,10 +214,14 @@ fn seed_userland() {
         }
     }
 
-    // `create_as` resolves the parent rather than creating it, so these two come
-    // first.
-    let _ = vfs::create_as("/bin", vfs::NodeKind::Dir, 0, 0, 0o755);
-    let _ = vfs::create_as("/test", vfs::NodeKind::Dir, 0, 0, 0o755);
+    // `create_as` resolves the parent rather than creating it, so the whole chain
+    // to each image's directory has to exist first. `/usr` and `/usr/bin` are
+    // here for the display server alone, and are the kernel's because the
+    // server is placed before user space runs; `user/init.c` also creates them,
+    // and its `mkdir` then finds them already there and says nothing.
+    for d in ["/bin", "/test", "/usr", "/usr/bin"] {
+        let _ = vfs::create_as(d, vfs::NodeKind::Dir, 0, 0, 0o755);
+    }
 
     // The one real binary the rest of the system is built on. Everything else
     // under `/bin` is a symlink to it, and `user/init.c` asks busybox to make
@@ -227,6 +231,20 @@ fn seed_userland() {
     // `busybox ls` works -- which reads as a broken kernel rather than a
     // forgotten regeneration step.
     place(crate::user::PROGRAMS[crate::user::PROG_BUSYBOX].image, "/bin/busybox");
+
+    // The display server, under `/usr/bin` because it is not the system userland
+    // and belongs at its `pkg-config` name. Placed as a file rather than only
+    // embedded so that `user/init.c` can start it, which it must: the keyboard
+    // database the server needs does not exist until user space has written it,
+    // and the kernel cannot wait for that -- it starts this program's siblings
+    // and then hands the CPU to the scheduler, so a wait here is a wait before
+    // anything can make the thing being waited for happen.
+    place(crate::user::PROGRAMS[crate::user::PROG_XSERVER].image, "/usr/bin/Xfbdev");
+
+    // xkbcomp, next to the server that runs it. The server writes a keymap
+    // source into a pipe and executes this by absolute path, so the name is not
+    // a convention -- it is the string in the server's own binary.
+    place(crate::user::PROGRAMS[crate::user::PROG_XKBCOMP].image, "/usr/bin/xkbcomp");
 
     // mkpasswd and getty are this system's own programs rather than applets, so
     // they are real images. getty in particular could not be a link: the session's

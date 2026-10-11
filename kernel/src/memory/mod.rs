@@ -33,7 +33,22 @@ pub const PHYSMAP_BASE: usize = 0xFFFF_FFFF_8000_0000;
 pub const HEAP_VIRT_BASE: usize = 0xFFFF_FF00_0000_0000;
 
 /// Initial size of the kernel heap.
-pub const HEAP_SIZE: usize = 64 * 1024 * 1024;
+///
+/// 192 MiB rather than 64, and the reason is a single allocation. `execve(2)`
+/// reads a program image into a `Vec<u8>` before loading it, so the largest
+/// program in the system has to fit in the heap *twice over* -- once for the
+/// image and once for the frames it is loaded into -- and it has to fit at the
+/// moment it is started rather than at boot.
+///
+/// The display server is 11 MB, and at 64 MiB the system booted to a login
+/// prompt and then panicked in `alloc` the first time anything started it:
+//
+//     EMERG: KERNEL PANIC: memory allocation of 11656296 bytes failed
+//
+// which is a size the machine had free. The heap is virtual and grows into the
+/// physical memory that exists, so on a machine with none this reserves
+/// nothing; on one with some, it is not a cost.
+pub const HEAP_SIZE: usize = 192 * 1024 * 1024;
 
 /// Base virtual address of the device MMIO window allocator.
 ///

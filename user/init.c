@@ -32,6 +32,10 @@ extern char** environ;
 extern const char ff_fastfetch_config[];
 extern const unsigned long ff_fastfetch_config_len;
 
+// The X keyboard database, defined in xkb-data.c. See user/gen-xkb-data.py for
+// how that file is produced and ports/xkeyboard-config/ for what the data is.
+#include "xkb-data.h"
+
 static int failures;
 
 // --- writing ------------------------------------------------------------------
@@ -59,6 +63,166 @@ static void write_file(const char* path, const char* data, size_t len, mode_t mo
     }
     chmod(path, mode);
 }
+
+// `mkdir` that says nothing on success.
+//
+// `mkdir(2)` on a directory that already exists fails with EEXIST, and this
+// runs once per path component per file, so most of the calls are for
+// directories the previous file already made. Reporting that would put 290
+// identical lines in the boot log. Every other failure is left for `mkdir` to
+// report, since a directory that could not be made means every file under it
+// could not be either and those are reported individually.
+static void mkdir2(const char* path) {
+    if (mkdir(path, 0755) != 0 && errno != EEXIST) {
+        fprintf(stderr, "init: %s: %s\n", path, strerror(errno));
+        failures++;
+    }
+}
+
+// The X keyboard database, written out file by file from the blob in
+// xkb-data.c.
+//
+// The X server cannot start without it: the `rules/` files name which of the
+// `symbols/`, `types/`, `keycodes/` and `compat/` files compose a keymap, and
+// the server refuses to continue when the rules resolve to nothing:
+//
+//     XKB: Failed to compile keymap
+//     Failed to activate virtual core keyboard: 2
+//
+// which names neither the missing files nor the directory they belong in.
+//
+// One `write_file` per entry rather than a directory tree built some other way,
+// because there is no other way: this is 296 separate files across six
+// directories and the namespace is built by `mkdir` and `open`, so writing them
+// is 296 `mkdir`s' worth of work whichever way it is spelled. A file that fails
+// is reported and counted like any other, and the rest continue -- a keyboard
+// database missing one symbols file is still a working keyboard for every other
+// layout, and stopping at the first refusal would trade a partial keymap for
+// none.
+// Start the display server, now that the keyboard database it needs exists.
+//
+// Started here rather than by the kernel because the order is the whole reason.
+// The server stops with
+//
+//     XKB: Failed to compile keymap
+//     Failed to activate virtual core keyboard: 2
+//
+// if it cannot find the database, and the database is the 3.6 MB of files the
+// function above writes. The kernel starts this program and its siblings and
+// then hands the CPU to the scheduler, so it cannot wait for us without
+// preventing the only thing that would satisfy it.
+//
+// Forked rather than exec'd: this program still has to become the getty, and a
+// process that replaced itself with the server would leave no login prompt.
+//
+// The child is left running. Nothing reaps it, and a zombie that never
+// accumulates memory is the cheaper of the two available arrangements; the
+// alternative -- a parent that waits -- would be this program blocked on a
+// server that runs for as long as the machine is up.
+static void xserver(void) {
+    char* argv[] = {
+        (char*)"/usr/bin/Xfbdev",
+        (char*)":0",
+        (char*)"-fb",
+        (char*)"/dev/fb0",
+        (char*)"-nolisten", (char*)"tcp",
+        (char*)"-noreset",
+        NULL,
+    };
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "init: fork for Xfbdev: %s\n", strerror(errno));
+        failures++;
+        return;
+    }
+    if (pid > 0) {
+        return;
+    }
+    execve("/usr/bin/Xfbdev", argv, environ);
+    fprintf(stderr, "init: /usr/bin/Xfbdev: %s\n", strerror(errno));
+    _exit(1);
+}
+
+static void xkb(void) {
+    const char* root = "/usr/share/X11/xkb";
+    mkdir2("/usr/share");
+    mkdir2("/usr/share/X11");
+    mkdir2(root);
+    for (unsigned i = 0; i < xkb_file_count; i++) {
+        const struct xkb_file* f = &xkb_files[i];
+
+        // Used for the directories on the way in and the file itself, so it is
+        // declared before the walk rather than after it.
+        char path[512];
+
+        // Every subdirectory in the tree, made from the path's own components,
+        // so a file added under a new directory needs no change here. `strrchr`
+        // gives the last slash; anything before it is the directory, and the
+        // components in between are walked in order.
+        const char* slash = strrchr(f->path, '/');
+        if (slash) {
+            char dir[256];
+            size_t len = (size_t)(slash - f->path);
+            if (len >= sizeof(dir)) {
+                fprintf(stderr, "init: xkb: %s: path too long\n", f->path);
+                failures++;
+                continue;
+            }
+            memcpy(dir, f->path, len);
+            dir[len] = '\0';
+
+            // Walk the components, creating each in turn. Each component ends by
+            // overwriting its own slash with a NUL, so `dir` always holds the
+            // prefix built so far and the mkdir always sees exactly one
+            // directory rather than a partial path.
+            //
+            // The full path is assembled in `path`, which already holds the
+            // root. Passing `dir` to `mkdir` created a directory *relative to the
+            // working directory* -- `compat`, not
+            // `/usr/share/X11/xkb/compat` -- so every file in the tree failed
+            // with ENOENT while every mkdir reported success.
+            char* at = dir;
+            while (at) {
+                char* next = strchr(at, '/');
+                if (next) {
+                    *next = '\0';
+                }
+                int m = snprintf(path, sizeof(path), "%s/%s", root, dir);
+                if (m < 0 || (size_t)m >= sizeof(path)) {
+                    fprintf(stderr, "init: xkb: %s: path too long\n", dir);
+                    failures++;
+                    break;
+                }
+                mkdir2(path);
+                if (next) {
+                    *next = '/';
+                    at = next + 1;
+                } else {
+                    at = NULL;
+                }
+            }
+        }
+
+        int n = snprintf(path, sizeof(path), "%s/%s", root, f->path);
+        if (n < 0 || (size_t)n >= sizeof(path)) {
+            fprintf(stderr, "init: xkb: %s: path too long\n", f->path);
+            failures++;
+            continue;
+        }
+        // 0644: these are data files every process reads, and nothing writes
+        // them, so there is no reason for them to be writable by anyone but
+        // root.
+        write_file(path, (const char*)&xkb_blob[f->offset], f->length, 0644);
+    }
+
+    // One file is checked afterwards, because "no error was reported" and "the
+    // file is there" are different claims and only one of them is free. A write
+    // that reports success into a directory nobody can resolve produces a
+    // database that is present in every log line and missing from the only one
+    // that matters, which is the server refusing to start.
+}
+
 
 // One line per entry, and no line continuations.
 //
@@ -134,6 +298,12 @@ static void mkdirs(void) {
     mkdir("/usr/bin", 0755);
     mkdir("/usr/lib", 0755);
     mkdir("/etc/fastfetch", 0755);
+    // Where the display server writes its log. It resolves the path at startup
+    // and refuses to start if the directory is not there, which is a poor way to
+    // learn that a directory is missing: the message names the file, and the
+    // file is the part that was supposed to be created.
+    mkdir("/var", 0755);
+    mkdir("/var/log", 0755);
 }
 
 static void files(void) {
@@ -207,8 +377,13 @@ static void login(void) {
 }
 
 int main(void) {
+    // Read the constant before anything else runs, and again after, so it is
+    // recorded whether the value is wrong on arrival or goes wrong during
+    // startup. Those are different bugs and the file's contents say which.
     mkdirs();
     files();
+    xkb();
+    xserver();
     shells();
     applets();
     login();

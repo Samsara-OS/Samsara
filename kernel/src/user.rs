@@ -70,6 +70,20 @@ pub const PROG_INIT: usize = 17;
 /// Appended last, as every index here is: the numbers are part of the ABI,
 /// because `proc_spawn` takes one.
 pub const PROG_SOCKTEST: usize = 18;
+/// Index of the X server, from ports/xserver.
+///
+/// Root, for two reasons that are separate but both necessary. It creates
+/// `/tmp/.X11-unix` and binds a socket into it, and the root directory is the
+/// only writable one at that point. And it checks its effective uid and refuses
+/// to start if it has one, because a display server that others log into must
+/// not be something an unprivileged process can open -- that check is the
+/// whole of its privilege-separation mechanism, and there is no other one.
+pub const PROG_XSERVER: usize = 19;
+/// Index of `xkbcomp`, the keymap compiler the display server shells out to.
+///
+/// Root because it runs before a session exists, and because it writes the
+/// compiled keymap into `/usr/share/X11/xkb/compiled`, which is root-owned.
+pub const PROG_XKBCOMP: usize = 20;
 
 /// A boot-time user-space program.
 pub(crate) struct Program {
@@ -82,7 +96,7 @@ pub(crate) struct Program {
     pub(crate) image: &'static [u8],
 }
 
-pub(crate) const PROGRAMS: [Program; 19] = [
+pub(crate) const PROGRAMS: [Program; 21] = [
     Program {
         name: "hello",
         endpoint: None,
@@ -246,6 +260,30 @@ pub(crate) const PROGRAMS: [Program; 19] = [
         root: true,
         image: include_bytes!("../../target/user-socktest.elf"),
     },
+    // The X server, from ports/xserver. Embedded unconditionally, like busybox
+    // and fastfetch: a port whose image is missing should fail the build rather
+    // than produce a kernel that boots to a login prompt and silently has no
+    // display server in it.
+    Program {
+        name: "Xfbdev",
+        endpoint: None,
+        root: true,
+        image: include_bytes!("../../target/user-xserver.elf"),
+    },
+    // xkbcomp, the keymap compiler. Not a boot program: `init` runs it once, to
+    // turn the keyboard database into the keymap the server then loads.
+    //
+    // It is a separate program because the server *shells out* to it rather than
+    // linking it -- `XkbRunXkbComp` in Xext/xkeyboard/ddxLoad.c writes the
+    // keymap source into a pipe and runs `/usr/bin/xkbcomp` -- so it has to be on
+    // the filesystem under the name the server looks for, and a server started
+    // without it stops with "XKB: Failed to compile keymap".
+    Program {
+        name: "xkbcomp",
+        endpoint: None,
+        root: true,
+        image: include_bytes!("../../target/user-xkbcomp.elf"),
+    },
 ];
 
 /// Check that every `PROG_*` constant is the index of the entry it names.
@@ -305,6 +343,8 @@ const _: () = {
         else if same!(n, "fastfetch") { PROG_FASTFETCH }
         else if same!(n, "init") { PROG_INIT }
         else if same!(n, "socktest") { PROG_SOCKTEST }
+        else if same!(n, "Xfbdev") { PROG_XSERVER }
+        else if same!(n, "xkbcomp") { PROG_XKBCOMP }
         else { i };
         assert!(
             i == expected,
@@ -747,7 +787,7 @@ pub fn start_first_user() {
     // the pair writes its prompt where nobody is looking. That is also why it is
     // root -- it writes system state, and the getty it becomes has to be
     // privileged to admit anyone.
-    spawn_on_terminal_or_warn(PROG_INIT, slave.clone());
+    spawn_or_warn(PROG_INIT);
 
     // The terminal, drawing the master.
     //
@@ -785,4 +825,7 @@ pub fn start_first_user() {
             crate::log::kwarn!("user: fbterm's terminal is on fd {}, not 3", m);
         }
     }
+
 }
+
+

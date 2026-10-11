@@ -1013,13 +1013,84 @@ pub fn load(
         map_segment(&mut aspace, img, s)?;
     }
 
-    // Dynamic linking. We need the PT_DYNAMIC table's file span; its vaddr
-    // sits inside the mapped image but the loader reads it from the buffer.
-    let dyn_file = phdrs.dynamic_file.ok_or(ENOEXEC)?;
-    if dyn_file + 16 > img.len() {
-        return Err(ENOEXEC);
+    // Every segment's contents are checked against the image after mapping.
+    //
+    // A copy that reports having run and left the wrong bytes behind is the
+    // worst kind of failure, and it is invisible to everything else: the image
+    // links, every symbol resolves, the program runs, and the wrong bytes turn
+    // up as a program reading numbers that mean nothing -- which is how the X
+    // keyboard database came to report a file count of 229966 where the file
+    // said 296, and the X server then reported a missing data package it had.
+    //
+    // The comparison runs three whole pages per segment -- the first, one in the
+    // middle, and the last -- rather than sampling individual bytes, because the
+    // offset into the file has to be computed from the segment's base and a
+    // page-aligned address is what `translate` takes.
+    //
+    // It runs once the whole image is mapped and *before* any relocation, which
+    // is the only point at which "what is in memory" and "what is in the file"
+    // are the same question. A `.got` slot legitimately differs after
+    // `R_X86_64_RELATIVE` has filled it in, so a check placed after relocation
+    // reports every one of them as a mismatch and says nothing.
+    for s in segs.iter() {
+        if s.file_sz < PAGE {
+            continue;
+        }
+        let page_start = s.vaddr & !(PAGE - 1);
+        let pages = (s.file_sz + PAGE - 1) / PAGE;
+        for k in [0usize, pages / 2, pages - 1] {
+            let v = page_start + k * PAGE;
+            let lo = v.max(s.vaddr) - s.vaddr;
+            let hi = (v + PAGE).min(s.vaddr + s.file_sz) - s.vaddr;
+            let Some((pp, _)) = aspace.translate(v) else {
+                crate::log::kwarn!("elf: page {v:#x} of a segment is not translated");
+                continue;
+            };
+            let dst = phys_to_virt(pp) as *const u8;
+            // `off` is measured from the start of the segment; `dst` is the frame
+            // for the page at `v`, which is the page containing `s.vaddr + off`.
+            // The offset within that page is `s.vaddr + off - v`, and getting
+            // that conversion wrong makes the read land in a neighbouring frame
+            // -- which reports a correct loader as corrupting every segment.
+            let within = s.vaddr + lo - v;
+            for off in lo..hi {
+                let got = unsafe { core::ptr::read_volatile(dst.add(off - lo + within)) };
+                if got != img[s.file_off + off] {
+                    crate::log::kwarn!(
+                        "elf: segment {:#x}+{:#x}: offset {:#x} read back as {:#04x}, file has {:#04x}",
+                        s.vaddr,
+                        s.file_sz,
+                        off,
+                        got,
+                        img[s.file_off + off]
+                    );
+                    break;
+                }
+            }
+        }
     }
-    let nrel = relocate(&aspace, img, &segs, dyn_file, tls.map_or(0, |t| t.mem_sz))?;
+
+    // Dynamic linking, when there is any to do.
+    //
+    // A `PT_DYNAMIC` table is a description of a dynamic section, so an image
+    // with no dynamic section has none, and requiring one rejected every
+    // `ET_EXEC` program linked statically. That is not a hypothetical: a
+    // fully linked non-PIE image has its addresses already final and has
+    // nothing left to say about them, so the absence is the correct encoding
+    // rather than a truncated one. The loader's own `parse_dynamic` already
+    // treats "no relocations" as a valid answer and returns zero of them; it
+    // was only the caller's refusal to look that made this fatal, and the
+    // refusal reported a file that could not execute rather than a file with
+    // nothing to relocate.
+    //
+    // So the table is optional and its absence is simply zero relocations.
+    let nrel = match phdrs.dynamic_file {
+        Some(off) if off + 16 <= img.len() => {
+            relocate(&aspace, img, &segs, off, tls.map_or(0, |t| t.mem_sz))?
+        }
+        Some(off) => return Err(ENOEXEC),
+        None => 0,
+    };
 
     // Thread block, before the stack: an image with thread-local variables needs
     // `%fs` pointing at a real block from its very first instruction, and the

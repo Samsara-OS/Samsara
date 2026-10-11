@@ -178,6 +178,21 @@ user-bins: $(PORT_STAMPS)
 	@# picks the applet from argv[0]. A stale copy here would be a userland that
 	@# disagrees with the port that is supposed to have built it.
 	@cp target/busybox.elf target/user-busybox.elf
+	@# The X server, likewise a ported program built by its own script. The
+	@# kernel starts it last and it paints over everything else, so the copy has
+	@# to be in place before the kernel is linked rather than after.
+	@if [ -x build/sysroot/usr/bin/xkbcomp ]; then \
+	    cp build/sysroot/usr/bin/xkbcomp target/user-xkbcomp.elf; \
+	 else \
+	    echo "note: xkbcomp is not built, so the kernel will not have a keymap compiler."; \
+	    echo "      Run ports/xkbcomp/build.sh to get one."; \
+	 fi
+	@if [ -x build/sysroot/usr/bin/Xfbdev ]; then \
+	    cp build/sysroot/usr/bin/Xfbdev target/user-xserver.elf; \
+	 else \
+	    echo "note: Xfbdev is not built, so the kernel will not have an X server."; \
+	    echo "      Run ports/xserver/build.sh to get one."; \
+	 fi
 	@ls -l target/user-*.elf
 
 kernel: user-bins
