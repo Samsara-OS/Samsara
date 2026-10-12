@@ -436,9 +436,8 @@ fn idle_main(_arg: usize) {
         if !crate::interrupts::idt::irq_is_bound(1) {
             crate::devices::keyboard::poll();
         }
-        if !crate::interrupts::idt::irq_is_bound(12) {
-            crate::devices::mouse::poll();
-        }
+        // Unconditional: the mouse has no user-space driver to steal from.
+        crate::devices::mouse::poll();
         unsafe {
             core::arch::asm!("sti", options(nomem, nostack));
             core::arch::asm!("hlt", options(nomem, nostack));
@@ -724,6 +723,20 @@ pub fn try_wake(id: TaskId) -> bool {
 /// IRQ-context deadlock.
 pub fn on_timer_tick() {
     let now = crate::time::ticks();
+
+    // Drain the legacy input controllers on every tick, not only when the CPU
+    // would otherwise be idle.
+    //
+    // The idle loop already does this, and doing it there is enough for a
+    // machine that is otherwise doing nothing -- which is not this one. A display
+    // server is ready essentially all the time, so there is no idle moment to
+    // poll in, and the controller is left holding a packet that nobody is
+    // looking for.
+    crate::devices::mouse::poll();
+    if !crate::interrupts::idt::irq_is_bound(1) {
+        crate::devices::keyboard::poll();
+    }
+
 
     // Wake expired sleepers (separate short critical sections).
     let due: Vec<TaskId> = {

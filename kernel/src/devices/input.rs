@@ -150,15 +150,65 @@ fn emit(kind: u16, code: u16, value: i32) {
     // event, but filling it in here would mean a CMOS read per event in the
     // PS/2 path, and a program that wants timing has CLOCK_MONOTONIC. Leaving
     // it zero is what a device that cannot time its own events reports.
-    ev[8..10].copy_from_slice(&kind.to_ne_bytes());
-    ev[10..12].copy_from_slice(&code.to_ne_bytes());
-    ev[12..16].copy_from_slice(&value.to_ne_bytes());
+    // Offsets 16, 18 and 20, not 8, 10 and 12.
+    //
+    // `struct input_event` begins with a `struct timeval`, which is two words
+    // wide on a 64-bit target, so the record is twenty-four bytes and the type
+    // starts after the timestamp rather than at it.
+    //
+    // Writing the timestamp's second half over it looks right -- the record is
+    // the right length and every field is a plausible number -- and a reader
+    // that parses it sees a type it does not have a case for, and drops every
+    // event. The stream is perfect and empty: a device that reports motion and
+    // moves nothing.
+    ev[16..18].copy_from_slice(&kind.to_ne_bytes());
+    ev[18..20].copy_from_slice(&code.to_ne_bytes());
+    ev[20..24].copy_from_slice(&value.to_ne_bytes());
     s.outbox.push_back(ev);
     // Every waiter, not just one. See [`State::waiters`]: a task that is not in
     // this list when its event arrives does not come back.
     let woken = core::mem::take(&mut s.waiters);
     if !woken.is_empty() {
         drop(s);
+        for t in woken {
+            crate::task::sched::wake(t);
+        }
+    }
+}
+
+/// Wake anything parked on this device because a driver has accepted input.
+///
+/// The conversion itself stays on the read path -- a packet is turned into
+/// events when somebody asks for them -- but the *wake* cannot wait for that.
+/// A task parked here is waiting for a driver that has already taken a byte
+/// from the controller, and the only code that runs between those two moments
+/// is the interrupt that delivered it.
+///
+/// Without this the device is readable by anyone who looks and readable by
+/// nobody who waits, which is why a polling reader sees the mouse work and a
+/// blocking one waits for a packet that has already arrived.
+pub fn notify_driver_input() {
+    // Convert before waking, not just wake.
+    //
+    // The two queues a driver keeps are filled at different times: the native
+    // one when a packet is taken off the controller, and this device's own one
+    // when somebody reads. Readiness, though, is asked about this device's queue
+    // -- so a device whose driver has a packet and whose queue is empty reports
+    // itself unreadable, a reader waiting to be told there is input is never
+    // told, and the read that would have filled the queue is exactly the read
+    // that never happens.
+    //
+    // That is a deadlock wearing a deadlock's clothes: the events are in the
+    // machine, the device is readable to a program that polls it, and a program
+    // that waits for it waits forever. Both are the same program a moment apart.
+    pump_keyboard();
+    pump_mouse();
+
+    let woken = {
+        let mut s = STATE.lock();
+        core::mem::take(&mut s.waiters)
+    };
+    if !woken.is_empty() {
         for t in woken {
             crate::task::sched::wake(t);
         }

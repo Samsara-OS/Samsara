@@ -2506,10 +2506,27 @@ fn wait_on_polls(task: usize, polls: &mut alloc::vec::Vec<PollFd>, tmo: i64) -> 
             // timeout it was given is not honoured and a caller that passed no
             // timeout never comes back at all.
             //
-            // What is left is to stop asking and wait. If the node really is
-            // ready, the registration just dropped will fire, or the deadline
-            // will, and the loop re-probes from the top either way -- so this
-            // costs one missed round and no longer.
+            // What is left is to stop asking and wait -- but the waiting has to
+            // be armed first, and here is where that used to be forgotten. The
+            // registrations this task made were cancelled a few lines ago, on the
+            // theory that they would be dropped and replaced. They were not
+            // replaced: nothing registers a waiter except a park, and no park
+            // happens between here and waking. So the task blocked on a
+            // descriptor nothing was watching, and an event arriving on it woke
+            // nobody.
+            //
+            // It reads as a device that never becomes readable to anyone who
+            // waits for it, while a program that polls in a loop finds it
+            // readable every time -- which is the same device and the same
+            // descriptor, differing only in whether the caller asked again.
+            for (i, slot) in nodes.iter().enumerate() {
+                if polls[i].fd < 0 {
+                    continue;
+                }
+                if let Some((node, _)) = slot {
+                    node.poll_park(task, polls[i].events);
+                }
+            }
             crate::task::sched::clear_timeout();
             crate::task::sched::block_until(deadline);
             crate::task::sched::clear_timeout();

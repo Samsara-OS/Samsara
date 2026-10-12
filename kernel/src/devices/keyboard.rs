@@ -232,6 +232,8 @@ pub(crate) fn irq_handler() {
     if ps2::status_has_output() && !ps2::status_is_aux() {
         let code = inb(DATA_PORT);
         handle_scancode(code);
+        // A reader parked on the input device is waiting for exactly this.
+        crate::devices::input::notify_driver_input();
     }
 }
 
@@ -242,6 +244,7 @@ pub fn poll() {
     while ps2::status_has_output() && !ps2::status_is_aux() {
         let code = inb(DATA_PORT);
         handle_scancode(code);
+        crate::devices::input::notify_driver_input();
     }
 }
 

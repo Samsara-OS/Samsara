@@ -454,7 +454,24 @@ fn push_event(buttons: u8, wheel: u8, dx: i16, dy: i16) {
 pub fn poll() {
     while ps2::status_has_output() && ps2::status_is_aux() {
         feed(inb(DATA_PORT));
+        crate::devices::input::notify_driver_input();
     }
+}
+
+/// One-shot report of what the driver has seen, for settling whether the
+/// controller is being read at all.
+pub fn report() {
+    let s = STATE.lock();
+    crate::log::kdebug!(
+        "mouse: ticks={} packets={} irqs={} inbox={} queue={} pktlen={} kind={:?}",
+        crate::time::ticks(),
+        s.packets,
+        s.irqs,
+        s.inbox.has_data(),
+        s.queue.has_data(),
+        s.pkt_len,
+        *KIND.lock()
+    );
 }
 
 /// IRQ12 handler.
@@ -462,6 +479,8 @@ pub(crate) fn irq_handler() {
     while ps2::status_has_output() && ps2::status_is_aux() {
         feed(inb(DATA_PORT));
         STATE.lock().irqs += 1;
+        // A reader parked on the input device is waiting for exactly this.
+        crate::devices::input::notify_driver_input();
     }
 }
 
