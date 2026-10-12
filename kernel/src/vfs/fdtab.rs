@@ -14,6 +14,22 @@ use alloc::collections::BTreeMap;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+/// The task whose descriptor table `task` uses.
+///
+/// Threads share one, because that is what `CLONE_FILES` means, and a program
+/// that opens a descriptor on one thread and uses it on another is not writing
+/// a strange program -- it is the ordinary way to hand a file to a thread that
+/// will do the work. Keying the table by task id and handing a thread a copy of
+/// its parent's would make that fail in the most confusing way available: the
+/// descriptor number looks valid, the operation on it says `EBADF`, and nothing
+/// anywhere says the two threads have different tables.
+///
+/// A process still keys by itself, so a forked child keeps its own table and
+/// closing a descriptor in the child does not close it in the parent.
+fn key(task: usize) -> usize {
+    crate::task::sched::fdtab_key(task)
+}
+
 static TABLES: Spinlock<BTreeMap<usize, Box<FdTable>>> = Spinlock::new(BTreeMap::new());
 
 /// Install `node` for `task`; returns the new descriptor number.
@@ -35,7 +51,7 @@ pub fn install_with(task: usize, node: VnodeRef, access: u32) -> usize {
 pub fn install_full(task: usize, node: VnodeRef, access: u32, status: u32) -> usize {
     let mut tables = TABLES.lock();
     let fd = tables
-        .entry(task)
+        .entry(key(task))
         .or_default()
         .install_full(node.clone(), access, status);
     node.on_open();
@@ -57,7 +73,7 @@ pub fn install_full_cloexec(
 ) -> usize {
     let mut tables = TABLES.lock();
     let fd = tables
-        .entry(task)
+        .entry(key(task))
         .or_default()
         .install_full_cloexec(node.clone(), access, status, cloexec);
     node.on_open();
@@ -67,7 +83,7 @@ pub fn install_full_cloexec(
 /// Whether `task`'s descriptor `fd` has `FD_CLOEXEC` set.
 pub fn fd_cloexec(task: usize, fd: usize) -> Result<bool, FsError> {
     let tables = TABLES.lock();
-    let h = tables.get(&task).ok_or(FsError::BadDescriptor)?;
+    let h = tables.get(&key(task)).ok_or(FsError::BadDescriptor)?;
     h.fds
         .get(fd)
         .and_then(|s| s.as_ref())
@@ -79,7 +95,7 @@ pub fn fd_cloexec(task: usize, fd: usize) -> Result<bool, FsError> {
 pub fn set_fd_cloexec(task: usize, fd: usize, cloexec: bool) -> Result<(), FsError> {
     let mut tables = TABLES.lock();
     let h = tables
-        .get_mut(&task)
+        .get_mut(&key(task))
         .and_then(|t| t.get_mut(fd))
         .ok_or(FsError::BadDescriptor)?;
     h.cloexec = cloexec;
@@ -96,7 +112,7 @@ pub fn set_fd_cloexec(task: usize, fd: usize, cloexec: bool) -> Result<(), FsErr
 /// hanging on a descriptor nobody will ever close.
 pub fn close_cloexec(task: usize) {
     let mut tables = TABLES.lock();
-    let Some(table) = tables.get_mut(&task) else {
+    let Some(table) = tables.get_mut(&key(task)) else {
         return;
     };
     let mut closed: Vec<VnodeRef> = Vec::new();
@@ -138,7 +154,7 @@ pub fn install_socket_cloexec(
 ) -> usize {
     let mut tables = TABLES.lock();
     let fd = tables
-        .entry(task)
+        .entry(key(task))
         .or_default()
         .install_socket_cloexec(node.clone(), super::O_RDWR, status, Some(socket), cloexec);
     node.on_open();
@@ -154,7 +170,7 @@ pub fn install_socket_cloexec(
 pub fn socket_of(task: usize, fd: usize) -> Result<crate::socket::SocketHandle, FsError> {
     let mut tables = TABLES.lock();
     let h = tables
-        .get_mut(&task)
+        .get_mut(&key(task))
         .and_then(|t| t.get_mut(fd))
         .ok_or(FsError::BadDescriptor)?;
     h.socket.clone().ok_or(FsError::NotASocket)
@@ -168,7 +184,7 @@ pub fn socket_of(task: usize, fd: usize) -> Result<crate::socket::SocketHandle, 
 pub fn fd_nonblock(task: usize, fd: usize) -> Result<bool, FsError> {
     let mut tables = TABLES.lock();
     let h = tables
-        .get_mut(&task)
+        .get_mut(&key(task))
         .and_then(|t| t.get_mut(fd))
         .ok_or(FsError::BadDescriptor)?;
     Ok(h.status & super::O_NONBLOCK != 0)
@@ -181,7 +197,7 @@ pub fn fd_nonblock(task: usize, fd: usize) -> Result<bool, FsError> {
 /// one naming a terminal reports a terminal.
 pub fn node_of(task: usize, fd: usize) -> Result<VnodeRef, FsError> {
     let tables = TABLES.lock();
-    let h = tables.get(&task).ok_or(FsError::BadDescriptor)?;
+    let h = tables.get(&key(task)).ok_or(FsError::BadDescriptor)?;
     h.get(fd)
 }
 /// Move `task`'s descriptor `fd` to `offset`, per `lseek(2)`'s `whence`.
@@ -201,7 +217,7 @@ pub fn seek(task: usize, fd: usize, offset: i64, whence: u32) -> Result<u64, FsE
 
     let mut tables = TABLES.lock();
     let h = tables
-        .get_mut(&task)
+        .get_mut(&key(task))
         .and_then(|t| t.get_mut(fd))
         .ok_or(FsError::BadDescriptor)?;
 
@@ -240,7 +256,7 @@ pub fn seek(task: usize, fd: usize, offset: i64, whence: u32) -> Result<u64, FsE
 /// be more privileged than its original.
 pub fn dup(task: usize, oldfd: usize) -> Result<usize, FsError> {
     let mut tables = TABLES.lock();
-    let table = tables.get_mut(&task).ok_or(FsError::BadDescriptor)?;
+    let table = tables.get_mut(&key(task)).ok_or(FsError::BadDescriptor)?;
     let mut handle = table.description(oldfd)?;
     // `dup` and `dup2` clear `FD_CLOEXEC` on the new descriptor, and only on the
     // new one. This is what makes the flag useful at all: a program duplicates a
@@ -265,7 +281,7 @@ pub fn dup(task: usize, oldfd: usize) -> Result<usize, FsError> {
 /// descriptors being protected.
 pub fn dup_at_least(task: usize, oldfd: usize, floor: usize) -> Result<usize, FsError> {
     let mut tables = TABLES.lock();
-    let table = tables.get_mut(&task).ok_or(FsError::BadDescriptor)?;
+    let table = tables.get_mut(&key(task)).ok_or(FsError::BadDescriptor)?;
     let mut handle = table.description(oldfd)?;
     handle.cloexec = false;
     // Bounded so a caller cannot make this walk the whole descriptor space. The
@@ -293,12 +309,12 @@ pub fn dup2(task: usize, oldfd: usize, newfd: usize) -> Result<usize, FsError> {
         // Still a validity check, so dup2 on a bad descriptor is EBADF rather
         // than a silent success.
         let mut tables = TABLES.lock();
-        let table = tables.get(&task).ok_or(FsError::BadDescriptor)?;
+        let table = tables.get(&key(task)).ok_or(FsError::BadDescriptor)?;
         table.description(oldfd)?;
         return Ok(newfd);
     }
     let mut tables = TABLES.lock();
-    let table = tables.get_mut(&task).ok_or(FsError::BadDescriptor)?;
+    let table = tables.get_mut(&key(task)).ok_or(FsError::BadDescriptor)?;
     let mut handle = table.description(oldfd)?;
     handle.cloexec = false;
     // Replaces whatever was in the slot, and closes it. The displaced
@@ -315,7 +331,7 @@ pub fn dup2(task: usize, oldfd: usize, newfd: usize) -> Result<usize, FsError> {
 pub fn fd_status(task: usize, fd: usize) -> Result<u32, FsError> {
     let mut tables = TABLES.lock();
     tables
-        .get_mut(&task)
+        .get_mut(&key(task))
         .and_then(|t| t.get_mut(fd))
         .map(|h| h.status)
         .ok_or(FsError::BadDescriptor)
@@ -327,7 +343,7 @@ pub fn fd_status(task: usize, fd: usize) -> Result<u32, FsError> {
 pub fn set_fd_status(task: usize, fd: usize, status: u32) -> Result<(), FsError> {
     let mut tables = TABLES.lock();
     let h = tables
-        .get_mut(&task)
+        .get_mut(&key(task))
         .and_then(|t| t.get_mut(fd))
         .ok_or(FsError::BadDescriptor)?;
     h.status = status & super::F_SETFL_MASK;
@@ -338,7 +354,7 @@ pub fn set_fd_status(task: usize, fd: usize, status: u32) -> Result<(), FsError>
 pub fn fd_flags(task: usize, fd: usize) -> Result<(u32, u32), FsError> {
     let mut tables = TABLES.lock();
     let h = tables
-        .get_mut(&task)
+        .get_mut(&key(task))
         .and_then(|t| t.get_mut(fd))
         .ok_or(FsError::BadDescriptor)?;
     Ok((h.access, h.status))
@@ -348,7 +364,7 @@ pub fn fd_flags(task: usize, fd: usize) -> Result<(u32, u32), FsError> {
 pub fn get(task: usize, fd: usize) -> Result<VnodeRef, FsError> {
     TABLES
         .lock()
-        .get(&task)
+        .get(&key(task))
         .and_then(|t| t.get(fd).ok())
         .ok_or(FsError::BadDescriptor)
 }
@@ -358,7 +374,7 @@ pub fn get(task: usize, fd: usize) -> Result<VnodeRef, FsError> {
 pub fn get_with_access(task: usize, fd: usize) -> Result<(VnodeRef, u32), FsError> {
     TABLES
         .lock()
-        .get(&task)
+        .get(&key(task))
         .and_then(|t| t.get_with_access(fd).ok())
         .ok_or(FsError::BadDescriptor)
 }
@@ -366,7 +382,7 @@ pub fn get_with_access(task: usize, fd: usize) -> Result<(VnodeRef, u32), FsErro
 /// Close `task`'s descriptor, notifying the vnode that one fewer open file
 /// description references it (pipes use this for EOF/`EPIPE` wakeups).
 pub fn close(task: usize, fd: usize) -> Result<VnodeRef, FsError> {
-    let node = match TABLES.lock().get_mut(&task) {
+    let node = match TABLES.lock().get_mut(&key(task)) {
         Some(t) => t.close(fd),
         None => Err(FsError::BadDescriptor),
     }?;
@@ -383,7 +399,7 @@ pub fn read(task: usize, fd: usize, buf: &mut [u8]) -> Result<usize, FsError> {
     let (node, offset, access, status) = {
         let mut tables = TABLES.lock();
         let h = tables
-            .get_mut(&task)
+            .get_mut(&key(task))
             .and_then(|t| t.get_mut(fd))
             .ok_or(FsError::BadDescriptor)?;
         (h.node.clone(), h.offset.load(Ordering::Relaxed), h.access, h.status)
@@ -405,7 +421,7 @@ pub fn read(task: usize, fd: usize, buf: &mut [u8]) -> Result<usize, FsError> {
     let n = node.read_at(offset, buf)?;
     {
         let mut tables = TABLES.lock();
-        if let Some(h) = tables.get_mut(&task).and_then(|t| t.get_mut(fd)) {
+        if let Some(h) = tables.get_mut(&key(task)).and_then(|t| t.get_mut(fd)) {
             h.offset.store(offset + n as u64, Ordering::Relaxed);
         }
     }
@@ -459,7 +475,7 @@ pub fn write(task: usize, fd: usize, buf: &[u8]) -> Result<usize, FsError> {
     let (node, offset, access) = {
         let mut tables = TABLES.lock();
         let h = tables
-            .get_mut(&task)
+            .get_mut(&key(task))
             .and_then(|t| t.get_mut(fd))
             .ok_or(FsError::BadDescriptor)?;
         (h.node.clone(), h.offset.load(Ordering::Relaxed), h.access)
@@ -470,7 +486,7 @@ pub fn write(task: usize, fd: usize, buf: &[u8]) -> Result<usize, FsError> {
     let n = node.write_at(offset, buf)?;
     {
         let mut tables = TABLES.lock();
-        if let Some(h) = tables.get_mut(&task).and_then(|t| t.get_mut(fd)) {
+        if let Some(h) = tables.get_mut(&key(task)).and_then(|t| t.get_mut(fd)) {
             h.offset.store(offset + n as u64, Ordering::Relaxed);
         }
     }
@@ -506,7 +522,7 @@ pub fn copy_table(src: usize, dst: usize) {
 pub fn close_all(task: usize) {
     let table = {
         let mut tables = TABLES.lock();
-        tables.remove(&task)
+        tables.remove(&key(task))
     };
     if let Some(t) = table {
         for h in t.fds.iter().flatten() {

@@ -33,6 +33,7 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <pthread.h>
 #include <sys/select.h>
 #include <stdlib.h>
 #include <string.h>
@@ -325,6 +326,102 @@ static void check_pipe_wake(void) {
     waitpid(pid, &st, 0);
 }
 
+static void say(const char* m);
+
+/* Can a thread be created at all?
+ *
+ * The display server reads its input devices on a *second thread*. If a thread
+ * cannot be created, the device is opened, registered with a reader nobody is
+ * running, and then never read -- with no message anywhere, because from the
+ * server's point of view nothing failed. So this asks the question directly
+ * rather than inferring it.
+ */
+static volatile int thread_ran;
+static volatile int thread_value;
+static long thread_arg;
+
+static void* thread_pipe_body(void* arg) {
+    (void)arg;
+    /* The descriptor number was handed over by value, by a task that never
+     * called `write` itself. */
+    ssize_t n = write((int)thread_arg, "x", 1);
+    (void)n;
+    return NULL;
+}
+
+/* Does work that a compiler will align on the stack.
+ *
+ * A thread that starts on a stack whose alignment is off by eight does not
+ * fail here: it fails some distance later, in whichever function happens to
+ * store sixteen bytes at a time, and the report names that function rather
+ * than the stack. So the thread does the work itself, and the failure lands
+ * next to its cause. */
+static void* thread_body(void* arg) {
+    (void)arg;
+    char buf[64];
+    for (int i = 0; i < 8; i++) {
+        snprintf(buf, sizeof(buf), "thread %d %s", i, "0123456789abcdef");
+    }
+    thread_value = (int) strlen(buf);
+    thread_ran = 1;
+    return NULL;
+}
+
+static void say(const char* m) {
+    /* Written straight to the descriptor rather than through stdio.
+     *
+     * The question this asks is whether a call returns at all, and a call that
+     * does not return is exactly when a buffered line is least likely to appear:
+     * the buffer is flushed at exit, and there is no exit. */
+    ssize_t n = write(1, m, strlen(m));
+    (void) n;
+}
+
+static void check_thread(void) {
+    pthread_t t;
+    say("mousetest: about to create a thread\n");
+    errno = 0;
+    int r = pthread_create(&t, NULL, thread_body, NULL);
+    say("mousetest: pthread_create returned\n");
+    if (r != 0) {
+        char b[80];
+        int n = snprintf(b, sizeof(b), "mousetest: pthread_create failed %d errno %d\n", r, errno);
+        ssize_t w = write(1, b, (size_t)n);
+        (void) w;
+        return;
+    }
+    /* Does the thread see the descriptors its creator opened?
+     *
+     * A thread that shares memory but not descriptors is a working-looking
+     * thread that cannot use anything the program it belongs to has open -- and
+     * it fails on the *second* thing it tries, so it is worth asking directly.
+     * The pipe is made here; the thread writes down it using the number here
+     * gives it. */
+    int fds[2];
+    if (pipe(fds) == 0) {
+        thread_arg = (long)fds[1];
+        pthread_create(&t, NULL, thread_pipe_body, NULL);
+        pthread_join(t, NULL);
+        char got = 0;
+        ssize_t n = read(fds[0], &got, 1);
+        char b[96];
+        int k = snprintf(b, sizeof(b), "mousetest: shared descriptors %s\n",
+                         (n == 1 && got == 'x') ? "yes" : "no");
+        ssize_t w = write(1, b, (size_t)k);
+        (void) w;
+        close(fds[0]);
+        close(fds[1]);
+    } else {
+        say("mousetest: pipe for the descriptor test failed\n");
+    }
+
+    pthread_join(t, NULL);
+    char b[80];
+    int n = snprintf(b, sizeof(b), "mousetest: thread ran, value %d\n", thread_value);
+    ssize_t w = write(1, b, (size_t)n);
+    (void) w;
+}
+
 int main(int argc, char** argv) {
     /* Which stream to read. Both by default, native first, in two processes. */
     const char* which = argc > 1 ? argv[1] : "both";
@@ -337,6 +434,7 @@ int main(int argc, char** argv) {
     // one stream, and whichever gets there first is the one that sees anything.
     // The wake paths are checked on a pipe instead, which is the same wake-up
     // path and takes nothing from anybody.
+    check_thread();
     check_open_modes();
     check_pipe_wake();
 

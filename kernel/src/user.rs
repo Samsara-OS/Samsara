@@ -779,11 +779,12 @@ pub fn start_first_user() {
     // and the only thing that tells those apart is a program opening the node.
     // It runs before `init` builds the filesystem, while the device nodes are
     // the only input path there is.
-    // mousetest is not spawned: it opens the same input node the display server
-    // opens, and two readers of one stream means whichever arrives first is the
-    // only one that sees anything -- so a check that takes the device away from
-    // the thing it is checking is worse than no check at all. It stays in the
-    // table and runs when asked.
+    // Spawned. It opens the same input node the display server opens, which used
+    // to be the reason not to: two readers of one stream means whichever arrives
+    // first is the only one that sees anything. Both descriptors are readable
+    // here, so neither starves the other and both see every event -- and two
+    // readers of the same node at once is the only way to show that they agree.
+    spawn_or_warn(PROG_MOUSETEST);
 
     // The console pty's two ends. `consoled` writes keystrokes into the master
     // and the terminal reads the master's output; the getty reads and writes the

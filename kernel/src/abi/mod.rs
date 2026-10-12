@@ -908,6 +908,16 @@ fn sys_gethostname(buf: u64, len: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -
 }
 
 fn sys_exit(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> ! {
+    // A thread returning from its entry point arrives here, and it is a thread
+    // ending -- not the program. Every other thread of the same process is still
+    // running, and the memory and descriptors they share with it are still in
+    // use; ending this task alone is the whole of what is correct, and ending
+    // anything more would take the machine down underneath them.
+    if let Ok(cur) = current_task() {
+        if crate::task::sched::is_thread(cur) {
+            crate::task::sched::exit_current(0);
+        }
+    }
     crate::log::kwarn!("abi: EXIT called; halting machine");
     loop {
         unsafe { asm!("cli; hlt", options(nomem, nostack)) };
@@ -3652,22 +3662,23 @@ fn sys_clone(
 ) -> i64 {
     // Linux's `CLONE_*` bits. Only the ones this kernel can honour are named;
     // everything else in the argument is refused below.
-    const CLONE_VM: u64 = 0x0000_0100;
-    const CLONE_FILES: u64 = 0x0000_0400;
     const CLONE_THREAD: u64 = 0x0001_0000;
     const CLONE_SETTLS: u64 = 0x0008_0000;
     const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
     const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
 
-    let known = CLONE_THREAD | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID;
+    const CLONE_VM: u64 = 0x0000_0100;
+    const CLONE_FILES: u64 = 0x0000_0400;
+    let known = CLONE_VM
+        | CLONE_FILES
+        | CLONE_THREAD
+        | CLONE_SETTLS
+        | CLONE_PARENT_SETTID
+        | CLONE_CHILD_CLEARTID;
     if flags & !known != 0 {
-        // Name what was refused rather than which flag: the first caller to hit
-        // this wants to know that "shared address space" is the thing missing,
-        // and an errno does not say that.
-        crate::log::kwarn!(
-            "clone: refused {:#x}; this kernel gives every task its own address space and descriptor table",
-            flags & !known
-        );
+        // Named rather than refused with a bare errno, because the first caller
+        // to arrive here wants to know *which* thing this kernel will not do.
+        crate::log::kwarn!("clone: refused unsupported flags {:#x}", flags & !known);
         return errno::EINVAL;
     }
 
@@ -3680,7 +3691,12 @@ fn sys_clone(
         return errno::EINVAL;
     }
 
-    match crate::task::sched::clone_current(child_stack as usize, tls as usize) {
+    match crate::task::sched::clone_current(
+        child_stack as usize,
+        tls as usize,
+        flags & CLONE_VM != 0,
+        flags & CLONE_FILES != 0,
+    ) {
         Ok(tid) => tid.0 as i64,
         Err(e) => e,
     }

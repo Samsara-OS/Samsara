@@ -183,7 +183,13 @@ extern "x86-interrupt" fn stack_fault(_: InterruptFrame, error: u64) {
 }
 extern "x86-interrupt" fn general_protection(frame: InterruptFrame, error: u64) {
     raw_diag(b"GP", frame.rip, error as usize, frame.rsp);
-    crate::log::kerror!("#GP rip={:#x} err={:#x}", frame.rip, error);
+    crate::log::kerror!(
+        "#GP rip={:#x} err={:#x} rsp={:#x} (rsp%16={})",
+        frame.rip,
+        error,
+        frame.rsp,
+        frame.rsp % 16,
+    );
     // Which stack are we on? An IST stack means this fault happened *inside*
     // an interrupt handler, which points at the handler; the boot or task
     // stack means it happened in ordinary kernel code. Cheap to print, and it

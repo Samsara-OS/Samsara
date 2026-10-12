@@ -369,6 +369,22 @@ pub fn initial_user_saved_rsp(stack_end: usize) -> usize {
 /// output and no error.
 pub const SYSCALL_FRAME_SIZE: usize = 20 * 8;
 
+/// Where the ring-3 stack pointer sits inside a syscall frame, in words from the
+/// frame base.
+///
+/// [`fork_return_trampoline`] restores it with its `pop rsp`, so the frame's
+/// layout is fixed by the order of the pops above it: `rax rcx rdx rsi rdi r8
+/// r9 r10 r12 r13 r14 r15 rbx rbp`, then the discarded syscall number, rip and
+/// code segment, then `r11` (the flags `sysretq` consumes). Counting down that
+/// list puts `rsp` last, at word 18.
+///
+/// A thread is the one caller that has to write here: the frame it inherits
+/// carries the stack pointer of the thread that cloned it, and a child starting
+/// its own execution on the creator's stack is two threads sharing one -- so the
+/// first push lands on top of the parent's frame and unwinds into the middle of
+/// whatever the parent was doing.
+pub const USER_RSP_SLOT: usize = 18;
+
 /// The child resumes by replaying `syscall_entry`'s frame-restore tail. The
 /// staged frame base pointer is carried in [`USER_ENTRY`]; [`USER_STACK`] is
 /// unused by this trampoline (kept for the shared [`stage_user_entry`] path).
@@ -408,10 +424,26 @@ global_asm!(
     "pop rbp",
     "add rsp, 8",    // discard syscall nr
     "pop rcx",       // user rip: the syscall's own return address
-    "sub rcx, 2",    // resume *at* the syscall, which is what fork means
+    // Used to subtract 2 here, to resume *at* the `syscall` instruction itself.
+    //
+    // Nothing does that on any real system, and doing it here was not harmless:
+    // the child re-entered the kernel through syscall number zero -- the debug
+    // console write -- with whatever two registers the trap frame happened to
+    // hold as its buffer and length, and came back with whatever that returned.
+    // It happens to come back as zero, because the buffer is almost never mapped
+    // and the write refuses it. So `fork` returned zero in the child by accident,
+    // through a call nobody made.
+    //
+    // For a thread it is worse than accidental, because the child then resumes at
+    // the instruction after the syscall -- inside `Clone`, in the middle of the
+    // bookkeeping that publishes its tid -- rather than anywhere the thread could
+    // be started from.
+    //
+    // Resuming after the syscall is what the child wants anyway: the result is
+    // already zero, and no further kernel entry is needed to get it.
     "add rsp, 8",    // discard user cs placeholder
     "pop r11",       // user rflags
-    "pop rsp",       // back to the user stack
+    "pop rsp",       // back to the user stack (word 18; see USER_RSP_SLOT)
     "sysretq",
     ".size fork_return_trampoline, . - fork_return_trampoline",
 );

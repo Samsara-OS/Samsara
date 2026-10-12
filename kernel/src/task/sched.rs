@@ -973,7 +973,44 @@ pub fn with_current<F: FnOnce(&mut Task)>(f: F) {
 /// make the result a thread rather than a second copy of the program, and both
 /// are ignored by a caller that only wanted another process -- which is why
 /// `clone` is refused without a stack rather than being allowed to mean `fork`.
-pub fn clone_current(child_stack: usize, tls: usize) -> Result<TaskId, i64> {
+/// Which table a task's descriptors live in, when it is not its own.
+///
+/// Only threads differ. A `fork`ed child keys by itself, so closing a
+/// descriptor in the child does not close it in the parent; a thread keys by its
+/// parent, which is what `CLONE_FILES` asks for and what a program passing a
+/// descriptor to a thread relies on without knowing any of this is true.
+///
+/// Inserted when a thread is cloned and never removed: a thread outliving its
+/// parent would otherwise start answering from its own table, having never had
+/// one, at exactly the moment its parent's descriptors are gone.
+static FDTAB_KEYS: Spinlock<BTreeMap<usize, usize>> = Spinlock::new(BTreeMap::new());
+
+/// Whether `task` is a thread of a process rather than a process of its own.
+///
+/// This is what decides who owns a task's memory and descriptors: a thread
+/// shares both with the process it belongs to, so nothing here may be released
+/// when it goes.
+pub fn is_thread(task: usize) -> bool {
+    SCHED.lock().tasks.get(&TaskId(task)).is_some_and(|t| t.is_thread)
+}
+
+/// The key `task`'s descriptors live under. See [`FDTAB_KEYS`].
+pub fn fdtab_key(task: usize) -> usize {
+    FDTAB_KEYS.lock().get(&task).copied().unwrap_or(task)
+}
+
+/// Create a task that shares this one's memory and/or descriptors when asked.
+///
+/// The two share flags are what separate a thread from a fork, and both are
+/// honoured: a task given the same address space runs against the memory the
+/// program is actually using, and one given the same descriptor table sees the
+/// descriptors the program opened rather than an empty set.
+pub fn clone_current(
+    child_stack: usize,
+    tls: usize,
+    share_memory: bool,
+    share_files: bool,
+) -> Result<TaskId, i64> {
     let cur = CURRENT_ID.load(Ordering::Relaxed);
     if cur == SCHEDULER_ID {
         return Err(crate::abi::errno::EPERM);
@@ -995,14 +1032,74 @@ pub fn clone_current(child_stack: usize, tls: usize) -> Result<TaskId, i64> {
         )
     };
 
+    // `CLONE_VM`: the child runs *in this address space*, so it is handed the
+    // same root rather than a copy of it.
+    //
+    // This is the whole difference between a thread and a process, and getting
+    // it wrong is not a small mistake. A copy is a perfectly good `fork`, and a
+    // useless thread: the new task runs the thread's entry point against a
+    // snapshot of memory taken at the instant it was created, so every value it
+    // reads is the value it had then and every value it writes is lost. The
+    // program's globals never change, its stack unwinds into the past, and the
+    // thread it created never signals the one that created it -- so the join
+    // that is waiting for it waits for something that cannot arrive.
+    //
+    // Nothing reports any of that. The clone succeeds, the thread is scheduled,
+    // and it runs. It just runs on a memory that nothing else can see.
     let cr3 = match as_root {
+        Some(root) if share_memory => root,
         Some(root) => crate::memory::user_map::clone_user_as(root).map_err(|e| e)?,
         None => return Err(crate::abi::errno::EPERM),
     };
 
     let mut g = SCHED.lock();
     let id = g.alloc_id();
+    if share_files {
+        // The child's own id is only known once the scheduler has handed one
+        // out, so this one entry cannot be written before the lock is taken. It
+        // is a leaf lock with no other order to keep to, and nothing below this
+        // point takes it, so the pair is safe here.
+        FDTAB_KEYS.lock().insert(id.0, cur);
+    }
     let mut task = Task::new_forked(id, &name, cr3);
+
+    // The child resumes by replaying a copy of this thread's own syscall frame,
+    // so that copy has to exist before the child is ever switched to.
+    //
+    // Without it the child comes up on whatever its new kernel stack happened to
+    // contain: zeros, since nothing has written there. The trampoline reads its
+    // whole register set out of that frame and hands it straight to `sysretq`,
+    // so the child returns to ring 3 at address zero on a stack at address zero
+    // and faults on its first instruction.
+    //
+    // Nothing reports it. The task is created, scheduled and killed, and the
+    // thread that created it is waiting for a signal a faulting thread can
+    // never send -- so a program that creates a thread waits for it forever and
+    // reports nothing, which is the least informative failure a thread can have.
+    //
+    // This is the same copy `fork` makes, for the same reason.
+    let frame = task.kstack_top() - context::SYSCALL_FRAME_SIZE;
+    let src = current_kstack_top() - context::SYSCALL_FRAME_SIZE;
+    // SAFETY: both kernel stacks are this kernel's own heap memory, and the
+    // single CPU guarantees this thread's frame is stable while we copy it.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            src as *const u8,
+            frame as *mut u8,
+            context::SYSCALL_FRAME_SIZE,
+        );
+        // Zero is what the child sees as the result of the call, and the
+        // difference between it and the creator is the whole of what tells the
+        // two apart.
+        *(frame as *mut usize) = 0;
+        // On top of that, a thread starts on the stack its creator gave it.
+        // A `fork`ed child does not: it is a copy of the parent, belongs on the
+        // parent's stack, and resumes the parent's call in the parent's image.
+        // A thread has been handed a stack of its own precisely so that it does
+        // not run on the creator's.
+        *((frame + context::USER_RSP_SLOT * 8) as *mut usize) = child_stack;
+    }
+
     task.io_allow = io;
     task.args = args;
     task.env = env;
@@ -1015,6 +1112,24 @@ pub fn clone_current(child_stack: usize, tls: usize) -> Result<TaskId, i64> {
     task.user_stack = Some(child_stack);
     task.is_thread = true;
     g.tasks.insert(id, task);
+    // Runnable, and asking to be run now.
+    //
+    // The task record is not a task until it is in a run queue. `fork` below
+    // makes the same two moves for the same reason, and `clone` made neither:
+    // the child was created, given a register frame, a stack and a thread
+    // pointer, and then left sitting in the table with nothing that would ever
+    // choose it.
+    //
+    // Which is the quietest possible failure. `clone` returns a tid, so the
+    // caller believes it has a thread; the caller then blocks waiting for that
+    // thread to finish; and the thread it is waiting for is not asleep, not
+    // faulted and not exited. It has never run. There is no state in which
+    // anything is wrong and no message that anything is.
+    g.queues[0].push(id);
+    drop(g);
+    // Only meaningful once the lock is gone: the reschedule request is read
+    // without it.
+    request_resched();
     Ok(id)
 }
 
@@ -1066,13 +1181,23 @@ pub fn exit_current(status: i32) -> ! {
     assert!(cur != SCHEDULER_ID, "scheduler context cannot exit");
     let id = TaskId(cur);
 
-    // Release the process's open file descriptions before tearing down its
-    // scheduler state: a pipe end's `on_close` may `wake()` peers blocked on
-    // that pipe, and `wake()` takes the scheduler lock, so this must run
-    // while the scheduler lock is not held below.
-    crate::vfs::fdtab::close_all(cur);
-    crate::cred::drop_creds(cur);
-    crate::sig::drop_state(cur);
+    // A thread owns neither the memory nor the descriptors it is running on --
+    // both belong to the process it is a thread of, and other threads of that
+    // process are using them right now. Freeing either from here would take the
+    // address space out from under every one of them, and closing the descriptor
+    // table would close the terminal and the servers' sockets along with it.
+    //
+    // So a thread's exit tears down the task and nothing else. It is the same
+    // reason it does not get its own copy in the first place.
+    if !is_thread(cur) {
+        // Release the process's open file descriptions before tearing down its
+        // scheduler state: a pipe end's `on_close` may `wake()` peers blocked on
+        // that pipe, and `wake()` takes the scheduler lock, so this must run
+        // while the scheduler lock is not held below.
+        crate::vfs::fdtab::close_all(cur);
+        crate::cred::drop_creds(cur);
+        crate::sig::drop_state(cur);
+    }
 
     // Free the user address space, while this process is still running in it.
     //
@@ -1087,14 +1212,17 @@ pub fn exit_current(status: i32) -> ! {
     // Here, rather than in `terminate`, because ordering matters: the frames have
     // to go back before the scheduler lock is taken, and because this is the path
     // nearly every exit takes. `terminate` frees them too, for the `kill` case.
+    // A thread's space is its process's and is left alone.
     //
     // Safe while running in the space being freed: the frames are returned to the
     // allocator, but this thread does not touch user memory again -- the kernel
     // half is shared and untouched, and the user stack it was using is on a
     // separate kernel mapping. The deferred-free comment below explains why the
     // *kernel* stack is leaked deliberately; the user half has no such problem.
-    if let Some(root) = as_root_of(cur) {
-        crate::memory::user_map::destroy_user_as(root);
+    if !is_thread(cur) {
+        if let Some(root) = as_root_of(cur) {
+            crate::memory::user_map::destroy_user_as(root);
+        }
     }
 
     // Remove the process from every scheduler structure, then pick the next
