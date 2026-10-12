@@ -156,6 +156,18 @@ static void xserver(void) {
         // So the name is given, and the empty field between the two commas keeps
         // the option list going long enough for the device to be named in it.
         // That is the spelling the server's own comment documents.
+        // Three buttons, and no middle-button emulation.
+        //
+        // With emulation on, every movement is held rather than delivered: it is
+        // put aside for a timeout so that the two buttons of a chording mouse can
+        // be read as one middle press, and released later by the server's wait
+        // loop noticing the timeout has passed. On a device that has a middle
+        // button there is nothing to disambiguate, and the hold turns every
+        // movement into an event that is queued and then never released.
+        //
+        // It presents as a mouse that is read, converted, queued and discarded:
+        // the pointer sits exactly where it was put, and nothing says why.
+        (char*)"-3button",
         (char*)"-mouse", (char*)"evdev,,device=/dev/input/event0",
         (char*)"-keybd", (char*)"evdev,,device=/dev/input/event0",
         NULL,

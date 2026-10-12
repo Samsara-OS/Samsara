@@ -784,7 +784,12 @@ pub fn start_first_user() {
     // first is the only one that sees anything. Both descriptors are readable
     // here, so neither starves the other and both see every event -- and two
     // readers of the same node at once is the only way to show that they agree.
-    spawn_or_warn(PROG_MOUSETEST);
+    // Not spawned. It reads the same event queue the display server reads, and
+    // that queue has one consumer: whoever reads first takes the events, and the
+    // display server never sees them. A machine with a mouse and a display
+    // server has exactly one reader of that queue, and this is not it.
+    //
+    // It stays in the program table and runs when asked.
 
     // The console pty's two ends. `consoled` writes keystrokes into the master
     // and the terminal reads the master's output; the getty reads and writes the
