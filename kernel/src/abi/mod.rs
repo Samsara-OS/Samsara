@@ -670,6 +670,10 @@ pub mod nr {
     /// Map `frames` anonymous frames at virtual address `va`, discarding whatever
     /// was there. See [`sys_map_anon_at`].
     pub const MAP_ANON_AT: u64 = 113;
+    /// Scatter/gather read: `(fd, iov, iovcnt) -> bytes`.
+    pub const READV: u64 = 118;
+    /// Scatter/gather write: `(fd, iov, iovcnt) -> bytes`.
+    pub const WRITEV: u64 = 119;
     /// Scatter/gather send: `(fd, msghdr, flags) -> sent`.
     pub const SENDMSG: u64 = 114;
     /// Scatter/gather receive: `(fd, msghdr, flags) -> got`.
@@ -1036,6 +1040,8 @@ pub fn register_defaults() {
     register(nr::CONNECT, sys_connect);
     register(nr::SENDTO, sys_sendto);
     register(nr::RECVFROM, sys_recvfrom);
+    register(nr::READV, sys_readv);
+    register(nr::WRITEV, sys_writev);
     register(nr::SENDMSG, sys_sendmsg);
     register(nr::RECVMSG, sys_recvmsg);
     register(nr::GETRLIMIT, sys_getrlimit);
@@ -1476,6 +1482,138 @@ fn open_ptmx(task: usize, accmode: u32, status: u32, cloexec: bool) -> Option<i6
         crate::drivers::pty::PtyMasterDevice::new(master),
     ));
     Some(crate::vfs::fdtab::install_full_cloexec(task, node, accmode, status, cloexec) as i64)
+}
+
+/// One `struct iovec` read out of user memory.
+fn read_iov(ptr: u64) -> Option<(u64, u64)> {
+    let base = user_read_ptr(ptr)?;
+    let len = user_read_ptr(ptr + 8)?;
+    Some((base, len))
+}
+
+/// `readv(2)`.
+fn sys_readv(fd: u64, iov: u64, iovcnt: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    // Bounded so a caller cannot make this walk the whole descriptor space, and
+    // by a number no real caller reaches: the limit is above IOV_MAX on every
+    // system this runs on.
+    const MAX_IOV: u64 = 1024;
+    if iovcnt > MAX_IOV {
+        return errno::EINVAL;
+    }
+    let task = match current_task() {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    // Decoded first, so a bad descriptor is not discovered halfway through and
+    // the buffers of the first few are consumed with nothing to show for it.
+    let mut vecs: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+    for i in 0..iovcnt {
+        match read_iov(iov + i * 16) {
+            Some(v) => vecs.push(v),
+            None => return errno::EFAULT,
+        }
+    }
+
+    let mut total = 0u64;
+    for (base, len) in vecs {
+        if len == 0 {
+            continue;
+        }
+        // One page at a time: a segment larger than a megabyte is read in
+        // pieces rather than refused, because there is nothing about it that is
+        // unreasonable.
+        let mut done = 0u64;
+        while done < len {
+            let chunk = (len - done).min(1 << 20);
+            let dst = match unsafe { user_bytes(base + done, chunk) } {
+                Some(b) => b,
+                None => break,
+            };
+            let n = loop {
+                match crate::vfs::fdtab::read(task, fd as usize, dst) {
+                    Ok(n) => break n,
+                    Err(e) if e.is_interrupted() => {
+                        if crate::sig::should_restart() {
+                            crate::sig::defer_pending();
+                            continue;
+                        }
+                        return if total > 0 { total as i64 } else { errno::EINTR };
+                    }
+                    Err(e) => return if total > 0 { total as i64 } else { e.into() },
+                }
+            };
+            if n == 0 {
+                // End of file. What has been read is the answer; the rest of the
+                // vector is left alone, exactly as `read` would.
+                return total as i64;
+            }
+            total += n as u64;
+            done += n as u64;
+            if (n as u64) < chunk {
+                // A short read means there is nothing more right now. Stopping
+                // here is what lets a caller come back, rather than blocking on
+                // the next segment for data that has not been written.
+                return total as i64;
+            }
+        }
+    }
+    total as i64
+}
+
+/// `writev(2)`.
+fn sys_writev(fd: u64, iov: u64, iovcnt: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    const MAX_IOV: u64 = 1024;
+    if iovcnt > MAX_IOV {
+        return errno::EINVAL;
+    }
+    let task = match current_task() {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let mut vecs: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+    for i in 0..iovcnt {
+        match read_iov(iov + i * 16) {
+            Some(v) => vecs.push(v),
+            None => return errno::EFAULT,
+        }
+    }
+
+    let mut total = 0u64;
+    for (base, len) in vecs {
+        if len == 0 {
+            continue;
+        }
+        let mut done = 0u64;
+        while done < len {
+            let chunk = (len - done).min(1 << 20);
+            let src = match unsafe { user_bytes(base + done, chunk) } {
+                Some(b) => b,
+                None => break,
+            };
+            let n = loop {
+                match crate::vfs::fdtab::write(task, fd as usize, src) {
+                    Ok(n) => break n,
+                    Err(e) if e.is_interrupted() => {
+                        if crate::sig::should_restart() {
+                            crate::sig::defer_pending();
+                            continue;
+                        }
+                        return if total > 0 { total as i64 } else { errno::EINTR };
+                    }
+                    Err(e) => return if total > 0 { total as i64 } else { e.into() },
+                }
+            };
+            if n == 0 {
+                return total as i64;
+            }
+            total += n as u64;
+            done += n as u64;
+            if (n as u64) < chunk {
+                return total as i64;
+            }
+        }
+    }
+    total as i64
 }
 
 fn sys_close(fd: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> i64 {
@@ -2165,6 +2303,11 @@ fn ms_to_ticks(ms: u64) -> u64 {
     ms.saturating_add(9) / 10
 }
 
+/// How many times a poll loop will re-probe on a node that keeps disagreeing
+/// with itself before it stops asking and waits. See the use in
+/// [`wait_on_polls`].
+const POLL_MAX_SPINS: u32 = 4;
+
 /// `poll(fds, nfds, timeout_ms)`: report which descriptors are ready, waiting
 /// (event-driven or timer-paced) for the first readiness among them.
 ///
@@ -2257,6 +2400,9 @@ fn wait_on_polls(task: usize, polls: &mut alloc::vec::Vec<PollFd>, tmo: i64) -> 
         None
     };
 
+    // Consecutive rounds in which a node claimed to be ready while parking.
+    let mut spins = 0u32;
+
     loop {
         // A deliverable signal interrupts the wait (`EINTR`), or restarts it
         // transparently when every deliverable handler asked for `SA_RESTART`.
@@ -2339,8 +2485,33 @@ fn wait_on_polls(task: usize, polls: &mut alloc::vec::Vec<PollFd>, tmo: i64) -> 
                     node.poll_cancel(task);
                 }
             }
+            spins += 1;
+            if spins < POLL_MAX_SPINS {
+                continue;
+            }
+            // The node keeps reporting ready while parking, and the probe keeps
+            // reporting not-ready. Re-probing cannot settle that, and doing it
+            // forever is the worst of the available answers: this task never
+            // reaches its deadline, never returns, and never yields, so the
+            // timeout it was given is not honoured and a caller that passed no
+            // timeout never comes back at all.
+            //
+            // What is left is to stop asking and wait. If the node really is
+            // ready, the registration just dropped will fire, or the deadline
+            // will, and the loop re-probes from the top either way -- so this
+            // costs one missed round and no longer.
+            crate::task::sched::clear_timeout();
+            crate::task::sched::block_until(deadline);
+            crate::task::sched::clear_timeout();
+            for slot in &nodes {
+                if let Some((node, _)) = slot {
+                    node.poll_cancel(task);
+                }
+            }
+            spins = 0;
             continue;
         }
+        spins = 0;
 
         // Block until a registered waiter fires or the timeout deadline passes.
         // PTY vnodes have no event-driven wakeup, so a deadline is what makes

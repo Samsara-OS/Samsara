@@ -779,7 +779,11 @@ pub fn start_first_user() {
     // and the only thing that tells those apart is a program opening the node.
     // It runs before `init` builds the filesystem, while the device nodes are
     // the only input path there is.
-    spawn_or_warn(PROG_MOUSETEST);
+    // mousetest is not spawned: it opens the same input node the display server
+    // opens, and two readers of one stream means whichever arrives first is the
+    // only one that sees anything -- so a check that takes the device away from
+    // the thing it is checking is worse than no check at all. It stays in the
+    // table and runs when asked.
 
     // The console pty's two ends. `consoled` writes keystrokes into the master
     // and the terminal reads the master's output; the getty reads and writes the

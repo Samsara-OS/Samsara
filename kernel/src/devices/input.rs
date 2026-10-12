@@ -115,15 +115,30 @@ struct State {
     /// Converted events waiting to be read, each already a full
     /// `INPUT_EVENT_SIZE` bytes.
     outbox: VecDeque<[u8; INPUT_EVENT_SIZE]>,
-    /// Task parked in `read`, woken when the outbox becomes non-empty.
-    waiter: Option<crate::task::TaskId>,
+    /// Tasks parked waiting for an event, woken when one is emitted.
+    ///
+    /// A list rather than one task, because more than one program can be
+    /// waiting on this device at once and a single slot loses all but the last
+    /// of them.
+    ///
+    /// That is not a lost wake-up in the usual sense, which a caller can recover
+    /// from by trying again. It is a hang: a task that parked is only woken by
+    /// being in this list when an event arrives, so the one that was overwritten
+    /// waits for a wake-up that never comes -- and a task parked on an untimed
+    /// wait never gets one. A display server waiting for input is exactly that:
+    /// its main loop sits in `select` with no timeout, so a second reader of the
+    /// same node arriving first was enough to stop the server's whole main loop
+    /// for good. The screen then shows whatever the framebuffer held, which
+    /// looks like a display server that started and hung rather than a
+    /// bookkeeping bug three files away.
+    waiters: Vec<crate::task::TaskId>,
     /// Last modifier state reported, so edges are only sent on a change.
     mods: u8,
 }
 
 static STATE: Spinlock<State> = Spinlock::new(State {
     outbox: VecDeque::new(),
-    waiter: None,
+    waiters: Vec::new(),
     mods: 0,
 });
 
@@ -139,9 +154,14 @@ fn emit(kind: u16, code: u16, value: i32) {
     ev[10..12].copy_from_slice(&code.to_ne_bytes());
     ev[12..16].copy_from_slice(&value.to_ne_bytes());
     s.outbox.push_back(ev);
-    if let Some(t) = s.waiter.take() {
+    // Every waiter, not just one. See [`State::waiters`]: a task that is not in
+    // this list when its event arrives does not come back.
+    let woken = core::mem::take(&mut s.waiters);
+    if !woken.is_empty() {
         drop(s);
-        crate::task::sched::wake(t);
+        for t in woken {
+            crate::task::sched::wake(t);
+        }
     }
 }
 
@@ -373,30 +393,59 @@ impl CharDevice for InputDevice {
     }
 
     fn has_data(&self) -> bool {
-        // Check the source queues as well as the outbox, so a reader polling
-        // without blocking still sees that input is pending.
-        STATE.lock().outbox.is_empty()
-            .then(|| {
-                !crate::devices::keyboard::has_pending() && !crate::devices::mouse::has_pending()
-            })
-            .map(|empty_sources| !empty_sources)
-            .unwrap_or(true)
+        // The source queues are asked *before* this device's own lock is taken.
+        //
+        // This is a lock-ordering requirement and not a style preference. The
+        // read path converts by taking the keyboard's lock, then the mouse's,
+        // then this device's; if the answer to "is there anything to read" were
+        // computed the other way round -- holding this device's lock and asking
+        // the drivers -- the two orders would meet, and a reader arriving while
+        // a reader parks would deadlock the pair.
+        //
+        // Both are spinlocks, so a deadlock is not a stalled process: it is the
+        // whole kernel, spinning forever, with the console going silent because
+        // the thread that would have said so is one of the two.
+        let sources_pending =
+            crate::devices::keyboard::has_pending() || crate::devices::mouse::has_pending();
+        if sources_pending {
+            return true;
+        }
+        // Checked as well as the source queues, so a reader polling without
+        // blocking still sees that something has already been converted.
+        !STATE.lock().outbox.is_empty()
     }
 
     fn park(&self, task: usize, interest: u16) -> bool {
-        let mut s = STATE.lock();
-        if !s.outbox.is_empty() {
+        // Same ordering rule as `has_data`: the source queues are asked with this
+        // device's lock *not* held. See the note there -- these are spinlocks,
+        // and getting the order wrong stops the kernel rather than one process.
+        if crate::devices::keyboard::has_pending() || crate::devices::mouse::has_pending() {
             return true;
         }
-        s.waiter = Some(crate::task::TaskId(task));
+        {
+            let mut s = STATE.lock();
+            if !s.outbox.is_empty() {
+                return true;
+            }
+            let id = crate::task::TaskId(task);
+            if !s.waiters.contains(&id) {
+                s.waiters.push(id);
+            }
+        }
         // Re-check after registering, closing the lost-wakeup window: input
-        // arriving between the outbox test and the park would otherwise wait
-        // for the next event that never comes.
-        !crate::devices::keyboard::has_pending() && !crate::devices::mouse::has_pending()
+        // arriving between the test above and the registration would otherwise
+        // wait for the next event that never comes. The drivers are asked again
+        // rather than the outbox alone, because an event that has been queued by
+        // a driver but not yet converted is in the driver's queue and not here.
+        !crate::devices::keyboard::has_pending()
+            && !crate::devices::mouse::has_pending()
+            && STATE.lock().outbox.is_empty()
     }
 
-    fn unpark(&self, _task: usize) {
-        STATE.lock().waiter = None;
+    fn unpark(&self, task: usize) {
+        // One task's cancellation, not everyone's: another task may be parked on
+        // the same device and is entitled to stay there.
+        STATE.lock().waiters.retain(|t| t.0 != task);
     }
 
     fn ioctl(&self, cmd: u32, data: &mut [u8]) -> Result<(), crate::vfs::FsError> {

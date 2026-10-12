@@ -33,6 +33,7 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/select.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -232,12 +233,112 @@ static void check_open_modes(void) {
     printf("mousetest: open modes checked\n");
 }
 
+/* Does `select` say the node is readable?
+ *
+ * The display server does not use `poll`: its fd layer maps everything onto
+ * `select`, so a program that can `poll` a device and a server that cannot
+ * `select` it are looking at two different code paths in the kernel. This one
+ * opens the node and waits on it the way the server does.
+ */
+static void check_select(void) {
+    int fd = open("/dev/input/event0", O_RDONLY);
+    if (fd < 0) {
+        printf("mousetest: select: open failed: %s\n", strerror(errno));
+        return;
+    }
+    for (int round = 0; round < 10; round++) {
+        fd_set rfds;
+        struct timeval tv;
+        FD_ZERO(&rfds);
+        FD_SET(fd, &rfds);
+        tv.tv_sec = 1;
+        tv.tv_usec = 0;
+        errno = 0;
+        int r = select(fd + 1, &rfds, NULL, NULL, &tv);
+        if (r > 0) {
+            char buf[64];
+            ssize_t n = read(fd, buf, sizeof(buf));
+            printf("mousetest: select fired, read %d bytes\n", (int)n);
+            if (n > 0) return;
+        } else if (r == 0) {
+            printf("mousetest: select timed out (round %d)\n", round);
+        } else {
+            printf("mousetest: select failed: %s\n", strerror(errno));
+            return;
+        }
+    }
+    printf("mousetest: select never fired\n");
+    close(fd);
+}
+
+/* Does a blocking `select` on a pipe wake when another task writes to it?
+ *
+ * The display server's threaded input works like this: its own thread sits in
+ * `select` on a pipe that the main thread writes a byte to whenever an input
+ * device changes. That is the only way a newly opened device reaches the thread
+ * that reads it, so if a `select` on a pipe cannot be woken this way, the input
+ * device is opened, registered, and then never read -- with nothing anywhere
+ * saying so.
+ *
+ * Written with a second *process* rather than a thread, because a thread on this
+ * system is not a thing the point of this test is, and the wake path is the
+ * same either way: a task parked in `select` has to be made runnable by the
+ * task that writes.
+ */
+static void check_pipe_wake(void) {
+    int fds[2];
+    if (pipe(fds) < 0) {
+        printf("mousetest: pipe: %s\n", strerror(errno));
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(fds[0]);
+        /* Out of the way of the parent's own test window. */
+        struct timespec d = {3, 0};
+        nanosleep(&d, NULL);
+        char b = 1;
+        ssize_t n = write(fds[1], &b, 1);
+        _exit(n == 1 ? 0 : 1);
+    }
+    close(fds[1]);
+
+    fd_set rfds;
+    struct timeval tv;
+    FD_ZERO(&rfds);
+    FD_SET(fds[0], &rfds);
+    tv.tv_sec = 8;
+    tv.tv_usec = 0;
+    errno = 0;
+    int r = select(fds[0] + 1, &rfds, NULL, NULL, &tv);
+    if (r > 0) {
+        char b;
+        ssize_t n = read(fds[0], &b, 1);
+        printf("mousetest: pipe select woke, read %d\n", (int)n);
+    } else if (r == 0) {
+        printf("mousetest: pipe select did NOT wake\n");
+    } else {
+        printf("mousetest: pipe select failed: %s\n", strerror(errno));
+    }
+    close(fds[0]);
+    int st = 0;
+    waitpid(pid, &st, 0);
+}
+
 int main(int argc, char** argv) {
     /* Which stream to read. Both by default, native first, in two processes. */
     const char* which = argc > 1 ? argv[1] : "both";
     int seconds = argc > 2 ? atoi(argv[2]) : 15;
 
+    // Deliberately *not* `check_select` on the input node.
+    //
+    // Selecting the node and reading it takes events away from the display
+    // server, which is the thing this program exists to check: two readers of
+    // one stream, and whichever gets there first is the one that sees anything.
+    // The wake paths are checked on a pipe instead, which is the same wake-up
+    // path and takes nothing from anybody.
     check_open_modes();
+    check_pipe_wake();
 
     int events = 0;
     if (strcmp(which, "native") == 0 || strcmp(which, "both") == 0) {
