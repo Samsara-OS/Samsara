@@ -89,9 +89,11 @@ pub const PROG_XKBCOMP: usize = 20;
 pub const PROG_XROOTBLUE: usize = 21;
 /// Index of `mousetest`, the program that reads the pointing device's event
 /// stream.
+pub const PROG_MOUSETEST: usize = 22;
+/// Index of `twm`, the window manager.
 ///
 /// Appended last, like every index here.
-pub const PROG_MOUSETEST: usize = 22;
+pub const PROG_TWM: usize = 23;
 
 /// A boot-time user-space program.
 pub(crate) struct Program {
@@ -104,7 +106,7 @@ pub(crate) struct Program {
     pub(crate) image: &'static [u8],
 }
 
-pub(crate) const PROGRAMS: [Program; 23] = [
+pub(crate) const PROGRAMS: [Program; 24] = [
     Program {
         name: "hello",
         endpoint: None,
@@ -315,6 +317,21 @@ pub(crate) const PROGRAMS: [Program; 23] = [
         root: true,
         image: include_bytes!("../../target/user-mousetest.elf"),
     },
+    // twm, the window manager. The first program here that exists to make the
+    // display usable rather than to prove it works: everything above it draws
+    // directly onto the framebuffer through the protocol, and this one asks the
+    // server to place, decorate and manage windows on its behalf.
+    //
+    // Not a boot server, so no pinned endpoint: `init` spawns it once the display
+    // socket exists, and a window manager that starts before the server has bound
+    // that socket exits with "Can't open display" and takes the whole desktop
+    // with it.
+    Program {
+        name: "twm",
+        endpoint: None,
+        root: false,
+        image: include_bytes!("../../target/user-twm.elf"),
+    },
 ];
 
 /// Check that every `PROG_*` constant is the index of the entry it names.
@@ -378,6 +395,7 @@ const _: () = {
         else if same!(n, "xkbcomp") { PROG_XKBCOMP }
         else if same!(n, "xrootblue") { PROG_XROOTBLUE }
         else if same!(n, "mousetest") { PROG_MOUSETEST }
+        else if same!(n, "twm") { PROG_TWM }
         else { i };
         assert!(
             i == expected,

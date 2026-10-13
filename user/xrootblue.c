@@ -14,9 +14,13 @@
  * because libX11 is one of the programs this tree already builds and a raw
  * client would be a second implementation of a protocol that already has one.
  *
- * The colour is blue because the result should be unmistakable in a screenshot:
- * a display that came up and drew nothing is black, and a display that drew
- * something is not.
+ * The colour is a light grey because the result should be unmistakable in a
+ * screenshot, and because it has to survive being uncovered. A display that came
+ * up and drew nothing is black; a display that drew something is not. And the
+ * only colour here that is not black is the one that makes a hole left by a
+ * window being moved obvious -- which is why this is grey rather than something
+ * decorative: it is the surface, and its whole job is to be there again after
+ * something has been taken away from it.
  *
  * Usage: xrootblue [display]
  *
@@ -118,6 +122,87 @@ static void note(const char* fmt, ...) {
     va_end(copy);
     vfprintf(stderr, fmt, ap);
     va_end(ap);
+}
+
+/* What the root's uncovered regions cost, and what the keyboard has said.
+ *
+ * Counted rather than acted on, because the interesting fact about both is how
+ * many there were, and a report of zero for either is only worth reading beside
+ * the reason it is zero. */
+static int g_exposes_repaired;
+static int g_exposes_window;
+static int g_keypresses;
+static int g_first_keycode;
+
+/* The window this program put up, and the colour its body is.
+ *
+ * Both are needed by the repainting below, and both are held here rather than
+ * passed in because the window is created after the graphics context this
+ * function draws with, so a caller cannot hand it in at the point where it would
+ * be most convenient to do so. */
+static Window g_win;
+static unsigned long g_win_pixel;
+static GC g_wingc;
+
+/* Drain what the server has sent, and put back what it took away.
+ *
+ * Two different things need putting back, and they are put back for two different
+ * reasons, which is why they are counted separately.
+ *
+ * The root window has no contents the server keeps on this program's behalf.
+ * Filling it is a drawing operation like any other: it changes what is there and
+ * the server remembers nothing about how. So when a window is moved, or
+ * unmapped, or a menu is dismissed, the server reports the region of the root
+ * that is visible again -- and that region is then exactly as it was before
+ * anything was ever drawn on it, which is to say black, because that is what a
+ * frame buffer holds.
+ *
+ * Nothing is wrong with the server here and nothing is wrong with the window
+ * manager. This is the contract: a window's contents are not kept by the server
+ * for the client, and the client repaints what the server says it has lost. A
+ * program that paints a surface and then stops listening is a program with a
+ * surface that wears away as things are moved across it, and the hole it leaves
+ * is the same colour as a display that never drew anything at all -- which is the
+ * one colour this program exists to not be.
+ *
+ * The window this program put up is the other one, and the reason it goes black
+ * is the same and the fix is the same. Being *moved* is the case that matters:
+ * there is no backing store here, so a window's pixels live in the screen, and a
+ * window moved to a place it has not been has nothing there to move. The server
+ * says so; the client answers by painting again.
+ *
+ * `count` is not consulted. The server splits a large exposed region into several
+ * events, and repainting each of them is the same rectangle drawn more than once,
+ * which is idempotent and costs one queued request.
+ *
+ * Key presses are counted here too, rather than in a loop of their own, because
+ * both arrive on the same connection and a drain that handled only one of them
+ * would either discard the other or leave it queued while waiting.
+ */
+static void pump(Display* dpy, Window root, GC gc, GC wingc) {
+    while (XPending(dpy)) {
+        XEvent ev;
+        XNextEvent(dpy, &ev);
+        if (ev.type != Expose) {
+            if (ev.type == KeyPress) {
+                if (!g_keypresses) g_first_keycode = ev.xkey.keycode;
+                g_keypresses++;
+            }
+            continue;
+        }
+        if (ev.xexpose.window == root) {
+            XFillRectangle(dpy, root, gc, ev.xexpose.x, ev.xexpose.y,
+                           ev.xexpose.width, ev.xexpose.height);
+            g_exposes_repaired++;
+        } else if (ev.xexpose.window == g_win) {
+            /* The window's own colour, filled over the region rather than set as
+             * a background: a background is what the server paints when it maps
+             * a window, and a window that has been moved is not being mapped. */
+            XFillRectangle(dpy, g_win, wingc, ev.xexpose.x, ev.xexpose.y,
+                           ev.xexpose.width, ev.xexpose.height);
+            g_exposes_window++;
+        }
+    }
 }
 
 int main(int argc, char** argv) {
@@ -230,10 +315,10 @@ int main(int argc, char** argv) {
      * "Blue" is `0x0000FF`, and which shift that is depends on where the frame
      * buffer driver found the blue channel. This one reports it at the *low* end
      * -- the console is BGR, and the server said so in its own visual -- so the
-     * masks are what make the same program draw blue on this framebuffer and
-     * blue on one with the channels the other way round. Assembling a fixed
-     * 0x0000FF would have drawn orange here, which is a colour that looks like a
-     * bug and is not one. */
+     * masks are what make the same program draw the same colour here as it would
+     * on a frame buffer whose channels are the other way round. Assembling a
+     * fixed 0x0000FF would have drawn orange here, which is a colour that looks
+     * like a bug and is not one. */
     /* Everything is read out of the visual, and everything derived from it is
      * computed, before anything is printed or allocated.
      *
@@ -265,17 +350,24 @@ int main(int argc, char** argv) {
      * Sixteen bits per channel is the X wire format, not this library's: the
      * components are always in that range whatever the visual is, and the server
      * scales them down. */
-    XColor blue_color;
-    blue_color.red = 0;
-    blue_color.green = 0;
-    blue_color.blue = 0xFFFF;
-    blue_color.flags = DoRed | DoGreen | DoBlue;
-    if (!XAllocColor(dpy, DefaultColormap(dpy, screen), &blue_color)) {
+    /* Light grey: 0xD8D8D8, which is 216 of 255 on every channel.
+     *
+     * Chosen for two reasons that point the same way. It is unmistakably not the
+     * black of a display that drew nothing, which is what this program is for.
+     * And it is a *surface*: it has to look like something a window can be
+     * lifted off and put back on, and a saturated colour reads as the desktop
+     * being broken rather than as a window having moved. */
+    XColor surface_color;
+    surface_color.red = 0xD8D8;
+    surface_color.green = 0xD8D8;
+    surface_color.blue = 0xD8D8;
+    surface_color.flags = DoRed | DoGreen | DoBlue;
+    if (!XAllocColor(dpy, DefaultColormap(dpy, screen), &surface_color)) {
         note("xrootblue: the server cannot allocate a colour for this visual\n");
         XCloseDisplay(dpy);
         return 1;
     }
-    unsigned long pixel = blue_color.pixel;
+    unsigned long pixel = surface_color.pixel;
     char pm[7];
     hex6(pm, pixel);
     note("filling the root window with %s\n", pm);
@@ -290,12 +382,55 @@ int main(int argc, char** argv) {
     XSetForeground(dpy, gc, pixel);
     XFillRectangle(dpy, root, gc, 0, 0, width, height);
 
+    /* Handed to the server as the root window's *background*, not left as a
+     * drawing.
+     *
+     * A rectangle drawn into the root changes what is on the screen and nothing
+     * else. The server keeps no record of it: there is no note anywhere that the
+     * root was grey, and so when a window that was on top of it is destroyed, the
+     * region underneath is not restored to grey -- it is restored to whatever the
+     * frame buffer held, which is black.
+     *
+     * And "when a window that was on top of it is destroyed" is not an unusual
+     * event. Any client that opens a window and then exits takes its window with
+     * it, which includes this one: it is a program that reports and stops, so
+     * between one report and the next the window named `samsara` disappears and
+     * leaves a hole. Every menu that opens and closes does the same to the region
+     * it covered. Each hole is permanent, because the only thing that could
+     * repaint it is the client that drew the surface, and it is either busy
+     * somewhere else or gone.
+     *
+     * A background is the alternative. The server paints it: into a window when
+     * it is mapped, and into every exposed region of it, with no client involved
+     * and nothing to keep running. So the region a window leaves behind is grey
+     * because the server says so, and stays grey after the program that put the
+     * window there has exited.
+     *
+     * The rectangle above is not redundant. The background is applied by the
+     * clear below it, and both are kept because this program has to be able to
+     * report a pixel it drew and read it back; the rectangle is what it reads
+     * back.
+     */
+    XSetWindowBackground(dpy, root, pixel);
+    XClearWindow(dpy, root);
+
+    /* Asked to be told about uncovered regions of the root, from before the first
+     * rectangle is drawn rather than after.
+     *
+     * The order is not cosmetic. An expose that arrives between the fill and the
+     * selection is an expose nobody was listening for, and the region it names is
+     * then never repainted -- the hole it would have filled is still there, and it
+     * is there for good, because nothing else in this program ever looks at the
+     * root again. */
+    XSelectInput(dpy, root, ExposureMask);
+
     /* The flush is the point of the program. `XFillRectangle` only queues a
      * request; nothing has been drawn until it has been sent and answered. The
      * server puts the root window's contents on the screen once the request is
      * processed, so without this the program exits having queued a rectangle
      * into a connection it then closes. */
     XSync(dpy, False);
+    pump(dpy, root, gc, NULL);
 
     /* Where it landed, read back from the server rather than assumed. A client
      * that reports what it asked for has reported nothing; a client that reads a
@@ -326,6 +461,62 @@ int main(int argc, char** argv) {
         note("xrootblue: cannot read the root window back\n");
     }
 
+    /* Put a window on the screen, and leave it there.
+     *
+     * Filling the root proves the protocol carries a rectangle. It does not prove
+     * there is a window manager: a server with none still fills its root
+     * perfectly, and still moves a pointer.
+     *
+     * A mapped window does prove it. With no manager the window appears exactly
+     * where it was asked for, bare. With one it appears with a frame and a title
+     * bar, placed by the manager, and that is a visible difference rather than a
+     * claim -- the two cases are not distinguishable by anything else this
+     * program does, because everything else it does is drawing into a window that
+     * already exists.
+     */
+    {
+        /* The body's colour, asked of the server rather than packed, for the
+         * reason the surface colour is: which end of a pixel word the red channel
+         * is at is the frame buffer driver's business, not this program's. */
+        XColor body;
+        body.red = 0x3030;
+        body.green = 0x3030;
+        body.blue = 0x3030;
+        body.flags = DoRed | DoGreen | DoBlue;
+        if (!XAllocColor(dpy, DefaultColormap(dpy, screen), &body)) {
+            note("xrootblue: the server cannot allocate the window's colour\n");
+            XCloseDisplay(dpy);
+            return 1;
+        }
+        g_win_pixel = body.pixel;
+
+        g_win = XCreateSimpleWindow(dpy, root, 140, 120, 360, 220, 1,
+                                    0x000000, g_win_pixel);
+        XStoreName(dpy, g_win, "samsara");
+        XSelectInput(dpy, g_win, ExposureMask | StructureNotifyMask);
+        XMapWindow(dpy, g_win);
+        XSync(dpy, False);
+
+        /* Created for the window rather than for the root, so that drawing into
+         * it cannot be clipped by anything else on the root -- a graphics context
+         * carries the drawable it was made for, and a context made for the root
+         * would have this window treated as part of it. */
+        g_wingc = XCreateGC(dpy, g_win, 0, NULL);
+        XSetForeground(dpy, g_wingc, g_win_pixel);
+
+        /* The one-second wait is here rather than a sleep, so the wait is also
+         * when this program hears what the server did about it. Mapping a window
+         * over a surface uncovers nothing, but every later thing that moves --
+         * the pointer picking the frame up, a menu going away -- uncovers
+         * something, and this is where those start. */
+        for (int i = 0; i < 20; i++) {
+            pump(dpy, root, gc, g_wingc);
+            struct timespec settle = {0, 50 * 1000 * 1000};
+            nanosleep(&settle, NULL);
+        }
+        XSync(dpy, False);
+    }
+
     /* Watch the keyboard, and say whether the server saw anything.
      *
      * The pointer and the keyboard are reached the same way and are not in the
@@ -343,21 +534,30 @@ int main(int argc, char** argv) {
      */
     {
         int got = 0, got_code = 0;
-        XSelectInput(dpy, root, KeyPressMask);
+        /* Exposure stays selected. This loop's own mask used to be set back to
+         * `NoEventMask` when it finished, which is the correct thing for a
+         * program that wants one kind of event and not another -- and the wrong
+         * thing here, because the surface it filled needs repainting for as long
+         * as this program is running, and this loop is the middle of its life. */
+        XSelectInput(dpy, root, ExposureMask | KeyPressMask);
 
         for (int i = 0; i < 200; i++) {
-            while (XPending(dpy)) {
-                XEvent ev;
-                XNextEvent(dpy, &ev);
-                if (ev.type == KeyPress) {
-                    if (!got) got_code = ev.xkey.keycode;
-                    got++;
-                }
+            pump(dpy, root, gc, g_wingc);
+            if (g_keypresses != got) {
+                got = g_keypresses;
+                if (got_code == 0) got_code = g_first_keycode;
             }
             struct timespec tick = {0, 25 * 1000 * 1000};
             nanosleep(&tick, NULL);
         }
-        XSelectInput(dpy, root, NoEventMask);
+        XSelectInput(dpy, root, ExposureMask);
+
+        /* How much of the surface had to be put back, so a hole left by a window
+         * moving can be told from a server that never reported one. Zero here
+         * with a window on the screen and a pointer moving is a server that is
+         * not telling this program what it covered up. */
+        note("root repaints: %d window repaints: %d\n", g_exposes_repaired,
+             g_exposes_window);
 
         char kline[64];
         int k = put(kline, 0, (int) sizeof(kline), "KBD ");
@@ -444,6 +644,13 @@ int main(int argc, char** argv) {
          * ends before the movement arrives reports a pointer that never moved
          * whether or not it did. */
         for (int i = 0; i < 280 && path_n <= expect_n; i++) {
+            /* Drained before the reading, not after it. The pointer moving under
+             * a menu or across a frame is the server noticing that something
+             * uncovered part of the root, and that something is an event this
+             * program has to answer or the region stays black -- which is what
+             * the pointer phase is best placed to cause, being the only phase
+             * that moves anything. */
+            pump(dpy, r, gc, g_wingc);
             if (XQueryPointer(dpy, r, &qroot, &qchild, &rx, &ry, &wx, &wy, &mask)) {
                 if (rx != last_x || ry != last_y) {
                     last_x = rx;

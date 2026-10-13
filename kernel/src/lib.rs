@@ -251,6 +251,11 @@ fn seed_userland() {
     // ours and not one of busybox's.
     place(crate::user::PROGRAMS[crate::user::PROG_XROOTBLUE].image, "/usr/bin/xrootblue");
 
+    // twm, the window manager. Started by path because `init` starts it the same
+    // way it starts the server -- once there is a display to connect to -- and a
+    // program started by index cannot be waited for that long.
+    place(crate::user::PROGRAMS[crate::user::PROG_TWM].image, "/usr/bin/twm");
+
     // mkpasswd and getty are this system's own programs rather than applets, so
     // they are real images. getty in particular could not be a link: the session's
     // login shell *is* /bin/getty, so a link would make every terminal run an

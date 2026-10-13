@@ -195,6 +195,14 @@ user-bins: $(PORT_STAMPS)
 	    echo "note: Xfbdev is not built, so the kernel will not have an X server."; \
 	    echo "      Run ports/xserver/build.sh to get one."; \
 	 fi
+	@# The window manager is an X client, so it is not a mlibc-linked C program
+	@# and not a cargo target: it is a port's own build, like Xfbdev above.
+	@if [ -x build/sysroot/usr/bin/twm ]; then \
+	    cp build/sysroot/usr/bin/twm target/user-twm.elf; \
+	 else \
+	    echo "note: twm is not built, so the kernel will not have a window manager."; \
+	    echo "      Run ports/twm/build.sh to get one."; \
+	 fi
 	@ls -l target/user-*.elf
 
 kernel: user-bins

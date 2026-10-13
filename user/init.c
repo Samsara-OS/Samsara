@@ -36,6 +36,7 @@ extern const unsigned long ff_fastfetch_config_len;
 
 // The X keyboard database, defined in xkb-data.c. See user/gen-xkb-data.py for
 // how that file is produced and ports/xkeyboard-config/ for what the data is.
+#include "twm-data.h"
 #include "xkb-data.h"
 
 static int failures;
@@ -238,6 +239,70 @@ static void xrootblue(void) {
     if (waitpid(pid, &status, 0) != pid) {
         fprintf(stderr, "init: waitpid for xrootblue: %s\n", strerror(errno));
         failures++;
+    }
+}
+
+// Write the window manager's defaults, and start it once there is a display.
+//
+// Started here rather than by the kernel for the same reason the server is: the
+// order is the whole thing. A window manager that opens a display that is not
+// there yet exits with "Can't open display" and takes the desktop with it, and
+// the display takes around twenty seconds to bind anything -- it compiles its
+// keyboard database first.
+//
+// So this waits for the socket. Not for the socket's *contents*, and not for the
+// server to be ready in any deeper sense: the file existing is the last thing the
+// server does, and a manager that connects one instruction too early is a
+// connection refused rather than a hang.
+//
+// The defaults go out first, because the manager reads them on its way in and
+// stops with "can't load font" if it cannot find them. They name `fixed`, one of
+// the two fonts compiled into the server's font engine, so nothing on disk is
+// involved; see user/twmrc.samsara for why they do not name an XLFD.
+static void twm(void) {
+    mkdir2("/usr/share/X11/twm");
+    write_file(twmrc_path, (const char*)twmrc_blob, twmrc_length, 0644);
+
+    const char* sock = "/tmp/.X11-unix/X0";
+    int waited = 0;
+    while (access(sock, F_OK) != 0 && waited < 1200) {
+        struct timespec nap = {0, 100 * 1000 * 1000};
+        nanosleep(&nap, NULL);
+        waited += 100;
+    }
+    if (access(sock, F_OK) != 0) {
+        fprintf(stderr, "init: no display socket after %d ms; not starting twm\n",
+                waited);
+        failures++;
+        return;
+    }
+
+    // The display name is a path, not `unix:0`: the X client library here has no
+    // unix *transport*, so `unix:0` resolves to nothing and fails as ENOENT --
+    // the same answer as a display server that is not running.
+    //
+    // Named with `-display` rather than passed bare. twm's option loop treats
+    // anything that is not an option, and does not start with `-`, as an error:
+    //
+    //     if (argv[i][0] == '-') { ... continue; }
+    //     usage();
+    //
+    // so a bare path prints its usage line and exits 1. The failure names the
+    // program's own name and nothing else, which is a long way from "you spelled
+    // the argument wrongly".
+    char* argv[] = {(char*)"/usr/bin/twm", (char*)"-display",
+                    (char*)"/tmp/.X11-unix/X0", NULL};
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "init: fork for twm: %s\n", strerror(errno));
+        failures++;
+        return;
+    }
+    if (pid == 0) {
+        execve("/usr/bin/twm", argv, environ);
+        fprintf(stderr, "init: /usr/bin/twm: %s\n", strerror(errno));
+        _exit(1);
     }
 }
 
@@ -516,6 +581,7 @@ int main(void) {
     mkdir2("/tmp/.X11-unix");
 
     xserver();
+    twm();
     xrootblue();
 
     // What the display did, in one line.

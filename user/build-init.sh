@@ -48,7 +48,7 @@ clang --target=x86_64-pc-samsara \
 	-isystem "$FREESTND" \
 	-o "$ROOT/target/user-init.elf" \
 	"$ROOT/user/init.c" "$ROOT/user/fastfetch-config.c" \
-	"$ROOT/user/xkb-data.c" "$ANCHOR/dso.c" \
+	"$ROOT/user/xkb-data.c" "$ROOT/user/twm-data.c" "$ANCHOR/dso.c" \
 	"$LIB/crt1.o" "$LIB/libc.a" \
 	-Wl,--image-base=0x110000 \
 	-Wl,--defsym=syscall=__do_syscall4 \

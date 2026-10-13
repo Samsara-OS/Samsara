@@ -1,0 +1,130 @@
+# SPDX-License-Identifier: MIT
+#
+# The window manager's defaults, as this machine can actually render them.
+#
+# Upstream's system.twmrc names four Adobe Helvetica sizes for the title, menu,
+# icon and icon-manager fonts:
+#
+#     TitleFont "-adobe-helvetica-bold-r-normal--*-120-*-*-*-*-*-*"
+#
+# and every one of them is an XLFD rather than a name. A font *name* is looked up
+# in fonts.alias and fonts.scale, which is a directory listing; an XLFD is not,
+# and a server that has no matching font file reports the request as unsuccessful
+# and returns no font at all. The manager then stops with
+#
+#     twm: can't load font "-adobe-helvetica-bold-r-normal--*-120-*-*-*-*-*-*"
+#
+# before it opens its first window.
+#
+# So this names `fixed` instead, which is one of the two fonts compiled into the
+# server's font engine: no file on disk, no directory to search, and no font
+# server involved. It is the same font the display server uses for the text it
+# draws itself, so the manager's windows and the server's own chrome agree.
+#
+# `fixed` is a single size, so there is no point asking for 120 or 100 twips --
+# and asking anyway is how this file would look convincing and fail.
+
+NoGrabServer
+RestartPreviousState
+DecorateTransients
+
+TitleFont "fixed"
+ResizeFont "fixed"
+MenuFont "fixed"
+IconFont "fixed"
+IconManagerFont "fixed"
+
+#
+# Every colour is written `rgb:rrrr/gggg/bbbb` -- four hex digits a component --
+# and none is a name.
+#
+# A name is a lookup: the server is asked to resolve "slategrey" against a colour
+# database it holds, and this one has none, because the database is a text file
+# (`rgb.txt`) that no port here installs. So a name is answered with
+#
+#     twm: warning: invalid color name "slategrey"
+#
+# and the manager carries on with a default -- which means a manager that is
+# running, reporting warnings nobody reads, drawing colours nobody chose.
+#
+# The short `rgb:2/a/9` upstream uses is not a way out either. Each component
+# there is one digit, and the parser this server links wants four:
+#
+#     twm: warning: invalid color name "rgb:2/a/9"
+#
+# So: full-width components, spelled out, and the shades chosen here rather than
+# inherited -- a dark grey for chrome, a lighter one for a menu title, so the
+# title bar reads as a title bar.
+Color
+{
+    BorderColor		"rgb:6a6a/8a8a/a0a0"
+    DefaultBackground	"rgb:2222/2222/2222"
+    DefaultForeground	"rgb:d8d8/d8d8/d8d8"
+    TitleBackground	"rgb:2222/2222/2222"
+    TitleForeground	"rgb:d8d8/d8d8/d8d8"
+    MenuBackground	"rgb:2222/2222/2222"
+    MenuForeground	"rgb:d8d8/d8d8/d8d8"
+    MenuBorderColor	"rgb:6a6a/8a8a/a0a0"
+    MenuTitleBackground	"rgb:4444/4444/4444"
+    MenuTitleForeground	"rgb:d8d8/d8d8/d8d8"
+    IconBackground	"rgb:2222/2222/2222"
+    IconForeground	"rgb:d8d8/d8d8/d8d8"
+    IconBorderColor	"rgb:d8d8/d8d8/d8d8"
+    IconManagerBackground	"rgb:2222/2222/2222"
+    IconManagerForeground	"rgb:d8d8/d8d8/d8d8"
+}
+
+# Three pixels of movement is one step of the keyboard-driven move, and with a
+# single-size font it is also the only thing that reads as "moved" on a screen
+# whose pointer reports the position in whole pixels.
+MoveDelta 3
+
+Function "move-or-lower"	{ f.move f.deltastop f.lower }
+Function "move-or-raise"	{ f.move f.deltastop f.raise }
+Function "move-or-iconify"	{ f.move f.deltastop f.iconify }
+
+Button1 = : root : f.menu "defops"
+
+Button1 = m : window|icon : f.function "move-or-lower"
+Button2 = m : window|icon : f.iconify
+Button3 = m : window|icon : f.function "move-or-raise"
+
+Button1 = : title : f.function "move-or-raise"
+Button2 = : title : f.raiselower
+
+Button1 = : icon : f.function "move-or-iconify"
+Button2 = : icon : f.iconify
+
+Button1 = : iconmgr : f.iconify
+Button2 = : iconmgr : f.iconify
+
+# The root menu.
+#
+# No entry runs a program. Every other item is something the manager itself does,
+# so the menu is a complete and honest demonstration that the pointer reaches a
+# window manager: picking one of these moves, resizes, iconifies or destroys a
+# window, and the reply is on the screen.
+#
+# `f.exec` is left out rather than pointed at something absent. Upstream's menu
+# offers `Xterm` by running `xterm`, and there is no xterm here; an entry that
+# cannot work is worse than an entry that is not there.
+menu "defops"
+{
+"Twm"		f.title
+"Iconify"	f.iconify
+"Resize"	f.resize
+"Move"		f.move
+"Raise"		f.raise
+"Lower"		f.lower
+""		f.nop
+"Focus"		f.focus
+"Unfocus"	f.unfocus
+"Show Iconmgr"	f.showiconmgr
+"Hide Iconmgr"	f.hideiconmgr
+""		f.nop
+"Kill"		f.destroy
+"Delete"	f.delete
+""		f.nop
+"Restart"	f.restart
+"Exit"		f.quit
+}
