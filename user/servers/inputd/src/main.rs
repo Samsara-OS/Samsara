@@ -1,27 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 //
-// Keyboard driver (endpoint 3), a boot-time server in `user/servers/`. Owns
-// IRQ 1 and I/O ports 0x60/0x64 - the first hardware actually driven from
-// user space. Work arrives as `Irq` IPC messages; decoded characters are
-// forwarded to the console server as `Notify` frames. The kernel initialized
-// the controller at boot (interrupts armed, scancode set 1 via translation).
+// Keyboard driver (endpoint 3), a boot-time server in `user/servers/`. Reads
+// keystrokes from the keyboard device node and forwards them to the console
+// server as `Notify` frames. The kernel owns the interrupt and the controller
+// port; this program is a consumer of the node, like every other reader of it -
+// which is the point, see where the node is opened.
+//
+// Its job is the layout: a keymap is configuration that changes, it lives in a
+// file this program reads, and translating against it is the reason it exists.
+// The kernel decodes *which* key was pressed; what that key means in a given
+// layout is this program's business.
 
 #![no_std]
 #![no_main]
 
-use core::arch::asm;
+
 
 use nutcracker_rt::ipc::{self, MsgFrame};
 use nutcracker_rt::println;
 use nutcracker_rt::syscall::{self, EP_CONSOLED};
 
-const DATA_PORT: u16 = 0x60;
-const STATUS_PORT: u16 = 0x64;
-const IRQ_KBD: u64 = 1;
-/// IRQ 12, named so the boot log can say where it went. This driver does not
-/// claim it -- see where it is mentioned below.
-const IRQ_MOUSE: u64 = 12;
+/// The keyboard device, in the driver's own framing: a modifiers byte, a
+/// length, then that many characters for one keystroke.
+const DEV_KBD: &str = "/dev/kbd0";
 
 /// "No such file or directory", as the kernel reports it. Spelled out because
 /// this is a `no_std` binary with no libc to borrow the name from, and the
@@ -29,49 +31,6 @@ const IRQ_MOUSE: u64 = 12;
 /// expected, while any other means the configuration is present and being
 /// ignored.
 const ENOENT: i64 = -2;
-
-/// Read one byte from an I/O port.
-///
-/// # Safety
-/// The port must have been granted to this process via `PORT_ALLOW`.
-unsafe fn inb(port: u16) -> u8 {
-    let v: u8;
-    asm!(
-        "in al, dx",
-        out("al") v,
-        in("dx") port,
-        options(nostack, preserves_flags),
-    );
-    v
-}
-
-fn status() -> u8 {
-    // SAFETY: 0x64 is granted to this driver.
-    unsafe { inb(STATUS_PORT) }
-}
-
-/// Read one byte from the output buffer. Returns `(byte, is_aux)` so the
-/// keyboard path and the mouse path can be routed separately once this driver
-/// owns both IRQ 1 (keyboard) and IRQ 12 (mouse).
-fn read_data() -> Option<(u8, bool)> {
-    // Bit 0 = output buffer full; bit 5 = aux (mouse) data.
-    let s = status();
-    if s & 0x01 == 0 {
-        return None;
-    }
-    let is_aux = s & 0x20 != 0;
-    // SAFETY: 0x60 is granted to this driver.
-    Some((unsafe { inb(DATA_PORT) }, is_aux))
-}
-
-/// Discard every byte currently waiting in the output buffer (used right
-/// before binding IRQ 12 so a stale mouse byte cannot wedge the edge).
-fn flush_output() {
-    while status() & 0x01 != 0 {
-        // SAFETY: 0x60 is granted to this driver.
-        let _ = unsafe { inb(DATA_PORT) };
-    }
-}
 
 /// One selectable layout: a 47-entry `(plain, shifted)` table in a fixed
 /// scancode order (0x02..=0x0D, 0x10..=0x1B, 0x1E..=0x29, 0x2B, 0x2C..=0x35).
@@ -420,78 +379,83 @@ pub extern "C" fn _start() -> ! {
     let epid = syscall::get_epid();
     println!("[inputd] keyboard driver online (endpoint {})", epid);
 
-    if let Err(e) = syscall::port_allow(DATA_PORT, DATA_PORT) {
-        println!("[inputd] port 0x60 grant failed: {}", e);
-        syscall::proc_exit();
-    }
-    if let Err(e) = syscall::port_allow(STATUS_PORT, STATUS_PORT) {
-        println!("[inputd] port 0x64 grant failed: {}", e);
-        syscall::proc_exit();
-    }
-    // The controller was initialized and interrupt lines armed by the kernel
-    // at boot; we merely claim the IRQ routing.
-    if let Err(e) = syscall::irq_bind(IRQ_KBD) {
-        println!("[inputd] irq 1 bind failed: {}", e);
-        syscall::proc_exit();
-    }
-    println!("[inputd] waiting for key events on irq {}", IRQ_KBD);
-
-    // The auxiliary channel is deliberately not claimed.
+    // Open the keyboard, rather than claiming its interrupt.
     //
-    // The keyboard needs this driver: a keymap is configuration that changes,
-    // it lives in a file this program reads, and translating scancodes against
-    // it is the whole reason this program exists. A mouse needs no translation
-    // at all, and its consumer is a program opening `/dev/input/event0` rather
-    // than a daemon speaking IPC.
+    // Owning the line and reading the controller port from user space is what
+    // this driver used to do, and it has exactly one property going for it: the
+    // controller is read once. Everything else about it is a cost.
     //
-    // Binding IRQ 12 here would therefore have put every mouse event one IPC hop
-    // away from the device node that already publishes it, with a `println!` in
-    // between and no way for the two to be joined up again. The kernel's PS/2
-    // mouse driver keeps the line instead, decodes the packets there, and hands
-    // them to both `/dev/mouse0` and `/dev/input/event0`.
-    flush_output();
-    println!("[inputd] irq {} left to the kernel mouse driver", IRQ_MOUSE);
+    // It makes the kernel's own keyboard driver unable to run, because a
+    // delivered line is handed to its owner and the kernel's handler is skipped
+    // so the byte cannot be read twice. So the kernel's driver is dead while
+    // this program runs, and everything published from the keyboard -- the
+    // device node a display server opens for its own keyboard -- is silent. The
+    // console types and nothing else knows a keyboard exists.
+    //
+    // Both readers are wanted, and the way to have both is for neither of them
+    // to own the hardware. The kernel reads the port once, decodes which key it
+    // was, and hands it to every reader. This program is now just another one of
+    // them, and the only thing it still owns is the layout.
+    let fd = match syscall::open(DEV_KBD, syscall::O_RDONLY, 0) {
+        Ok(fd) => fd,
+        Err(e) => {
+            println!("[inputd] cannot open {}: {}", DEV_KBD, e);
+            syscall::proc_exit();
+        }
+    };
+    println!("[inputd] reading {}", DEV_KBD);
+    println!("[inputd] irq 1 left to the kernel keyboard driver");
 
     // Honour a layout configured before this driver came up (e.g. persisted
     // by a previous session's installer).
     reload_keymap();
 
     let mut frame = MsgFrame::new();
+    let mut buf = [0u8; 32];
+    let mut fds = [syscall::PollFd {
+        fd: fd as i32,
+        events: syscall::poll_events::POLLIN,
+        revents: 0,
+    }];
+
     loop {
-        if let Err(e) = ipc::recv(&mut frame) {
-            println!("[inputd] recv error: {}", e);
-            continue;
-        }
-        match frame.msg_kind() {
-            ipc::Kind::Irq if frame.tag == IRQ_KBD as u32 => {}
-            // The installer asks us to pick up a new /etc/keymap.conf.
-            ipc::Kind::Notify if frame.args[0] == RELOAD_LAYOUT => {
-                reload_keymap();
+        // Wait for a keystroke.
+        //
+        // A timeout rather than an unbounded wait, because this program also
+        // takes instructions over its endpoint, and the two cannot be waited
+        // on at once: blocking for a message forever means a keyboard that is
+        // quietly full is never read, and a keystroke arrives with nothing to
+        // say so. The message is the side that can afford to wait.
+        match syscall::poll(&mut fds, 50) {
+            Ok(n) if n > 0 => {}
+            Ok(_) => {}
+            Err(e) => {
+                println!("[inputd] poll failed: {}", e);
                 continue;
             }
-            _ => continue,
         }
-        // SAFETY: single-threaded driver; state kept in `KBD`.
-        let kbd = unsafe { &mut *core::ptr::addr_of_mut!(KBD) };
-        // Drain both channels on every interrupt: the i8042 serializes its
-        // output buffer, so bytes from either device may be waiting.
-        while let Some((byte, is_aux)) = read_data() {
-            // A byte from the auxiliary channel is the mouse's, and not ours to
-            // read. Draining it and dropping it would take a byte away from the
-            // driver that owns the line -- the output buffer holds one byte at a
-            // time from either channel, and consuming it here makes the event
-            // disappear rather than merely arrive somewhere inconvenient.
-            if is_aux {
-                continue;
-            }
-            println!("[inputd] scan {:#04x}", byte);
-            if let Some((payload, n, _raw)) = kbd.handle(byte) {
-                let mut out = MsgFrame::new();
-                out.set_payload(&payload[..n]);
-                match ipc::send(EP_CONSOLED, &out) {
-                    Ok(()) => println!("[inputd] fwd {:?}", &payload[..n]),
-                    Err(e) => println!("[inputd] forward to consoled failed: {}", e),
+        if fds[0].revents & syscall::poll_events::POLLIN != 0 {
+            match syscall::read(fd, &mut buf) {
+                Ok(n) if n >= 2 => {
+                    let mut out = MsgFrame::new();
+                    out.set_payload(&buf[..n]);
+                    match ipc::send(EP_CONSOLED, &out) {
+                        Ok(()) => println!("[inputd] fwd {:?}", &buf[..n]),
+                        Err(e) => println!("[inputd] forward to consoled failed: {}", e),
+                    }
                 }
+                Ok(_) => {}
+                Err(e) => {
+                    println!("[inputd] read {} failed: {}", DEV_KBD, e);
+                    syscall::proc_exit();
+                }
+            }
+        }
+
+        // Anything said to us while we were waiting.
+        if ipc::recv_nonblock(&mut frame).is_ok() {
+            if frame.msg_kind() == ipc::Kind::Notify && frame.args[0] == RELOAD_LAYOUT {
+                reload_keymap();
             }
         }
     }

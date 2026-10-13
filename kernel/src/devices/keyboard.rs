@@ -33,7 +33,26 @@ pub mod mods {
 }
 
 struct KbdState {
+    /// Events for `/dev/kbd0`, the driver's own framing.
     queue: ByteQueue,
+    /// The same events again, for `/dev/input/eventN`.
+    ///
+    /// A second copy, for the same reason the pointing device keeps one. The
+    /// two nodes are two readers of one device, and a single queue makes them
+    /// compete: whichever reads first takes every event and the other is left
+    /// with a node that opens, blocks correctly, and never returns anything --
+    /// which looks exactly like a device that is not working.
+    ///
+    /// That is not hypothetical here. The terminal's keyboard driver and a
+    /// display server's are two such readers, and they are both wanted: the
+    /// first puts the console's keyboard somewhere to type, the second is what
+    /// makes a window manager's shortcuts work at all.
+    ///
+    /// Linux has the same shape for the same reason. A device is read through an
+    /// input handler chain, so `/dev/input/eventN` and anything else are two
+    /// handlers each getting every event. One queue here would be a single
+    /// handler with two file descriptors on it.
+    inbox: ByteQueue,
     modifiers: u8,
     extended_pending: bool,
     caps_led_on: bool,
@@ -41,6 +60,7 @@ struct KbdState {
 
 static STATE: Spinlock<KbdState> = Spinlock::new(KbdState {
     queue: ByteQueue::new(),
+    inbox: ByteQueue::new(),
     modifiers: 0,
     extended_pending: false,
     caps_led_on: false,
@@ -224,6 +244,7 @@ fn handle_scancode(code: u8) {
     event.push(payload.len() as u8);
     event.extend_from_slice(&payload);
     s.queue.push(&event);
+    s.inbox.push(&event);
 }
 
 /// IRQ1 handler invoked by the common interrupt router.
@@ -268,20 +289,33 @@ pub fn take_events(buf: &mut [u8]) -> usize {
     // One keystroke at a time, and only whole ones. See
     // [`super::queue::ByteQueue::try_read_variable`]: a keystroke split across
     // two reads is not a short read, it is a keystroke that never arrives.
-    STATE.lock().queue.try_read_variable(buf, 2)
+    STATE.lock().inbox.try_read_variable(buf, 2)
 }
 
 /// Whether any input is waiting to be converted.
 pub fn has_pending() -> bool {
-    STATE.lock().queue.has_data()
+    let s = STATE.lock();
+    // Either copy. The input device asks this before it reads, and the answer
+    // it needs is whether *its* copy has something in it; `/dev/kbd0`'s reader
+    // asks whether *theirs* does. Answering for one queue would make the other
+    // node report itself unreadable while it is full.
+    s.queue.has_data() || s.inbox.has_data()
 }
 
 /// Device node implementation backing `/dev/kbd0`.
 pub struct KbdDevice;
 
 impl driver_common::CharDevice for KbdDevice {
+    /// Whole keystrokes, never part of one.
+    ///
+    /// The queue holds framed records -- a modifiers byte, a length, then that
+    /// many characters -- and a plain byte read will split one across two calls
+    /// whenever the buffer is smaller than the record. The tail of one record
+    /// and the head of the next then arrive together and every field is read
+    /// from the wrong offset, with the right number of bytes and none of them
+    /// meaning anything. Same argument as [`take_events`], and the same call.
     fn read(&self, buf: &mut [u8]) -> usize {
-        STATE.lock().queue.try_read(buf)
+        STATE.lock().queue.try_read_variable(buf, 2)
     }
 
     fn write(&self, _buf: &[u8]) -> usize {

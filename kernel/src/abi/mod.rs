@@ -3549,11 +3549,32 @@ fn sys_ipc_reply(dst: u64, call_id: u64, frame: u64, _a4: u64, _a5: u64, _a6: u6
     }
 }
 
-fn sys_ipc_recv(frame: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+fn sys_ipc_recv(frame: u64, nonblock: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     let ep = match crate::task::sched::current_endpoint() {
         Some(e) => e,
         None => return errno::EPERM,
     };
+    // Non-blocking, when asked: take a message if there is one, say there is not
+    // otherwise.
+    //
+    // A program that waits on a device *and* on messages needs this, because the
+    // two cannot be waited on together. Blocking here means the device is only
+    // looked at when something happens to arrive on the endpoint, so a device
+    // that is quietly full is never read; blocking on the device instead means
+    // a message is never seen. One of the two has to give way, and the message
+    // is the one that can afford to.
+    if nonblock != 0 {
+        return match crate::ipc::try_recv(ep) {
+            Some(msg) => {
+                let f = message_to_frame(&msg);
+                match write_msg_frame(frame, &f) {
+                    Ok(()) => 0,
+                    Err(e) => e,
+                }
+            }
+            None => errno::EAGAIN,
+        };
+    }
     // Block until a message is delivered to this endpoint.
     loop {
         match crate::ipc::recv_wait(ep) {

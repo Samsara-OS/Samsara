@@ -136,6 +136,22 @@ pub fn reply(dst: u64, call_id: u64, f: &MsgFrame) -> Result<(), i64> {
     }
 }
 
+/// Take a message if one is already waiting; `EAGAIN` if not.
+///
+/// For a program that also waits on a device. Blocking on messages means the
+/// device is only looked at when something happens to arrive, and blocking on
+/// the device means messages are never seen; the message is the side that can
+/// afford to give way.
+pub fn recv_nonblock(f: &mut MsgFrame) -> Result<(), i64> {
+    // SAFETY: kernel writes at most one MsgFrame into `f`.
+    let r = unsafe { syscall::raw(IPC_RECV, f as *mut MsgFrame as u64, 1, 0, 0, 0, 0) };
+    if r < 0 {
+        Err(r)
+    } else {
+        Ok(())
+    }
+}
+
 /// Block until a message lands at this endpoint and fill `f` with it.
 pub fn recv(f: &mut MsgFrame) -> Result<(), i64> {
     // SAFETY: kernel writes at most one MsgFrame into `f`.

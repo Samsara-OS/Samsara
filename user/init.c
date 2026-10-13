@@ -560,6 +560,25 @@ int main(void) {
     // summary written last is the part a fixed-size buffer from the beginning
     // leaves off the end.
     {
+        FILE* in = fopen("/tmp/xkeyboard.out", "r");
+        if (in) {
+            int c;
+            int any = 0;
+            while ((c = fgetc(in)) != EOF) {
+                if (c == '\n') c = ' ';
+                fputc(c, stderr);
+                any = 1;
+            }
+            if (!any) fputs("KBD none", stderr);
+            fflush(stderr);
+            fclose(in);
+        } else {
+            fputs("KBD missing", stderr);
+            fflush(stderr);
+        }
+    }
+
+    {
         FILE* in = fopen("/tmp/xpointer.out", "r");
         if (in) {
             int c;

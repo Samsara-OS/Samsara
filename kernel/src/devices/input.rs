@@ -85,14 +85,30 @@ mod key {
     pub const BTN_EXTRA: u16 = 0x114;
 }
 
-/// The printable-ASCII block of `KEY_*`, which is where the low codes live.
+/// The top row's first key, and the first letter.
 ///
-/// evdev numbers the top row `KEY_1`..`KEY_0` and the letter block starts 29
-/// keys after `KEY_1`, so both are computed from one anchor. Spelling the whole
-/// block out would be 40 lines of constants that all have to agree with each
-/// other anyway.
+/// evdev numbers the digits `KEY_1`..`KEY_0` and starts the letters 29 keys
+/// later, so both are computed from one anchor.
 const KEY_1: u16 = 2;
-const KEY_A: u16 = 30;
+
+/// The three letter rows, in the order evdev numbers them.
+///
+/// This is the one place in the file where a table cannot be derived, and the
+/// reason is the thing it used to get wrong. The codes are not alphabetical:
+/// evdev numbers letters by their place on the keyboard, so the top row runs
+/// `q w e r t y u i o p`, the next `a s d f g h j k l`, the last
+/// `z x c v b n m`. Adding the letter's offset from `a` therefore gives a
+/// plausible code for every letter and the right answer for only two of them --
+/// `a` and `l`, the two ends of the middle row. Everything in between lands on
+/// whichever letter happens to sit at that position: `h` was reported as the
+/// key three along from `a`, which is `k`.
+///
+/// Nothing local can tell. The number is well formed, the device is read and
+/// the event is delivered, and a program that types `h` and gets `k` is not a
+/// program that reports an error -- it is a program that reports a letter.
+const QWERTY_ROWS: [&str; 3] = ["qwertyuiop", "asdfghjkl", "zxcvbnm"];
+/// Where each row starts: `KEY_Q`, `KEY_A`, `KEY_Z`.
+const QWERTY_ROWS_AT: [u16; 3] = [16, 30, 44];
 const KEY_MINUS: u16 = 12;
 const KEY_EQUAL: u16 = 13;
 const KEY_SEMICOLON: u16 = 39;
@@ -276,9 +292,11 @@ fn keycode_for(ch: u8, mods: u8) -> Option<u16> {
         0x09 => key::TAB,
         b'\r' | b'\n' => key::ENTER,
         b' ' => key::SPACE,
-        b'0'..=b'9' => KEY_1 + 10 + (ch - b'0') as u16,
-        b'a'..=b'z' => KEY_A + (ch - b'a') as u16,
-        b'A'..=b'Z' => KEY_A + (ch - b'A') as u16,
+        // `KEY_1`..`KEY_9` are consecutive, and `KEY_0` follows them.
+        b'1'..=b'9' => KEY_1 + (ch - b'1') as u16,
+        b'0' => KEY_1 + 9,
+        b'a'..=b'z' => letter(ch),
+        b'A'..=b'Z' => letter(ch + (b'a' - b'A')),
         _ => punctuation(ch, shift)?,
     })
 }
@@ -289,6 +307,19 @@ fn keycode_for(ch: u8, mods: u8) -> Option<u16> {
 /// them contiguously, and an upper-case letter arrives as its own byte. Only
 /// punctuation has a shifted form with no unshifted partner, so only
 /// punctuation is looked at twice.
+/// The evdev code for a lower-case ASCII letter.
+///
+/// Returns 0 for a letter that is not one, which is a code no key has, so a
+/// caller that ignores the result reports nothing rather than something wrong.
+fn letter(ch: u8) -> u16 {
+    for (row, at) in QWERTY_ROWS_AT.iter().enumerate() {
+        if let Some(i) = QWERTY_ROWS[row].find(ch as char) {
+            return at + i as u16;
+        }
+    }
+    0
+}
+
 fn punctuation(ch: u8, shift: bool) -> Option<u16> {
     Some(match (ch, shift) {
         // Both `-` and `_` are the *same physical key*, and the shift state is
@@ -316,16 +347,25 @@ fn punctuation(ch: u8, shift: bool) -> Option<u16> {
         (b',', false) | (b'<', true) => KEY_COMMA,
         (b'.', false) | (b'>', true) => KEY_DOT,
         (b'/', false) | (b'?', true) => KEY_SLASH,
-        (b'!', _) => KEY_1 - 1,
-        (b'@', _) => KEY_1,
-        (b'#', _) => KEY_1 + 1,
-        (b'$', _) => KEY_1 + 2,
-        (b'%', _) => KEY_1 + 3,
-        (b'^', _) => KEY_1 + 4,
-        (b'&', _) => KEY_1 + 5,
-        (b'*', _) => KEY_1 + 6,
-        (b'(', _) => KEY_1 + 7,
-        (b')', _) => KEY_1 + 8,
+        // A shifted digit is the *same* key as the digit: `!` is Shift+1, so it
+        // is the `1` key. It used to be one below, which is `KEY_1 - 1` = 1 =
+        // Escape, and then each of the rest one below where it belonged -- so
+        // `@` was reported as `1`, `)` as `9`, and pressing Shift and `1`
+        // reported Escape.
+        //
+        // So the whole row is the digit row, in order, and the shift decides
+        // nothing here: both characters are one key, and which one it produces
+        // is the keymap's business.
+        (b'!', _) => KEY_1,
+        (b'@', _) => KEY_1 + 1,
+        (b'#', _) => KEY_1 + 2,
+        (b'$', _) => KEY_1 + 3,
+        (b'%', _) => KEY_1 + 4,
+        (b'^', _) => KEY_1 + 5,
+        (b'&', _) => KEY_1 + 6,
+        (b'*', _) => KEY_1 + 7,
+        (b'(', _) => KEY_1 + 8,
+        (b')', _) => KEY_1 + 9,
         _ => return None,
     })
 }

@@ -326,6 +326,54 @@ int main(int argc, char** argv) {
         note("xrootblue: cannot read the root window back\n");
     }
 
+    /* Watch the keyboard, and say whether the server saw anything.
+     *
+     * The pointer and the keyboard are reached the same way and are not in the
+     * same state. The pointer is polled through the protocol, so a movement
+     * that never arrived is a movement this program cannot see; the keyboard is
+     * the same, and the reason to ask is that a server which opens a keyboard
+     * device and never receives anything looks exactly like a server whose
+     * keyboard works.
+     *
+     * Asked as *events* rather than as a polled keymap, because a keypress is
+     * not a state a program can catch by looking. It is down and it is up, and
+     * between a machine that reports the change and the next time a program
+     * looks, it is over. Polling the keymap samples a keyboard that spends its
+     * life in the gap; asking to be told is the only way to see every press.
+     */
+    {
+        int got = 0, got_code = 0;
+        XSelectInput(dpy, root, KeyPressMask);
+
+        for (int i = 0; i < 200; i++) {
+            while (XPending(dpy)) {
+                XEvent ev;
+                XNextEvent(dpy, &ev);
+                if (ev.type == KeyPress) {
+                    if (!got) got_code = ev.xkey.keycode;
+                    got++;
+                }
+            }
+            struct timespec tick = {0, 25 * 1000 * 1000};
+            nanosleep(&tick, NULL);
+        }
+        XSelectInput(dpy, root, NoEventMask);
+
+        char kline[64];
+        int k = put(kline, 0, (int) sizeof(kline), "KBD ");
+        k = put(kline, k, (int) sizeof(kline), got ? "ok " : "NO ");
+        k += dec(got, kline + k);
+        k = put(kline, k, (int) sizeof(kline), " first=");
+        k += dec(got_code, kline + k);
+        if (k < (int) sizeof(kline) - 1) kline[k++] = '\n';
+        kline[k] = 0;
+        {
+            FILE* pf = fopen("/tmp/xkeyboard.out", "w");
+            if (pf) { fwrite(kline, 1, (size_t) k, pf); fflush(pf); fclose(pf); }
+            note("%s", kline);
+        }
+    }
+
     /* Watch the pointer, and check it against a path it was told to expect.
      *
      * A pointer that is being fed and a pointer that can be seen are two
