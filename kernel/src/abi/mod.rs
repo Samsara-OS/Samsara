@@ -1644,7 +1644,9 @@ fn sys_read(fd: u64, buf: u64, len: u64, _a3: u64, _a4: u64, _a5: u64) -> i64 {
     };
     let mem = match unsafe { user_bytes(buf, len) } {
         Some(m) => m,
-        None => return crate::abi::errno::EINVAL,
+        None => {
+            return crate::abi::errno::EINVAL;
+        }
     };
     loop {
         match crate::vfs::fdtab::read(task, fd as usize, mem) {
@@ -3769,12 +3771,14 @@ fn sys_futex(
             if current != val {
                 return errno::EAGAIN;
             }
-            // Yield rather than sleep. See the note on `sys_futex`.
-            crate::task::sched::yield_now();
+            // Park rather than yield. See [`crate::task::sched::futex_wait`]:
+            // a yield leaves the waiter runnable, so it re-tries a contended lock
+            // in preference to the task that holds it, and the lock never opens.
+            crate::task::sched::futex_wait(phys as u64);
             0
         }
         FUTEX_WAKE => {
-            let n = crate::task::sched::wake_futex_waiters(phys);
+            let n = crate::task::sched::futex_wake(phys as u64, val as i64);
             // Linux returns the number woken, which for a one-waiter
             // implementation is always 0 or 1.
             n as i64

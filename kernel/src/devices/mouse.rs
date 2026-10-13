@@ -527,8 +527,26 @@ fn feed(b: u8) {
     }
     // Nine-bit two's complement: the low eight bits plus a sign carried in the
     // header.
+    // The horizontal sign passes through: the wire counts right as positive and
+    // so does a display, so there is nothing to convert. The vertical sign does
+    // not, and this is the one thing about this device that is easy to get
+    // backwards, because the two conventions are opposites.
+    //
+    // On the wire, and therefore in every PS/2 device and every driver that has
+    // read one, positive Y is *up* -- the mouse moving away from the hand. A
+    // display counts rows downward, and the number handed to whatever is drawing
+    // is added to a Y that grows downwards. So the conversion belongs here,
+    // where a hand's movement becomes a number: a hand moving down has to
+    // arrive as a positive one.
+    //
+    // Handing the wire's sign straight on produces a mouse that passes every
+    // test that only asks whether it moved. It moves. It moves by the right
+    // distance. It just moves upward when the hand moves down, which is
+    // invisible until something gives the vertical axis a direction -- a
+    // scrolling list, a camera, a game -- and then everything is the wrong way
+    // round with nothing to explain it.
     let dx = sign_extend(pkt[1], pkt[0] & 0x10 != 0);
-    let dy = sign_extend(pkt[2], pkt[0] & 0x20 != 0);
+    let dy = -sign_extend(pkt[2], pkt[0] & 0x20 != 0);
     // The wheel is four bits of two's complement in the top nibble of the
     // fourth byte. A nibble that says "negative zero" is a device reporting
     // backwards, and it is worth one step rather than a large one.
@@ -536,20 +554,6 @@ fn feed(b: u8) {
     let wheel = if wheel >= 8 { wheel - 16 } else { wheel };
     let _ = size;
 
-    // Passed through unnegated, deliberately.
-    //
-    // The Y axis is the one thing about a PS/2 mouse that is easy to get
-    // backwards, because the convention is the opposite of a display's: on the
-    // wire, and therefore in every PS/2 device and every driver that has ever
-    // read one, positive Y is *up* -- the mouse moving away from the hand. A
-    // display counts down. The conversion between them happens once, at the
-    // point where a hand's movement becomes a screen coordinate, and that is
-    // the display server's job to do, not the driver's.
-    //
-    // Negating here is the mistake that is invisible until something moves: the
-    // pointer tracks correctly as far as anyone can tell by waving it about, and
-    // then a program that maps Y to a game camera -- or to a scrolling list --
-    // finds everything the wrong way round.
     push_event(buttons, wheel as u8, dx, dy);
 }
 

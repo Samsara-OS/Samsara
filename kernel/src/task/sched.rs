@@ -1146,6 +1146,69 @@ pub fn clone_current(
     Ok(id)
 }
 
+/// Tasks waiting on a futex word, keyed by the word's physical address.
+///
+/// A thread and the process it belongs to share an address space, so a futex
+/// word is one physical page shared by everyone who waits on it -- which is
+/// exactly what makes a physical address the right key rather than a user
+/// virtual one, the latter being different per thread for the same word.
+static FUTEX_WAITS: Spinlock<BTreeMap<u64, Vec<TaskId>>> =
+    Spinlock::new(BTreeMap::new());
+
+/// Park the calling task on the futex word at `phys` until it is woken.
+///
+/// Parking, not yielding. Yielding is the wrong shape for a lock: the waiter
+/// stays runnable, so it re-tries the lock immediately, and a task that is
+/// ready keeps being chosen in preference to the task that holds the lock and
+/// would release it. The result is a lock that never opens and a program that
+/// waits on it forever, with no message anywhere -- which is what a display
+/// server's input thread hitting its global input lock looks like: the device
+/// is read, the event is ready, and the callback that would deliver it never
+/// runs.
+///
+/// The caller has already checked that the word holds `val`, so nothing that
+/// changes it before this can be lost except a wake, and a wake that arrives
+/// first sets `wake_pending` (see [`block_until`]), which turns the park into a
+/// return.
+pub fn futex_wait(phys: u64) {
+    let cur_id = CURRENT_ID.load(Ordering::Relaxed);
+    if cur_id == SCHEDULER_ID {
+        return;
+    }
+    let cur = TaskId(cur_id);
+    FUTEX_WAITS.lock().entry(phys).or_default().push(cur);
+    block_until(None);
+    let mut g = FUTEX_WAITS.lock();
+    if let Some(v) = g.get_mut(&phys) {
+        v.retain(|t| *t != cur);
+        if v.is_empty() {
+            g.remove(&phys);
+        }
+    }
+}
+
+/// Wake up to `count` tasks waiting on the futex word at `phys`.
+pub fn futex_wake(phys: u64, count: i64) -> usize {
+    if count <= 0 {
+        return 0;
+    }
+    let mut wakers: Vec<TaskId> = {
+        let mut g = FUTEX_WAITS.lock();
+        let Some(v) = g.get_mut(&phys) else {
+            return 0;
+        };
+        let n = (count as usize).min(v.len());
+        v.drain(..n).collect()
+    };
+    if wakers.is_empty() {
+        return 0;
+    }
+    for t in wakers.drain(..) {
+        wake(t);
+    }
+    count as usize
+}
+
 /// Wake tasks blocked on the futex word at physical address `phys`.
 ///
 /// Kept honest by its name and not by its body: nothing sleeps on a futex in

@@ -168,8 +168,8 @@ static void xserver(void) {
         // It presents as a mouse that is read, converted, queued and discarded:
         // the pointer sits exactly where it was put, and nothing says why.
         (char*)"-3button",
-        (char*)"-mouse", (char*)"evdev,,device=/dev/input/event0",
-        (char*)"-keybd", (char*)"evdev,,device=/dev/input/event0",
+        (char*)"-mouse", (char*)"evdev,noemulatemiddle,device=/dev/input/event0",
+        (char*)"-keybd", (char*)"evdev,noemulatemiddle,device=/dev/input/event1",
         NULL,
     };
 
@@ -209,7 +209,19 @@ static void xrootblue(void) {
     // megabyte allocations of which fifty-nine are wasted. The client is already
     // the program that knows how to wait for a display; asking it to do so is the
     // whole of the arrangement.
-    char* argv[] = {(char*)"/usr/bin/xrootblue", (char*)"/tmp/.X11-unix/X0", NULL};
+    /* The path the pointer is expected to take, as `dx,dy` pairs.
+     *
+     * Passed rather than worked out inside the client, because the client has
+     * no other way to know what the mouse is being asked to do, and a client
+     * that only reports where the pointer is cannot say whether it went the
+     * right way. The pairs are chosen to use both axes, in both directions, so
+     * that a pointer which tracks one axis and ignores the other, or which runs
+     * one of them backwards, fails rather than passes. */
+    char* argv[] = {(char*)"/usr/bin/xrootblue",
+                    (char*)"/tmp/.X11-unix/X0",
+                    (char*)"200,0", (char*)"0,200", (char*)"-200,0", (char*)"0,-200",
+                    (char*)"37,11", (char*)"-5,-3",
+                    NULL};
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -540,6 +552,32 @@ int main(void) {
             fflush(stderr);
         }
     }
+
+    // The pointer watch, on its own line.
+    //
+    // It is a second file rather than the end of the first because the copy
+    // above reads a fixed-size buffer from the beginning of that file, and a
+    // summary written last is the part a fixed-size buffer from the beginning
+    // leaves off the end.
+    {
+        FILE* in = fopen("/tmp/xpointer.out", "r");
+        if (in) {
+            int c;
+            int any = 0;
+            while ((c = fgetc(in)) != EOF) {
+                if (c == '\n') c = ' ';
+                fputc(c, stderr);
+                any = 1;
+            }
+            if (!any) fputs("PTR none", stderr);
+            fflush(stderr);
+            fclose(in);
+        } else {
+            fputs("PTR missing", stderr);
+            fflush(stderr);
+        }
+    }
+
     login();
 
     // Only reached if execve failed, which the message above has already said.

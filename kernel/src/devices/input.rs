@@ -111,15 +111,16 @@ const MOD_SHIFT: u8 = 1 << 0;
 const MOD_CTRL: u8 = 1 << 2;
 const MOD_ALT: u8 = 1 << 3;
 
-struct State {
+/// One controller's converted stream: its queue of events and its waiters.
+struct Channel {
     /// Converted events waiting to be read, each already a full
     /// `INPUT_EVENT_SIZE` bytes.
     outbox: VecDeque<[u8; INPUT_EVENT_SIZE]>,
-    /// Tasks parked waiting for an event, woken when one is emitted.
+    /// Tasks parked waiting for an event on this controller.
     ///
     /// A list rather than one task, because more than one program can be
-    /// waiting on this device at once and a single slot loses all but the last
-    /// of them.
+    /// waiting on a device at once and a single slot loses all but the last of
+    /// them.
     ///
     /// That is not a lost wake-up in the usual sense, which a caller can recover
     /// from by trying again. It is a hang: a task that parked is only woken by
@@ -132,18 +133,43 @@ struct State {
     /// looks like a display server that started and hung rather than a
     /// bookkeeping bug three files away.
     waiters: Vec<crate::task::TaskId>,
+}
+
+impl Channel {
+    const fn new() -> Self {
+        Channel {
+            outbox: VecDeque::new(),
+            waiters: Vec::new(),
+        }
+    }
+}
+
+struct State {
+    /// The pointing device's stream.
+    mouse: Channel,
+    /// The keyboard's stream.
+    keyboard: Channel,
     /// Last modifier state reported, so edges are only sent on a change.
     mods: u8,
 }
 
 static STATE: Spinlock<State> = Spinlock::new(State {
-    outbox: VecDeque::new(),
-    waiters: Vec::new(),
+    mouse: Channel::new(),
+    keyboard: Channel::new(),
     mods: 0,
 });
 
+impl State {
+    fn channel(&mut self, source: Source) -> &mut Channel {
+        match source {
+            Source::Mouse => &mut self.mouse,
+            Source::Keyboard => &mut self.keyboard,
+        }
+    }
+}
+
 /// Queue one converted event, waking a parked reader.
-fn emit(kind: u16, code: u16, value: i32) {
+fn emit(source: Source, kind: u16, code: u16, value: i32) {
     let mut s = STATE.lock();
     let mut ev = [0u8; INPUT_EVENT_SIZE];
     // The timestamp stays zero. On a real evdev stream the kernel stamps each
@@ -164,10 +190,13 @@ fn emit(kind: u16, code: u16, value: i32) {
     ev[16..18].copy_from_slice(&kind.to_ne_bytes());
     ev[18..20].copy_from_slice(&code.to_ne_bytes());
     ev[20..24].copy_from_slice(&value.to_ne_bytes());
-    s.outbox.push_back(ev);
-    // Every waiter, not just one. See [`State::waiters`]: a task that is not in
-    // this list when its event arrives does not come back.
-    let woken = core::mem::take(&mut s.waiters);
+    let woken = {
+        let ch = s.channel(source);
+        ch.outbox.push_back(ev);
+        // Every waiter, not just one. See [`Channel::waiters`]: a task that is
+        // not in this list when its event arrives does not come back.
+        core::mem::take(&mut ch.waiters)
+    };
     if !woken.is_empty() {
         drop(s);
         for t in woken {
@@ -201,12 +230,22 @@ pub fn notify_driver_input() {
     // That is a deadlock wearing a deadlock's clothes: the events are in the
     // machine, the device is readable to a program that polls it, and a program
     // that waits for it waits forever. Both are the same program a moment apart.
+    // Both queues are still drained into the shared outbox, because the wake
+    // list is shared and a node that owns the other controller's events would be
+    // woken for them. What each driver owns is what it read off the wire; which
+    // node those events are delivered through is decided by the node's own pump
+    // on the read path, so a keyboard node's reader never sees them.
     pump_keyboard();
     pump_mouse();
 
+    // Both channels are drained of their waiters. A driver does not know which
+    // node its controller is exposed as, so it cannot wake only the right one,
+    // and the cost of waking both is a read that finds nothing.
     let woken = {
         let mut s = STATE.lock();
-        core::mem::take(&mut s.waiters)
+        let mut v = core::mem::take(&mut s.mouse.waiters);
+        v.append(&mut s.keyboard.waiters);
+        v
     };
     if !woken.is_empty() {
         for t in woken {
@@ -219,8 +258,8 @@ pub fn notify_driver_input() {
 ///
 /// A terminal that redraws per report and receives none will either redraw per
 /// key or never redraw. One report per driver event is the contract.
-fn sync() {
-    emit(EV_SYN, SYN_REPORT, 0);
+fn sync(source: Source) {
+    emit(source, EV_SYN, SYN_REPORT, 0);
 }
 
 /// Map one byte from the keyboard driver to a Linux keycode.
@@ -313,7 +352,7 @@ fn set_modifier(code: u16, on: bool) {
         s.mods &= !bit;
     }
     drop(s);
-    emit(EV_KEY, code, if on { 1 } else { 0 });
+    emit(Source::Keyboard, EV_KEY, code, if on { 1 } else { 0 });
 }
 
 /// Drain the keyboard queue, converting as it goes.
@@ -357,11 +396,11 @@ fn translate_keyboard(bytes: &[u8]) {
             // keystroke, not a key transition, so the release is synthesized --
             // and it has to be, because a program that sees a press and waits
             // for a matching release will hang.
-            emit(EV_KEY, code, 1);
-            emit(EV_KEY, code, 0);
+            emit(Source::Keyboard, EV_KEY, code, 1);
+            emit(Source::Keyboard, EV_KEY, code, 0);
         }
     }
-    sync();
+    sync(Source::Keyboard);
 }
 
 /// Drain the mouse queue, converting as it goes.
@@ -392,42 +431,133 @@ fn translate_mouse(bytes: &[u8]) {
         // evdev reports motion as relative axis events and then the button
         // state, which is what a terminal's click handling expects.
         if dx != 0 {
-            emit(EV_REL, REL_X, dx as i32);
+            emit(Source::Mouse, EV_REL, REL_X, dx as i32);
         }
         if dy != 0 {
-            emit(EV_REL, REL_Y, dy as i32);
+            emit(Source::Mouse, EV_REL, REL_Y, dy as i32);
         }
         if wheel != 0 {
-            emit(EV_REL, REL_WHEEL, i32::from(wheel));
+            emit(Source::Mouse, EV_REL, REL_WHEEL, i32::from(wheel));
         }
         // Every button's state, not just the ones that changed: evdev readers
         // keep no history of their own, and a reader that missed the press
         // needs the release to fix its state rather than to be left holding it.
-        emit(EV_KEY, key::BTN_LEFT, i32::from(buttons & 1 != 0));
-        emit(EV_KEY, key::BTN_RIGHT, i32::from(buttons & 2 != 0));
-        emit(EV_KEY, key::BTN_MIDDLE, i32::from(buttons & 4 != 0));
-        emit(EV_KEY, key::BTN_SIDE, i32::from(buttons & 8 != 0));
-        emit(EV_KEY, key::BTN_EXTRA, i32::from(buttons & 16 != 0));
-        sync();
+        emit(Source::Mouse, EV_KEY, key::BTN_LEFT, i32::from(buttons & 1 != 0));
+        emit(Source::Mouse, EV_KEY, key::BTN_RIGHT, i32::from(buttons & 2 != 0));
+        emit(Source::Mouse, EV_KEY, key::BTN_MIDDLE, i32::from(buttons & 4 != 0));
+        emit(Source::Mouse, EV_KEY, key::BTN_SIDE, i32::from(buttons & 8 != 0));
+        emit(Source::Mouse, EV_KEY, key::BTN_EXTRA, i32::from(buttons & 16 != 0));
+        sync(Source::Mouse);
+    }
+}
+
+
+/// Readiness of this device, with the controllers drained first.
+///
+/// Free functions rather than second trait methods: these are the bodies of the
+/// ones below, which have to drain before they answer.
+fn device_has_data(source: Source) -> bool {
+    // The source queues are asked *before* this device's own lock is taken.
+    //
+    // This is a lock-ordering requirement and not a style preference. The
+    // read path converts by taking the keyboard's lock, then the mouse's,
+    // then this device's; if the answer to "is there anything to read" were
+    // computed the other way round -- holding this device's lock and asking
+    // the drivers -- the two orders would meet, and a reader arriving while
+    // a reader parks would deadlock the pair.
+    //
+    // Both are spinlocks, so a deadlock is not a stalled process: it is the
+    // whole kernel, spinning forever, with the console going silent because
+    // the thread that would have said so is one of the two.
+    if source.driver_pending() {
+        return true;
+    }
+    // Checked as well as the source queues, so a reader polling without
+    // blocking still sees that something has already been converted.
+    !STATE.lock().channel(source).outbox.is_empty()
+}
+
+/// Parking, with the controllers drained first.
+fn device_park(source: Source, task: usize, interest: u16) -> bool {
+    // Same ordering rule as `has_data`: the source queues are asked with this
+    // device's lock *not* held. See the note there -- these are spinlocks,
+    // and getting the order wrong stops the kernel rather than one process.
+    if source.driver_pending() {
+        return true;
+    }
+    {
+        let mut s = STATE.lock();
+        let ch = s.channel(source);
+        if !ch.outbox.is_empty() {
+            return true;
+        }
+        let id = crate::task::TaskId(task);
+        if !ch.waiters.contains(&id) {
+            ch.waiters.push(id);
+        }
+    }
+    // Re-check after registering, closing the lost-wakeup window: input
+    // arriving between the test above and the registration would otherwise
+    // wait for the next event that never comes. The drivers are asked again
+    // rather than the outbox alone, because an event that has been queued by
+    // a driver but not yet converted is in the driver's queue and not here.
+    !source.driver_pending() && STATE.lock().channel(source).outbox.is_empty()
+}
+
+/// Which controller a node describes.
+///
+/// Two nodes rather than one, because a node is a stream and a stream has one
+/// reader. One node carrying both controllers meant the keyboard's reader and
+/// the pointer's reader took turns draining the same queue: whichever ran first
+/// took the other's events, so a program watching the mouse saw the mouse
+/// perfectly until the keyboard happened to read, and then saw nothing at all.
+///
+/// It is not a race that shows up as corruption. Each event is whole, each read
+/// is whole, and the split is decided by scheduling -- so both readers see a
+/// stream that is perfectly valid and arbitrarily incomplete.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// The PS/2 keyboard.
+    Keyboard,
+    /// The PS/2 pointing device.
+    Mouse,
+}
+
+impl Source {
+    /// The controller whose queue this node draws from.
+    fn driver_pending(self) -> bool {
+        match self {
+            Source::Keyboard => crate::devices::keyboard::has_pending(),
+            Source::Mouse => crate::devices::mouse::has_pending(),
+        }
+    }
+
+    /// Take this node's own controller out of its queue into converted events.
+    fn pump(self) {
+        match self {
+            Source::Keyboard => pump_keyboard(),
+            Source::Mouse => pump_mouse(),
+        }
     }
 }
 
 /// The device node behind `/dev/input/event0`.
-pub struct InputDevice;
+pub struct InputDevice {
+    source: Source,
+}
 
 impl CharDevice for InputDevice {
     fn read(&self, buf: &mut [u8]) -> usize {
         // Convert before deciding the stream is empty, so a read never returns
         // nothing just because the drivers have input the pump has not seen.
-        pump_keyboard();
-        pump_mouse();
+        self.source.pump();
 
         let mut s = STATE.lock();
         let mut n = 0;
         // Whole events only. A partial `input_event` is worse than no event: the
         // reader would parse a truncated struct and act on a garbage keycode.
         while n + INPUT_EVENT_SIZE <= buf.len() {
-            match s.outbox.pop_front() {
+            match s.channel(self.source).outbox.pop_front() {
                 Some(ev) => {
                     buf[n..n + INPUT_EVENT_SIZE].copy_from_slice(&ev);
                     n += INPUT_EVENT_SIZE;
@@ -443,63 +573,45 @@ impl CharDevice for InputDevice {
     }
 
     fn has_data(&self) -> bool {
-        // The source queues are asked *before* this device's own lock is taken.
+        // Drain the controller before answering.
         //
-        // This is a lock-ordering requirement and not a style preference. The
-        // read path converts by taking the keyboard's lock, then the mouse's,
-        // then this device's; if the answer to "is there anything to read" were
-        // computed the other way round -- holding this device's lock and asking
-        // the drivers -- the two orders would meet, and a reader arriving while
-        // a reader parks would deadlock the pair.
+        // The legacy controller has to be read by hand -- it has no queue of its
+        // own that the interrupt can put things in, only a byte register -- and
+        // it was being read from two places that both turn out not to run: the
+        // idle path, which a machine running a display server never reaches, and
+        // the timer tick, which stops.
         //
-        // Both are spinlocks, so a deadlock is not a stalled process: it is the
-        // whole kernel, spinning forever, with the console going silent because
-        // the thread that would have said so is one of the two.
-        let sources_pending =
-            crate::devices::keyboard::has_pending() || crate::devices::mouse::has_pending();
-        if sources_pending {
-            return true;
+        // So the answer to "is there anything to read" now includes the act of
+        // finding out. It costs two port reads, it happens only while somebody is
+        // asking, and it is the difference between a device that is readable and
+        // a device that has a byte sitting in it forever.
+        if !crate::interrupts::idt::irq_is_bound(12) {
+            crate::devices::mouse::poll();
         }
-        // Checked as well as the source queues, so a reader polling without
-        // blocking still sees that something has already been converted.
-        !STATE.lock().outbox.is_empty()
+        if !crate::interrupts::idt::irq_is_bound(1) {
+            crate::devices::keyboard::poll();
+        }
+        device_has_data(self.source)
     }
 
     fn park(&self, task: usize, interest: u16) -> bool {
-        // Same ordering rule as `has_data`: the source queues are asked with this
-        // device's lock *not* held. See the note there -- these are spinlocks,
-        // and getting the order wrong stops the kernel rather than one process.
-        if crate::devices::keyboard::has_pending() || crate::devices::mouse::has_pending() {
-            return true;
+        if !crate::interrupts::idt::irq_is_bound(12) {
+            crate::devices::mouse::poll();
         }
-        {
-            let mut s = STATE.lock();
-            if !s.outbox.is_empty() {
-                return true;
-            }
-            let id = crate::task::TaskId(task);
-            if !s.waiters.contains(&id) {
-                s.waiters.push(id);
-            }
+        if !crate::interrupts::idt::irq_is_bound(1) {
+            crate::devices::keyboard::poll();
         }
-        // Re-check after registering, closing the lost-wakeup window: input
-        // arriving between the test above and the registration would otherwise
-        // wait for the next event that never comes. The drivers are asked again
-        // rather than the outbox alone, because an event that has been queued by
-        // a driver but not yet converted is in the driver's queue and not here.
-        !crate::devices::keyboard::has_pending()
-            && !crate::devices::mouse::has_pending()
-            && STATE.lock().outbox.is_empty()
+        device_park(self.source, task, interest)
     }
 
     fn unpark(&self, task: usize) {
         // One task's cancellation, not everyone's: another task may be parked on
         // the same device and is entitled to stay there.
-        STATE.lock().waiters.retain(|t| t.0 != task);
+        STATE.lock().channel(self.source).waiters.retain(|t| t.0 != task);
     }
 
     fn ioctl(&self, cmd: u32, data: &mut [u8]) -> Result<(), crate::vfs::FsError> {
-        evdev_ioctl(cmd, data)
+        evdev_ioctl(cmd, data, self.source)
     }
 
     fn name(&self) -> &'static str {
@@ -548,7 +660,7 @@ fn ioc_parts(cmd: u32) -> Option<(u32, u32, u32, u32)> {
 /// is honest because there is exactly one consumer of each stream.
 const EVIOCGRAB: u32 = 0x4004_4590;
 
-fn evdev_ioctl(cmd: u32, data: &mut [u8]) -> Result<(), crate::vfs::FsError> {
+fn evdev_ioctl(cmd: u32, data: &mut [u8], source: Source) -> Result<(), crate::vfs::FsError> {
     if cmd == EVIOCGRAB {
         return Ok(());
     }
@@ -566,7 +678,7 @@ fn evdev_ioctl(cmd: u32, data: &mut [u8]) -> Result<(), crate::vfs::FsError> {
         // what it copies back, truncated to whichever is shorter.
         0x20..=0x3f => {
             let ev = nr - 0x20;
-            let bits = ev_bits(ev as u16);
+            let bits = ev_bits(ev as u16, source);
             let n = data.len().min(bits.len());
             data[..n].copy_from_slice(&bits[..n]);
             Ok(())
@@ -584,7 +696,7 @@ fn evdev_ioctl(cmd: u32, data: &mut [u8]) -> Result<(), crate::vfs::FsError> {
 /// the device rather than being a constant. Lengths chosen to match what a
 /// program will ask for: the type list, and a key list long enough for the
 /// highest button code this device emits.
-fn ev_bits(ev: u16) -> Vec<u8> {
+fn ev_bits(ev: u16, source: Source) -> Vec<u8> {
     const EV_MAX_CODE: u16 = 0x0f;
     const KEY_MAX_CODE: u16 = 0x2ff;
     const REL_MAX_CODE: u16 = 0x0f;
@@ -615,19 +727,34 @@ fn ev_bits(ev: u16) -> Vec<u8> {
         // Event types present. `EV_MSC` is reported because the stream does
         // carry synchronisation events, and a program that asks for them should
         // be told yes and get them.
+        //
+        // Per node, because the two nodes describe different controllers: a
+        // pointer that is told it can report key codes will ask for them and
+        // never receive one, which reads to a program as a keyboard that has
+        // stopped working rather than as a pointer that never had keys.
         0x00 => {
-            for code in [0x00, 0x01, 0x02, 0x04] {
+            let types: &[u16] = match source {
+                Source::Mouse => &[0x00, 0x01, 0x02, 0x04],
+                Source::Keyboard => &[0x00, 0x01, 0x04],
+            };
+            for &code in types {
                 set(&mut out, code);
             }
         }
         0x01 => {
-            for &code in KEY_CODES {
+            let codes: &[u16] = match source {
+                Source::Mouse => MOUSE_BUTTON_CODES,
+                Source::Keyboard => KEY_CODES,
+            };
+            for &code in codes {
                 set(&mut out, code);
             }
         }
         0x02 => {
-            for code in [REL_X, REL_Y, REL_WHEEL] {
-                set(&mut out, code);
+            if source == Source::Mouse {
+                for code in [REL_X, REL_Y, REL_WHEEL] {
+                    set(&mut out, code);
+                }
             }
         }
         _ => {}
@@ -642,6 +769,13 @@ fn ev_bits(ev: u16) -> Vec<u8> {
 /// drift apart silently: adding a code to one and not the other is exactly the
 /// kind of difference that only shows up as a key that works everywhere except
 /// in the program that asked what the device could do.
+/// Button codes the pointing device emits, kept apart from [`KEY_CODES`] for
+/// the same reason they are listed separately there: the two nodes describe
+/// different controllers and each must describe only itself.
+const MOUSE_BUTTON_CODES: &[u16] = &[
+    key::BTN_LEFT, key::BTN_RIGHT, key::BTN_MIDDLE, key::BTN_SIDE, key::BTN_EXTRA,
+];
+
 const KEY_CODES: &[u16] = &[
     key::ESC, key::BACKSPACE, key::TAB, key::ENTER, key::LEFTCTRL, key::LEFTSHIFT,
     key::LEFTALT, key::SPACE, key::CAPSLOCK, key::RIGHTCTRL, key::RIGHTSHIFT,
@@ -652,7 +786,16 @@ const KEY_CODES: &[u16] = &[
 /// Build the `/dev/input` directory and populate it.
 pub fn register() -> Arc<crate::vfs::devfs::DevSubdir> {
     let dir = Arc::new(crate::vfs::devfs::DevSubdir::new("input"));
-    let event0 = crate::vfs::devfs::char_node(Arc::new(InputDevice) as Arc<dyn CharDevice>);
+    // `event0` is the mouse and `event1` the keyboard, matching the order the
+    // device tree registers them in. Each is its own node with its own queue and
+    // its own reader.
+    let event0 = crate::vfs::devfs::char_node(Arc::new(InputDevice {
+        source: Source::Mouse,
+    }) as Arc<dyn CharDevice>);
+    let event1 = crate::vfs::devfs::char_node(Arc::new(InputDevice {
+        source: Source::Keyboard,
+    }) as Arc<dyn CharDevice>);
     dir.insert("event0", event0);
+    dir.insert("event1", event1);
     dir
 }

@@ -62,6 +62,35 @@ static FILE* g_log;
  * output cannot be trusted is worse than none, because it is believed. Six
  * digits is enough for a 24-bit pixel format and formats nothing that is not a
  * pixel value. */
+/* Render a signed decimal by hand.
+ *
+ * `snprintf` is not used for the numbers in the pointer report. It renders the
+ * same value differently in different calls here -- the same call has printed
+ * 100 as 10 -- and a diagnostic that cannot be trusted is worse than none,
+ * because it is believed. The pointer report is the evidence for whether the
+ * pointer tracked the mouse, so it is written by a routine whose output does
+ * not depend on how many arguments were passed to it.
+ *
+ * Returns the length written, not counting the terminator. */
+static int dec(int v, char* out) {
+    char tmp[12];
+    int n = 0, i = 0;
+    unsigned int u;
+    if (v < 0) { out[i++] = '-'; u = (unsigned int) (-(long) v); }
+    else u = (unsigned int) v;
+    do { tmp[n++] = (char) ('0' + (u % 10u)); u /= 10u; } while (u);
+    while (n > 0) out[i++] = tmp[--n];
+    out[i] = 0;
+    return i;
+}
+
+/* Append a string, returning the new length. */
+static int put(char* out, int at, int cap, const char* s) {
+    while (*s && at < cap - 1) out[at++] = *s++;
+    out[at] = 0;
+    return at;
+}
+
 static void hex6(char* out, unsigned long v) {
     static const char digits[] = "0123456789abcdef";
     for (int i = 5; i >= 0; i--) {
@@ -95,6 +124,34 @@ int main(int argc, char** argv) {
     g_log = fopen("/tmp/xrootblue.out", "w");
     if (!g_log) g_log = stderr;
     const char* display = argc > 1 ? argv[1] : kDisplay;
+
+    /* What the pointer is expected to do, as `dx,dy` pairs after the display.
+     *
+     * Parsed by hand rather than with `sscanf`, which is not in this library.
+     * The pairs are read into fixed arrays so the rest of the program never has
+     * to care whether there were any. */
+    int expected_dx[64];
+    int expected_dy[64];
+    int given_n = 0;
+    for (int i = 2; i < argc && given_n < 64; i++) {
+        const char* a = argv[i];
+        int dx = 0, dy = 0;
+        /* A sign for each axis, separately.
+         *
+         * One flag for both is the version that reads as though it cannot go
+         * wrong, and it cannot: what the second axis does to it is throw away
+         * the first axis's sign, so a pair with both negative reports the first
+         * as positive. */
+        int neg_x = 0, neg_y = 0;
+        if (*a == '-') { neg_x = 1; a++; }
+        while (*a >= '0' && *a <= '9') dx = dx * 10 + (*a++ - '0');
+        if (*a == ',') a++;
+        if (*a == '-') { neg_y = 1; a++; }
+        while (*a >= '0' && *a <= '9') dy = dy * 10 + (*a++ - '0');
+        expected_dx[given_n] = neg_x ? -dx : dx;
+        expected_dy[given_n] = neg_y ? -dy : dy;
+        given_n++;
+    }
 
     /* The retry lives here rather than in whatever started this program.
      *
@@ -269,7 +326,7 @@ int main(int argc, char** argv) {
         note("xrootblue: cannot read the root window back\n");
     }
 
-    /* Watch the pointer for a while.
+    /* Watch the pointer, and check it against a path it was told to expect.
      *
      * A pointer that is being fed and a pointer that can be seen are two
      * different claims, and on this system only the first is provable by looking
@@ -280,36 +337,167 @@ int main(int argc, char** argv) {
      *
      * The position is warped to a known place first, so the first reading is a
      * known value rather than whatever the server had. Every distinct position
-     * seen after that is movement this program did not cause.
+     * after that is movement this program did not cause.
+     *
+     * The expected path arrives on the command line as `dx,dy` pairs, and the
+     * answer is whether the pointer followed it. That is a different question
+     * from the one a report of positions answers, and it is the one worth
+     * asking: a pointer can move, move by the right distance, and still move in
+     * the wrong direction or on only one of the two axes, and a report of the
+     * positions that does not already know what was expected cannot tell those
+     * apart. It also cannot be read. This library's `printf` renders the same
+     * value differently in different calls, and the console duplicates what is
+     * written to it, so a row of numbers is not trustworthy evidence of
+     * anything. A verdict of two letters is.
      */
     {
         int screen_num = DefaultScreen(dpy);
         Window r = RootWindow(dpy, screen_num);
-        XWarpPointer(dpy, None, r, 0, 0, 0, 0, 10, 10);
+        const int origin_x = 10, origin_y = 10;
+        XWarpPointer(dpy, None, r, 0, 0, 0, 0, origin_x, origin_y);
         XSync(dpy, False);
+
+        /* Where the pointer should be after each move, in order.
+         *
+         * Accumulated and clamped as it goes, so the entry for a move is the
+         * position that move should leave behind rather than the raw sum of the
+         * ones before it. The pointer cannot leave the screen, so a path that
+         * runs off the edge is a path that stops at the edge, and comparing
+         * against the unclamped sum reports a correct pointer as a wrong one.
+         */
+        int expect_n = given_n;
+        int expect_x[64], expect_y[64];
+        int cx = origin_x, cy = origin_y;
+        for (int i = 0; i < expect_n && i < 64; i++) {
+            cx += expected_dx[i];
+            cy += expected_dy[i];
+            if (cx < 0) cx = 0;
+            if (cy < 0) cy = 0;
+            if (cx > width - 1) cx = width - 1;
+            if (cy > height - 1) cy = height - 1;
+            expect_x[i] = cx;
+            expect_y[i] = cy;
+        }
 
         Window qroot, qchild;
         int rx = -1, ry = -1, wx = -1, wy = -1;
-        int mask = 0, seen = 0, first_x = -1, first_y = -1, last_x = -1, last_y = -1;
-        char pm[7];
-        for (int i = 0; i < 20; i++) {
+        int mask = 0, last_x = -1, last_y = -1;
+        int path[64][2];
+        int path_n = 0;
+
+        /* Forty-five seconds, at a quarter second each, and it stops as soon as
+         * the whole expected path has been seen.
+         *
+         * The window has to be wide enough to contain the period during which
+         * something will actually be moving the pointer, and that period is set
+         * by everything else on the machine: the server takes about twenty
+         * seconds to bind its socket, and whatever drives the mouse runs from a
+         * script that cannot know when the machine will be ready. A watch that
+         * ends before the movement arrives reports a pointer that never moved
+         * whether or not it did. */
+        for (int i = 0; i < 280 && path_n <= expect_n; i++) {
             if (XQueryPointer(dpy, r, &qroot, &qchild, &rx, &ry, &wx, &wy, &mask)) {
                 if (rx != last_x || ry != last_y) {
-                    if (seen == 0) {
-                        first_x = rx;
-                        first_y = ry;
-                    }
                     last_x = rx;
                     last_y = ry;
-                    seen++;
+                    if (path_n < 64) {
+                        path[path_n][0] = rx;
+                        path[path_n][1] = ry;
+                        path_n++;
+                    }
                 }
             }
-            struct timespec nap = {0, 500 * 1000 * 1000};
+            struct timespec nap = {0, 250 * 1000 * 1000};
             nanosleep(&nap, NULL);
         }
-        hex6(pm, (unsigned long)(last_x < 0 ? 0 : last_x));
-        note("xrootblue: pointer moved through %d positions, first (%d,%d) last (%d,%d)\n",
-             seen, first_x, first_y, last_x, last_y);
+
+        /* One verdict, and a report beside it for whoever wants the detail.
+         *
+         * The report goes to a file as well as to the console, for the reason
+         * every other report here does: the console mirrors what is written to
+         * it and a long line comes back joined to the next one.
+         *
+         * The check is on *direction*, not on distance. The server accelerates
+         * the pointer -- the driver asks for it, and the server's profile makes
+         * a large movement travel further than a small one -- so how far the
+         * pointer went is not the driver's to decide and not this program's to
+         * predict. What the driver does decide is which way each axis went, and
+         * that is stable: a step that names an axis has to move it that way, and
+         * a step that does not name an axis has to leave it alone.
+         *
+         * Those two are the failures worth catching, and they are the ones that
+         * no amount of "it moved" will reveal. An axis running backwards passes
+         * every test that only counts positions. An axis that is fed but not
+         * applied -- read, converted, queued and then discarded, which is what
+         * a device the server has nowhere to put looks like from the inside --
+         * also passes every test that only counts positions, because the other
+         * axis is still moving. */
+        int want_x[64], want_y[64];
+        int ok = (path_n == expect_n + 1);
+        char marks[65];
+        for (int i = 0; i < expect_n && i < 64; i++)
+            marks[i] = '.';
+        marks[expect_n < 64 ? expect_n : 64] = 0;
+        if (path_n < 1 || path[0][0] != origin_x || path[0][1] != origin_y)
+            ok = 0;
+        for (int i = 0; i < expect_n && i < 64; i++) {
+            int wx = expect_x[i] - (i ? expect_x[i - 1] : origin_x);
+            int wy = expect_y[i] - (i ? expect_y[i - 1] : origin_y);
+            want_x[i] = wx;
+            want_y[i] = wy;
+            int got_x = path[i + 1][0] - path[i][0];
+            int got_y = path[i + 1][1] - path[i][1];
+            /* Spelled out rather than folded into one expression: `?:` binds
+             * looser than `||`, so a single condition mixing the two decides
+             * something other than what it looks like. */
+            int bad_x = (wx == 0) ? (got_x != 0) : ((got_x < 0) != (wx < 0));
+            int bad_y = (wy == 0) ? (got_y != 0) : ((got_y < 0) != (wy < 0));
+            if (bad_x || bad_y) {
+                ok = 0;
+                marks[i] = 'X';
+            }
+        }
+
+        char line[512];
+        char num[16];
+        int w = put(line, 0, (int) sizeof(line), "PTR ");
+        w = put(line, w, (int) sizeof(line), ok ? "ok " : "NO ");
+        w += dec(expect_n, line + w);
+        /* One mark per step, each followed by a space.
+         *
+         * A run of identical characters does not survive the trip: the console
+         * repeats what it is given, and a run of them is then impossible to
+         * count by eye. Spaces between them cost nothing and make the count
+         * readable. */
+        for (int i = 0; i < expect_n && i < 64; i++) {
+            w = put(line, w, (int) sizeof(line), marks[i] == 'X' ? "X " : ". ");
+            /* Diagnostic: what was wanted and what arrived, per step. */
+            w += dec(want_x[i], line + w); w = put(line, w, (int) sizeof(line), ",");
+            w += dec(want_y[i], line + w);
+            w = put(line, w, (int) sizeof(line), "<");
+            w += dec(path[i + 1][0] - path[i][0], line + w);
+            w = put(line, w, (int) sizeof(line), ",");
+            w += dec(path[i + 1][1] - path[i][1], line + w);
+            w = put(line, w, (int) sizeof(line), "; ");
+        }
+        for (int i = 0; i < path_n && w + 24 < (int) sizeof(line); i++) {
+            line[w++] = ' ';
+            w += dec(path[i][0], line + w);
+            line[w++] = ',';
+            w += dec(path[i][1], line + w);
+        }
+        if (w + 1 < (int) sizeof(line))
+            line[w++] = '\n';
+        line[w] = 0;
+        if (w > 0) {
+            FILE* pf = fopen("/tmp/xpointer.out", "w");
+            if (pf) {
+                fwrite(line, 1, (size_t) w, pf);
+                fflush(pf);
+                fclose(pf);
+            }
+            note("%s", line);
+        }
     }
 
     XFreeGC(dpy, gc);
