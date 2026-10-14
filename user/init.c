@@ -404,32 +404,44 @@ static void terminal(void) {
     // is known, because the grid is computed from the font's metrics rather than
     // measured per glyph.
     //
-    // Antialiasing and hinting are both on, and both were off here.
+    // Antialiasing on, hinting on, autohint off, sixteen pixels.
     //
-    // Antialiasing off is a choice with a reason behind it, and the reason was
+    // Antialiasing off was a choice with a reason behind it, and the reason was
     // wrong: a design made of whole squares, so the argument went, is neither
     // improved nor improved on by turning it off. What turning it off produces is
-    // a face rendered at whatever grid the outline happens to land on -- a
-    // seventeenth of a pixel is either a whole pixel or nothing, and at small
-    // sizes most of the design is most of the time. The result is the stair-stepped
-    // edge that is not a style but a missing feature: stems that are one pixel
-    // wide or two, with no in between, at sizes chosen by rounding.
+    // a face rendered at whatever grid the outline happens to land on, and at
+    // small sizes most of the design is most of the time.
     //
-    // Hinting off was the same mistake in the other direction. Without it the
-    // outline is scaled and drawn where it lands, which on a stem of one and a
-    // half pixels means a stem drawn across two rows and a half of them grey.
-    // With it, FreeType rounds each stem and each bar to the pixel grid first,
-    // so a one-and-a-half pixel stem becomes a solid two and the face reads at the
-    // size it was drawn for.
+    // Hinting on is what keeps the hinted stem a solid two pixels instead of two
+    // rows and a half of grey, and it is free here: measured against the same
+    // faces with it off, the number of glyphs that overflow their cell is
+    // identical at sixteen pixels. It earns its place on appearance alone.
     //
-    // Seventeen rather than sixteen: an unhinted face at sixteen rounds each
-    // stroke to the grid anyway, and a hinted one at sixteen rounds the stems of
-    // a design this size onto the same one- and two-pixel widths the unhinted
-    // face was producing. Seventeen is the smallest size at which the hinting has
-    // something to snap to that the design did not already land on, which is the
-    // whole reason for turning it on.
+    // Autohint off, and this one is not a matter of taste. Autohinting asks
+    // FreeType to re-derive the grid from the outline instead of using the
+    // face's own instructions, and for a CFF face it does it badly: counting the
+    // printable ASCII glyphs whose ink falls outside the cell they were measured
+    // from, autohinting gives 20 for bold at seventeen pixels where leaving it
+    // off gives 13, and 22 where 18 will do. It was never better at any size
+    // measured, and often several times worse. FreeType's autohinter was written
+    // for TrueType outlines and this tree's fonts are CFF, which is the whole
+    // reason the terminal cannot render a TrueType face here at all.
+    //
+    // Sixteen pixels for the same reason, measured the same way. Seventeen is
+    // the worst size available: five regular glyphs and twenty bold ones overflow
+    // their cells, against one and nine at sixteen. It is not a gradual thing
+    // that improves with size either -- nineteen is as bad again -- because the
+    // advance stays at ten pixels across sixteen, seventeen and part of
+    // eighteen while the outlines keep growing.
+    //
+    // What is left is one glyph in regular text and nine in bold, always one
+    // pixel, and it is not a defect: the advance of a monospaced face is the
+    // same in every weight, while the ink is not, so the widest glyphs in any
+    // monospaced font overhang their cell by a fraction of a pixel on each side.
+    // Every terminal has this. Widening the cell to contain it would put a gap
+    // between every pair of characters in every row, in regular text too.
     char* argv[] = {(char*)"/usr/bin/st", (char*)"-f",
-                    (char*)"monospace:pixelsize=17:antialias=true:hinting=true:autohint=true",
+                    (char*)"monospace:pixelsize=16:antialias=true:hinting=true:autohint=false",
                     NULL};
 
     pid_t pid = fork();
@@ -737,6 +749,7 @@ int main(void) {
 
     fonts();
     xserver();
+
 
     twm();
     terminal();

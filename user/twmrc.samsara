@@ -114,9 +114,11 @@ Button2 = : iconmgr : f.iconify
 # `st` additionally takes a font, which it does have an option for.
 #
 # The font on the `st` line is the same one `init` starts the first terminal with,
-# and for the same reason: antialiasing and hinting, both on. A terminal started
-# from here and the one started at boot must look alike, or which window you got
-# is a question with a visual answer.
+# and for the same reason. A terminal started from here and the one started at
+# boot must look alike, or which window you got is a question with a visual
+# answer. Antialiasing and hinting on, autohinting off, sixteen pixels; the
+# reasoning, and the measurement behind each of those, is in the comment in
+# user/init.c.
 #
 # The commands are absolute. `f.exec` runs them through a shell, and a shell
 # resolves a bare name against its `PATH`, which is inherited from init and which
@@ -133,7 +135,7 @@ Button2 = : iconmgr : f.iconify
 menu "defops"
 {
 "Twm"		f.title
-"st"		f.exec "/usr/bin/st -f monospace:pixelsize=17:antialias=true:hinting=true:autohint=true &"
+"st"		f.exec "/usr/bin/st -f monospace:pixelsize=16:antialias=true:hinting=true:autohint=false &"
 "xclock"	f.exec "/usr/bin/xclock &"
 "xeyes"	f.exec "/usr/bin/xeyes &"
 ""		f.nop
