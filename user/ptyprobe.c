@@ -47,13 +47,14 @@
 // fails on a terminal too, and anything that passes here and fails in a terminal
 // is a difference this program did not reproduce.
 static const char kScript[] =
-    "echo PROBE begin\n"
-    "for i in 1 2 3; do echo PROBE loop $i; done\n"
-    "echo PROBE math $((6*7))\n"
-    "echo PROBE type $(type -t echo)\n"
-    "echo PROBE shell $BASH_VERSION on $OSTYPE\n"
-    "echo PROBE end\n"
-    "echo PROBE-DONE\n"
+    // Each question answers with letters, because the console this reports over
+    // eats digits and a number that comes back wrong is worse than no number.
+    // `MARK-x` means the answer was yes.
+    "case $- in *i*) echo MARK-i ;; *) echo MARK-n ;; esac\n"
+    "case $- in *m*) echo MARK-m ;; *) echo MARK-M ;; esac\n"
+    "test -n \"$PS1\" && echo MARK-p || echo MARK-P\n"
+    "test -t 0 && echo MARK-t || echo MARK-T\n"
+    "echo MARK-d\n"
     "exit\n";
 
 // Counts what a handler is asked to do. File-scope because a nested function is
@@ -71,6 +72,11 @@ main(int argc, char** argv) {
     int m, s, status = 0;
     const char* name;
     struct winsize ws;
+
+    // Everything the shell said, kept whole as well as streamed: a verdict is
+    // worth more than a transcript on a console that drops what it is sent.
+    static char buf_all[65536];
+    size_t got_all = 0;
 
     /*
      * First: does returning from a handler work at all?
@@ -117,6 +123,42 @@ main(int argc, char** argv) {
     ws.ws_row = 24;
     ioctl(s, TIOCSWINSZ, &ws);
 
+    /* What the terminal says about itself, before anything is started on it.
+     *
+     * A shell reads its prompt drawing code from this, and readline refuses to
+     * proceed without it: it treats `VMIN == 0 && VTIME == 0` as a terminal
+     * that is flushing its output and says so on stderr, which lands where the
+     * prompt should be. So it is worth reporting, and worth reporting before a
+     * shell is involved rather than after. */
+    {
+        struct termios t;
+        if (tcgetattr(s, &t) < 0) {
+            printf("PROBE tcgetattr: FAILED %s\n", strerror(errno));
+        } else {
+            printf("PROBE tcgetattr: OK VMIN=%d VTIME=%d ICANON=%d ECHO=%d "
+                   "OPOST=%d ONLCR=%d ISIG=%d\n",
+                   t.c_cc[VMIN], t.c_cc[VTIME],
+                   (t.c_lflag & ICANON) ? 1 : 0, (t.c_lflag & ECHO) ? 1 : 0,
+                   (t.c_oflag & OPOST) ? 1 : 0, (t.c_oflag & ONLCR) ? 1 : 0,
+                   (t.c_lflag & ISIG) ? 1 : 0);
+        }
+        if (tcsetattr(s, TCSANOW, &t) < 0)
+            printf("PROBE tcsetattr: FAILED %s\n", strerror(errno));
+        else
+            printf("PROBE tcsetattr: OK\n");
+            /* FLUSHO and IEXTEN, by name rather than by value: the installed
+             * <termios.h> on this system defines neither, which is why the
+             * numbers are spelled out here. readline treats a set FLUSHO as
+             * "the terminal is flushing its output" and says so on stderr, in
+             * the place where the prompt belongs. The two are a factor of ten
+             * apart in value and a factor of two in meaning, so they are
+             * reported separately rather than as one bit. */
+            printf("PROBE FLUSHO is %s and IEXTEN is %s\n",
+                   (t.c_lflag & 0o10000) ? "SET" : "clear",
+                   (t.c_lflag & 0o100000) ? "SET" : "clear");
+        fflush(stdout);
+    }
+
     pid_t pid = fork();
     if (pid < 0) {
         printf("PROBE fork failed\n");
@@ -160,6 +202,80 @@ main(int argc, char** argv) {
     close(s);
 
     /*
+     * Does the shell stay, and does it say anything before it is spoken to?
+     *
+     * `PROBE_IDLE=1` types nothing and just watches, which is what a terminal
+     * program does: it starts a shell and the person looks at it. The other
+     * modes of this program all type something first, so they cannot tell a
+     * shell sitting at a prompt from one that started and went away -- and
+     * "no prompt appears" is exactly the symptom that is not an error message.
+     *
+     * It reads while it waits. An earlier version of this returned before
+     * reading anything, and reported that the shell had printed nothing --
+     * which was true of the reading loop and false of the shell, and is worth
+     * recording because it is the same shape of mistake as the one this program
+     * was written to avoid.
+     */
+    if (getenv("PROBE_IDLE") != NULL) {
+        struct timespec tick = {0, 100 * 1000 * 1000};
+        int gone = 0;
+        for (int i = 0; i < 30; i++) {
+            struct pollfd pfd = {.fd = m, .events = POLLIN};
+            if (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
+                char chunk[4096];
+                ssize_t n = read(m, chunk, sizeof chunk);
+                if (n > 0) {
+                    size_t room = sizeof buf_all - got_all - 1;
+                    size_t keep = (size_t) n < room ? (size_t) n : room;
+                    memcpy(buf_all + got_all, chunk, keep);
+                    got_all += keep;
+                    buf_all[got_all] = 0;
+                }
+            }
+            nanosleep(&tick, NULL);
+            if (waitpid(pid, &status, WNOHANG) == pid) {
+                gone = 1;
+                break;
+            }
+        }
+        /* One line, because the console this reports over drops output and two
+         * halves of one answer is not an answer. */
+        printf("PROBE idle shell is %s and said [", gone ? "GONE" : "ALIVE");
+        size_t shown = got_all < 100 ? got_all : 100;
+        for (size_t i = 0; i < shown; i++) {
+            unsigned char c = (unsigned char) buf_all[i];
+            putchar((c >= 0x20 && c < 0x7f) ? (int) c : '.');
+        }
+        printf("]\n");
+
+        /* If it complained about a missing sysdep, name the one.
+         *
+         * mlibc prints "Library function fails due to missing sysdep" with the
+         * tag named in the middle of a template-heavy line, and the line is far
+         * too long for a console that eats output. The tag is the only part of
+         * it that says anything, so that part is picked out. */
+        static const char kTag[] = "Tag = ";
+        const char* at = memmem(buf_all, got_all, kTag, sizeof kTag - 1);
+        if (at != NULL) {
+            const char* from = at + sizeof kTag - 1;
+            size_t left = (size_t) ((buf_all + got_all) - from);
+            size_t take = left < 40 ? left : 40;
+            printf("PROBE the shell complained about [");
+            for (size_t i = 0; i < take; i++) {
+                unsigned char c = (unsigned char) from[i];
+                putchar((c >= 0x20 && c < 0x7f) ? (int) c : '.');
+            }
+            printf("]\n");
+        }
+        if (!gone) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+        }
+        fflush(stdout);
+        return 0;
+    }
+
+    /*
      * Before any input.
      *
      * A terminal driver that is not yet reading discards what arrives, and a
@@ -191,9 +307,6 @@ main(int argc, char** argv) {
     // finished. A shell blocked on a terminal with nothing left to say is not a
     // shell that hangs, and the difference is worth a deadline rather than a
     // guess.
-    char buf[4096];
-    static char buf_all[65536];
-    size_t got_all = 0;
     /*
      * A deadline, and not a read-until-empty.
      *
@@ -204,6 +317,7 @@ main(int argc, char** argv) {
      * worth reporting, so the idle timeout ends the reading and the exit status
      * is collected afterwards.
      */
+    char buf[4096];
     int idle_ms = 0;
     for (;;) {
         struct pollfd pfd = {.fd = m, .events = POLLIN};
@@ -237,10 +351,42 @@ main(int argc, char** argv) {
     // question whose answer is a number comes back wrong. What happened here is
     // a yes/no question -- did the shell run the line it was given -- and that
     // survives the trip.
-    if (memmem(buf_all, got_all, "PROBE-DONE", 10) != NULL)
-        printf("PROBE the shell ran the line it was given: YES\n");
-    else
-        printf("PROBE the shell ran the line it was given: NO\n");
+    /* Which answers came back, as the letters themselves.
+     *
+     *   i interactive   m job control   p has a prompt   t stdin is a tty
+     *   n/M/P/T the opposite of each
+     *   d it got to the end of the script
+     *
+     * A question this shell cannot answer honestly is worth as much as one it
+     * can, so the letters are reported whether they are the expected ones or
+     * not. */
+    static const struct {
+        const char* tag;
+        char yes;
+        char no;
+        const char* what;
+    } kQuestions[] = {
+        {"-i", 'i', 'n', "interactive"},
+        {"*m", 'm', 'M', "job control"},
+        {"PS1", 'p', 'P', "has a prompt"},
+        {"-t", 't', 'T', "stdin is a terminal"},
+        {"-d", 'd', 0, "reached the end"},
+    };
+    printf("PROBE answers:");
+    for (size_t i = 0; i < sizeof kQuestions / sizeof *kQuestions; i++) {
+        char yes[8], no[8];
+        snprintf(yes, sizeof yes, "MARK-%c", kQuestions[i].yes);
+        if (kQuestions[i].no) {
+            snprintf(no, sizeof no, "MARK-%c", kQuestions[i].no);
+        } else {
+            no[0] = 0;
+        }
+        if (memmem(buf_all, got_all, yes, strlen(yes)) != NULL)
+            printf(" %s", kQuestions[i].what);
+        else if (no[0] && memmem(buf_all, got_all, no, strlen(no)) != NULL)
+            printf(" not-%s", kQuestions[i].what);
+    }
+    printf("\n");
     fflush(stdout);
 
     if (waitpid(pid, &status, WNOHANG) == 0) {
