@@ -113,6 +113,11 @@ Button2 = : iconmgr : f.iconify
 # environment. So they need nothing on the command line to find the display, and
 # `st` additionally takes a font, which it does have an option for.
 #
+# The font on the `st` line is the same one `init` starts the first terminal with,
+# and for the same reason: antialiasing and hinting, both on. A terminal started
+# from here and the one started at boot must look alike, or which window you got
+# is a question with a visual answer.
+#
 # The commands are absolute. `f.exec` runs them through a shell, and a shell
 # resolves a bare name against its `PATH`, which is inherited from init and which
 # any program can change. `/usr/bin/st` is the same file either way, and a menu
@@ -128,7 +133,7 @@ Button2 = : iconmgr : f.iconify
 menu "defops"
 {
 "Twm"		f.title
-"st"		f.exec "/usr/bin/st -f monospace:pixelsize=16:antialias=false:autohint=false:hinting=false &"
+"st"		f.exec "/usr/bin/st -f monospace:pixelsize=17:antialias=true:hinting=true:autohint=true &"
 "xclock"	f.exec "/usr/bin/xclock &"
 "xeyes"	f.exec "/usr/bin/xeyes &"
 ""		f.nop

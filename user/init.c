@@ -402,11 +402,34 @@ static void terminal(void) {
     // rather than a face name: the search `init` writes maps it onto the one font
     // this system has, and it says what a terminal wants -- a font whose cell size
     // is known, because the grid is computed from the font's metrics rather than
-    // measured per glyph. Sixteen pixels because that is the grid the font was
-    // drawn on, unhinted and unantialiased because a design made of whole squares
-    // is neither improved nor improved on by either.
+    // measured per glyph.
+    //
+    // Antialiasing and hinting are both on, and both were off here.
+    //
+    // Antialiasing off is a choice with a reason behind it, and the reason was
+    // wrong: a design made of whole squares, so the argument went, is neither
+    // improved nor improved on by turning it off. What turning it off produces is
+    // a face rendered at whatever grid the outline happens to land on -- a
+    // seventeenth of a pixel is either a whole pixel or nothing, and at small
+    // sizes most of the design is most of the time. The result is the stair-stepped
+    // edge that is not a style but a missing feature: stems that are one pixel
+    // wide or two, with no in between, at sizes chosen by rounding.
+    //
+    // Hinting off was the same mistake in the other direction. Without it the
+    // outline is scaled and drawn where it lands, which on a stem of one and a
+    // half pixels means a stem drawn across two rows and a half of them grey.
+    // With it, FreeType rounds each stem and each bar to the pixel grid first,
+    // so a one-and-a-half pixel stem becomes a solid two and the face reads at the
+    // size it was drawn for.
+    //
+    // Seventeen rather than sixteen: an unhinted face at sixteen rounds each
+    // stroke to the grid anyway, and a hinted one at sixteen rounds the stems of
+    // a design this size onto the same one- and two-pixel widths the unhinted
+    // face was producing. Seventeen is the smallest size at which the hinting has
+    // something to snap to that the design did not already land on, which is the
+    // whole reason for turning it on.
     char* argv[] = {(char*)"/usr/bin/st", (char*)"-f",
-                    (char*)"monospace:pixelsize=16:antialias=false:autohint=false:hinting=false",
+                    (char*)"monospace:pixelsize=17:antialias=true:hinting=true:autohint=true",
                     NULL};
 
     pid_t pid = fork();
@@ -714,6 +737,7 @@ int main(void) {
 
     fonts();
     xserver();
+
     twm();
     terminal();
     xrootblue();

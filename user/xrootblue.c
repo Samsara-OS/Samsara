@@ -178,6 +178,186 @@ static void pump(Display* dpy, Window root, GC gc) {
     }
 }
 
+/* --- Does a window this client creates ever get told anything? -------------
+ *
+ * A client cannot ask the server what event mask its own window has: the mask is
+ * write-only over the wire, `GetWindowAttributes` does not return it, and there is
+ * no request that does. So a client whose window never hears anything cannot tell
+ * whether it was not told or whether it never asked, and neither can anything
+ * watching from outside -- the symptom is a window that stays whatever was under
+ * it, which looks identical to a window that was painted correctly and then
+ * covered.
+ *
+ * So this asks the only way it can be asked. It creates a window of its own with
+ * the mask a drawing program uses, maps it, and counts what comes back in a
+ * second. The mask is the one `st` uses, because `st` is the program whose
+ * behaviour this is explaining.
+ *
+ * Four counts, because there are four separate things that can be missing and
+ * they fail independently:
+ *
+ *   MapNotify         does the window's creator hear that it was mapped?
+ *   VisibilityNotify  does it hear that it became visible? A program that gates
+ *                     its drawing on this -- `st` does, in `xstartdraw` -- draws
+ *                     nothing at all without it.
+ *   Expose            does it hear that a region needs painting? Everything that
+ *                     draws in response to being told, rather than unconditionally,
+ *                     depends on this one.
+ *   ConfigureNotify   did it get a geometry, or is it sitting at 1x1?
+ */
+/* Protocol errors, counted and named.
+ *
+ * A request the server refuses is otherwise silent from here: Xlib's default
+ * handler prints to stderr and carries on, so the program keeps going and the
+ * only evidence is a line on a console this program does not own. Worse, the
+ * things it refuses are exactly the ones whose absence has no other symptom --
+ * a `CreateWindow` answered `BadMatch` leaves no window, and no window produces
+ * no events, and a program waiting for events waits forever.
+ *
+ * So they are recorded here and reported with the counts, which is what turns
+ * "no events" from a mystery into a sentence. */
+static int g_errors = 0;
+static char g_last_error[64];
+
+static int
+error_handler(Display* dpy, XErrorEvent* ev) {
+    XGetErrorText(dpy, ev->error_code, g_last_error, sizeof g_last_error);
+    g_errors++;
+    return 0;
+}
+
+static void
+event_probe(Display* dpy, int screen) {
+    XSetWindowAttributes attrs;
+    Window w;
+    int maps = 0, vis = 0, expo = 0, cfg = 0, width = 0, height = 0;
+    struct timespec deadline;
+
+    memset(&attrs, 0, sizeof attrs);
+    attrs.background_pixel = BlackPixel(dpy, screen);
+    attrs.override_redirect = True;   /* no frame, no icon, no manager in the way */
+    attrs.event_mask = FocusChangeMask | KeyPressMask | KeyReleaseMask
+                     | ExposureMask | VisibilityChangeMask | StructureNotifyMask
+                     | ButtonMotionMask | ButtonPressMask | ButtonReleaseMask;
+
+    w = XCreateWindow(dpy, RootWindow(dpy, screen), 0, 0, 32, 32, 0,
+                      DefaultDepth(dpy, screen), InputOutput,
+                      DefaultVisual(dpy, screen),
+                      CWBackPixel | CWOverrideRedirect | CWEventMask, &attrs);
+    if (!w) {
+        note("xrootblue: probe window could not be created\n");
+        return;
+    }
+    XMapWindow(dpy, w);
+    XSync(dpy, False);
+
+    /* Fill it, then read it back.
+     *
+     * This is the step that separates two failures which look identical from
+     * outside: a server that did not store the drawing, and a server that stored
+     * it and then never showed it. Both leave a window that looks like whatever
+     * was underneath it. Asking the server what its own contents are is the only
+     * way to tell them apart, because the framebuffer is not reachable from here
+     * and the screen is the one thing being wrong.
+     *
+     * The colour is one that cannot be mistaken for the root surface or for a
+     * window manager's chrome: pure red, and nothing on this display uses red for
+     * anything else.
+     */
+    {
+        XColor probe_color;
+        GC pg;
+        XImage* img;
+        unsigned long got = 0;
+
+        probe_color.red = 0xFFFF;
+        probe_color.green = 0x0000;
+        probe_color.blue = 0x0000;
+        probe_color.flags = DoRed | DoGreen | DoBlue;
+        if (!XAllocColor(dpy, DefaultColormap(dpy, screen), &probe_color)) {
+            note("xrootblue: probe cannot allocate its colour\n");
+        } else if (!(pg = XCreateGC(dpy, w, 0, NULL))) {
+            note("xrootblue: probe cannot create a graphics context\n");
+        } else {
+            XSetForeground(dpy, pg, probe_color.pixel);
+            XFillRectangle(dpy, w, pg, 0, 0, 32, 32);
+            XSync(dpy, False);
+            img = XGetImage(dpy, w, 0, 0, 32, 32, AllPlanes, ZPixmap);
+            if (!img) {
+                note("xrootblue: probe cannot read its own window back\n");
+            } else {
+                got = XGetPixel(img, 16, 16);
+                XDestroyImage(img);
+            }
+            XFreeGC(dpy, pg);
+        }
+        note("xrootblue: probe drew #%06lx into 0x0 and read back #%06lx\n",
+             probe_color.pixel, got);
+    }
+
+    /* A second, which is longer than any local round trip and short enough that
+     * the report arrives while the log is still being written. */
+    deadline.tv_sec = 1;
+    deadline.tv_nsec = 0;
+    for (;;) {
+        XEvent ev;
+
+        /* `XCheckWindowEvent` rather than `XPending`: it takes one event off the
+         * queue if there is one for this window and leaves it alone if there is
+         * not, which is what makes a missing event a report rather than a hang.
+         *
+         * One call per kind rather than one call for everything, because this is
+         * the only way this library offers to ask. `XCheckIfEvent` here is the
+         * three-argument form -- display, event, predicate -- with no window to
+         * filter by, so its predicate would have to reject every event belonging
+         * to some other window, and a client cannot tell whose an event is
+         * without decoding it. Four calls that each ask about one kind is the
+         * same four numbers, obtained without guessing which is which. */
+        Bool got = False;
+        for (int kind = 0; kind < 4; kind++) {
+            static const long kinds[4] = {
+                StructureNotifyMask,  /* MapNotify and ConfigureNotify */
+                VisibilityChangeMask, /* VisibilityNotify */
+                ExposureMask,          /* Expose */
+                SubstructureNotifyMask /* ConfigureNotify, when the parent says so */
+            };
+            if (XCheckWindowEvent(dpy, w, kinds[kind], &ev)) {
+                got = True;
+                switch (ev.type) {
+                case MapNotify:        maps++; break;
+                case VisibilityNotify: vis++;  break;
+                case Expose:           expo++; break;
+                case ConfigureNotify:
+                    cfg++;
+                    width = ev.xconfigure.width;
+                    height = ev.xconfigure.height;
+                    break;
+                default: break;
+                }
+            }
+        }
+        if (!got) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            if (now.tv_sec > deadline.tv_sec)
+                break;
+            struct timespec nap = {0, 20 * 1000 * 1000};
+            nanosleep(&nap, NULL);
+            continue;
+        }
+    }
+    /* Round-trip before the report, so an error raised by any request above is in
+     * the queue and has been handled by the time the count is read. Without it
+     * the count describes the requests that were sent rather than the ones the
+     * server answered, which is not the same thing. */
+    XSync(dpy, False);
+    note("xrootblue: probe window %dx%d: map=%d visible=%d expose=%d configure=%d"
+         " errors=%d last=%s\n",
+         width, height, maps, vis, expo, cfg, g_errors, g_last_error);
+    XDestroyWindow(dpy, w);
+    XFlush(dpy);
+}
+
 int main(int argc, char** argv) {
     g_log = fopen("/tmp/xrootblue.out", "w");
     if (!g_log) g_log = stderr;
@@ -351,6 +531,13 @@ int main(int argc, char** argv) {
         XCloseDisplay(dpy);
         return 1;
     }
+
+    XSetErrorHandler(error_handler);
+
+    /* Run before anything is painted, so a display that cannot tell this client
+     * about its own window is reported before the report that follows it is
+     * mistaken for the display working. */
+    event_probe(dpy, screen);
 
     XSetForeground(dpy, gc, pixel);
     XFillRectangle(dpy, root, gc, 0, 0, width, height);
@@ -684,6 +871,8 @@ int main(int argc, char** argv) {
             note("%s", line);
         }
     }
+
+    event_probe(dpy, screen);
 
     XFreeGC(dpy, gc);
     XCloseDisplay(dpy);
