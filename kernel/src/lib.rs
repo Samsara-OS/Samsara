@@ -296,6 +296,7 @@ fn seed_userland() {
     place(crate::user::PROGRAMS[crate::user::PROG_INIT].image, "/bin/init");
     place(crate::user::PROGRAMS[crate::user::PROG_BASH].image, "/usr/bin/bash");
     place(crate::user::PROGRAMS[crate::user::PROG_PTYPROBE].image, "/usr/bin/ptyprobe");
+    place(crate::user::PROGRAMS[crate::user::PROG_XPROBE].image, "/usr/bin/xprobe");
     place(crate::user::PROGRAMS[crate::user::PROG_FASTFETCH].image, "/bin/fastfetch");
 
     // The self-test programs, under `/test` rather than `/bin`.

@@ -118,6 +118,10 @@ pub const PROG_BASH: usize = 30;
 ///
 /// Appended last, like every index here.
 pub const PROG_PTYPROBE: usize = 29;
+/// Index of `xprobe`, the X client library test for the display server.
+///
+/// Appended last, like every index here.
+pub const PROG_XPROBE: usize = 31;
 
 /// A boot-time user-space program.
 pub(crate) struct Program {
@@ -130,7 +134,7 @@ pub(crate) struct Program {
     pub(crate) image: &'static [u8],
 }
 
-pub(crate) const PROGRAMS: [Program; 31] = [
+pub(crate) const PROGRAMS: [Program; 32] = [
     Program {
         name: "hello",
         endpoint: None,
@@ -430,14 +434,22 @@ pub(crate) const PROGRAMS: [Program; 31] = [
         root: false,
         image: include_bytes!("../../target/user-ptyprobe.elf"),
     },
-    // bash, the system shell. Added after every X client, so its index is the
-    // last one; the guard below checks each PROG_* against its table position,
-    // which is what catches an index added in the wrong place.
+    // bash, the system shell.
     Program {
         name: "bash",
         endpoint: None,
         root: false,
         image: include_bytes!("../../target/user-bash.elf"),
+    },
+    // xprobe, which asks the display server a series of questions that each need
+    // an answer and each writes a line naming the call that returned. A client
+    // that hangs is hanging on a reply that does not arrive, and this says
+    // which request is the one.
+    Program {
+        name: "xprobe",
+        endpoint: None,
+        root: false,
+        image: include_bytes!("../../target/user-xprobe.elf"),
     },
 ];
 
@@ -509,6 +521,7 @@ const _: () = {
         else if same!(n, "xeyes") { PROG_XEYES }
         else if same!(n, "bash") { PROG_BASH }
         else if same!(n, "ptyprobe") { PROG_PTYPROBE }
+        else if same!(n, "xprobe") { PROG_XPROBE }
         else if same!(n, "fontdraw") { PROG_FONTDRAW }
                 else { i };
         assert!(

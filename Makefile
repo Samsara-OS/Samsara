@@ -177,6 +177,7 @@ user-bins: $(PORT_STAMPS)
 	@sh user/build-fonttest.sh
 	@sh user/build-fontdraw.sh
 	@sh user/build-ptyprobe.sh
+	@sh user/build-xprobe.sh
 	@sh user/build-getty.sh
 	@# fbterm is a ported C++ program built by ports/fbterm/build.sh against the
 	@# mlibc sysroot, not a cargo target, so it is copied into place here. The
