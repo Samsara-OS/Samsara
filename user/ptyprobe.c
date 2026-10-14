@@ -118,10 +118,6 @@ main(int argc, char** argv) {
     // The size, because a shell reads it through TIOCGWINSZ during start-up and
     // a terminal that reports zero columns is not the same as one that reports
     // none at all.
-    memset(&ws, 0, sizeof ws);
-    ws.ws_col = 80;
-    ws.ws_row = 24;
-    ioctl(s, TIOCSWINSZ, &ws);
 
     /* What the terminal says about itself, before anything is started on it.
      *
@@ -200,6 +196,26 @@ main(int argc, char** argv) {
     }
 
     close(s);
+
+    /*
+     * The window size, on the master, after the fork.
+     *
+     * A terminal emulator does it this way and it matters. st sizes the slave
+     * when it opens the pty, and then resizes through the master every time the
+     * window changes -- which is the only way a shell, which never holds the
+     * master, can be told. So the size is set here the same way, on the same
+     * descriptor, after the shell is already running on the other end.
+     */
+    memset(&ws, 0, sizeof ws);
+    ws.ws_col = 80;
+    ws.ws_row = 24;
+    ws.ws_xpixel = 640;
+    ws.ws_ypixel = 400;
+    if (ioctl(m, TIOCSWINSZ, &ws) < 0)
+        printf("PROBE TIOCSWINSZ on the master: FAILED %s\n", strerror(errno));
+    else
+        printf("PROBE TIOCSWINSZ on the master: OK\n");
+    fflush(stdout);
 
     /*
      * Does the shell stay, and does it say anything before it is spoken to?
