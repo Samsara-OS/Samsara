@@ -294,6 +294,7 @@ fn seed_userland() {
     // init, the first program to run: it builds the filesystem and then becomes
     // the login prompt. fastfetch, which reports on the machine.
     place(crate::user::PROGRAMS[crate::user::PROG_INIT].image, "/bin/init");
+    place(crate::user::PROGRAMS[crate::user::PROG_BASH].image, "/usr/bin/bash");
     place(crate::user::PROGRAMS[crate::user::PROG_FASTFETCH].image, "/bin/fastfetch");
 
     // The self-test programs, under `/test` rather than `/bin`.

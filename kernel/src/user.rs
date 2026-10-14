@@ -110,6 +110,10 @@ pub const PROG_XEYES: usize = 28;
 ///
 /// Appended last, like every index here.
 pub const PROG_FONTDRAW: usize = 26;
+/// Index of `bash`, the system shell.
+///
+/// Appended last, like every index here.
+pub const PROG_BASH: usize = 29;
 
 /// A boot-time user-space program.
 pub(crate) struct Program {
@@ -122,7 +126,7 @@ pub(crate) struct Program {
     pub(crate) image: &'static [u8],
 }
 
-pub(crate) const PROGRAMS: [Program; 29] = [
+pub(crate) const PROGRAMS: [Program; 30] = [
     Program {
         name: "hello",
         endpoint: None,
@@ -412,6 +416,15 @@ pub(crate) const PROGRAMS: [Program; 29] = [
         root: false,
         image: include_bytes!("../../target/user-xeyes.elf"),
     },
+    // bash, the system shell. Added after every X client, so its index is the
+    // last one; the guard below checks each PROG_* against its table position,
+    // which is what catches an index added in the wrong place.
+    Program {
+        name: "bash",
+        endpoint: None,
+        root: false,
+        image: include_bytes!("../../target/user-bash.elf"),
+    },
 ];
 
 /// Check that every `PROG_*` constant is the index of the entry it names.
@@ -480,6 +493,7 @@ const _: () = {
         else if same!(n, "fonttest") { PROG_FONTTEST }
         else if same!(n, "xclock") { PROG_XCLOCK }
         else if same!(n, "xeyes") { PROG_XEYES }
+        else if same!(n, "bash") { PROG_BASH }
         else if same!(n, "fontdraw") { PROG_FONTDRAW }
                 else { i };
         assert!(

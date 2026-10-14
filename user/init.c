@@ -572,12 +572,19 @@ static const char keymap[] = "us\n";
 // same reason.
 //
 // Seven fields per entry -- name, password, uid, gid, gecos, home, shell -- and
+// The login shell is /usr/bin/bash rather than /bin/bash because that is where
+// the kernel places the image, and the port installs it at the prefix it
+// configures. A passwd entry naming a path that does not exist is not a
+// degraded login, it is no login: busybox's getty reports a failed exec and
+// drops back to its own shell, so the machine comes up with a shell that is not
+// the one this line claims to name.
+//
 // all seven of them, because `getpwnam` parses by position and an entry missing
 // any is not "root with a field unset", it is not an entry at all.
 static const char passwd[] =
     "root:$6$YI2UVUNzKgLmxLfg$jmzW2NRFInnlcZGLYmZnsH83BkzEaMWsMgaF6pKH."
     "8kb8ezuUjoVQJ8RQMyvORjhNMeEbPCymdOlUMZQO4Kh41"
-    ":0:0:root:/root:/bin/sh\n"
+    ":0:0:root:/root:/usr/bin/bash\n"
     "nobody:x:65534:65534:nobody:/nonexistent:/bin/false\n";
 
 // `setgid(0)` on a login reads this, and a missing file makes the group lookup
@@ -632,23 +639,32 @@ static void files(void) {
                ff_fastfetch_config_len, 0644);
 }
 
-// `/bin/sh` is a link into the one busybox image.
+// `/bin/sh` names bash.
 //
-// The kernel used to make this. It is here because the list of names is busybox's
-// own and not the kernel's: this port's busybox is configured with
-// `CONFIG_SH_IS_ASH`, so the shell's name in the applet table is `ash` and it is
-// not reported by `--list` -- which is why no amount of asking the binary
-// produces `sh`. Every system expects /bin/sh to exist, and a login shell named in
-// the passwd database that is not there fails with ENOENT from inside `execve`.
+// bash is the system shell: it is what root's line in /etc/passwd names, and it
+// is what a `#!/bin/sh` script runs under. busybox is still installed and still
+// reachable -- `/bin/busybox ash` is a working shell -- it is simply not what
+// the name resolves to.
 //
-// The symptom of getting it wrong is a login that authenticates and then goes
-// nowhere, which reads as a broken login rather than a missing file.
+// This runs after `applets()`, and that order is the whole implementation.
+// `busybox --install -s /bin` creates a link for every name in its own applet
+// table, and this port's busybox is configured with `CONFIG_SH_IS_ASH`, so `sh` is
+// in that table and the pass creates /bin/sh pointing at busybox. Replacing the
+// link beforehand would be undone by the pass; replacing it afterwards is the
+// only order in which the last writer is the one that counts.
+//
+// So it is removed first, and symlink(2) -- which refuses to overwrite -- is why
+// the unlink is not defensive. A link that was never there is not an error.
+//
+// The symptom of getting this wrong is not a broken shell, which is what makes it
+// worth being careful about: it is a *working* shell that is not the one the
+// system claims to have. `ps` shows it, `$BASH_VERSION` is empty, and a script
+// relying on a bashism under #!/bin/sh fails on the construct it was written for.
 static void shells(void) {
-    if (access("/bin/sh", F_OK) != 0) {
-        if (symlink("/bin/busybox", "/bin/sh") != 0 && errno != EEXIST) {
-            fprintf(stderr, "init: /bin/sh: %s\n", strerror(errno));
-            failures++;
-        }
+    unlink("/bin/sh");
+    if (symlink("/usr/bin/bash", "/bin/sh") != 0) {
+        fprintf(stderr, "init: /bin/sh: %s\n", strerror(errno));
+        failures++;
     }
 }
 
