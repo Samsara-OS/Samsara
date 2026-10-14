@@ -101,11 +101,15 @@ pub const PROG_FONTTEST: usize = 25;
 /// Index of `xclock`, the clock.
 ///
 /// Appended last, like every index here.
-pub const PROG_XCLOCK: usize = 26;
+pub const PROG_XCLOCK: usize = 27;
 /// Index of `xeyes`, the pair of eyes that follows the pointer.
 ///
 /// Appended last, like every index here.
-pub const PROG_XEYES: usize = 27;
+pub const PROG_XEYES: usize = 28;
+/// Index of `fontdraw`, the drawing test for the terminal's font path.
+///
+/// Appended last, like every index here.
+pub const PROG_FONTDRAW: usize = 26;
 
 /// A boot-time user-space program.
 pub(crate) struct Program {
@@ -118,7 +122,7 @@ pub(crate) struct Program {
     pub(crate) image: &'static [u8],
 }
 
-pub(crate) const PROGRAMS: [Program; 28] = [
+pub(crate) const PROGRAMS: [Program; 29] = [
     Program {
         name: "hello",
         endpoint: None,
@@ -384,6 +388,18 @@ pub(crate) const PROGRAMS: [Program; 28] = [
     // All three are ports: static executables linked against mlibc, not cargo
     // targets, and the only difference between them and a program in this list
     // that is hand-written is where the source came from.
+    // fontdraw, which draws the same string twice on the terminal's cell grid --
+    // once from the regular face and once from the bold one -- and reports the
+    // cell it derived. Not decoration: the two faces rasterise correctly in
+    // isolation, so anything visible in a terminal that is not visible here is in
+    // the code that draws them rather than in the faces, and this is the only
+    // way to see that code's output.
+    Program {
+        name: "fontdraw",
+        endpoint: None,
+        root: false,
+        image: include_bytes!("../../target/user-fontdraw.elf"),
+    },
     Program {
         name: "xclock",
         endpoint: None,
@@ -464,6 +480,7 @@ const _: () = {
         else if same!(n, "fonttest") { PROG_FONTTEST }
         else if same!(n, "xclock") { PROG_XCLOCK }
         else if same!(n, "xeyes") { PROG_XEYES }
+        else if same!(n, "fontdraw") { PROG_FONTDRAW }
                 else { i };
         assert!(
             i == expected,

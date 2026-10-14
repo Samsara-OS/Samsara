@@ -277,6 +277,11 @@ fn seed_userland() {
     place(crate::user::PROGRAMS[crate::user::PROG_XCLOCK].image, "/usr/bin/xclock");
     place(crate::user::PROGRAMS[crate::user::PROG_XEYES].image, "/usr/bin/xeyes");
 
+    // fontdraw, which draws the same string from the regular face and from the
+    // bold one on the terminal's cell grid, so a defect in the bold path can be
+    // seen rather than described.
+    place(crate::user::PROGRAMS[crate::user::PROG_FONTDRAW].image, "/usr/bin/fontdraw");
+
 
     // mkpasswd and getty are this system's own programs rather than applets, so
     // they are real images. getty in particular could not be a link: the session's

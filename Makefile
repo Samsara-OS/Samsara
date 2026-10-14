@@ -175,6 +175,7 @@ user-bins: $(PORT_STAMPS)
 	@sh user/build-init.sh
 	@sh user/build-xrootblue.sh
 	@sh user/build-fonttest.sh
+	@sh user/build-fontdraw.sh
 	@sh user/build-getty.sh
 	@# fbterm is a ported C++ program built by ports/fbterm/build.sh against the
 	@# mlibc sysroot, not a cargo target, so it is copied into place here. The
@@ -207,7 +208,7 @@ user-bins: $(PORT_STAMPS)
 	@# "what the manifest declares" but "what is installed and usable", and a port
 	@# that is built but not declared should reach the machine rather than be
 	@# silently dropped.
-	@for prog in twm st xclock xeyes; do \
+	@for prog in twm st xclock xeyes fontdraw; do \
 	    if [ -x build/sysroot/usr/bin/$$prog ]; then \
 	        cp build/sysroot/usr/bin/$$prog target/user-$$prog.elf; \
 	    else \
