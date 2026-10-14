@@ -38,10 +38,24 @@ HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
 FONTDIR = ROOT / "build" / "sysroot" / "usr" / "share" / "fonts" / "freefont"
 
+# The bold cuts are here because a terminal asks for them, and asking for one that
+# is not there does not fall back to the regular face: `st` compares the weight it
+# requested with the weight it was given, finds they differ, and from then on
+# replaces the foreground colour of *every bold run* with its `defaultattr`
+# palette entry. In the configuration this system ships that entry is index 11,
+# which is "yellow" -- so a program's bold dark-blue logo comes out bold and
+# yellow, and the only evidence anywhere is one line at the terminal's start-up
+# saying "font weight does not match".
+#
+# So the faces a program can ask for by weight are not decoration here. They are
+# what keeps the colour a program asked for being the colour it gets.
 FONTS = {
     "FreeMono.otf": "/usr/share/fonts/freefont/FreeMono.otf",
+    "FreeMonoBold.otf": "/usr/share/fonts/freefont/FreeMonoBold.otf",
     "FreeSans.otf": "/usr/share/fonts/freefont/FreeSans.otf",
+    "FreeSansBold.otf": "/usr/share/fonts/freefont/FreeSansBold.otf",
     "FreeSerif.otf": "/usr/share/fonts/freefont/FreeSerif.otf",
+    "FreeSerifBold.otf": "/usr/share/fonts/freefont/FreeSerifBold.otf",
 }
 
 FONTCONFIG_PATH = "/etc/fonts/fonts.conf"
