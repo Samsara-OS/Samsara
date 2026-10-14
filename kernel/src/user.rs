@@ -113,7 +113,11 @@ pub const PROG_FONTDRAW: usize = 26;
 /// Index of `bash`, the system shell.
 ///
 /// Appended last, like every index here.
-pub const PROG_BASH: usize = 29;
+pub const PROG_BASH: usize = 30;
+/// Index of `ptyprobe`, the pseudo-terminal test for shells.
+///
+/// Appended last, like every index here.
+pub const PROG_PTYPROBE: usize = 29;
 
 /// A boot-time user-space program.
 pub(crate) struct Program {
@@ -126,7 +130,7 @@ pub(crate) struct Program {
     pub(crate) image: &'static [u8],
 }
 
-pub(crate) const PROGRAMS: [Program; 30] = [
+pub(crate) const PROGRAMS: [Program; 31] = [
     Program {
         name: "hello",
         endpoint: None,
@@ -416,6 +420,16 @@ pub(crate) const PROGRAMS: [Program; 30] = [
         root: false,
         image: include_bytes!("../../target/user-xeyes.elf"),
     },
+    // ptyprobe, which runs a shell on a real pseudo-terminal and reports what
+    // came back. A shell that works under `bash -c` and dies on a terminal has
+    // a fault in the terminal, not in the script, and the difference is a
+    // controlling tty, a window size, a TERM and a readable stdin.
+    Program {
+        name: "ptyprobe",
+        endpoint: None,
+        root: false,
+        image: include_bytes!("../../target/user-ptyprobe.elf"),
+    },
     // bash, the system shell. Added after every X client, so its index is the
     // last one; the guard below checks each PROG_* against its table position,
     // which is what catches an index added in the wrong place.
@@ -494,6 +508,7 @@ const _: () = {
         else if same!(n, "xclock") { PROG_XCLOCK }
         else if same!(n, "xeyes") { PROG_XEYES }
         else if same!(n, "bash") { PROG_BASH }
+        else if same!(n, "ptyprobe") { PROG_PTYPROBE }
         else if same!(n, "fontdraw") { PROG_FONTDRAW }
                 else { i };
         assert!(
