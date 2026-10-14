@@ -1058,6 +1058,37 @@ impl CharDevice for PtyMasterDevice {
             // it can be opened. A pty slave here is never locked, so accept
             // the call rather than making callers special-case it.
             ioctl::TIOCSPTLCK => Ok(()),
+            // The window size, on the master as well as the slave.
+            //
+            // The size is a property of the terminal and the master is not one,
+            // so the value lives on the slave and these two are forwarded rather
+            // than answered. That is not a convenience: on Linux this pair is
+            // *how a terminal emulator resizes a running shell*, and the shell
+            // never holds the master. st resizes by asking the master --
+            //
+            //     ioctl(cmdfd, TIOCSWINSZ, &w);
+            //
+            // -- and with these unhandled it got ENOTTY and told the user so:
+            //
+            //     Couldn't set window size: Inappropriate ioctl for device
+            //
+            // which is a visible failure rather than a silent one, but it also
+            // meant the shell was never told the window changed, so readline
+            // kept the geometry it read at start-up and redrew to it.
+            //
+            // Forwarding rather than duplicating the field also gets the
+            // SIGWINCH right: the slave's handler raises it for the foreground
+            // group after storing the new size, which is the same order Linux
+            // uses, and is why a shell learns about a resize by being signalled
+            // rather than by polling.
+            ioctl::TIOCGWINSZ | ioctl::TIOCSWINSZ => {
+                self.master.slave.ioctl(cmd, data).map_err(|e| match e {
+                    // Translated rather than flattened, for the reason the
+                    // slave's own wrapper gives.
+                    DriverError::InvalidArgument => FsError::Invalid,
+                    _ => FsError::NotSupported,
+                })
+            }
             _ => Err(FsError::NotSupported),
         }
     }
