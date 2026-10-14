@@ -47,10 +47,10 @@ pub const ECHOK: u32 = 0x0000_0020;
 pub const ECHONL: u32 = 0x0000_0040;
 pub const NOFLSH: u32 = 0x0000_0080;
 pub const TOSTOP: u32 = 0x0000_0100;
-pub const ECHOCTL: u32 = 0x0000_0400;
-pub const ECHOPRT: u32 = 0x0000_0800;
-pub const ECHOKE: u32 = 0x0000_1000;
-pub const FLUSHO: u32 = 0x0000_2000;
+pub const ECHOCTL: u32 = 0x0000_0200;
+pub const ECHOPRT: u32 = 0x0000_0400;
+pub const ECHOKE: u32 = 0x0000_0800;
+pub const FLUSHO: u32 = 0x0000_1000;
 pub const PENDIN: u32 = 0x0000_4000;
 pub const IEXTEN: u32 = 0x0000_8000;
 
@@ -73,13 +73,13 @@ pub const INPCK: u32 = 0x0000_0010;
 pub const ISTRIP: u32 = 0x0000_0020;
 pub const INLCR: u32 = 0x0000_0040;
 pub const IGNCR: u32 = 0x0000_0080;
-pub const ICRNL: u32 = 0x0000_0200;
-pub const IUCLC: u32 = 0x0000_0400;
-pub const IXON: u32 = 0x0000_0800;
-pub const IXANY: u32 = 0x0000_1000;
-pub const IXOFF: u32 = 0x0000_2000;
-pub const IMAXBEL: u32 = 0x0000_4000;
-pub const IUTF8: u32 = 0x0000_8000;
+pub const ICRNL: u32 = 0x0000_0100;
+pub const IUCLC: u32 = 0x0000_0200;
+pub const IXON: u32 = 0x0000_0400;
+pub const IXANY: u32 = 0x0000_0800;
+pub const IXOFF: u32 = 0x0000_1000;
+pub const IMAXBEL: u32 = 0x0000_2000;
+pub const IUTF8: u32 = 0x0000_4000;
 
 // --- `c_cc` control-character indices (matches the libc abi-bits) ---------
 pub const VINTR: usize = 0;

@@ -252,7 +252,13 @@ impl Default for Termios {
         Self {
             c_iflag: ICRNL | IXON,
             c_oflag: OPOST | ONLCR,
-            c_cflag: 0x0000_00CB, // B38400 | CS8 | CREAD | HUPCL
+            // B38400 | CS8 | CREAD | HUPCL, spelled out rather than as a
+            // literal. B38400 is 17 in the low five bits, CS8 is 0x30, CREAD
+            // 0x80 and HUPCL 0x400 -- the previous literal, 0xCB, had no
+            // character size set at all and had CSTOPB set, which is two stop
+            // bits, so a terminal with no CSIZE field was claiming to be
+            // running at some speed with the wrong framing.
+            c_cflag: 0x0000_04BF,
             // IEXTEN gates VLNEXT/VWERASE/VREPRINT/VDISCARD. Leaving it clear
             // silently disables ^V, ^W, ^R and ^O, which is what a terminal
             // must not do by default.
