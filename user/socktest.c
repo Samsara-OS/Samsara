@@ -1537,6 +1537,77 @@ static void test_zlib(void) {
 	}
 }
 
+
+// --- waking a wait that has no timeout ---------------------------------------
+
+/*
+ * A wait with no timeout is a different thing from a wait with one.
+ *
+ * Everything else in this file bounds its waits, because a self-test that hangs
+ * is worse than one that fails: it looks like a slow machine. But bounding a
+ * wait hides the failure it is there to find, because a kernel that never wakes
+ * a blocked reader and a kernel that wakes it a hundred milliseconds late both
+ * pass a test with a generous deadline.
+ *
+ * So this case waits with no timeout at all, and the other end is written by a
+ * child *after* the wait has started. That is the shape a server is built out
+ * of: the reader is already parked when the answer arrives, so the wake-up is
+ * the only thing that can move it. A reader that is handed its data before it
+ * gets to the wait has not tested anything.
+ *
+ * The child is put to sleep first so the write cannot win the race against the
+ * parent reaching the wait. If the wake-up does not work, this hangs rather
+ * than fails, and that is the observation worth having.
+ */
+static void test_wakeup(void) {
+	int sv[2];
+	pid_t pid;
+
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+		ok(0, "socketpair for the wake-up case");
+		return;
+	}
+
+	pid = fork();
+	if (pid < 0) {
+		ok(0, "fork for the wake-up case");
+		close(sv[0]);
+		close(sv[1]);
+		return;
+	}
+	if (pid == 0) {
+		/* Late enough that the parent is already parked in the wait. */
+		struct timespec nap = { 0, 200 * 1000 * 1000 };
+		close(sv[0]);
+		nanosleep(&nap, NULL);
+		(void)send(sv[1], "awake", 5, 0);
+		close(sv[1]);
+		_exit(0);
+	}
+
+	close(sv[1]);
+	{
+		struct pollfd pfd = { .fd = sv[0], .events = POLLIN, .revents = 0 };
+		int n = poll(&pfd, 1, -1);          /* no timeout: only a wake-up ends this */
+
+		ok(n == 1 && (pfd.revents & POLLIN),
+		   "an unbounded wait is woken by a write that arrives while it waits");
+	}
+	{
+		char buf[8];
+		ssize_t n = recv(sv[0], buf, sizeof(buf), 0);
+
+		ok(n == 5 && memcmp(buf, "awake", 5) == 0,
+		   "the woken wait returns the bytes that woke it");
+	}
+	close(sv[0]);
+	{
+		int st = 0;
+
+		waitpid(pid, &st, 0);
+	}
+}
+
 int main(int argc, char **argv) {
 	quiet = !(argc > 1 && argv[1][0] == 'v');
 
@@ -1558,6 +1629,8 @@ int main(int argc, char **argv) {
 	test_socketpair();
 	printf("=== O_NONBLOCK\n");
 	test_nonblock();
+	printf("=== waking an unbounded wait\n");
+	test_wakeup();
 	printf("=== poll\n");
 	test_poll();
 	printf("=== two processes\n");
