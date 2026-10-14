@@ -18,6 +18,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -36,6 +38,7 @@ extern const unsigned long ff_fastfetch_config_len;
 
 // The X keyboard database, defined in xkb-data.c. See user/gen-xkb-data.py for
 // how that file is produced and ports/xkeyboard-config/ for what the data is.
+#include "font-data.h"
 #include "twm-data.h"
 #include "xkb-data.h"
 
@@ -242,6 +245,53 @@ static void xrootblue(void) {
     }
 }
 
+// Write the system's font, and the search that finds it.
+//
+// Two files, and both of them are prerequisites for anything that draws text
+// through a font client rather than through the core font protocol.
+//
+// The font is a file because that is the only thing fontconfig can resolve a name
+// against: it builds an index by walking directories and asking FreeType what is
+// inside each file it finds. The display server's own fonts -- `fixed` and
+// `cursor` -- are compiled into it and served over the core font protocol, which
+// is a different mechanism entirely and cannot be handed to a client that wants
+// to rasterise a glyph itself.
+//
+// The configuration is a file because fontconfig reads one. With no
+// `/etc/fonts/fonts.conf` it falls back to a compiled-in default that does not
+// know where this system's fonts are, and the result is a font search that finds
+// nothing and reports nothing -- a client that draws no text, with no message
+// anywhere saying why.
+//
+// Written before the display server starts, and not by it, for the same reason
+// the keyboard database is: both are files that have to be on the filesystem
+// before something reads them, and the kernel cannot wait for user space to make
+// them.
+static void fonts(void) {
+    mkdir2("/usr/share");
+    mkdir2("/usr/share/fonts");
+    mkdir2("/usr/share/fonts/freefont");
+    mkdir2("/etc");
+    mkdir2("/etc/fonts");
+    // The cache directory fontconfig is told to write its index into. Created
+    // here rather than left to fontconfig, which creates the *file* but not the
+    // directory -- and a cache write that fails is not an error, it is a font
+    // search redone on every call, which is slow in a way nothing reports.
+    mkdir2("/var");
+    mkdir2("/var/cache");
+    mkdir2("/var/cache/fontconfig");
+
+    unsigned int total = 0;
+    for (unsigned i = 0; i < samsara_font_count; i++) {
+        write_file(samsara_fonts[i].path, (const char*)samsara_fonts[i].bytes,
+                   samsara_fonts[i].length, 0644);
+        total += samsara_fonts[i].length;
+    }
+    write_file(fontconfig_path, fontconfig_blob, fontconfig_length, 0644);
+    fprintf(stderr, "init: %u fonts (%u bytes), %s (%u bytes)\n",
+            samsara_font_count, total, fontconfig_path, fontconfig_length);
+}
+
 // Write the window manager's defaults, and start it once there is a display.
 //
 // Started here rather than by the kernel for the same reason the server is: the
@@ -302,6 +352,72 @@ static void twm(void) {
     if (pid == 0) {
         execve("/usr/bin/twm", argv, environ);
         fprintf(stderr, "init: /usr/bin/twm: %s\n", strerror(errno));
+        _exit(1);
+    }
+}
+
+// Start the terminal, once there is a display to draw in.
+//
+// Like the window manager, and for the same reason: it opens a display, and the
+// display is not there yet when init gets here. Rather than waiting a second time
+// -- the window manager has already done that wait, so the display is up by now --
+// this starts it and lets it be started by the shell instead if something goes
+// wrong. A terminal that exits takes the one login prompt with it, so the failure
+// is reported and the session continues without it.
+//
+// `stty` is run by st itself at start-up, on the pseudo-terminal's path, and it
+// needs to be on the filesystem: the terminal is useless in raw mode with no raw
+// mode. busybox supplies it, and an applet link is what makes it that.
+static void terminal(void) {
+    const char* sock = "/tmp/.X11-unix/X0";
+
+    // Waited for here rather than assumed, because the order is this program's to
+    // get right and not something it should inherit from whichever program started
+    // before it. The server compiles its keyboard database before it binds
+    // anything, which measures around twenty seconds here, so a client that opens
+    // a display which is not there yet prints "Can't open display" and exits --
+    // and for a window manager that takes the desktop with it.
+    //
+    // A tenth of a second for up to two minutes: long enough to outlast the
+    // server's start-up by a wide margin, and short enough that the last failure
+    // is still in this boot's log rather than a minute after it.
+    int waited = 0;
+    while (access(sock, F_OK) != 0 && waited < 1200) {
+        struct timespec pause = {0, 100 * 1000 * 1000};
+        nanosleep(&pause, NULL);
+        waited += 100;
+    }
+    if (access(sock, F_OK) != 0) {
+        fprintf(stderr, "init: no display socket after %d ms; not starting st\n",
+                waited);
+        failures++;
+        return;
+    }
+
+    // The display is not named here. `st` has no option for it: `x.c` calls
+    // `XOpenDisplay(NULL)`, and NULL means "whatever DISPLAY says" -- which is why
+    // `main` sets it once, above, for everything started from here.
+    //
+    // The font, on the command line, because st does take one there. `monospace`
+    // rather than a face name: the search `init` writes maps it onto the one font
+    // this system has, and it says what a terminal wants -- a font whose cell size
+    // is known, because the grid is computed from the font's metrics rather than
+    // measured per glyph. Sixteen pixels because that is the grid the font was
+    // drawn on, unhinted and unantialiased because a design made of whole squares
+    // is neither improved nor improved on by either.
+    char* argv[] = {(char*)"/usr/bin/st", (char*)"-f",
+                    (char*)"monospace:pixelsize=16:antialias=false:autohint=false:hinting=false",
+                    NULL};
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "init: fork for st: %s\n", strerror(errno));
+        failures++;
+        return;
+    }
+    if (pid == 0) {
+        execve("/usr/bin/st", argv, environ);
+        fprintf(stderr, "init: /usr/bin/st: %s\n", strerror(errno));
         _exit(1);
     }
 }
@@ -580,8 +696,26 @@ int main(void) {
     // display, and an entry may be removed only by whoever owns it.
     mkdir2("/tmp/.X11-unix");
 
+    // The display's name, in this process's environment, once, before anything is
+    // started -- so that everything started from here inherits it.
+    //
+    // Set here rather than per program because two of them read it from the
+    // environment and one of those starts more: the terminal takes no option for
+    // it and calls `XOpenDisplay(NULL)`, which means "whatever DISPLAY says", and
+    // a program started *from* the terminal by `f.exec` in the window manager's
+    // menu inherits the terminal's environment, which inherits this one. Setting
+    // it in three places would set it in two of them and leave the third -- the
+    // menu entry -- pointing at nothing.
+    //
+    // A path, and not `unix:0`: the X client library here has no unix *transport*,
+    // so `unix:0` resolves to nothing and fails as ENOENT -- the same answer as a
+    // display server that is not running.
+    setenv("DISPLAY", "/tmp/.X11-unix/X0", 1);
+
+    fonts();
     xserver();
     twm();
+    terminal();
     xrootblue();
 
     // What the display did, in one line.

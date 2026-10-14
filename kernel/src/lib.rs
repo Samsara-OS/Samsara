@@ -129,6 +129,12 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
     vfs::procfs::register_defaults();
 
     // /dev/console backs the standard descriptors of kernel-started processes.
+    // The five standard streams, which are not hardware and are still not
+    // optional. Registered before the ones that are, because a program that
+    // cannot open `/dev/null` stops where it is standing rather than failing
+    // later, and the message it prints names a path rather than a cause.
+    vfs::devfs::register_standard_streams();
+
     // It is registered after the devfs mount so a spawn can find it.
     let _ = vfs::devfs::register(
         "console",
@@ -255,6 +261,22 @@ fn seed_userland() {
     // way it starts the server -- once there is a display to connect to -- and a
     // program started by index cannot be waited for that long.
     place(crate::user::PROGRAMS[crate::user::PROG_TWM].image, "/usr/bin/twm");
+
+    // st, the terminal, next to the window manager it draws inside.
+    place(crate::user::PROGRAMS[crate::user::PROG_ST].image, "/usr/bin/st");
+
+    // fonttest, the font stack's own diagnostic.
+    place(crate::user::PROGRAMS[crate::user::PROG_FONTTEST].image, "/usr/bin/fonttest");
+
+    // xclock and xeyes, the two demonstration clients the window manager's menu
+    // offers. Placed next to the manager that starts them rather than in /bin,
+    // because nothing else on this system looks in /bin for an X program: they
+    // are not applets, they are not on busybox's applet list, and a menu entry
+    // that named them by bare word would be relying on a PATH that init sets for
+    // the terminal's benefit.
+    place(crate::user::PROGRAMS[crate::user::PROG_XCLOCK].image, "/usr/bin/xclock");
+    place(crate::user::PROGRAMS[crate::user::PROG_XEYES].image, "/usr/bin/xeyes");
+
 
     // mkpasswd and getty are this system's own programs rather than applets, so
     // they are real images. getty in particular could not be a link: the session's

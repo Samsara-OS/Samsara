@@ -502,7 +502,7 @@ pub enum NodeKind {
     /// walker rather than read by the caller.
     ///
     /// Appended to the ABI's node-kind numbering, and it has to stay at the end:
-    /// the discriminant is passed to user space as `st_mode`'s type bits, so
+    /// the discriminant is passed to user space in `struct stat`'s pad word, so
     /// inserting a variant would re-type every existing node. Same rule as the
     /// syscall table in `kernel/src/abi/mod.rs`: a number that has been used
     /// keeps its meaning.
@@ -510,6 +510,42 @@ pub enum NodeKind {
     /// Socket: a named endpoint that a peer connects to, with no contents of its
     /// own.
     Socket = 5,
+}
+
+impl NodeKind {
+    /// The POSIX file-type bits for this kind: what goes in `st_mode & S_IFMT`.
+    ///
+    /// These are not the discriminants above and must not be derived from them.
+    /// The two numberings are unrelated -- `S_IFREG` is `0x8000` and `File` is
+    /// `0` -- and the only thing that makes them correspond is the table below.
+    ///
+    /// The type bits have to be in `st_mode` because that is the only field a C
+    /// program looks at. `S_ISDIR(m)` is `(m & S_IFMT) == S_IFDIR` and there is no
+    /// other spelling of it, so a node whose `st_mode` holds only permission bits
+    /// is not a directory as far as every caller is concerned. That is not a
+    /// corner case:
+    ///
+    ///     if (S_ISDIR (statbuf.st_mode))
+    ///             FcStrSetAdd (dirs, d);        /* recurse into it */
+    ///     else
+    ///             FcFileScanFontFile (set, file, config);
+    ///
+    /// which is how the font search decides whether an entry in a font directory
+    /// is a subdirectory to descend into or a font to parse. With the type bits
+    /// missing, every subdirectory is parsed as a font, every font below it is
+    /// never reached, and the search reports -- correctly, from its own point of
+    /// view -- that this machine has no fonts. Nothing errors. The index it
+    /// writes is empty and it says the index is current.
+    pub const fn s_ifmt(self) -> u32 {
+        match self {
+            NodeKind::File => 0o100000,   // S_IFREG
+            NodeKind::Dir => 0o040000,    // S_IFDIR
+            NodeKind::CharDevice => 0o020000, // S_IFCHR
+            NodeKind::Pipe => 0o010000,   // S_IFIFO
+            NodeKind::Symlink => 0o120000, // S_IFLNK
+            NodeKind::Socket => 0o140000, // S_IFSOCK
+        }
+    }
 }
 
 impl core::fmt::Display for NodeKind {

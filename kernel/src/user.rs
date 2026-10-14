@@ -7,7 +7,7 @@
 //! by the `user/` workspace and embedded here. Each runs in its own address
 //! space; [`crate::elf`] maps the `PT_LOAD` segments, acts as the dynamic
 //! linker (resolving `.rela.dyn`/`.rela.plt`) and stages the initial stack.
-//! I believe alot of people would think this does not make samsara a micro kernel. But this file's only purpose is to hook with the userspace. I have spent alot of time on the comments so its readable and maintainable for the future.
+//! this file's only purpose is to hook with the userspace. I have spent alot of time on the comments so its readable and maintainable for the future.
 
 use alloc::string::String;
 use alloc::vec;
@@ -91,9 +91,21 @@ pub const PROG_XROOTBLUE: usize = 21;
 /// stream.
 pub const PROG_MOUSETEST: usize = 22;
 /// Index of `twm`, the window manager.
+pub const PROG_TWM: usize = 23;
+/// Index of `st`, the terminal.
+pub const PROG_ST: usize = 24;
+/// Index of `fonttest`, which walks the font stack and says where it got to.
 ///
 /// Appended last, like every index here.
-pub const PROG_TWM: usize = 23;
+pub const PROG_FONTTEST: usize = 25;
+/// Index of `xclock`, the clock.
+///
+/// Appended last, like every index here.
+pub const PROG_XCLOCK: usize = 26;
+/// Index of `xeyes`, the pair of eyes that follows the pointer.
+///
+/// Appended last, like every index here.
+pub const PROG_XEYES: usize = 27;
 
 /// A boot-time user-space program.
 pub(crate) struct Program {
@@ -106,7 +118,7 @@ pub(crate) struct Program {
     pub(crate) image: &'static [u8],
 }
 
-pub(crate) const PROGRAMS: [Program; 24] = [
+pub(crate) const PROGRAMS: [Program; 28] = [
     Program {
         name: "hello",
         endpoint: None,
@@ -332,6 +344,58 @@ pub(crate) const PROGRAMS: [Program; 24] = [
         root: false,
         image: include_bytes!("../../target/user-twm.elf"),
     },
+    // st, the terminal. The one program in this list that runs a shell and keeps
+    // a grid of characters, which makes it the only place the keyboard, the
+    // pointer, a window manager and a font all have to work at once: a keystroke
+    // goes in as an event, comes out as a cell, the cell is rasterised from a font
+    // file the server has never seen, and the result is drawn into a window some
+    // other program is deciding where to put.
+    //
+    // Not started by the kernel, for the same reason twm is not: it opens a
+    // display, and the display takes about twenty seconds to bind one.
+    Program {
+        name: "st",
+        endpoint: None,
+        root: false,
+        image: include_bytes!("../../target/user-st.elf"),
+    },
+    // fonttest, which performs the steps a font client performs in the order it
+    // performs them and reports which one it is in.
+    //
+    // Not decoration. A font client that hangs reports nothing -- there is no
+    // return, so there is no message -- and the symptom is a window that never
+    // appears and a process that is still there. Which of the steps it is stuck in
+    // decides what to look at, and this is what says.
+    Program {
+        name: "fonttest",
+        endpoint: None,
+        root: false,
+        image: include_bytes!("../../target/user-fonttest.elf"),
+    },
+    // xclock and xeyes, the two demonstration clients the window manager's menu
+    // offers.
+    //
+    // Neither is started at boot. They are started by a menu entry, which is a
+    // different thing: a program that opens a display is spawned on demand and
+    // killed with its window, and one that is started at boot and never used
+    // would be a window on the desktop nobody asked for.
+    //
+    // They are here rather than left to the shell for the same reason twm is.
+    // All three are ports: static executables linked against mlibc, not cargo
+    // targets, and the only difference between them and a program in this list
+    // that is hand-written is where the source came from.
+    Program {
+        name: "xclock",
+        endpoint: None,
+        root: false,
+        image: include_bytes!("../../target/user-xclock.elf"),
+    },
+    Program {
+        name: "xeyes",
+        endpoint: None,
+        root: false,
+        image: include_bytes!("../../target/user-xeyes.elf"),
+    },
 ];
 
 /// Check that every `PROG_*` constant is the index of the entry it names.
@@ -396,7 +460,11 @@ const _: () = {
         else if same!(n, "xrootblue") { PROG_XROOTBLUE }
         else if same!(n, "mousetest") { PROG_MOUSETEST }
         else if same!(n, "twm") { PROG_TWM }
-        else { i };
+        else if same!(n, "st") { PROG_ST }
+        else if same!(n, "fonttest") { PROG_FONTTEST }
+        else if same!(n, "xclock") { PROG_XCLOCK }
+        else if same!(n, "xeyes") { PROG_XEYES }
+                else { i };
         assert!(
             i == expected,
             "a PROG_* constant does not match its entry in PROGRAMS"

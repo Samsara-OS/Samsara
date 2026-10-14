@@ -69,7 +69,12 @@ all: iso
 # `sysinfo` is on by default for the same reason the other two are: the kernel
 # embeds that image with include_bytes!, so dropping the capability without also
 # editing the program table turns a smaller build into a compile error.
-CAPS ?= terminal userland sysinfo
+#   x11clock, x11eyes    the two demonstration clients in the window manager's
+#                        menu. They are named as capabilities rather than as ports
+#                        because they are things a desktop offers, and a build
+#                        that wants a terminal and no decorations should not have
+#                        to know what the menu is built from.
+CAPS ?= terminal userland sysinfo x11clock x11eyes
 
 PORTS_RESOLVE := ./ports-resolve.py
 PORT_CAPS    := $(addprefix --cap ,$(CAPS))
@@ -169,6 +174,7 @@ user-bins: $(PORT_STAMPS)
 	@sh user/build-mkpasswd.sh
 	@sh user/build-init.sh
 	@sh user/build-xrootblue.sh
+	@sh user/build-fonttest.sh
 	@sh user/build-getty.sh
 	@# fbterm is a ported C++ program built by ports/fbterm/build.sh against the
 	@# mlibc sysroot, not a cargo target, so it is copied into place here. The
@@ -195,14 +201,20 @@ user-bins: $(PORT_STAMPS)
 	    echo "note: Xfbdev is not built, so the kernel will not have an X server."; \
 	    echo "      Run ports/xserver/build.sh to get one."; \
 	 fi
-	@# The window manager is an X client, so it is not a mlibc-linked C program
-	@# and not a cargo target: it is a port's own build, like Xfbdev above.
-	@if [ -x build/sysroot/usr/bin/twm ]; then \
-	    cp build/sysroot/usr/bin/twm target/user-twm.elf; \
-	 else \
-	    echo "note: twm is not built, so the kernel will not have a window manager."; \
-	    echo "      Run ports/twm/build.sh to get one."; \
-	 fi
+	@# The X clients, one line each, from a single list rather than a block per
+	@# program. Two of these are also `output` lines in ports.conf; the ones that
+	@# are not -- st among them -- are copied here anyway, because the rule is not
+	@# "what the manifest declares" but "what is installed and usable", and a port
+	@# that is built but not declared should reach the machine rather than be
+	@# silently dropped.
+	@for prog in twm st xclock xeyes; do \
+	    if [ -x build/sysroot/usr/bin/$$prog ]; then \
+	        cp build/sysroot/usr/bin/$$prog target/user-$$prog.elf; \
+	    else \
+	        echo "note: $$prog is not built, so the kernel will not have it."; \
+	        echo "      Run ports/$$prog/build.sh to build it."; \
+	    fi; \
+	 done
 	@ls -l target/user-*.elf
 
 kernel: user-bins

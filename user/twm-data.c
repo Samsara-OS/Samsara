@@ -4,7 +4,7 @@
  * The window manager's default configuration, as one array.
  *
  * Generated from user/twmrc.samsara by user/gen-twm-data.py.
- * 4555 bytes. Do not edit by hand.
+ * 5793 bytes. Do not edit by hand.
  */
 
 #include "twm-data.h"
@@ -66,18 +66,35 @@ const unsigned char twmrc_blob[] =
     "on1 = : title : f.function \042move-or-raise\042\012Button2 = : title : f.raise"
     "lower\012\012Button1 = : icon : f.function \042move-or-iconify\042\012Button2 = : ico"
     "n : f.iconify\012\012Button1 = : iconmgr : f.iconify\012Button2 = : iconmgr : f"
-    ".iconify\012\012# The root menu.\012#\012# No entry runs a program. Every other it"
-    "em is something the manager itself does,\012# so the menu is a complete a"
-    "nd honest demonstration that the pointer reaches a\012# window manager: p"
-    "icking one of these moves, resizes, iconifies or destroys a\012# window, "
-    "and the reply is on the screen.\012#\012# `f.exec` is left out rather than p"
-    "ointed at something absent. Upstream's menu\012# offers `Xterm` by runnin"
-    "g `xterm`, and there is no xterm here; an entry that\012# cannot work is "
-    "worse than an entry that is not there.\012menu \042defops\042\012{\012\042Twm\042		f.title\012"
-    "\042Iconify\042	f.iconify\012\042Resize\042	f.resize\012\042Move\042		f.move\012\042Raise\042		f.raise\012"
-    "\042Lower\042		f.lower\012\042\042		f.nop\012\042Focus\042		f.focus\012\042Unfocus\042	f.unfocus\012\042Show "
-    "Iconmgr\042	f.showiconmgr\012\042Hide Iconmgr\042	f.hideiconmgr\012\042\042		f.nop\012\042Kill\042		"
-    "f.destroy\012\042Delete\042	f.delete\012\042\042		f.nop\012\042Restart\042	f.restart\012\042Exit\042		f.qu"
-    "it\012}\012";
+    ".iconify\012\012# The root menu.\012#\012# Two kinds of entry, and the difference "
+    "is the point.\012#\012# Most items are something the manager does to a windo"
+    "w: move it, raise it, kill\012# it. Picking one of those and watching the"
+    " window answer is the demonstration\012# that the pointer reaches a windo"
+    "w manager -- if the button press had not arrived,\012# nothing would move"
+    ".\012#\012# The first three entries run programs. `f.exec` hands the command"
+    " to a shell,\012# which is why each of them inherits this process's envir"
+    "onment: the display is\012# named there, and none of these programs has a"
+    "n option for it -- they ask the\012# environment. So they need nothing on"
+    " the command line to find the display, and\012# `st` additionally takes a"
+    " font, which it does have an option for.\012#\012# The commands are absolute"
+    ". `f.exec` runs them through a shell, and a shell\012# resolves a bare na"
+    "me against its `PATH`, which is inherited from init and which\012# any pr"
+    "ogram can change. `/usr/bin/st` is the same file either way, and a men"
+    "u\012# entry that works only because nothing has edited the environment i"
+    "s one that\012# will stop working for a reason nobody will find.\012#\012# Each"
+    " is followed by `&`, and that is load-bearing rather than cosmetic. Wi"
+    "thout\012# it the shell waits, and `f.exec` is the only menu action that "
+    "can block: it runs\012# the command and reads what the command writes. Al"
+    "l three of these run until they\012# are closed, so without the `&` the m"
+    "anager would not be able to draw its menu\012# again once one was started"
+    ". With it the shell exits at once and the program is\012# reparented to i"
+    "nit, which is where its death is then noticed.\012menu \042defops\042\012{\012\042Twm\042		"
+    "f.title\012\042st\042		f.exec \042/usr/bin/st -f monospace:pixelsize=16:antialias="
+    "false:autohint=false:hinting=false &\042\012\042xclock\042	f.exec \042/usr/bin/xclock"
+    " &\042\012\042xeyes\042	f.exec \042/usr/bin/xeyes &\042\012\042\042		f.nop\012\042Iconify\042	f.iconify\012\042R"
+    "esize\042	f.resize\012\042Move\042		f.move\012\042Raise\042		f.raise\012\042Lower\042		f.lower\012\042\042		f"
+    ".nop\012\042Focus\042		f.focus\012\042Unfocus\042	f.unfocus\012\042Show Iconmgr\042	f.showiconmgr"
+    "\012\042Hide Iconmgr\042	f.hideiconmgr\012\042\042		f.nop\012\042Kill\042		f.destroy\012\042Delete\042	f.d"
+    "elete\012\042\042		f.nop\012\042Restart\042	f.restart\012\042Exit\042		f.quit\012}\012";
 
-const unsigned int twmrc_length = 4555;
+const unsigned int twmrc_length = 5793;

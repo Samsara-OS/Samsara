@@ -100,17 +100,38 @@ Button2 = : iconmgr : f.iconify
 
 # The root menu.
 #
-# No entry runs a program. Every other item is something the manager itself does,
-# so the menu is a complete and honest demonstration that the pointer reaches a
-# window manager: picking one of these moves, resizes, iconifies or destroys a
-# window, and the reply is on the screen.
+# Two kinds of entry, and the difference is the point.
 #
-# `f.exec` is left out rather than pointed at something absent. Upstream's menu
-# offers `Xterm` by running `xterm`, and there is no xterm here; an entry that
-# cannot work is worse than an entry that is not there.
+# Most items are something the manager does to a window: move it, raise it, kill
+# it. Picking one of those and watching the window answer is the demonstration
+# that the pointer reaches a window manager -- if the button press had not arrived,
+# nothing would move.
+#
+# The first three entries run programs. `f.exec` hands the command to a shell,
+# which is why each of them inherits this process's environment: the display is
+# named there, and none of these programs has an option for it -- they ask the
+# environment. So they need nothing on the command line to find the display, and
+# `st` additionally takes a font, which it does have an option for.
+#
+# The commands are absolute. `f.exec` runs them through a shell, and a shell
+# resolves a bare name against its `PATH`, which is inherited from init and which
+# any program can change. `/usr/bin/st` is the same file either way, and a menu
+# entry that works only because nothing has edited the environment is one that
+# will stop working for a reason nobody will find.
+#
+# Each is followed by `&`, and that is load-bearing rather than cosmetic. Without
+# it the shell waits, and `f.exec` is the only menu action that can block: it runs
+# the command and reads what the command writes. All three of these run until they
+# are closed, so without the `&` the manager would not be able to draw its menu
+# again once one was started. With it the shell exits at once and the program is
+# reparented to init, which is where its death is then noticed.
 menu "defops"
 {
 "Twm"		f.title
+"st"		f.exec "/usr/bin/st -f monospace:pixelsize=16:antialias=false:autohint=false:hinting=false &"
+"xclock"	f.exec "/usr/bin/xclock &"
+"xeyes"	f.exec "/usr/bin/xeyes &"
+""		f.nop
 "Iconify"	f.iconify
 "Resize"	f.resize
 "Move"		f.move

@@ -632,6 +632,195 @@ impl CharDevice for ConsoleDevice {
     }
 }
 
+/// What one of the standard streams does with a byte.
+///
+/// The five devices under `/dev` that are not really hardware share one
+/// implementation, because they share everything except this.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamPolicy {
+    /// Reads return nothing; writes are accepted and discarded.
+    Null,
+    /// Reads return a constant byte; writes are accepted and discarded.
+    Const(u8),
+    /// Reads return `0xFF`; every write fails with `ENOSPC`.
+    Full,
+    /// Reads return entropy and never fail; writes are refused.
+    Random,
+    /// Reads return entropy and never fail; writes are refused.
+    ///
+    /// The same as [`StreamPolicy::Random`], and deliberately a separate variant
+    /// rather than a flag: on a real system `/dev/random` blocks until the pool
+    /// is initialised and `/dev/urandom` does not, and a caller that opens the
+    /// wrong one hangs or does not. They are one device here and the difference
+    /// is not observable, which is a fact about this system rather than a
+    /// property of the interface, and naming them apart keeps the question asked.
+    URandom,
+}
+
+/// `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`, `/dev/urandom`.
+///
+/// The one that gets noticed is `/dev/null`. A shell redirects to it without
+/// asking, `2>/dev/null` is not a request for a file, and a program that cannot
+/// open it does not carry on and report it later -- it stops:
+/// 
+/// sh: can't open '/dev/null': No such file or directory (ENOENT)
+///
+/// on a line of its own, before doing the thing it was asked to do. So the cost of
+/// a missing null device is not that something degrades; it is that programs stop
+/// where they were standing, and the message names a path rather than a cause.
+///
+/// The rest are here for the same reason and are quieter about it. `/dev/zero`
+/// is memory to be overwritten and a short write is a failed initialisation.
+/// `/dev/full` is the only way to ask what happens when something runs out of
+/// room without running out of room. The two random devices are the difference
+/// between a caller that can hang and one that cannot.
+pub struct StandardStream {
+    policy: StreamPolicy,
+}
+
+impl CharDevice for StandardStream {
+    fn read(&self, buf: &mut [u8]) -> usize {
+        match self.policy {
+            // No bytes, and that is not an error: a shell asking `/dev/null`
+            // what is in it is asking a question with no answer, and end of file
+            // is how that is spelled.
+            StreamPolicy::Null => 0,
+            StreamPolicy::Const(byte) => {
+                buf.fill(byte);
+                buf.len()
+            }
+            // `/dev/full` reads as 0xFF rather than as nothing. The write side is
+            // the point of the device, but a read that returned nothing would
+            // make it indistinguishable from `/dev/null` to anything that only
+            // reads, and the whole purpose of this device is to be
+            // distinguishable.
+            StreamPolicy::Full => {
+                buf.fill(0xFF);
+                buf.len()
+            }
+            StreamPolicy::Random | StreamPolicy::URandom => {
+                for b in buf.iter_mut() {
+                    *b = pool_next() as u8;
+                }
+                buf.len()
+            }
+        }
+    }
+
+    fn write(&self, buf: &[u8]) -> usize {
+        match self.policy {
+            // `ENOSPC` on every write, however small. A device that failed only
+            // on large writes would be testing the size of the request rather
+            // than the fact that there is no room.
+            StreamPolicy::Full => 0,
+            // A write to a source of randomness is refused, and refused by
+            // writing nothing: the caller sees a short write and says so. The
+            // descriptor was open for reading and nothing about its mode was
+            // wrong, so this is an operation that is not available on it, which
+            // is what the VFS turns into `EBADF` from the caller's side.
+            StreamPolicy::Random | StreamPolicy::URandom => 0,
+            // Accepted and discarded, and the count reported back is the count
+            // asked for. Reporting fewer would be a short write, and a short
+            // write to a stream is an error the caller has to handle -- which is
+            // the entire reason `2>/dev/null` prints nothing.
+            StreamPolicy::Null | StreamPolicy::Const(_) => buf.len(),
+        }
+    }
+
+    fn has_data(&self) -> bool {
+        // Only the entropy devices can have anything to say, and both of them
+        // say so whether or not the pool has been seeded: the question is
+        // whether a read would block, and every read of these can be answered.
+        matches!(self.policy, StreamPolicy::Random | StreamPolicy::URandom)
+    }
+
+    fn is_terminal(&self) -> bool {
+        false
+    }
+
+    fn name(&self) -> &'static str {
+        match self.policy {
+            StreamPolicy::Null => "null",
+            StreamPolicy::Const(_) => "zero",
+            StreamPolicy::Full => "full",
+            StreamPolicy::Random => "random",
+            StreamPolicy::URandom => "urandom",
+        }
+    }
+}
+
+/// The entropy pool, seeded once from the clock and then advanced.
+///
+/// Not the system's best source, and not pretending to be: there is no hardware
+/// entropy device here. What matters is that successive reads differ, because a
+/// caller that reads the same four bytes twice and gets the same four bytes has
+/// been told something untrue about the device, and the caller that breaks is a
+/// key generation one.
+static POOL: Spinlock<u64> = Spinlock::new(0x9E37_79B9_7F4A_7C15);
+static POOL_SEEDED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// A hint that differs between boots, mixed into the seed.
+///
+/// The timer is asked for rather than the clock: it has been counting since boot
+/// and does not start again with the process, so two programs started in the same
+/// second still see different values.
+fn pool_entropy_hint() -> u64 {
+    let secs = crate::rtc::epoch_secs() as u64;
+    let ticks = crate::time::ticks();
+    secs.wrapping_mul(0x9E37_79B9) ^ ticks
+}
+
+fn pool_seed() -> u64 {
+    use core::sync::atomic::Ordering;
+    if POOL_SEEDED.swap(true, Ordering::AcqRel) {
+        return *POOL.lock();
+    }
+    let mut p = *POOL.lock();
+    p ^= pool_entropy_hint().wrapping_mul(0x2545_F491_4F6C_DD1D);
+    // One step of the generator before anything is handed out, so the first byte
+    // is not a function of the seed alone.
+    p = p.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    *POOL.lock() = p;
+    p
+}
+
+fn pool_next() -> u64 {
+    let mut p = pool_seed();
+    // xorshift64: three shifts and three exclusive-ors. Chosen for having no
+    // multiply and no division, because a device whose read time depends on its
+    // data is a device with a timing side channel.
+    p ^= p << 13;
+    p ^= p >> 7;
+    p ^= p << 17;
+    *POOL.lock() = p;
+    p
+}
+
+/// Register `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random` and
+/// `/dev/urandom`.
+///
+/// Called from the same place as the devices that are really hardware, and
+/// reported the same way: a failure to register one is a line in the boot log and
+/// not a failed boot, because a machine with no `/dev/null` is still a machine.
+pub fn register_standard_streams() {
+    for policy in [
+        StreamPolicy::Null,
+        StreamPolicy::Const(0),
+        StreamPolicy::Full,
+        StreamPolicy::Random,
+        StreamPolicy::URandom,
+    ] {
+        let name = match policy {
+            StreamPolicy::Null => "null",
+            StreamPolicy::Const(_) => "zero",
+            StreamPolicy::Full => "full",
+            StreamPolicy::Random => "random",
+            StreamPolicy::URandom => "urandom",
+        };
+        let _ = register(name, Arc::new(StandardStream { policy }) as Arc<dyn CharDevice>);
+    }
+}
+
 /// The `/dev/console` node, if the console device has been registered.
 ///
 /// Split from [`anonymous`] so the spawn path can hand a process its standard

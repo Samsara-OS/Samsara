@@ -130,24 +130,10 @@ static void note(const char* fmt, ...) {
  * many there were, and a report of zero for either is only worth reading beside
  * the reason it is zero. */
 static int g_exposes_repaired;
-static int g_exposes_window;
 static int g_keypresses;
 static int g_first_keycode;
 
-/* The window this program put up, and the colour its body is.
- *
- * Both are needed by the repainting below, and both are held here rather than
- * passed in because the window is created after the graphics context this
- * function draws with, so a caller cannot hand it in at the point where it would
- * be most convenient to do so. */
-static Window g_win;
-static unsigned long g_win_pixel;
-static GC g_wingc;
-
 /* Drain what the server has sent, and put back what it took away.
- *
- * Two different things need putting back, and they are put back for two different
- * reasons, which is why they are counted separately.
  *
  * The root window has no contents the server keeps on this program's behalf.
  * Filling it is a drawing operation like any other: it changes what is there and
@@ -165,12 +151,6 @@ static GC g_wingc;
  * is the same colour as a display that never drew anything at all -- which is the
  * one colour this program exists to not be.
  *
- * The window this program put up is the other one, and the reason it goes black
- * is the same and the fix is the same. Being *moved* is the case that matters:
- * there is no backing store here, so a window's pixels live in the screen, and a
- * window moved to a place it has not been has nothing there to move. The server
- * says so; the client answers by painting again.
- *
  * `count` is not consulted. The server splits a large exposed region into several
  * events, and repainting each of them is the same rectangle drawn more than once,
  * which is idempotent and costs one queued request.
@@ -179,7 +159,7 @@ static GC g_wingc;
  * both arrive on the same connection and a drain that handled only one of them
  * would either discard the other or leave it queued while waiting.
  */
-static void pump(Display* dpy, Window root, GC gc, GC wingc) {
+static void pump(Display* dpy, Window root, GC gc) {
     while (XPending(dpy)) {
         XEvent ev;
         XNextEvent(dpy, &ev);
@@ -194,13 +174,6 @@ static void pump(Display* dpy, Window root, GC gc, GC wingc) {
             XFillRectangle(dpy, root, gc, ev.xexpose.x, ev.xexpose.y,
                            ev.xexpose.width, ev.xexpose.height);
             g_exposes_repaired++;
-        } else if (ev.xexpose.window == g_win) {
-            /* The window's own colour, filled over the region rather than set as
-             * a background: a background is what the server paints when it maps
-             * a window, and a window that has been moved is not being mapped. */
-            XFillRectangle(dpy, g_win, wingc, ev.xexpose.x, ev.xexpose.y,
-                           ev.xexpose.width, ev.xexpose.height);
-            g_exposes_window++;
         }
     }
 }
@@ -430,7 +403,7 @@ int main(int argc, char** argv) {
      * processed, so without this the program exits having queued a rectangle
      * into a connection it then closes. */
     XSync(dpy, False);
-    pump(dpy, root, gc, NULL);
+    pump(dpy, root, gc);
 
     /* Where it landed, read back from the server rather than assumed. A client
      * that reports what it asked for has reported nothing; a client that reads a
@@ -461,61 +434,19 @@ int main(int argc, char** argv) {
         note("xrootblue: cannot read the root window back\n");
     }
 
-    /* Put a window on the screen, and leave it there.
+    /* No window of its own.
      *
-     * Filling the root proves the protocol carries a rectangle. It does not prove
-     * there is a window manager: a server with none still fills its root
-     * perfectly, and still moves a pointer.
+     * This program used to put one up, so that a screenshot could show whether a
+     * window manager was running: with no manager the window appears bare where it
+     * was asked for, with one it appears framed and titled, and that is a visible
+     * difference rather than a claim.
      *
-     * A mapped window does prove it. With no manager the window appears exactly
-     * where it was asked for, bare. With one it appears with a frame and a title
-     * bar, placed by the manager, and that is a visible difference rather than a
-     * claim -- the two cases are not distinguishable by anything else this
-     * program does, because everything else it does is drawing into a window that
-     * already exists.
-     */
-    {
-        /* The body's colour, asked of the server rather than packed, for the
-         * reason the surface colour is: which end of a pixel word the red channel
-         * is at is the frame buffer driver's business, not this program's. */
-        XColor body;
-        body.red = 0x3030;
-        body.green = 0x3030;
-        body.blue = 0x3030;
-        body.flags = DoRed | DoGreen | DoBlue;
-        if (!XAllocColor(dpy, DefaultColormap(dpy, screen), &body)) {
-            note("xrootblue: the server cannot allocate the window's colour\n");
-            XCloseDisplay(dpy);
-            return 1;
-        }
-        g_win_pixel = body.pixel;
-
-        g_win = XCreateSimpleWindow(dpy, root, 140, 120, 360, 220, 1,
-                                    0x000000, g_win_pixel);
-        XStoreName(dpy, g_win, "samsara");
-        XSelectInput(dpy, g_win, ExposureMask | StructureNotifyMask);
-        XMapWindow(dpy, g_win);
-        XSync(dpy, False);
-
-        /* Created for the window rather than for the root, so that drawing into
-         * it cannot be clipped by anything else on the root -- a graphics context
-         * carries the drawable it was made for, and a context made for the root
-         * would have this window treated as part of it. */
-        g_wingc = XCreateGC(dpy, g_win, 0, NULL);
-        XSetForeground(dpy, g_wingc, g_win_pixel);
-
-        /* The one-second wait is here rather than a sleep, so the wait is also
-         * when this program hears what the server did about it. Mapping a window
-         * over a surface uncovers nothing, but every later thing that moves --
-         * the pointer picking the frame up, a menu going away -- uncovers
-         * something, and this is where those start. */
-        for (int i = 0; i < 20; i++) {
-            pump(dpy, root, gc, g_wingc);
-            struct timespec settle = {0, 50 * 1000 * 1000};
-            nanosleep(&settle, NULL);
-        }
-        XSync(dpy, False);
-    }
+     * There is a better one. The terminal that this system's session starts is a
+     * window like any other, and it is on screen with a frame and a title bar over
+     * it -- drawn by a program that draws text out of a font file, placed by a
+     * program that was told nothing about where to put it, and reached by a
+     * pointer this one has already been watching move. The same argument, from
+     * something that has to work anyway. */
 
     /* Watch the keyboard, and say whether the server saw anything.
      *
@@ -542,7 +473,7 @@ int main(int argc, char** argv) {
         XSelectInput(dpy, root, ExposureMask | KeyPressMask);
 
         for (int i = 0; i < 200; i++) {
-            pump(dpy, root, gc, g_wingc);
+            pump(dpy, root, gc);
             if (g_keypresses != got) {
                 got = g_keypresses;
                 if (got_code == 0) got_code = g_first_keycode;
@@ -556,8 +487,7 @@ int main(int argc, char** argv) {
          * moving can be told from a server that never reported one. Zero here
          * with a window on the screen and a pointer moving is a server that is
          * not telling this program what it covered up. */
-        note("root repaints: %d window repaints: %d\n", g_exposes_repaired,
-             g_exposes_window);
+        note("root repaints: %d\n", g_exposes_repaired);
 
         char kline[64];
         int k = put(kline, 0, (int) sizeof(kline), "KBD ");
@@ -650,7 +580,7 @@ int main(int argc, char** argv) {
              * program has to answer or the region stays black -- which is what
              * the pointer phase is best placed to cause, being the only phase
              * that moves anything. */
-            pump(dpy, r, gc, g_wingc);
+            pump(dpy, r, gc);
             if (XQueryPointer(dpy, r, &qroot, &qchild, &rx, &ry, &wx, &wy, &mask)) {
                 if (rx != last_x || ry != last_y) {
                     last_x = rx;

@@ -2565,7 +2565,8 @@ fn wait_on_polls(task: usize, polls: &mut alloc::vec::Vec<PollFd>, tmo: i64) -> 
 /// Minimal `stat` result written into user memory by `STAT`.
 #[repr(C)]
 struct AbiStat {
-    /// Permission mode bits (see `S_*`).
+    /// Permission bits *and* the POSIX file-type bits, so that `S_ISDIR` and its
+    /// siblings work. See `NodeKind::s_ifmt`.
     mode: u32,
     /// Owner user id.
     uid: u32,
@@ -2618,13 +2619,23 @@ struct AbiStatEx {
     _pad2: u32,
 }
 
+/// `st_mode` for `node`: its permission bits with the POSIX type bits added.
+///
+/// One place, because the type bits are not optional and a `stat` that reports
+/// them and an `fstat` that does not is a pair of answers that disagree about
+/// whether a thing is a directory -- and the disagreement is invisible, because
+/// both calls succeed.
+fn st_mode(node: &dyn crate::vfs::Vnode) -> u32 {
+    node.mode() | node.kind().s_ifmt()
+}
+
 impl AbiStatEx {
     /// Build the answer for `node`.
     fn of(node: &dyn crate::vfs::Vnode) -> Self {
         let size = node.size_hint();
         let (secs, nanos) = node.mtime().unwrap_or((0, 0));
         AbiStatEx {
-            mode: node.mode(),
+            mode: st_mode(node),
             uid: node.uid(),
             gid: node.gid(),
             kind: node.kind() as u32,
@@ -2806,7 +2817,7 @@ fn stat_impl(path: u64, path_len: u64, out: u64, follow_final: bool) -> i64 {
         Err(e) => return e.into(),
     };
     let st = AbiStat {
-        mode: node.mode(),
+        mode: st_mode(node.as_ref()),
         uid: node.uid(),
         gid: node.gid(),
         kind: node.kind() as u32,

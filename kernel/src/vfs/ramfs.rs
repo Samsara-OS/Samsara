@@ -31,12 +31,27 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// the file. Debugging that costs an afternoon, and it is exactly the sort of
 /// thing that gets mistaken for a kernel bug in the loader.
 ///
-/// 16 MiB leaves room for an unstripped image and for debug builds of the
-/// terminal, at a cost of 16 MiB of the 64 MiB kernel heap in the worst case
-/// where a single file is that large. That is a deliberate trade: the heap is
-/// fixed, this is bounded, and a program image is the only thing in this system
-/// that approaches it.
-const MAX_FILE: usize = 16 * 1024 * 1024;
+/// 32 MiB, and the reason it was raised from 16 is a file the system has to be
+/// able to hold.
+///
+/// `init` is the largest thing here, and it is large because it carries the
+/// machine's data: the keyboard database, the window manager's defaults, and the
+/// fonts. With three faces installed it is 17.4 MB, which is over 16, and the
+/// symptom is not that `init` is missing -- it is
+///
+///     WARN: userland: /bin/init write failed: OutOfSpace
+///
+/// at boot, and then a machine that comes up and has no `/bin`, so the display
+/// server is never started and the screen is black. Nothing in that report names
+/// the cap, and nothing in the report says the file is *nearly* small enough.
+///
+/// The whole program set on the ramfs is about 100 MB against a 384 MiB kernel
+/// heap, so a 32 MiB cap costs at most 32 MiB in the worst case where a single
+/// file is that large, and the cap is a bound rather than a budget. It is above
+/// the largest file by a factor of nearly two, which is the margin that matters:
+/// a cap just above today's largest file is a cap that reports OutOfSpace again
+/// the next time anything is added to the image.
+const MAX_FILE: usize = 32 * 1024 * 1024;
 
 struct RamFile {
     data: Spinlock<Vec<u8>>,
