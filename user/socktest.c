@@ -1608,6 +1608,98 @@ static void test_wakeup(void) {
 	}
 }
 
+
+// The same question again, on a socket that came from `accept` rather than from
+// `socketpair`.
+//
+// This is not the same thing and it is the one that matters here. A socketpair
+// is one object from the moment it is created; an accepted socket is a second
+// object, created by `accept` from a pending connection, with its own buffer and
+// its own wait queue. Everything a server does to a client -- what a display
+// server does to every terminal, every window manager, every font tool -- happens
+// on the second kind. A wake-up that works on the first kind says nothing about
+// the second, and the first kind is the one that is easiest to reach for.
+//
+// So the shape is a bound and listening socket, a client that connects, a server
+// that accepts, and then a wait with no timeout that a child answers *after* the
+// wait has started.
+static void test_wakeup_accepted(void) {
+	struct sockaddr_un addr;
+	int server, client, conn;
+	pid_t pid;
+
+	fill_addr(&addr, "/tmp/socktest-wakeup-accept");
+	unlink(addr.sun_path);
+
+	server = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (server < 0) {
+		ok(0, "socket for the accepted wake-up case");
+		return;
+	}
+	int one = 1;
+	setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+	if (bind(server, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+	    listen(server, 4) != 0) {
+		ok(0, "bind and listen for the accepted wake-up case");
+		close(server);
+		return;
+	}
+
+	client = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (client < 0 || connect(client, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+		ok(0, "connect for the accepted wake-up case");
+		close(server);
+		return;
+	}
+	conn = accept(server, NULL, NULL);
+	ok(conn >= 0, "accept for the accepted wake-up case");
+	if (conn < 0) {
+		close(server);
+		close(client);
+		return;
+	}
+
+	pid = fork();
+	if (pid < 0) {
+		ok(0, "fork for the accepted wake-up case");
+		return;
+	}
+	if (pid == 0) {
+		/* The client end, writing late: the parent is already parked. */
+		struct timespec nap = { 0, 200 * 1000 * 1000 };
+
+		nanosleep(&nap, NULL);
+		(void)send(client, "awake", 5, 0);
+		nanosleep(&nap, NULL);
+		(void)send(client, "awake", 5, 0);
+		_exit(0);
+	}
+
+	{
+		struct pollfd pfd = { .fd = conn, .events = POLLIN, .revents = 0 };
+		int n = poll(&pfd, 1, -1);      /* no timeout: only a wake-up ends this */
+
+		ok(n == 1 && (pfd.revents & POLLIN),
+		   "an unbounded wait on an accepted socket is woken by a late write");
+	}
+	{
+		char buf[8];
+		ssize_t n = recv(conn, buf, sizeof(buf), 0);
+
+		ok(n == 5 && memcmp(buf, "awake", 5) == 0,
+		   "the woken accepted socket returns the bytes that woke it");
+	}
+	{
+		int st = 0;
+
+		waitpid(pid, &st, 0);
+	}
+	close(conn);
+	close(client);
+	close(server);
+	unlink(addr.sun_path);
+}
+
 int main(int argc, char **argv) {
 	quiet = !(argc > 1 && argv[1][0] == 'v');
 
@@ -1631,6 +1723,8 @@ int main(int argc, char **argv) {
 	test_nonblock();
 	printf("=== waking an unbounded wait\n");
 	test_wakeup();
+	printf("=== waking an unbounded wait on an accepted socket\n");
+	test_wakeup_accepted();
 	printf("=== poll\n");
 	test_poll();
 	printf("=== two processes\n");

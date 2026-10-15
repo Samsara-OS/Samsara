@@ -247,23 +247,101 @@ main(int argc, char **argv)
 		}
 	}
 
-	/* A request the server will refuse, and then a round trip.
+	/* A terminal's window, and the point at which it stops.
 	 *
-	 * An X error is not supposed to stop a client: the error handler runs and
-	 * the client carries on. What is worth knowing is whether this server, having
-	 * refused one request, still answers the next one -- because a terminal that
-	 * is refused one request and then hangs forever is one symptom, and a
-	 * terminal that is refused one request and carries on is a different one, and
-	 * they need different fixes. The pixmap is asked for at zero by zero, which
-	 * is the same refusal the terminal hits. */
+	 * Everything above is setup; this is the terminal part -- a window with the
+	 * event mask it asked for, a graphics context, a backing pixmap, a drawing
+	 * surface over it, a cursor, the size hints, and then the map, after which a
+	 * terminal waits to be told the window exists. Each step writes a letter and
+	 * then makes a round trip, so the last letter written is the last step that
+	 * completed. */
 	{
-		Pixmap bad = XCreatePixmap(dpy, win, 0, 0,
-		                           DefaultDepth(dpy, XDefaultScreen(dpy)));
+		XSetWindowAttributes attrs;
+		GC gc2;
+		Pixmap buf2;
+		XftDraw *draw2;
+		Cursor cur;
+		XSizeHints *sh;
 
-		mark("C1 bad pixmap");
-		XSync(dpy, False);
-		mark("C2 sync after error ok");
-		(void) bad;
+		memset(&attrs, 0, sizeof attrs);
+		attrs.background_pixel = col.pixel;
+		attrs.border_pixel = col.pixel;
+		attrs.bit_gravity = NorthWestGravity;
+		attrs.event_mask = FocusChangeMask | KeyPressMask | KeyReleaseMask
+			| ExposureMask | VisibilityChangeMask | StructureNotifyMask
+			| ButtonMotionMask | ButtonPressMask | ButtonReleaseMask;
+		attrs.colormap = cmap;
+		win = XCreateWindow(dpy, RootWindow(dpy, XDefaultScreen(dpy)),
+		                    0, 0, 114, 48, 0,
+		                    XDefaultDepth(dpy, XDefaultScreen(dpy)),
+		                    InputOutput,
+		                    XDefaultVisual(dpy, XDefaultScreen(dpy)),
+		                    CWBackPixel | CWBorderPixel | CWBitGravity
+		                    | CWEventMask | CWColormap, &attrs);
+		mark("D1");
+		ask(dpy, "win");
+
+		{
+			XGCValues gcv;
+
+			memset(&gcv, 0, sizeof gcv);
+			gcv.graphics_exposures = False;
+			gc2 = XCreateGC(dpy, win, GCGraphicsExposures, &gcv);
+		}
+		mark("D2");
+		ask(dpy, "gc");
+
+		buf2 = XCreatePixmap(dpy, win, 114, 48,
+		                     DefaultDepth(dpy, XDefaultScreen(dpy)));
+		mark("D3");
+		ask(dpy, "pixmap");
+
+		draw2 = XftDrawCreate(dpy, buf2,
+		                      XDefaultVisual(dpy, XDefaultScreen(dpy)),
+		                      cmap);
+		mark("D4");
+		ask(dpy, "draw");
+
+		cur = XCreateFontCursor(dpy, 68);
+		XDefineCursor(dpy, win, cur);
+		mark("D5");
+		ask(dpy, "cursor");
+
+		sh = XAllocSizeHints();
+		sh->flags = PSize | PResizeInc | PBaseSize | PMinSize;
+		sh->width = 114;
+		sh->height = 48;
+		sh->width_inc = 6;
+		sh->height_inc = 12;
+		XSetWMNormalHints(dpy, win, sh);
+		XFree(sh);
+		mark("D6");
+		ask(dpy, "hints");
+
+		XMapWindow(dpy, win);
+		mark("D7");
+		ask(dpy, "map");
+
+		for (int i = 0; i < 20; i++) {
+			XEvent ev;
+
+			if (!XPending(dpy))
+				continue;
+			XNextEvent(dpy, &ev);
+			{
+				static const char hex[] = "0123456789ABCDEF";
+				char note[4];
+
+				note[0] = 'M';
+				note[1] = hex[(ev.type >> 4) & 0xf];
+				note[2] = hex[ev.type & 0xf];
+				note[3] = 0;
+				mark(note);
+			}
+			if (ev.type == MapNotify)
+				break;
+		}
+		mark("D8");
 	}
 
 	/* And the call a terminal makes next, and the one it hangs in. */
