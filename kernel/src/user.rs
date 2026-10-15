@@ -122,6 +122,10 @@ pub const PROG_PTYPROBE: usize = 29;
 ///
 /// Appended last, like every index here.
 pub const PROG_XPROBE: usize = 31;
+/// Index of `xinit`, which starts an X11 session from a login shell.
+///
+/// Appended last, like every index here.
+pub const PROG_XINIT: usize = 32;
 
 /// A boot-time user-space program.
 pub(crate) struct Program {
@@ -134,7 +138,7 @@ pub(crate) struct Program {
     pub(crate) image: &'static [u8],
 }
 
-pub(crate) const PROGRAMS: [Program; 32] = [
+pub(crate) const PROGRAMS: [Program; 33] = [
     Program {
         name: "hello",
         endpoint: None,
@@ -451,6 +455,19 @@ pub(crate) const PROGRAMS: [Program; 32] = [
         root: false,
         image: include_bytes!("../../target/user-xprobe.elf"),
     },
+    // xinit, which starts a display server, a window manager and one client
+    // from a login shell, and stops all three when the client exits. It is how
+    // a graphical session is started here: not by init, which would put the
+    // session ahead of the login prompt and leave nowhere to ask what happened
+    // if it did not come up.
+    //
+    // Not a cargo target -- it is C, linking the same libc as everything else.
+    Program {
+        name: "xinit",
+        endpoint: None,
+        root: false,
+        image: include_bytes!("../../target/user-xinit.elf"),
+    },
 ];
 
 /// Check that every `PROG_*` constant is the index of the entry it names.
@@ -523,6 +540,7 @@ const _: () = {
         else if same!(n, "ptyprobe") { PROG_PTYPROBE }
         else if same!(n, "xprobe") { PROG_XPROBE }
         else if same!(n, "fontdraw") { PROG_FONTDRAW }
+        else if same!(n, "xinit") { PROG_XINIT }
                 else { i };
         assert!(
             i == expected,

@@ -724,131 +724,34 @@ int main(void) {
     applets();
     shells();
 
+    // The system fonts and the keyboard database, both written before anything
+    // else runs and before the login prompt. Both are files that have to be on
+    // the filesystem before something reads them, and what reads them is
+    // started later by a person, from a shell -- so this is early by
+    // necessity rather than by preference, and writing them here rather than
+    // from `xinit` costs a couple of megabytes of image for a system that is
+    // only a terminal until someone asks for a display.
+    fonts();
     xkb();
 
-    // The directory the display server binds into, created here rather than left
-    // to it.
+    // The graphical session is not started here.
     //
-    // The server creates it itself -- `trans_mkdir` in os/Xtranssock.c -- but it
-    // chooses the mode, and the mode it chooses on every configuration is 0777,
-    // because nothing anywhere defines `HAS_STICKY_DIR_BIT` and the `#ifdef` that
-    // would select 01777 is therefore never true. With the directory already
-    // present it skips the creation and warns instead:
+    // It used to be: this program started the display server, the window
+    // manager and a terminal, in that order, and then replaced itself with the
+    // login prompt -- so the prompt belonged to a machine that was already
+    // running a desktop, and if any of the three had not come up there was
+    // nothing on the screen that said so.
     //
-    //     mkdir: Mode of /tmp/.X11-unix should be set to 777
-    //     mkdir: this may cause subsequent errors
+    // `xinit` starts them instead, from a shell, and waits for the one program
+    // in the session that is the point of it. A session is then something a
+    // person asks for and can watch starting, and the terminal asking for it is
+    // the terminal the answer arrives on -- which is the whole of what was
+    // missing when the desktop did not come up and the only account of it was a
+    // console that mirrors and interleaves what is written to it.
     //
-    // which is a real complaint: without the sticky bit any process may remove
-    // another process's socket, and the server it belongs to then refuses new
-    // connections.
-    //
-    // So it is made here, with the bit the server does not ask for. 01777 like
-    // /tmp itself: any process may connect, which is the whole point of a
-    // display, and an entry may be removed only by whoever owns it.
-    mkdir2("/tmp/.X11-unix");
-
-    // The display's name, in this process's environment, once, before anything is
-    // started -- so that everything started from here inherits it.
-    //
-    // Set here rather than per program because two of them read it from the
-    // environment and one of those starts more: the terminal takes no option for
-    // it and calls `XOpenDisplay(NULL)`, which means "whatever DISPLAY says", and
-    // a program started *from* the terminal by `f.exec` in the window manager's
-    // menu inherits the terminal's environment, which inherits this one. Setting
-    // it in three places would set it in two of them and leave the third -- the
-    // menu entry -- pointing at nothing.
-    //
-    // A path, and not `unix:0`: the X client library here has no unix *transport*,
-    // so `unix:0` resolves to nothing and fails as ENOENT -- the same answer as a
-    // display server that is not running.
+    // `DISPLAY` is still set, because `xinit` is a client of the display by
+    // name and a client run out of a session shell inherits it.
     setenv("DISPLAY", "/tmp/.X11-unix/X0", 1);
-
-    fonts();
-    xserver();
-
-
-    twm();
-    terminal();
-    xrootblue();
-
-    // What the display did, in one line.
-    //
-    // The client writes its own account of the connection to a file, and this
-    // copies it to the console. Two reasons it goes through a file: the console
-    // mirrors and interleaves what is written to it, so a report of several lines
-    // arrives joined together and out of order; and one write of one line comes
-    // back as one line, twice, which is readable.
-    //
-    // The client's words rather than this program's. "the display came up" said
-    // by the thing that asked whether it did is worth exactly as much as the
-    // check that produced it, and the check is a pixel read back from the server
-    // after the server painted it.
-    {
-        FILE* in = fopen("/tmp/xrootblue.out", "r");
-        if (in) {
-            char all[512];
-            size_t n = 0;
-            int c;
-            while ((c = fgetc(in)) != EOF && n < sizeof(all) - 2) {
-                all[n++] = (char)c;
-            }
-            all[n] = '\0';
-            for (size_t i = 0; i < n; i++) {
-                if (all[i] == '\n') all[i] = ' ';
-            }
-            fputs("display: ", stderr);
-            fputs(all, stderr);
-            fflush(stderr);
-            fclose(in);
-        } else {
-            fputs("display: the client wrote no report\n", stderr);
-            fflush(stderr);
-        }
-    }
-
-    // The pointer watch, on its own line.
-    //
-    // It is a second file rather than the end of the first because the copy
-    // above reads a fixed-size buffer from the beginning of that file, and a
-    // summary written last is the part a fixed-size buffer from the beginning
-    // leaves off the end.
-    {
-        FILE* in = fopen("/tmp/xkeyboard.out", "r");
-        if (in) {
-            int c;
-            int any = 0;
-            while ((c = fgetc(in)) != EOF) {
-                if (c == '\n') c = ' ';
-                fputc(c, stderr);
-                any = 1;
-            }
-            if (!any) fputs("KBD none", stderr);
-            fflush(stderr);
-            fclose(in);
-        } else {
-            fputs("KBD missing", stderr);
-            fflush(stderr);
-        }
-    }
-
-    {
-        FILE* in = fopen("/tmp/xpointer.out", "r");
-        if (in) {
-            int c;
-            int any = 0;
-            while ((c = fgetc(in)) != EOF) {
-                if (c == '\n') c = ' ';
-                fputc(c, stderr);
-                any = 1;
-            }
-            if (!any) fputs("PTR none", stderr);
-            fflush(stderr);
-            fclose(in);
-        } else {
-            fputs("PTR missing", stderr);
-            fflush(stderr);
-        }
-    }
 
     login();
 

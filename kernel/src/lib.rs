@@ -297,6 +297,10 @@ fn seed_userland() {
     place(crate::user::PROGRAMS[crate::user::PROG_BASH].image, "/usr/bin/bash");
     place(crate::user::PROGRAMS[crate::user::PROG_PTYPROBE].image, "/usr/bin/ptyprobe");
     place(crate::user::PROGRAMS[crate::user::PROG_XPROBE].image, "/usr/bin/xprobe");
+    // The program that starts an X11 session from a login shell. Not started
+    // by anything here: it is run by whoever logs in, so that the terminal
+    // they are sitting at is the one the session's output arrives on.
+    place(crate::user::PROGRAMS[crate::user::PROG_XINIT].image, "/usr/bin/xinit");
     place(crate::user::PROGRAMS[crate::user::PROG_FASTFETCH].image, "/bin/fastfetch");
 
     // The self-test programs, under `/test` rather than `/bin`.
