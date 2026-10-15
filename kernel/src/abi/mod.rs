@@ -1729,14 +1729,27 @@ pub mod framebuffer_ioctl {
     // sized from it and nobody finds out until a field reads as a value of the
     // wrong kind.
     //
-    // `fb_fix_screeninfo` on x86-64 is 80 bytes -- `id[16]`, then
-    // `smem_start` and `mmio_start` as 8-byte `unsigned long`, then nine
-    // 4-byte words, then `capabilities` and two reserved halves as `__u16`.
-    // The one that was wrong before is `xpanstep`: it was a `u16` where Linux
-    // has a `__u32`, which pushed `ywrapstep` and `line_length` out by four
-    // bytes and put `line_length` -- the scanline stride, the single most load-
-    // bearing number in the block -- one word further along than every caller
-    // expects. A caller that read it got `mmio_len`, which is zero.
+    // `fb_fix_screeninfo` here is `id[16]`, then `smem_start` and `mmio_start`
+    // as 8-byte `unsigned long`, then the pan steps as three 16-bit halves, then
+    // `line_length` and the rest as 32-bit words, then `capabilities` and two
+    // reserved halves as 16-bit.
+    //
+    // The three pan steps are 16-bit because that is what every header in this
+    // tree declares them to be: `linux/fb.h` in the libc sysroot and in the
+    // display server's tree both spell them `__u16`. Upstream Linux spells them
+    // `__u32`, and this structure once did too -- which put `line_length`, the
+    // scanline stride, four bytes past where every one of those clients reads
+    // it. A client then read whatever now sat there, `ywrapstep`, which is zero
+    // on a framebuffer that cannot pan.
+    //
+    // That is not a theoretical disagreement. fbterm took its stride from that
+    // field, drew every scanline at the same offset, and painted a terminal
+    // over a screen it never cleared: the boot log, which is what a person
+    // sees when the framebuffer is still held by the console.
+    //
+    // The assertions below are what keeps the two sides honest. They name every
+    // offset a client reads, because a member that moves here is read from the
+    // wrong place no matter what the size assertion says.
     const _FB_FIX_LEN: () = assert!(core::mem::size_of::<FbFixScreeninfo>() == 80);
     const _FB_VAR_LEN: () = assert!(core::mem::size_of::<FbVarScreeninfo>() == 160);
     // And the offsets that the offset-based arithmetic in the fbdev video
@@ -1749,7 +1762,7 @@ pub mod framebuffer_ioctl {
     const _: () = assert!(core::mem::offset_of!(FbFixScreeninfo, smem_len) == 24);
     const _: () = assert!(core::mem::offset_of!(FbFixScreeninfo, type_) == 28);
     const _: () = assert!(core::mem::offset_of!(FbFixScreeninfo, visual) == 36);
-    const _: () = assert!(core::mem::offset_of!(FbFixScreeninfo, line_length) == 52);
+    const _: () = assert!(core::mem::offset_of!(FbFixScreeninfo, line_length) == 48);
     const _: () = assert!(core::mem::offset_of!(FbFixScreeninfo, mmio_start) == 56);
     const _: () = assert!(core::mem::offset_of!(FbFixScreeninfo, capabilities) == 72);
     const _: () = assert!(core::mem::offset_of!(FbVarScreeninfo, bits_per_pixel) == 24);
@@ -1940,7 +1953,7 @@ pub mod framebuffer_ioctl {
         /// Visual type. `FB_VISUAL_TRUECOLOR`.
         pub visual: u32,
         /// Horizontal pan step in pixels. Zero: cannot pan horizontally.
-        pub xpanstep: u32,
+        pub xpanstep: u16,
         /// Vertical pan step in pixels. Zero: cannot pan vertically.
         ///
         /// The true value, not a placeholder. The bootloader's tag describes a
@@ -1948,9 +1961,9 @@ pub mod framebuffer_ioctl {
         /// non-zero step here would make a terminal believe it could scroll by
         /// shifting a window -- and it would then scroll into whatever the next
         /// page happened to hold.
-        pub ypanstep: u32,
+        pub ypanstep: u16,
         /// Vertical wrap step in lines. Zero: cannot wrap vertically.
-        pub ywrapstep: u32,
+        pub ywrapstep: u16,
         /// Bytes per scanline. May exceed `xres * bits_per_pixel / 8`.
         pub line_length: u32,
         /// Physical base of an MMIO region. Zero: this is memory, not registers.

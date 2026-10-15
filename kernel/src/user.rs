@@ -1000,7 +1000,16 @@ pub fn start_first_user() {
     // the pair writes its prompt where nobody is looking. That is also why it is
     // root -- it writes system state, and the getty it becomes has to be
     // privileged to admit anyone.
-    spawn_or_warn(PROG_INIT);
+    //
+    // On the *slave*, and this is what `spawn_on_terminal_or_warn` is for.
+    // `spawn_or_warn` gives the program descriptors that are still pointed at the
+    // kernel console, and after the detach above that is the serial line and
+    // nothing else -- so init ran, and the getty it became prompted, on the
+    // serial line. fbterm was spawned on the pty, drew it, and found nothing
+    // on it: there was a login prompt at a serial port and a terminal emulator
+    // painting an empty screen, which is exactly a system with no visible
+    // terminal and no fault anywhere to explain it.
+    spawn_on_terminal_or_warn(PROG_INIT, slave.clone());
 
     // The terminal, drawing the master.
     //
@@ -1029,7 +1038,19 @@ pub fn start_first_user() {
     // So stdin stays the slave, which is the end the keyboard writes to and the
     // end that is a terminal, and the master goes on the low descriptor the
     // option names.
-    if let Ok(tid) = spawn_program_args(PROG_FBTERM, args, Some(slave)) {
+    //
+    // `/dev/console` for 0, 1 and 2 rather than the pty slave. fbterm reads the
+    // terminal and writes the screen through the master on the descriptor
+    // `--attach-fd` names, so nothing it does needs the slave -- and putting it
+    // on the slave means its own diagnostics go into the pty, where fbterm is
+    // the only reader and there is no logger at all. A terminal that cannot
+    // open the framebuffer says "can't open frame buffer device!" and that
+    // message goes nowhere, which is a fault with no symptom anywhere.
+    //
+    // On the console it reaches the serial line, which is where a fault in
+    // something that paints the screen has to be reported.
+    let console = crate::vfs::devfs::console_node().ok();
+    if let Ok(tid) = spawn_program_args(PROG_FBTERM, args, console) {
         // The master, on the descriptor the option names. This is the end the
         // program on the far side of the pair writes to and the end the terminal
         // reads, so it is what has to be drawn from.
