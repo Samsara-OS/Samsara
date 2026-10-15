@@ -124,8 +124,72 @@ main(int argc, char **argv)
 			                         pat, FcTrue);
 
 			mark(f ? "A4" : "F4");
-			if (f)
+			if (f) {
+				/*
+				 * Whether the opened font can actually answer for the
+				 * printable ASCII range, which is what a terminal asks
+				 * before it sizes its cells. A font that opens but has
+				 * no glyphs gives a zero-width cell, and a terminal
+				 * then asks the server for a zero-sized pixmap.
+				 *
+				 * The numbers are digits, because the console eats
+				 * everything else. 9 means "none".
+				 */
+				static const char ascii_printable[] =
+				    " !\"#$%&'()*+,-./0123456789:;<=>?@"
+				    "ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`"
+				    "abcdefghijklmnopqrstuvwxyz{|}~";
+				size_t ng = strlen(ascii_printable), n, missing = 0, anyink = 0;
+				FT_UInt glyphs[128];
+				XGlyphInfo ex[128];
+				XGlyphInfo all;
+				int lo = 0, hi = 0;
+				char line[64];
+				size_t k = 0;
+
+				for (n = 0; n < ng; n++) {
+					glyphs[n] = XftCharIndex(dpy, f,
+					                         (FcChar32)(unsigned char)ascii_printable[n]);
+					if (!glyphs[n])
+						missing++;
+				}
+				XftGlyphExtents(dpy, f, glyphs, (int)ng, ex);
+				for (n = 0; n < ng; n++) {
+					int gx = ex[n].xOff >> 6;
+					int gr = (ex[n].xOff + ex[n].width) >> 6;
+
+					if (!ex[n].width)
+						continue;
+					anyink++;
+					if (gx < lo)
+						lo = gx;
+					if (gr > hi)
+						hi = gr;
+				}
+				memset(&all, 0, sizeof all);
+				XftTextExtentsUtf8(dpy, f,
+				                   (const FcChar8 *)ascii_printable, ng, &all);
+
+				/*
+				 * glyph coverage (one digit, 9 = none), then the cell
+				 * width and height in pixels, each clamped to one
+				 * digit, then the three numbers that produced them.
+				 */
+				line[k++] = (char)('0' + (missing == 0 ? 1 :
+				                         missing == ng ? 9 : 2));
+				line[k++] = (char)('0' + (hi - lo > 9 ? 9 : hi - lo < 0 ? 0 : hi - lo));
+				line[k++] = (char)('0' + (f->ascent + f->descent > 9 ? 9 :
+				                         f->ascent + f->descent < 0 ? 0 : f->ascent + f->descent));
+				line[k++] = (char)('0' + (anyink == 0 ? 9 : anyink > 99 ? 9 : anyink / 10));
+				line[k++] = (char)('0' + (all.xOff / (ng ? ng : 1) > 99 ? 9 :
+				                         all.xOff / (ng ? ng : 1) / 10));
+				line[k++] = (char)('0' + (f->ascent > 9 ? 9 : f->ascent < 0 ? 0 : f->ascent));
+				line[k++] = (char)('0' + (f->descent > 9 ? 9 : f->descent < 0 ? 0 : f->descent));
+				line[k] = 0;
+				mark(line);
+
 				XftFontClose(dpy, f);
+			}
 			FcPatternDestroy(pat);
 		}
 		ask(dpy, "font");

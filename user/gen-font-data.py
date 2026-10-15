@@ -58,6 +58,7 @@ FONTS = {
     "FreeSerifBold.otf": "/usr/share/fonts/freefont/FreeSerifBold.otf",
 }
 
+
 FONTCONFIG_PATH = "/etc/fonts/fonts.conf"
 
 FONTCONF = """<?xml version="1.0"?>
@@ -67,7 +68,7 @@ FONTCONF = """<?xml version="1.0"?>
 
   Three faces, and the whole of the configuration is naming which is which:
   FreeMono for anything fixed-width, FreeSans for anything not, FreeSerif for
-  anything that wants serifs. That is not a preference -- it is what the three
+  anything that wants serifs. That is not a preference; it is what the three
   faces are for, and leaving the names unmapped means every request is answered
   by the synthesiser below or by nothing at all.
 
@@ -76,7 +77,7 @@ FONTCONF = """<?xml version="1.0"?>
   `<cachedir>` is where the index is written. It is a file, not a directory that
   is scanned: fontconfig creates it and writes one file per scanned directory.
   Leaving it unset puts the cache somewhere fontconfig chose at run time, and
-  "somewhere fontconfig chose" is a path whose parent may not exist -- and a
+  "somewhere fontconfig chose" is a path whose parent may not exist, and a
   cache write that fails is not an error, it is a font search redone on every
   single call.
 
@@ -84,7 +85,7 @@ FONTCONF = """<?xml version="1.0"?>
   answers a request for a family it does not have by taking the nearest match and
   stretching it. Here there are three faces, and a request for anything else is a
   request for a family that does not exist, so the honest answer is that it does
-  not exist -- and a client that draws a squashed version of a different
+  not exist, and a client that draws a squashed version of a different
   letterform and calls it the right one is worse than a client that says no.
 
   There is no `<include>` of the distribution's conf.d and no cache of user
@@ -94,51 +95,13 @@ FONTCONF = """<?xml version="1.0"?>
   <dir>/usr/share/fonts</dir>
   <cachedir>/var/cache/fontconfig</cachedir>
 
-  <!-- Fixed-width, first: it is what a terminal is, and what "monospace" means. -->
-  <match target="pattern">
-    <test name="family" qual="any">
-      <string>monospace</string>
-      <string>mono</string>
-      <string>fixed</string>
-      <string>terminal</string>
-      <string>6x13</string>
-      <string>7x13</string>
-      <string>9x15</string>
-      <string>6x13B</string>
-    </test>
-    <edit name="family" mode="assign" binding="strong">
-      <string>FreeMono</string>
-    </edit>
-  </match>
+@@ALIASES@@
 
   <!-- Not fixed-width. Serif last, so a generic request with no family in it
        lands on the sans face, which is the convention every desktop uses. -->
-  <match target="pattern">
-    <test name="family" qual="any">
-      <string>sans-serif</string>
-      <string>sans</string>
-      <string>helvetica</string>
-      <string>arial</string>
-      <string>verdana</string>
-      <string>dialog</string>
-      <string>ui</string>
-    </test>
-    <edit name="family" mode="assign" binding="strong">
-      <string>FreeSans</string>
-    </edit>
-  </match>
+@@ALIASES@@
 
-  <match target="pattern">
-    <test name="family" qual="any">
-      <string>serif</string>
-      <string>times</string>
-      <string>times new roman</string>
-      <string>georgia</string>
-    </test>
-    <edit name="family" mode="assign" binding="strong">
-      <string>FreeSerif</string>
-    </edit>
-  </match>
+@@ALIASES@@
 
   <!--
     A weak prepend, for everything the three blocks above did not name.
@@ -189,6 +152,37 @@ FONTCONF = """<?xml version="1.0"?>
   </match>
 </fontconfig>
 """
+# One `<match>` per name, not one `<match>` holding every name.
+#
+# A `<test>` that carries more than one `<string>` is not a list of alternatives;
+# fontconfig takes the first and says so: "Having multiple values in <test> isn't
+# supported and may not work as expected". Written the other way, `mono`, `fixed`
+# and `6x13` would all be silently unanswered, every request for them would fall
+# through to the weak prepend below, and a request for a monospace face would be
+# answered with the sans one.
+def _aliases(family, names):
+    blocks = []
+    for name in names:
+        blocks.append(
+            '  <match target="pattern">\n'
+            '    <test name="family" qual="any">\n'
+            '      <string>%s</string>\n'
+            '    </test>\n'
+            '    <edit name="family" mode="assign" binding="strong">\n'
+            '      <string>%s</string>\n'
+            '    </edit>\n'
+            '  </match>\n' % (name, family))
+    return "".join(blocks)
+
+
+FONTCONF = FONTCONF.replace("@@ALIASES@@", "".join([
+    _aliases("FreeMono", ["monospace", "mono", "fixed", "terminal",
+                          "6x13", "7x13", "9x15", "6x13B"]),
+    _aliases("FreeSans", ["sans-serif", "sans", "helvetica", "arial",
+                          "verdana", "dialog", "ui"]),
+    _aliases("FreeSerif", ["serif", "times", "times new roman", "georgia"]),
+]))
+
 
 
 def c_string(text):
