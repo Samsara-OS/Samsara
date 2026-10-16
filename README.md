@@ -13,7 +13,7 @@ It does implement some extensions from Linux and BSD. It can run a decent amount
 ~~Improve and finish implementing Fbdev-like framebuffer~~<br>
 ~~Port some X11 demo's<br>~~
 ~~Port Suckless Terminal (st)<br>~~
-Port Bash<br>
+~~Port Bash<br>~~
 Port llvmpipe for a proper 3D rendering stack (and some demo's)<br>
 Implement a proper DRM fully<br>
 port mesa's libdrm<br>
@@ -28,6 +28,8 @@ Port GTK3/4<br>
 Port and run XFCE and GNOME<br>
 
 And much more as it goes. This is worked on whenever I (Harsh) have time for it.<br>
+
+Port's tree can be found [here](https://gitlab.com/monderasdor/samsara-ports). It contains all of Samsara's ports and all the build time patches needed for each port to run on the Nutcracker userspace. Feel free to step up to maintain packages. Or contribute. 
 
 ---
 
