@@ -3725,14 +3725,20 @@ fn sys_get_epid(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i
 }
 
 fn sys_proc_exit(code: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    // With the name. A bare "process exiting (status 0)" says a program left
-    // and nothing about which one, and on a boot that starts four programs the
-    // question is always which -- it was the reason a terminal emulator that
-    // died on startup could not be told apart from one that was never asked to
-    // start.
+    // With the name *and* the id. A bare "process exiting (status 0)" says a
+    // program left and nothing about which one, and on a boot that starts four
+    // programs the question is always which -- it was the reason a terminal
+    // emulator that died on startup could not be told apart from one that was
+    // never asked to start. The name alone still leaves the same puzzle once
+    // several processes carry it: a fork copies the parent's name before any
+    // exec has a chance to change it, so at the moment of return every
+    // session-spawned process can be called "init". The pid is what the
+    // `fork` and `first-run` lines on either side of its life also call the
+    // process, and matching those is the only way to say which exit is whose.
     crate::log::kinfo!(
-        "proc: {} exiting (status {})",
+        "proc: {} pid {} exiting (status {})",
         crate::task::sched::current_name(),
+        crate::task::sched::current_task_id().map(|t| t.0).unwrap_or(0),
         code as i32
     );
     crate::task::sched::exit_current(code as i32)
@@ -3912,9 +3918,13 @@ fn sys_execve(path: u64, path_len: u64, argv: u64, envp: u64, _a5: u64, _a6: u64
     };
     let path_str = match user_str(path, path_len) {
         Ok(p) => p,
-        Err(e) => return e,
+        Err(e) => {
+            crate::log::kdebug!("EXECD bg: path unreadable ({:?})", e);
+            return e;
+        }
     };
     if path_str.contains('\0') {
+        crate::log::kdebug!("EXECD bg: NUL in path");
         return errno::EINVAL;
     }
     let args = unsafe { read_argv(argv) };
@@ -3959,7 +3969,10 @@ fn sys_execve(path: u64, path_len: u64, argv: u64, envp: u64, _a5: u64, _a6: u64
     let cred = crate::cred::get(task);
     let node = match crate::vfs::resolve_checked(&task_abs_path(&path_str), &cred) {
         Ok(n) => n,
-        Err(e) => return e.into(),
+        Err(e) => {
+            crate::log::kdebug!("EXECD bg: {}: resolve {:?}", path_str, e);
+            return e.into();
+        }
     };
     // A directory is a path that resolves and cannot be run. EACCES rather than
     // EISDIR because the ELF load would fail anyway and the caller learns more
@@ -3967,6 +3980,7 @@ fn sys_execve(path: u64, path_len: u64, argv: u64, envp: u64, _a5: u64, _a6: u64
     // was wrong -- and because `execve` on a directory is a permission question on
     // every system that answers it at all.
     if node.kind() == crate::vfs::NodeKind::Dir {
+        crate::log::kdebug!("EXECD bg: {} is a directory", path_str);
         return errno::EACCES;
     }
 
@@ -3978,6 +3992,7 @@ fn sys_execve(path: u64, path_len: u64, argv: u64, envp: u64, _a5: u64, _a6: u64
     // same 4 MiB cap every other ramfs write is bounded by.
     let size = node.size_hint() as usize;
     if size == 0 {
+        crate::log::kdebug!("EXECD bg: {} is empty", path_str);
         return errno::ENOEXEC;
     }
     let mut image = alloc::vec![0u8; size];
