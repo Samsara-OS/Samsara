@@ -22,7 +22,8 @@ use nutcracker_rt::println;
 use nutcracker_rt::syscall::{self, EP_CONSOLED};
 
 /// The keyboard device, in the driver's own framing: a modifiers byte, a
-/// length, then that many characters for one keystroke.
+/// length, then that many characters for one keystroke. The framing is stripped
+/// before anything is forwarded -- see the unframing in the read loop below.
 const DEV_KBD: &str = "/dev/kbd0";
 
 /// "No such file or directory", as the kernel reports it. Spelled out because
@@ -437,11 +438,59 @@ pub extern "C" fn _start() -> ! {
         if fds[0].revents & syscall::poll_events::POLLIN != 0 {
             match syscall::read(fd, &mut buf) {
                 Ok(n) if n >= 2 => {
-                    let mut out = MsgFrame::new();
-                    out.set_payload(&buf[..n]);
-                    match ipc::send(EP_CONSOLED, &out) {
-                        Ok(()) => println!("[inputd] fwd {:?}", &buf[..n]),
-                        Err(e) => println!("[inputd] forward to consoled failed: {}", e),
+                    // Unframe, then forward only what a terminal can read.
+                    //
+                    // `/dev/kbd0` hands out whole records, not a byte stream:
+                    //
+                    //     [0]     modifiers bitfield at press time
+                    //     [1]     payload length n
+                    //     [2..2+n] the characters for one keystroke
+                    //
+                    // The header is the driver's framing for *its* consumers and
+                    // means nothing to a terminal. Forwarding the record whole put
+                    // two bytes of framing in front of every character, so a
+                    // keystroke arrived as NUL, SOH, 'r' and the program on the
+                    // other end of the pty read that instead of 'r'.
+                    //
+                    // It fails in the most convincing way available. The pty's
+                    // line discipline echoes the input regardless of who reads it,
+                    // so the character still *appears* on screen exactly where it was
+                    // typed -- the terminal looks perfect -- while the bytes the
+                    // program actually receives carry two bytes of garbage ahead of
+                    // every one. A login prompt then took "root" to be seven
+                    // characters, none of them letters, and every attempt was
+                    // rejected and re-prompted forever. The screen showed a
+                    // perfectly working keyboard the whole time.
+                    //
+                    // A read can return several records at once, so this walks the
+                    // whole buffer rather than assuming one record per read.
+                    let mut chars = [0u8; 32];
+                    let mut clen = 0usize;
+                    let mut off = 0usize;
+                    while off + 2 <= n as usize {
+                        let len = buf[off + 1] as usize;
+                        // A record that claims more than was read is truncated by
+                        // the driver's own guarantee that reads return whole
+                        // records; stopping here leaves the rest for the next read
+                        // rather than walking off the end of the buffer.
+                        if off + 2 + len > n as usize {
+                            break;
+                        }
+                        for &b in &buf[off + 2..off + 2 + len] {
+                            if clen < chars.len() {
+                                chars[clen] = b;
+                                clen += 1;
+                            }
+                        }
+                        off += 2 + len;
+                    }
+                    if clen > 0 {
+                        let mut out = MsgFrame::new();
+                        out.set_payload(&chars[..clen]);
+                        match ipc::send(EP_CONSOLED, &out) {
+                            Ok(()) => {}
+                            Err(e) => println!("[inputd] forward to consoled failed: {}", e),
+                        }
                     }
                 }
                 Ok(_) => {}
