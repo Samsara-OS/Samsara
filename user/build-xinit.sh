@@ -33,7 +33,7 @@ clang --target=x86_64-pc-samsara \
 	-isystem "$SYSROOT/include" \
 	-isystem "$FREESTND" \
 	-o "$ROOT/target/user-xinit.elf" \
-	"$ROOT/user/xinit.c" "$ANCHOR/dso.c" \
+	"$ROOT/user/xinit.c" "$ROOT/user/twm-data.c" "$ANCHOR/dso.c" \
 	-Wl,--start-group \
 	"$LIB/libm.a" \
 	-Wl,--end-group \

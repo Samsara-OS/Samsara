@@ -363,16 +363,41 @@ int main(int argc, char** argv) {
     if (!g_log) g_log = stderr;
     const char* display = argc > 1 ? argv[1] : kDisplay;
 
+    /* `-q` / `--quiet`: set the background and stop.
+     *
+     * What a session needs from this program is one thing: the background
+     * pixel handed to the server. Everything past it in this file --
+     * `event_probe`, the keypress watch, the pointer trace -- is a diagnostic,
+     * and every one of them spends server round trips: the keypress watch
+     * alone asks the server for events every 25 milliseconds for five
+     * seconds, which is exactly the window in which a session is starting a
+     * manager and a client and the pointer is moving. A session that carries
+     * diagnostics it did not ask for is a session that starts sluggish and
+     * has to be believed about the reason, so the flag skips them.
+     *
+     * Given without a flag, by a person, the probes run: that is what they
+     * are for. */
+    int quiet = 0;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "-q") || !strcmp(argv[i], "--quiet")) {
+            quiet = 1;
+        }
+    }
+
     /* What the pointer is expected to do, as `dx,dy` pairs after the display.
      *
-     * Parsed by hand rather than with `sscanf`, which is not in this library.
-     * The pairs are read into fixed arrays so the rest of the program never has
-     * to care whether there were any. */
+     * Parsed by hand rather than with `sscanf`, which is not in this library. */
     int expected_dx[64];
     int expected_dy[64];
     int given_n = 0;
     for (int i = 2; i < argc && given_n < 64; i++) {
         const char* a = argv[i];
+        if (*a == '-') {
+            /* A flag, not an `dx,dy` pair: the pair form is a sign followed by
+             * digits, and a bare flag parsed as one would read as a zero move
+             * and be silently forgotten. */
+            if (!strcmp(argv[i], "-q") || !strcmp(argv[i], "--quiet")) continue;
+        }
         int dx = 0, dy = 0;
         /* A sign for each axis, separately.
          *
@@ -537,7 +562,7 @@ int main(int argc, char** argv) {
     /* Run before anything is painted, so a display that cannot tell this client
      * about its own window is reported before the report that follows it is
      * mistaken for the display working. */
-    event_probe(dpy, screen);
+    if (!quiet) event_probe(dpy, screen);
 
     XSetForeground(dpy, gc, pixel);
     XFillRectangle(dpy, root, gc, 0, 0, width, height);
@@ -643,14 +668,13 @@ int main(int argc, char** argv) {
      * the same, and the reason to ask is that a server which opens a keyboard
      * device and never receives anything looks exactly like a server whose
      * keyboard works.
-     *
      * Asked as *events* rather than as a polled keymap, because a keypress is
      * not a state a program can catch by looking. It is down and it is up, and
      * between a machine that reports the change and the next time a program
      * looks, it is over. Polling the keymap samples a keyboard that spends its
      * life in the gap; asking to be told is the only way to see every press.
      */
-    {
+    if (!quiet) {
         int got = 0, got_code = 0;
         /* Exposure stays selected. This loop's own mask used to be set back to
          * `NoEventMask` when it finished, which is the correct thing for a
@@ -715,7 +739,7 @@ int main(int argc, char** argv) {
      * written to it, so a row of numbers is not trustworthy evidence of
      * anything. A verdict of two letters is.
      */
-    {
+    if (!quiet) {
         int screen_num = DefaultScreen(dpy);
         Window r = RootWindow(dpy, screen_num);
         const int origin_x = 10, origin_y = 10;
@@ -872,7 +896,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    event_probe(dpy, screen);
+    if (!quiet) event_probe(dpy, screen);
 
     XFreeGC(dpy, gc);
     XCloseDisplay(dpy);

@@ -1572,6 +1572,7 @@ pub fn waitpid(cpid: usize) -> WaitResult {
         return WaitResult::Err(crate::abi::errno::EPERM);
     }
     let self_id = TaskId(cur);
+    let any_child = cpid == usize::MAX; // -1: any child, as POSIX spells it.
     let target = TaskId(cpid);
 
     let mut g = SCHED.lock();
@@ -1588,7 +1589,7 @@ pub fn waitpid(cpid: usize) -> WaitResult {
         .get(&target)
         .map(|t| t.parent == Some(self_id))
         .unwrap_or(false);
-    if !wants_child {
+    if !wants_child && !any_child {
         return if cpid == cur {
             WaitResult::Err(crate::abi::errno::ECHILD)
         } else {
@@ -1596,9 +1597,39 @@ pub fn waitpid(cpid: usize) -> WaitResult {
         };
     }
 
+    // "Any child": the oldest reaped child first, then a live one to block on.
+    // Without the zombie scan a shell reaping with `waitpid(-1, ...)` would get
+    // ESRCH for every child it already buried and could never collect a single
+    // one of them -- which shows up as a SIGCHLD handler asking forever and a
+    // prompt that never comes back.
+    if any_child {
+        if let Some((&tid, &(owner, status))) = g
+            .zombies
+            .iter()
+            .find(|(_t, &(owner, _))| owner == self_id)
+        {
+            g.zombies.remove(&tid);
+            return WaitResult::Reaped(status);
+        }
+    }
+    let child = if any_child {
+        g.tasks
+            .iter()
+            .find_map(|(&tid, t)| (t.parent == Some(self_id)).then_some(tid))
+    } else {
+        g.tasks
+            .get(&target)
+            .map(|t| t.parent == Some(self_id))
+            .unwrap_or(false)
+            .then_some(target)
+    };
+
     // Live child: block and hand the CPU back; the child's exit will wake us.
+    let Some(child) = child else {
+        return WaitResult::Err(crate::abi::errno::ECHILD);
+    };
     g.tasks.get_mut(&self_id).expect("unknown task").state = State::Blocked;
-    g.waiters.push((self_id, target));
+    g.waiters.push((self_id, child));
     drop(g);
     crate::log::kdebug!(
         "sched: waitpid {:?} blocking on kernel task {:?}",
