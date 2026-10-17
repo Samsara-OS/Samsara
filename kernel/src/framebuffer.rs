@@ -247,11 +247,34 @@ pub fn fb_taker_task() -> usize {
 /// `fdtab::close_all`, which is where this is called from. A task that never
 /// took the fb reaches it and changes nothing, which is the whole contract: the
 /// release answers a question about a mapping this task actually held.
+///
+/// The release also rings the console's bell, figuratively. The terminal
+/// emulator stands down while the display is away and repaints on the next
+/// draw that finds the device free again -- but nothing puts a draw in its
+/// queue just because the holder left: an idle prompt has long since blinked
+/// its cursor out, its polling is parked on nothing the kernel can reach, and
+/// so the person who ended the session was left staring at the session's last
+/// frame with a working terminal behind it, which reads as "there is no way
+/// back" rather than "nothing has drawn yet". SIGWINCH to the console tenant
+/// is the wake that comes with a redraw already attached: the shell's handler
+/// for it redraws its prompt line, and that line's draw is what catches the
+/// terminal up. The same signal arrives at every boot twice already (the
+/// tenant's own birth sets its pty size), so the delivery path and the
+/// handler it lands in are both proven on this exact pipe.
 pub fn fb_taker_release(pid: usize) {
-    let mut g = FB_TAKER.lock();
-    if *g == Some(pid) {
+    {
+        let mut g = FB_TAKER.lock();
+        if *g != Some(pid) {
+            return;
+        }
         crate::log::kdebug!("framebuffer: released by pid {}", pid);
         *g = None;
+    }
+    // Out from under the record before signalling, so a handler that draws
+    // and asks for the taker reads "display free", not "about to be free".
+    let tenant = crate::user::CONSOLE_TENANT.load(core::sync::atomic::Ordering::Relaxed);
+    if tenant != 0 && tenant != pid {
+        crate::sig::kill(tenant as u64, crate::sig::SIGWINCH);
     }
 }
 
