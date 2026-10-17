@@ -139,6 +139,10 @@ pub const SS_DISABLE: u32 = 1 << 1;
 /// Minimum acceptable alternate stack size.
 pub const SIGSTKSZ_MIN: usize = 512;
 /// Minimum stack region a single delivery needs (guard + frame + restorer).
+/// Whole stack consumption of one delivery: the 192-byte frame itself, the
+/// restorer word below it, and a word of headroom. `deliver` places the
+/// frame base this far below the interrupted rsp (plus one extra word so the
+/// restorer and the handler's stack start below the frame, never on it).
 pub const SIGFRAME_TOTAL: usize = 200 + 8;
 
 /// `sigprocmask` `how` values.
@@ -556,11 +560,14 @@ pub fn sigaction(
 }
 
 /// Change the blocked-signal mask.
+///
+/// `how` is ignored when no new set is supplied: Linux accepts
+/// `sigprocmask(SIG_BLOCK, NULL, &old)` purely as a query, and so does mlibc's
+/// thread init, which asks for the current mask as a plain
+/// `SIG_BLOCK, NULL, old` call. Refusing that would make every threaded
+/// program believe it starts with a confused mask.
 pub fn sigprocmask(task: usize, how: u64, set: Option<u64>, old: Option<&mut u64>) -> i64 {
     if how > SIG_SETMASK {
-        return crate::abi::errno::EINVAL;
-    }
-    if set.is_none() && how != SIG_SETMASK {
         return crate::abi::errno::EINVAL;
     }
     let mut s = STATES.lock();
@@ -720,17 +727,18 @@ fn region_mapped(addr: usize, len: usize) -> bool {
     true
 }
 
-/// Choose the handler stack for a delivery: the alternate stack when asked
-/// for (and configured), otherwise the process's normal stack. Returns the
-/// handler's `rsp` and whether delivery happened on the alternate stack.
+/// Choose the handler stack for a delivery. Returns the *frame base*: the
+/// address the [`SigFrame`] itself will be written at, and whether delivery
+/// happened on the alternate stack. The handler never runs at the frame base
+/// -- it runs 8 below it, see `deliver`.
 fn stack_slot(st: &SigState, frame: &TrapFrame, want_alt: bool) -> Option<(usize, bool)> {
     let try_alt = |st: &SigState| -> Option<usize> {
         let alt = st.alt_stack?;
-        if (alt.ss_flags & SS_DISABLE) != 0 || alt.ss_size < SIGFRAME_TOTAL {
+        if (alt.ss_flags & SS_DISABLE) != 0 || alt.ss_size < SIGFRAME_TOTAL + 8 {
             return None;
         }
-        let x = (alt.ss_base + alt.ss_size - SIGFRAME_TOTAL) & !7;
-        if region_mapped(x - 200, SIGFRAME_TOTAL) {
+        let x = (alt.ss_base + alt.ss_size - SIGFRAME_TOTAL - 8) & !7;
+        if region_mapped(x - 8, SIGFRAME_TOTAL) {
             Some(x)
         } else {
             None
@@ -741,8 +749,8 @@ fn stack_slot(st: &SigState, frame: &TrapFrame, want_alt: bool) -> Option<(usize
             return Some((x, true));
         }
     }
-    let x = (frame.rsp as usize - SIGFRAME_TOTAL) & !7;
-    if region_mapped(x - 200, SIGFRAME_TOTAL) {
+    let x = (frame.rsp as usize - SIGFRAME_TOTAL - 8) & !7;
+    if region_mapped(x - 8, SIGFRAME_TOTAL) {
         return Some((x, false));
     }
     if let Some(x) = try_alt(st) {
@@ -756,7 +764,7 @@ fn stack_slot(st: &SigState, frame: &TrapFrame, want_alt: bool) -> Option<(usize
 /// caller-side) when no usable stack exists.
 fn deliver(st: &mut SigState, frame: &mut TrapFrame, sig: u32, handler: usize) -> bool {
     let action = st.actions[sig as usize];
-    let (x, on_alt) = match stack_slot(st, frame, (action.sa_flags & SA_ONSTACK) != 0) {
+    let (fbase, on_alt) = match stack_slot(st, frame, (action.sa_flags & SA_ONSTACK) != 0) {
         Some(v) => v,
         None => {
             crate::log::kwarn!(
@@ -774,12 +782,25 @@ fn deliver(st: &mut SigState, frame: &mut TrapFrame, sig: u32, handler: usize) -
         old_blocked | (1u64 << sig)
     };
     st.blocked = handler_mask;
-    st.frame_base = Some(x - 200); // SigFrame starts 200 bytes below the rsp
+    st.frame_base = Some(fbase);
 
+    // Layout is the Linux rt_sigframe shape, and the shape is not cosmetic:
+    // it decides whether a handler can destroy its own saved context. The
+    // frame occupies [fbase, fbase+192) and the handler enters with rsp at
+    // `fbase - 8`, where the restorer word sits -- so the handler's stack
+    // grows *downward, away from* the frame, and its opening pushes can
+    // never reach the saved ucontext. The shape this replaces had the frame
+    // in [fbase-200, fbase-8) with the handler's rsp *above* the frame
+    // pointing at a restorer word inside it: every handler that pushed more
+    // than one register (any real one -- its prologue saves rbx/rbp/r12-r15)
+    // wrote its own saves over ss, then rsp, then rflags, then cs, then the
+    // saved rip, and `sigreturn` then faithfully copied that wreckage back
+    // into the return frame and sysretted into it -- a deterministic wild
+    // fetch on every process whose handler ran deep (bash reaping SIGCHLD
+    // mid-pselect was the reliable one).
     let saved: &[u8] = unsafe { core::slice::from_raw_parts(frame as *const TrapFrame as *const u8, TRAP_FRAME_SIZE) };
-    let ub = x - 200;
     unsafe {
-        let f = ub as *mut SigFrame;
+        let f = fbase as *mut SigFrame;
         core::ptr::addr_of_mut!((*f).magic).write(SIGFRAME_MAGIC);
         core::ptr::addr_of_mut!((*f).flags).write(if on_alt { SS_ONSTACK as u64 } else { 0 });
         core::ptr::addr_of_mut!((*f).mask).write(old_blocked);
@@ -787,20 +808,22 @@ fn deliver(st: &mut SigState, frame: &mut TrapFrame, sig: u32, handler: usize) -
         core::ptr::addr_of_mut!((*f).pad).write(0);
         let uc = core::ptr::addr_of_mut!((*f).ucontext) as *mut u8;
         core::ptr::copy_nonoverlapping(saved.as_ptr(), uc, TRAP_FRAME_SIZE);
-        *(x as *mut u64) = action.sa_restorer as u64;
+        *((fbase - 8) as *mut u64) = action.sa_restorer as u64;
     }
-    // Land in the handler: rdi = signal number, rsp = the configured stack
-    // with the restorer sitting on top of it.
+    // Land in the handler: rdi = signal number, rsp = 8 below the frame with
+    // the restorer on top of *that* stack, so the handler's exit `ret` pops
+    // the restorer and the restorer's SIGRETURN finds the frame via
+    // `st.frame_base`.
     frame.rax = 0;
     frame.rdi = sig as u64;
     frame.rip = handler as u64;
-    frame.rsp = x as u64;
+    frame.rsp = (fbase - 8) as u64;
     crate::log::kdebug!(
         "sig: delivering sig {} to pid {} (handler {:#x}, rsp {:#x})",
         sig,
         current_id_msg(),
         handler,
-        x
+        fbase - 8
     );
     true
 }

@@ -228,9 +228,14 @@ extern "x86-interrupt" fn page_fault(frame: InterruptFrame, error: u64) {
     let cr2: usize;
     unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack)) };
     raw_diag(b"PF", cr2, error as usize, frame.rip);
-    // Full register dump: the values below are the live GP registers at
-    // fault time (x86-interrupt ABI keeps them in-place on the stack).
-    let mut regs: [usize; 15] = [0; 15];
+    // Full register dump, written straight into the static. Written directly
+    // rather than through a local: a stack local gives the optimizer a
+    // slot it believes the asm never touches (the options(nomem) there), and
+    // a slot it believes is dead is a slot it may hand to something else
+    // before the copy below reads it -- an artifact that has shown up here
+    // as a perfectly zeroed register dump next to a fault whose register
+    // file could not plausibly have held one.
+    let dst = (&raw mut REG_DUMP) as *mut [usize; 15] as usize;
     unsafe {
         asm!(
             "mov [{out} + 0x00], rax",
@@ -248,10 +253,9 @@ extern "x86-interrupt" fn page_fault(frame: InterruptFrame, error: u64) {
             "mov [{out} + 0x60], r13",
             "mov [{out} + 0x68], r14",
             "mov [{out} + 0x70], r15",
-            out = in(reg) (&regs as *const [usize;15]) as usize,
+            out = in(reg) dst,
             options(nomem)
         );
-        core::ptr::write_volatile(&raw mut REG_DUMP, regs);
     }
     crate::log::kerror!(
         "#PF rip={:#x} cr2={:#x} err={:#x} rsp={:#x} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x}",
@@ -273,6 +277,43 @@ extern "x86-interrupt" fn page_fault(frame: InterruptFrame, error: u64) {
         },
         unsafe{REG_DUMP[6]}, unsafe{REG_DUMP[13]}, unsafe{REG_DUMP[12]},
     );
+    // Trap-frame forensics. When the fault interrupted a task that was inside
+    // a syscall, the entry stub still holds that syscall's frame at the top of
+    // this task's kernel stack: +112 is the syscall number, +120 the user rip
+    // the frame intends to return to, +144 the user rsp. Reading those slots
+    // is the one test that splits "the kernel saved a bad frame" from "the
+    // kernel saved a good frame and restored a bad one": restoring runs
+    // through RCX/RDX/R11 on the sysret path, and if the frame's rip agrees
+    // with the faulting rip the frame itself already carried the corruption,
+    // while a frame running a *correct* faulting rip gets its corruption from
+    // between entry and exit. If the rip slot matches frame.rip the trap frame
+    // itself was already the bad copy; if the fault occurred ON returning from
+    // the frame, the value the stub popped differed from the fault address.
+    let ktop = crate::task::sched::current_kstack_top();
+    let kframe = ktop - crate::task::context::SYSCALL_FRAME_SIZE;
+    unsafe {
+        let nr = core::ptr::read_volatile((kframe + 112) as *const usize);
+        let frip = core::ptr::read_volatile((kframe + 120) as *const usize);
+        let frsp = core::ptr::read_volatile((kframe + 144) as *const usize);
+        let frflags = core::ptr::read_volatile((kframe + 136) as *const usize);
+        let fcs = core::ptr::read_volatile((kframe + 128) as *const usize);
+        crate::log::kerror!(
+            "#PF trap-frame: nr={} rip={:#x} rsp={:#x} cs={:#x} rflags={:#x} kframe={:#x} curr={:#x}",
+            nr, frip, frsp, fcs, frflags, ktop, crate::task::sched::current_kstack_top()
+        );
+        // Named register slots of the frame the stub will pop, so a frame
+        // that was corrupted before the fault (stale, smashed, or written
+        // with a shifted layout) reads differently from a frame that was
+        // healthy at entry and the fault is a plain in-syscall page fault.
+        let slots = [
+            ("rax", 0u64), ("rbx", 96), ("nr", 112), ("rip", 120),
+            ("cs", 128), ("rflags", 136), ("rsp", 144), ("ss", 152),
+        ];
+        for (name, off) in slots {
+            let v = core::ptr::read_volatile((kframe + off as usize) as *const usize);
+            crate::log::kerror!("#PF frame[{}] = {:#x}", name, v);
+        }
+    }
     handle_user_fault(frame, cr2, error);
     die("unhandled page fault", error);
 }
