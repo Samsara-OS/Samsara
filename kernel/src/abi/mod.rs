@@ -1650,7 +1650,9 @@ fn sys_read(fd: u64, buf: u64, len: u64, _a3: u64, _a4: u64, _a5: u64) -> i64 {
     };
     loop {
         match crate::vfs::fdtab::read(task, fd as usize, mem) {
-            Ok(n) => return n as i64,
+            Ok(n) => {
+                return n as i64;
+            }
             Err(e) if e.is_interrupted() => {
                 // `EINTR`: retry transparently when every deliverable signal
                 // requested `SA_RESTART`, otherwise surface it.
@@ -1660,7 +1662,9 @@ fn sys_read(fd: u64, buf: u64, len: u64, _a3: u64, _a4: u64, _a5: u64) -> i64 {
                 }
                 return crate::abi::errno::EINTR;
             }
-            Err(e) => return e.into(),
+            Err(e) => {
+                return e.into();
+            }
         }
     }
 }
@@ -5544,8 +5548,27 @@ fn sys_pselect6(
         Ok(t) => t,
         Err(e) => return e,
     };
+    // With a caller-supplied mask, `pselect` is `SIG_SETMASK`-swap, wait,
+    // swap-back. The swap is not atomic with the wait the way a true
+    // `pselect(2)` is, but signal arrival during the wait still wakes it (see
+    // `wait_on_polls`'s signal check), so a caller is not left sleeping through
+    // a signal that should have rung it. An unreadable mask is refused before
+    // any state changed, so the caller's blocked set survives the failure.
+    let mut prev = 0u64;
     if sigmask != 0 {
-        return crate::abi::errno::ENOSYS;
+        let mut want = 0u64;
+        if !unsafe { read_u64(sigmask, &mut want) } {
+            return crate::abi::errno::EFAULT;
+        }
+        if crate::sig::sigprocmask(
+            task,
+            crate::sig::SIG_SETMASK,
+            Some(want),
+            Some(&mut prev),
+        ) < 0
+        {
+            return crate::abi::errno::EINVAL;
+        }
     }
 
     // One fd_set is 128 bytes of bitmap. Reject an out-of-range descriptor
@@ -5622,6 +5645,13 @@ fn sys_pselect6(
     }
 
     let ret = wait_on_polls(task, &mut polls, tmo);
+
+    // Whatever the wait said, the caller's mask goes back first: a mask is
+    // pselect's second promise, and losing it because the poll timed out would
+    // leave a shell running with a mask nobody installed.
+    if sigmask != 0 {
+        crate::sig::sigprocmask(task, crate::sig::SIG_SETMASK, Some(prev), None);
+    }
     if ret < 0 {
         return ret;
     }
