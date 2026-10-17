@@ -458,6 +458,14 @@ pub fn enter_scheduler() -> ! {
     // first context switch, so CR3 is only rewritten when it actually changes.
     ACTIVE_CR3.store(crate::memory::vmm::kernel_root(), Ordering::Release);
     loop {
+        // A dead console tenant asked for a respawn while it ended. Spawned
+        // here rather than at the exit site: this is the one context with no
+        // current user task, so the newborn login prompt lands the way a boot
+        // spawn does -- root, no parent, its own standard descriptors. The
+        // check is one atomic load per pass.
+        if crate::user::console_tenant_exit_pending.load(Ordering::Acquire) {
+            crate::user::respawn_console_tenant();
+        }
         match pick_next() {
             Some(id) => do_switch(id),
             None => {
@@ -881,6 +889,7 @@ pub fn terminate(pid: usize, status: i32) {
     crate::vfs::fdtab::close_all(pid);
     crate::cred::drop_creds(pid);
     crate::sig::drop_state(pid);
+    crate::user::record_console_tenant_exit(pid);
     // The user address space goes back to the allocator here too. Without it a
     // process killed by another one -- rather than exiting on its own -- leaked
     // exactly as much as one that exited, which is the same bug on a path that is
@@ -1273,6 +1282,7 @@ pub fn exit_current(status: i32) -> ! {
         crate::vfs::fdtab::close_all(cur);
         crate::cred::drop_creds(cur);
         crate::sig::drop_state(cur);
+        crate::user::record_console_tenant_exit(cur);
     }
 
     // Free the user address space, while this process is still running in it.
