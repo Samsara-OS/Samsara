@@ -473,11 +473,9 @@ pub(crate) const PROGRAMS: [Program; 34] = [
         root: false,
         image: include_bytes!("../../target/user-xinit.elf"),
     },
-    // feh, the image viewer -- and the wallpaper-setter -- at the end of the
-    // codec chain this tree staged: libpng and libjpeg decode, imlib2 renders,
-    // and this one owns the window and the event loop. Browsing is a window;
-    // the wallpaper is a root-window blit, which is the other thing the
-    // viewer's menu entry and the session start both ask it for.
+    // feh, the image viewer, at the end of the codec chain this tree staged:
+    // libpng and libjpeg decode, imlib2 renders, and this one owns the window
+    // and the event loop.
     //
     // Not started by the kernel, for the same reasons twm and st are not: it
     // opens a display, and a display takes about twenty seconds to bind one.

@@ -18,3 +18,4 @@
 /DONTTOUCH.md
 /scripts
 __pycache__/
+/user/xkb-data.c

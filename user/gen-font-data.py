@@ -23,8 +23,9 @@ Run `./ports/freefont/build.sh` first: this reads what that installed, and does
 not fetch anything itself. A generator that fetched its own input would make the
 result depend on the network rather than on the tree.
 
-The output is checked in rather than generated during the build, so `init.c`
-compiles on its own and the byte-for-byte result is reviewable. Regenerate with
+The output is a build output: `.gitignore` carries it and the Makefile
+regenerates before anything compiles against it, so a fresh tree builds the
+same bytes from the tree alone. Regenerate by hand with
 
     ./user/gen-font-data.py
 

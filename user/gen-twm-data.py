@@ -14,8 +14,9 @@ rest of the tree (`menus/`, `t/`) is optional samples it is free not to have.
 See the comments in user/twmrc.samsara for why the fonts are named rather than
 spelled out.
 
-The output is checked in rather than generated during the build, so `init.c`
-compiles on its own and the byte-for-byte result is reviewable. Regenerate with
+The output is a build output: `.gitignore` carries it and the Makefile
+regenerates before anything compiles against it, so a fresh tree builds the
+same bytes from the tree alone. Regenerate by hand with
 
     ./user/gen-twm-data.py
 

@@ -20,8 +20,9 @@ script turns the vendored tree into a C source file: one array of the
 concatenated contents, plus a table of path and offset, which is what
 `user/init.c` walks.
 
-The output is checked in rather than generated during the build, so `init.c`
-compiles on its own and the byte-for-byte result is reviewable. Regenerate with
+The output is a build output: `.gitignore` carries it and the Makefile
+regenerates before anything compiles against it, so a fresh tree builds the
+same bytes from the tree alone. Regenerate by hand with
 
     ./user/gen-xkb-data.py
 

@@ -225,7 +225,7 @@ fn seed_userland() {
     // here for the display server alone, and are the kernel's because the
     // server is placed before user space runs; `user/init.c` also creates them,
     // and its `mkdir` then finds them already there and says nothing.
-    for d in ["/bin", "/test", "/usr", "/usr/bin", "/usr/share", "/usr/share/feh"] {
+    for d in ["/bin", "/test", "/usr", "/usr/bin"] {
         let _ = vfs::create_as(d, vfs::NodeKind::Dir, 0, 0, 0o755);
     }
 
@@ -304,18 +304,6 @@ fn seed_userland() {
     // feh, the image viewer, next to the display world it belongs to.
     place(crate::user::PROGRAMS[crate::user::PROG_FEH].image, "/usr/bin/feh");
 
-    // The wallpaper: the desktop's own image, carried as data and not as a
-    // program image, which is the whole reason it is placed here by a literal
-    // `include_bytes` rather than coming through the PROGRAMS table -- a
-    // member of that table is a process the kernel names and can start, and a
-    // JPEG is neither. feh decodes and blits it onto the root window; the
-    // placement is kernel work because there is no filesystem image outside
-    // the kernel to carry it in (see gen-twm-data.py for the same argument
-    // with the window manager's configuration in place of the picture).
-    place(
-        include_bytes!("../../user/wallpaper.jpg"),
-        "/usr/share/feh/wallpaper",
-    );
     place(crate::user::PROGRAMS[crate::user::PROG_FASTFETCH].image, "/bin/fastfetch");
 
     // The self-test programs, under `/test` rather than `/bin`.
