@@ -350,8 +350,8 @@ impl CharDevice for FbDevice {
     /// already true, and refused otherwise rather than quietly ignored.
     fn ioctl(&self, cmd: u32, data: &mut [u8]) -> Result<(), FsError> {
         use crate::abi::framebuffer_ioctl::{
-            FbFixScreeninfo, FbVarScreeninfo, FBIOGET_FSCREENINFO, FBIOGET_VSCREENINFO,
-            FBIOPAN_DISPLAY, FBIOPUT_VSCREENINFO,
+            FbFixScreeninfo, FbVarScreeninfo, FBIOGET_FBTAKER, FBIOGET_FSCREENINFO,
+            FBIOGET_VSCREENINFO, FBIOPAN_DISPLAY, FBIOPUT_VSCREENINFO,
         };
 
         let Some(fb) = crate::framebuffer::get() else {
@@ -364,6 +364,28 @@ impl CharDevice for FbDevice {
         let var_len = core::mem::size_of::<FbVarScreeninfo>();
 
         match cmd {
+            FBIOGET_FBTAKER => {
+                // Two u32s, in one answer, and no separate "query whether the
+                // holder is the terminal": the two halves belong to one holding
+                // decision, and splitting them across requests would let them
+                // disagree. `0` for the holder is a real answer and not an
+                // error code: "nobody holds the display" is exactly the state
+                // both consumers want to distinguish from "still taken".
+                if data.len() < 8 {
+                    return Err(FsError::Invalid);
+                }
+                let taker = crate::framebuffer::fb_taker_task();
+                let terminal: u32 = if taker != 0
+                    && crate::framebuffer::is_console_terminal(taker as usize)
+                {
+                    1
+                } else {
+                    0
+                };
+                data[..4].copy_from_slice(&(taker as u32).to_le_bytes());
+                data[4..8].copy_from_slice(&(terminal).to_le_bytes());
+                Ok(())
+            }
             FBIOGET_VSCREENINFO => {
                 // Length-checked against the kernel's own struct, so a mismatch
                 // with the caller's idea of the layout is reported rather than

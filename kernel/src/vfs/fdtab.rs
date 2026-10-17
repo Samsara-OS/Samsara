@@ -529,4 +529,11 @@ pub fn close_all(task: usize) {
             h.node.on_close();
         }
     }
+    // Returning the display to the system if this task was drawing on it.
+    //
+    // Both teardown routes that matter -- a clean exit and a kill -- come
+    // through here, so one hook covers `Xfbdev` finishing and `xinit`'s
+    // SIGKILL at teardown alike. A task that never took the fb reaches this and
+    // changes nothing.
+    crate::framebuffer::fb_taker_release(task);
 }

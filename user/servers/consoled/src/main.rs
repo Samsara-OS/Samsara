@@ -20,6 +20,62 @@ use nutcracker_rt::{println, syscall};
 /// fresh, unrelated pair on every open. See the comment at the open below.
 const MASTER: &str = "/dev/ptmx0";
 
+/// `FBIOGET_FBTAKER`: the kernel's answer to "who holds the display". Two
+/// u32s: the holder's pid (zero for nobody), and whether that holder is the
+/// console terminal -- the terminal the kernel itself spawned for the
+/// console pty, so the pair names the holder's *job*, not just its pid.
+const FBIOGET_FBTAKER: u32 = 0x4620;
+
+/// The fb device, opened only to ask that question about it.
+const FBDEV: &str = "/dev/fb0";
+
+/// Whether the display is currently held by a record that is not the console
+/// terminal -- i.e. a display session -- and console keystrokes should
+/// therefore go nowhere.
+///
+/// Keystrokes always also reaching the shell has a failure mode that reads
+/// like a jam: a person typing into the session is typing into the console
+/// shell at the same time, blind. An `exit` or a control character typed for
+/// an application inside the session can end the login shell that is waiting
+/// underneath -- the shell that has the console pty's slave open -- and then
+/// every later keystroke is written into a pipe with no reader on the far
+/// end. The pipe fills, the writer that feeds it blocks, and the console is
+/// dead while the session keeps working: exactly "everything else works but
+/// I cannot type".
+///
+/// So the feed stops while a non-terminal holder is on the display, and
+/// resumes by itself when that record is gone.
+///
+/// The answer names the console terminal from the kernel side -- the kernel
+/// spawned it, so its record is definitive rather than inferred. An earlier
+/// version of this strconv tried to learn which holder was the terminal by
+/// remembering the first holder it saw, and there was nothing in the system
+/// that made that correct: boot self-tests took the display briefly on the
+/// way past, and a holder of `0` meant "learned nothing" on the same value a
+/// released display reports -- so at a first keystroke either a test's pid or
+/// nothing could be recorded as "the terminal", and thereafter a display
+/// session either interrupted it or read through as "same". That
+/// shape-detection is what the kernel's own spawn record replaces here.
+fn session_holds_display() -> bool {
+    let Ok(fd) = syscall::open(FBDEV, syscall::O_RDONLY, 0) else {
+        // No device to ask leaves no basis for dropping input.
+        return false;
+    };
+    let mut answer: [u32; 2] = [0; 2];
+    let Ok(()) = syscall::ioctl(fd, FBIOGET_FBTAKER, &mut answer) else {
+        let _ = syscall::close(fd);
+        return false;
+    };
+    let _ = syscall::close(fd);
+
+    let (taker, is_terminal) = (answer[0], answer[1]);
+    // Nobody holds the display, or the console terminal does: feed as usual.
+    // Any other holder is a display session taking its own input from its own
+    // evdev readers, and the console's copy of those keystrokes is written to
+    // a shell that cannot see it -- nothing here is a loss.
+    taker != 0 && is_terminal == 0
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     println!("[consoled] console server online");
@@ -75,7 +131,23 @@ pub extern "C" fn _start() -> ! {
                 // `/dev/pts/0`. Anything else is logged as before.
                 if frame.from as u64 == syscall::EP_INPUTD {
                     if let Some(fd) = master {
-                        println!("[consoled] key @{}", syscall::uptime_ms());
+                        // A display session holding the device takes the
+                        // keystrokes it wants -- which are its own, delivered
+                        // by the evdev readers the session opened itself --
+                        // and the console's copy stops here: nothing is fed
+                        // into the pty, nothing piles up behind a shell that
+                        // no longer runs, and typing in the session cannot
+                        // reach a process that is not the one the person is
+                        // talking to.
+                        if session_holds_display() {
+                            continue;
+                        }
+                        // One line per keystroke buries the log. A person typing a
+                        // password produces a screenful of it, and everything
+                        // either of us wants to say is pushed off the end -- which
+                        // is part of why a fault in this path can go unnoticed.
+                        // The characters go to the pty and are visible on the
+                        // display, which is where they were going to be anyway.
                         let _ = syscall::write(fd, frame.payload());
                         continue;
                     }

@@ -159,6 +159,102 @@ pub struct FbGeometry {
 
 static FRAMEBUFFER: OnceCell<Framebuffer> = OnceCell::new();
 
+/// The task the kernel spawned as the console terminal, or `0` before it has.
+///
+/// The fb holder record is only one pid, and "someone else is drawing" is not
+/// yet a statement about *what* that someone is. But the system has exactly one
+/// program that is the display of the console -- `fbterm`, spawned at boot
+/// after `consoled` and `inputd` -- and the kernel knows its task id because it
+/// chose the task. Set here, at spawn, is what turns "does someone other than
+/// the console's own terminal hold the display" into a question with a
+/// definite answer, which is the one `FBIOGET_FBTAKER` reports two fields for
+/// (holder, and whether the holder is the terminal).
+static CONSOLE_TERMINAL: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Record which task is the console terminal, at its spawn.
+pub fn set_console_terminal(pid: usize) {
+    CONSOLE_TERMINAL.store(pid, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether `pid` is the console terminal, once one has been named at all. An
+/// unnamed terminal makes every pid "not the terminal" -- a `false` is exactly
+/// the answer that notices a display session, so an unbooted record errs on
+/// that side.
+pub fn is_console_terminal(pid: usize) -> bool {
+    let named = CONSOLE_TERMINAL.load(core::sync::atomic::Ordering::Relaxed);
+    named != 0 && named == pid
+}
+
+// Who is drawing on the framebuffer, and display hand-off.
+//
+// The kernel console is detached at boot and the fb goes to whoever maps it,
+// but nothing else changed: the terminal that mapped it first keeps repainting
+// its text while a display server that mapped it later paints the same pixels,
+// and what a person sees is two programs fighting over one screen.
+//
+// The tracker answers one question: "when I go to paint, has someone else
+// mapped the device since I did?" A mapper that is not the one already noted --
+// `DEVICE_MMAP` on `/dev/fb0` -- becomes the taker, and the previous taker sees
+// the change over `FBIOGET_FBTAKER` and stands down. On the taker's exit, or
+// whenever it stops holding the device, the field clears and the terminal
+// repaints everything: what it had queued while standing down was its own
+// terminal state, and none of it was lost, only unrendered.
+//
+// Ownership is advisory, not a lock: the device is one mapping and nothing
+// stops two takers racing. It arbitrates the pair the system actually runs --
+// one terminal emulator and one display server -- and it does that correctly,
+// which a harder scheme cannot claim to while there is no compositing stage
+// to drive.
+static FB_TAKER: crate::sync::Spinlock<Option<usize>> = crate::sync::Spinlock::new(None);
+
+/// Take over the framebuffer for `pid`, noting who lost it (for logs only).
+pub fn fb_taker_take(pid: usize) {
+    let mut g = FB_TAKER.lock();
+    match *g {
+        Some(prev) if prev == pid => {}
+        Some(prev) => {
+            crate::log::kdebug!(
+                "framebuffer: taken from pid {} by pid {}",
+                prev,
+                pid
+            );
+            *g = Some(pid);
+        }
+        None => {
+            crate::log::kdebug!("framebuffer: taken by pid {}", pid);
+            *g = Some(pid);
+        }
+    }
+}
+
+/// The taker of the framebuffer, if another task currently holds it.
+///
+/// `pid` here is the asking task: the answer it renders from is "someone else
+/// has the device since I last looked", which is `Some(taker)` when `taker`
+/// differs, and it keeps repainting when the answer is its own or nothing.
+/// Returning the taker itself rather than a bare flag is what makes that
+/// comparison possible without a second call.
+/// The taker record itself: the scheduler pid of whoever holds the display, or
+/// `0`. Answered verbatim so the caller can compare against its own `GET_PID`.
+pub fn fb_taker_task() -> usize {
+    FB_TAKER.lock().unwrap_or(0)
+}
+
+/// Return the framebuffer to whoever had it before `pid`.
+///
+/// Both exit paths (a clean `exit` and a `kill`) go through
+/// `fdtab::close_all`, which is where this is called from. A task that never
+/// took the fb reaches it and changes nothing, which is the whole contract: the
+/// release answers a question about a mapping this task actually held.
+pub fn fb_taker_release(pid: usize) {
+    let mut g = FB_TAKER.lock();
+    if *g == Some(pid) {
+        crate::log::kdebug!("framebuffer: released by pid {}", pid);
+        *g = None;
+    }
+}
+
 /// Bring up the framebuffer from the Multiboot2 tag, if the mode is usable.
 ///
 /// Returns whether a framebuffer is now active.

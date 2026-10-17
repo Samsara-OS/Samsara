@@ -1778,6 +1778,26 @@ pub mod framebuffer_ioctl {
     /// Pan the display within its virtual screen. Linux's request number.
     pub const FBIOPAN_DISPLAY: u32 = 0x4606;
 
+    /// Which task, if any, has the framebuffer through a recent `DEVICE_MMAP`;
+    /// answered from `framebuffer`'s taker record as *two* `u32`s: the holder's
+    /// scheduler pid, and whether that holder is the console terminal -- `0`
+    /// for none of either. An extension number (`0x4620` sits past the kernel's
+    /// `0x4615`) rather than a Linux request: no Linux program asks it, and
+    /// this device does not pretend a Linux program's semantics it does not
+    /// keep.
+    ///
+    /// Both fields joined in one answer because the askers make the holding
+    /// decision from the pair, not from either half. A terminal emulator
+    /// standing down reads the holder against its own `GET_PID`; the console
+    /// server deciding whether keystrokes still go to the console reads the
+    /// pair: he holds it and he is the console terminal means the console
+    /// speaks; he holds it and he is not means a display session is running
+    /// and any keystroke the session's own readers do not take is noise for
+    /// the shell. The task id the pid refers to is the one every user process
+    /// sees from `GET_PID`, so a comparison inside the caller needs no further
+    /// ABI.
+    pub const FBIOGET_FBTAKER: u32 = 0x4620;
+
     /// `FB_ACTIVATE_*`, the `activate` mask bits from `linux/fb.h`.
     ///
     /// These describe *how* the caller wants a mode applied, not what the mode
@@ -2147,6 +2167,7 @@ fn ioctl_arg_len(cmd: u32) -> Option<usize> {
             Some(core::mem::size_of::<FbVarScreeninfo>())
         }
         FBIOGET_FSCREENINFO => Some(core::mem::size_of::<FbFixScreeninfo>()),
+        FBIOGET_FBTAKER => Some(8),
         // Linux input devices, `_IO*('E', ...)`. Matched on the *type* field
         // rather than listed, because there are a couple of dozen requests and
         // they differ in size, and the size is the one thing the request already
@@ -2708,7 +2729,21 @@ fn sys_device_mmap(fd: u64, offset: u64, len: u64, prot: u64, _a5: u64, _a6: u64
     // optimization detail: a framebuffer is memory the device writes to behind
     // our back, so a cached mapping can show stale pixels indefinitely. This is
     // the same flag set the Rust runtime uses for `MAP_PHYS`.
-    let mut flags = crate::memory::vmm::USER_ACCESSIBLE | crate::memory::vmm::NO_EXECUTE;
+    //
+    // The comment above used to describe flags this function did not set. A
+    // write-back cached alias of the framebuffer is coherent with itself and
+    // with the CPU, and completely invisible to the display engine: a terminal
+    // emulator fills its buffer correctly, reads its own pixels back, and the
+    // screen never changes. Under TCG that happens to be masked, because the
+    // translated guest's stores land in host memory directly; under KVM, or on
+    // real hardware, the dirty lines sit in the CPU's cache and never leave it.
+    //
+    // So this is the same flag set the kernel's own console mapping uses in
+    // `framebuffer::install`, and for the same reason.
+    let mut flags = crate::memory::vmm::USER_ACCESSIBLE
+        | crate::memory::vmm::NO_EXECUTE
+        | crate::memory::vmm::CACHE_DISABLE
+        | crate::memory::vmm::WRITE_THROUGH;
     if prot & PROT_WRITE != 0 {
         flags |= crate::memory::vmm::WRITABLE;
     }
@@ -2717,6 +2752,20 @@ fn sys_device_mmap(fd: u64, offset: u64, len: u64, prot: u64, _a5: u64, _a6: u64
     // rounding here means a caller asking for an odd length still gets a
     // usable mapping rather than a page fault on its last page.
     let frames = (len as usize).div_ceil(crate::memory::pmm::FRAME_SIZE);
+
+    // The framebuffer is the one device whose map is a claim on the display.
+    // Anyone else's MMIO mapping (a server touching its device's registers) is
+    // private to its own driver and arbitrates nothing, so the fact of `mmap`
+    // alone is not the marker -- the node being `/dev/fb0` is. Resolving the
+    // name rather than remembering a node pointer keeps this correct even if
+    // the devfs entry is ever re-registered; an `mmap` is a rare enough call
+    // that the lookup cost is beside the point.
+    if let Ok(fbnode) = crate::vfs::resolve("/dev/fb0") {
+        if alloc::sync::Arc::ptr_eq(&node, &fbnode) {
+            crate::framebuffer::fb_taker_take(task);
+        }
+    }
+
     match crate::memory::user_map::map_phys(base_phys + offset, frames, flags) {
         Some(va) => va as i64,
         None => errno::EPERM,
