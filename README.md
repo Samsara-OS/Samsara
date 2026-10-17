@@ -5,9 +5,9 @@
 Samsara/Nutcracker is a 64-bit, POSIX-compliant microkernel-inspired monolithic kernel. It's a kernel and an official, author-written reference distro and operating system. Samsara is the kernel. Nutcracker is the userspace + ports tree.
 It does implement some extensions from Linux and BSD. It can run a decent amount of software. it can also run other cool stuff like X11 ported to it with very minimal to no patching at all. Samsara code is well commented and almost every line of code is explained. this is to preserve the mental model of the project. the project is intentionally thick commented on purpose.
 
-![Screenie](screenshots/screenshot1.jpg)<br>
-*Running fastfetch on a TTY terminal (FbTerm)*<br>
 ![Screenie](screenshots/screenshot2.jpg)<br>
+*Running fastfetch on a TTY terminal (FbTerm)*<br>
+![Screenie](screenshots/screenshot1.jpg)<br>
 *an X11 session runnning with TWM. alongside xeyes. and xclock. and ST (Suckless Terminal)*<br>
 ## Roadmap<br>
 ~~Improve and finish implementing Fbdev-like framebuffer~~<br>
