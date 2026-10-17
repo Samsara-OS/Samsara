@@ -1179,7 +1179,12 @@ pub static CONSOLE_TENANT: core::sync::atomic::AtomicUsize =
 /// A tenant task has ended and a respawn has not been handled yet. Set at
 /// exit only for a task whose id *is* the recorded tenant, so an unrelated
 /// process ending cannot make the console respawn gettys on its behalf.
-/// Cleared by the respawn.
+/// Cleared by the respawn, which runs in the one window a spawn has the
+/// boot-spawn shape: inside `exit_current`, after the dying task has left
+/// the scheduler tables and before the CPU is handed on. The scheduler's own
+/// loop is boot context only and is never re-entered, so that window is the
+/// last place that can spawn with no caller, no parent and its own
+/// descriptors.
 pub static console_tenant_exit_pending: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
@@ -1202,12 +1207,14 @@ pub fn record_console_tenant_exit(pid: usize) {
 
 /// Bring the login prompt back onto the console pty.
 ///
-/// Run from the scheduler's own context, where `current_task_id()` is `None`
-/// and a spawn lands exactly as a boot spawn does: root, no parent, fresh
-/// standard descriptors. Spawning it anywhere else would make the newborn a
-/// child of some live process, inheriting that caller's descriptors and
-/// dying with it -- a login prompt that lives and dies with an absent task's
-/// bookkeeping.
+/// Run from `exit_current`'s "no one owns the CPU" window: the dying task is
+/// already off the scheduler's tables, so every lookup a spawn makes for its
+/// caller -- credentials, directory, process group, parent -- reads "nothing"
+/// exactly the way it did on the boot path the first getty took. Spawning it
+/// anywhere else would make the newborn a child of some live process,
+/// inheriting that caller's descriptors and dying with it -- a login prompt
+/// that lives and dies with the bookkeeping of a process that had nothing to
+/// do with it.
 pub fn respawn_console_tenant() {
     console_tenant_exit_pending.store(false, core::sync::atomic::Ordering::Release);
     let slave = match crate::vfs::resolve(PTS_SLAVE_NODE) {

@@ -361,69 +361,52 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        /* What the session lives on, in the order that it dies, is the
-         * window manager, not the client. This is the arrangement every
-         * desktop user already knows: applications come and go; the desktop
-         * is there while the manager that decorates, menus and places its
-         * windows is there, and it is the menu's own Exit entry that is the
-         * person's way to end it. Any other reading makes one window's fate
-         * the whole session's.
+        /* What the session lives on, and ends with, is the window manager.
+         * This is the arrangement every desktop user already knows:
+         * applications come and go; the desktop is there while the manager
+         * that decorates, menus and places its windows is there, and it is
+         * the menu's own Exit entry that is the person's way to end it. Any
+         * other reading makes one window's fate the whole session's.
          *
-         * The first arrangement of this loop made that mistake: it waited on
-         * the client and tore the session down when the client ended, whatever
-         * the reason -- so a window killed from the Delete and Kill menu
-         * entries, or a shell exited inside, took the manager and the server
-         * with it. The one that followed respawned a fresh client over the
-         * hole, and that is its own confusion: a new window where an old one
-         * was killed looks to the person watching like the whole session
-         * reloading, and it is -- down to the window that was asked to die
-         * refusing to stay dead.
+         * Two earlier arrangements of this loop made that mistake from
+         * opposite ends. The first waited on the client and tore the session
+         * down when the client ended, whatever the reason -- so a window
+         * killed from the Delete and Kill menu entries, or a shell exited
+         * inside, took the manager and the server with it. The one after
+         * moved the wait to the manager once the client ended, and that is
+         * its own trap, the sharper for being silent: the manager is waited
+         * on only AFTER the client is gone, but Exit kills the manager
+         * while the client is still running. A session ended from its own
+         * menu left `xinit` parked on the client it no longer manages, the
+         * server holding the framebuffer, the console input gate shut, and
+         * no manager whose menu could reopen any of it -- the one no-way-out
+         * state it is the purpose of an exit to avoid. It also respawned a
+         * fresh client over a killed one on the way there, which reads like
+         * the whole session reloading, and it is -- down to the window that
+         * was asked to die refusing to stay dead.
          *
-         * So the client is waited on only until it ends, and how it ended
-         * changes nothing: said once, and then the wait moves to the window
-         * manager, whose ending is the session's ending. The server needs no
-         * watch apart from that connection: when a server is taken from under
-         * it, a manager's Xlib calls fail and it exits on its own, and
-         * teardown follows the manager's coop. */
+         * So the wait is on any child, and only the ending is sorted: the
+         * manager's end is the session's end, said and done; the client's
+         * end is reported and the desktop stays, still to be ended by its
+         * manager still alive. The kernel answers `waitpid(-1)`, oldest
+         * reaped child first, which keeps stray early exits (the background
+         * client reports by leaving) from starving the two that matter. The
+         * server needs no watch apart from this: when a server is taken
+         * from under it, the manager's Xlib calls fail and it exits on its
+         * own, and teardown follows the manager's exit; and with the manager
+         * dead first, the client's own death would only be noticed later --
+         * it is reaped by the same loop on its way, which is why every
+         * member leaving can still end this wait and not spin on nothing. */
         say("session running; the Exit entry in the window manager's menu ends it");
         for (;;) {
             int status = 0;
-            pid_t done = waitpid(client_pid, &status, 0);
+            pid_t done = waitpid(-1, &status, 0);
 
-            if (done == client_pid) {
-                if (WIFEXITED(status))
-                    fprintf(stderr, "xinit: client exited with %d\n",
-                            WEXITSTATUS(status));
-                else if (WIFSIGNALED(status))
-                    fprintf(stderr, "xinit: client killed by signal %d\n",
-                            WTERMSIG(status));
-                fflush(stderr);
-                break;
-            }
             if (done < 0) {
                 if (errno == EINTR) continue;
                 fail("waitpid");
                 break;
             }
-            nap();
-        }
-
-        /* The desktop is still here and stays. Waiting on the manager takes
-         * over from the client, and nothing about the client's ending -- a
-         * shell's `exit`, a window's Delete or Kill -- is consulted again.
-         * A manager that is somehow already gone (someone reached it through
-         * the same desktop it was managing) ended the session with the
-         * client; the check keeps that from waiting forever on a pid the
-         * scheduler has already reaped. */
-        if (!alive(wm_pid)) {
-            say("the window manager is gone; ending the session");
-            teardown();
-            return 0;
-        }
-        for (;;) {
-            int status = 0;
-            pid_t done = waitpid(wm_pid, &status, 0);
-
             if (done == wm_pid) {
                 if (WIFEXITED(status))
                     fprintf(stderr, "xinit: window manager exited with %d\n",
@@ -434,12 +417,29 @@ int main(int argc, char** argv) {
                 fflush(stderr);
                 break;
             }
-            if (done < 0) {
-                if (errno == EINTR) continue;
-                fail("waitpid");
-                break;
+            if (done == client_pid) {
+                if (WIFEXITED(status))
+                    fprintf(stderr, "xinit: client exited with %d\n",
+                            WEXITSTATUS(status));
+                else if (WIFSIGNALED(status))
+                    fprintf(stderr, "xinit: client killed by signal %d\n",
+                            WTERMSIG(status));
+                fflush(stderr);
+                /* The manager reaping nothing is still the manager alive:
+                 * `alive()` answers kill(pid, 0), and a zombie the loop has
+                 * not reached yet passes it. The -1 wait answers the real
+                 * question eventually anyway -- this only catches the race
+                 * where the manager ended between the client's death and
+                 * this re-check, which would otherwise wait forever on a
+                 * pid nothing will ever make reappable again. */
+                if (!alive(wm_pid)) {
+                    say("the window manager is gone; ending the session");
+                    break;
+                }
+                continue;
             }
-            nap();
+            /* Any other child ended: reaped, unreported, and none of the
+             * session's business. */
         }
 
         say("session ended");

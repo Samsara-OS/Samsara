@@ -4040,7 +4040,7 @@ fn sys_waitpid(pid: u64, status_ptr: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64
             }
         }
         match crate::task::sched::waitpid(pid as usize) {
-            crate::task::sched::WaitResult::Reaped(status) => {
+            crate::task::sched::WaitResult::Reaped(child, status) => {
                 let bytes = match unsafe { user_bytes(status_ptr, 8) } {
                     Some(b) => b,
                     None => return errno::EINVAL,
@@ -4054,7 +4054,16 @@ fn sys_waitpid(pid: u64, status_ptr: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64
                 // runs, every later one is told its child is missing, and a
                 // program that gives up on the second ENOENT stops issuing
                 // commands at all.
-                return pid as i64;
+                //
+                // The pid is the reaped child's, never the one the caller
+                // named: with `waitpid(-1)` that name is -1, and a -1 answer
+                // is what the C library reports as *failure* of the wait --
+                // the status was filled in but no caller reads it once the
+                // answer is -1. A shell's reap loop stops at the first
+                // promise, a session's exit never reaches its manager, and
+                // every later child of the same program goes unreaped for
+                // exactly the same reason.
+                return child.0 as i64;
             }
             // We were blocked; the child died while we slept. Retry to reap.
             crate::task::sched::WaitResult::Wait => continue,

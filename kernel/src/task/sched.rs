@@ -458,14 +458,13 @@ pub fn enter_scheduler() -> ! {
     // first context switch, so CR3 is only rewritten when it actually changes.
     ACTIVE_CR3.store(crate::memory::vmm::kernel_root(), Ordering::Release);
     loop {
-        // A dead console tenant asked for a respawn while it ended. Spawned
-        // here rather than at the exit site: this is the one context with no
-        // current user task, so the newborn login prompt lands the way a boot
-        // spawn does -- root, no parent, its own standard descriptors. The
-        // check is one atomic load per pass.
-        if crate::user::console_tenant_exit_pending.load(Ordering::Acquire) {
-            crate::user::respawn_console_tenant();
-        }
+        // No respawn check here. This loop ran once and handed the CPU away
+        // with `do_switch`; a switch returns control only to a thread whose
+        // saved continuation sits inside a `do_switch` of ITS OWN -- and no
+        // code switches to the scheduler's saved state ever again, so this
+        // body is boot-time-only. The exit paths consume the tenant flag
+        // themselves, in the one window where a spawn has the boot-spawn
+        // shape (see `exit_current`).
         match pick_next() {
             Some(id) => do_switch(id),
             None => {
@@ -913,11 +912,17 @@ pub fn terminate(pid: usize, status: i32) {
     if let Some(p) = parent {
         g.zombies.insert(id, (p, status));
     }
-    // Wake any process blocked waiting on this pid.
+    // Wake any process blocked waiting on this pid -- and processes parked on
+    // "any child": a `waitpid(-1)` waiter sits on the sentinel rather than a
+    // pid, and waking it needs the dying task to be its child, which is the
+    // parent recorded before the task left the table. No pid ever equals the
+    // sentinel, so a targeted waiter can never collide with it.
     let woken: Vec<TaskId> = {
         let mut w = Vec::new();
         g.waiters.retain(|&(waiter, target)| {
-            if target == id {
+            if target == id
+                || (target == TaskId(usize::MAX) && parent == Some(waiter))
+            {
                 w.push(waiter);
                 false
             } else {
@@ -1311,44 +1316,102 @@ pub fn exit_current(status: i32) -> ! {
         }
     }
 
-    // Remove the process from every scheduler structure, then pick the next
+    // Remove the process from every scheduler structure, then find the next
     // runnable thread (mirrors pick_next but without touching the dead task).
-    let (next_rsp, first_run, next_kstack_top, next_as, next_user, next_first, next_io, next_id, next_fs) =
-        {
+    // Staged under the lock, then left stored: the spawn below needs the lock
+    // itself, so the dequeue result is computed here and switched to after.
+    let mut g = SCHED.lock();
+    let parent = g.tasks.get(&id).and_then(|t| t.parent);
+    if let Some(t) = g.tasks.remove(&id) {
+        // We are still executing on this very stack; freeing it here
+        // would be a use-after-free for the remainder of this function
+        // (and any allocation could reuse and overwrite it). Defer the
+        // free by leaking until a stack-safe reclamation path exists.
+        core::mem::forget(t.kstack);
+    }
+    g.sleepers.retain(|(t, _)| *t != id);
+
+    // Record the zombie so a (possibly later) waitpid can reap it.
+    if let Some(p) = parent {
+        g.zombies.insert(id, (p, status));
+    }
+    // Wake any process blocked waiting on this pid -- and processes
+    // parked on "any child": a `waitpid(-1)` waiter sits on the
+    // sentinel rather than a pid, and waking it needs the dying task
+    // to be its child, which is the parent recorded before the task
+    // left the table. No pid ever equals the sentinel, so a targeted
+    // waiter can never collide with it.
+    let woken: Vec<TaskId> = {
+        let mut w = Vec::new();
+        g.waiters.retain(|&(waiter, target)| {
+            if target == id
+                || (target == TaskId(usize::MAX) && parent == Some(waiter))
+            {
+                w.push(waiter);
+                false
+            } else {
+                true
+            }
+        });
+        w
+    };
+    for waiter in woken {
+        wake_locked(&mut g, waiter);
+    }
+
+    g.current = None;
+    let staged_next: Option<(usize, Option<(fn(usize), usize)>, usize, Option<usize>, Option<crate::task::UserState>, bool, [u8; 128], usize, usize)> = {
+        match g.dequeue_best() {
+            Some(n) => {
+                let (rsp, first, top, first_ever) = {
+                    let nt = g.tasks.get_mut(&n).unwrap();
+                    let fe = !nt.started;
+                    nt.started = true;
+                    (nt.saved_rsp, nt.entry.take(), nt.kstack_top(), fe)
+                };
+                let (as_root, user, fs) = {
+                    let nt = g.tasks.get(&n).unwrap();
+                    (nt.as_root, nt.user, nt.fs_base)
+                };
+                let io = g.tasks.get(&n).map(|t| t.io_allow).unwrap_or([0xFF; 128]);
+                let nt = g.tasks.get_mut(&n).unwrap();
+                nt.state = State::Running;
+                g.current = Some(n);
+                Some((rsp, first, top, as_root, user, first_ever, io, n.0, fs))
+            }
+            None => None,
+        }
+    };
+    drop(g);
+
+    // A console tenant that just ended asked for the login prompt back. The
+    // ask is answered HERE, in the window where the CPU belongs to no one:
+    // the dying task is off the scheduler's tables, its stack is kept alive
+    // until the switch below, and every lookup a spawn makes for its caller
+    // (credentials, directory, process group) reads "nothing" exactly the way
+    // it did on the boot path the first getty was started from. The idle loop
+    // cannot host this spawn -- it is a live kernel task, and a newborn
+    // spawned from it inherits the idle thread's group and session, which is
+    // not the boot-spawn shape. The check costs one unlocked load on every
+    // other exit, and consuming it here means it never waits on a later exit
+    // that a quiet, session-less system may not have for a long time.
+    if crate::user::console_tenant_exit_pending.load(Ordering::Acquire) {
+        // The reload of `%gs`/scheduler identity the boot spawn relies on:
+        // present the CPU as the scheduler itself, then let the steps below
+        // re-arm it for whichever thread actually runs next.
+        CURRENT_ID.store(SCHEDULER_ID, Ordering::Release);
+        crate::user::respawn_console_tenant();
+    }
+
+    // The respawn may have queued the newborn login prompt after the dequeue
+    // above found nothing. Take the thread it queued now; a tenant exiting an
+    // otherwise-silent system must bring its own replacement to the front,
+    // not sit one hlt loop behind it.
+    let staged_next = match staged_next {
+        Some(t) => Some(t),
+        None => {
             let mut g = SCHED.lock();
-            let parent = g.tasks.get(&id).and_then(|t| t.parent);
-            if let Some(t) = g.tasks.remove(&id) {
-                // We are still executing on this very stack; freeing it here
-                // would be a use-after-free for the remainder of this function
-                // (and any allocation could reuse and overwrite it). Defer the
-                // free by leaking until a stack-safe reclamation path exists.
-                core::mem::forget(t.kstack);
-            }
-            g.sleepers.retain(|(t, _)| *t != id);
-
-            // Record the zombie so a (possibly later) waitpid can reap it.
-            if let Some(p) = parent {
-                g.zombies.insert(id, (p, status));
-            }
-            // Wake any process blocked waiting on this pid.
-            let woken: Vec<TaskId> = {
-                let mut w = Vec::new();
-                g.waiters.retain(|&(waiter, target)| {
-                    if target == id {
-                        w.push(waiter);
-                        false
-                    } else {
-                        true
-                    }
-                });
-                w
-            };
-            for waiter in woken {
-                wake_locked(&mut g, waiter);
-            }
-
-            g.current = None;
-            match g.dequeue_best() {
+            let staged = match g.dequeue_best() {
                 Some(n) => {
                     let (rsp, first, top, first_ever) = {
                         let nt = g.tasks.get_mut(&n).unwrap();
@@ -1364,19 +1427,27 @@ pub fn exit_current(status: i32) -> ! {
                     let nt = g.tasks.get_mut(&n).unwrap();
                     nt.state = State::Running;
                     g.current = Some(n);
-                    (rsp, first, top, as_root, user, first_ever, io, n.0, fs)
+                    Some((rsp, first, top, as_root, user, first_ever, io, n.0, fs))
                 }
-                None => {
-                    // Nothing left runnable: park the CPU forever.
-                    unsafe {
-                        core::arch::asm!("sti", options(nomem, nostack));
-                        loop {
-                            core::arch::asm!("hlt", options(nomem, nostack));
-                        }
-                    }
-                }
+                None => None,
+            };
+            staged
+        }
+    };
+    let Some((next_rsp, first_run, next_kstack_top, next_as, next_user, next_first, next_io, next_id, next_fs)) =
+        staged_next
+    else {
+        // Nothing left runnable at all: park the CPU until an interrupt
+        // wakes a thread. The idle thread owns this state normally; this is
+        // the exit path's own pass at it, when even the idle thread has not
+        // been dispatched yet.
+        unsafe {
+            core::arch::asm!("sti", options(nomem, nostack));
+            loop {
+                core::arch::asm!("hlt", options(nomem, nostack));
             }
-        };
+        }
+    };
 
     if let Some((entry, arg)) = first_run {
         context::stage_entry(entry, arg);
@@ -1555,8 +1626,12 @@ pub fn fork_current() -> Result<TaskId, i64> {
 
 /// Outcome of one `waitpid` step.
 pub enum WaitResult {
-    /// Target reaped; carries its exit status.
-    Reaped(i32),
+    /// Target reaped; carries the child that ended and its exit status. The
+    /// child is named because a `waitpid(-1)` reap cannot be credited to the
+    /// called pid: the caller passed -1, and answering -1 tells the caller
+    /// its wait *failed*, which is how every shell loop reaping any child
+    /// reads it -- the status never reaches `WEXITSTATUS` logic on a -1.
+    Reaped(TaskId, i32),
     /// Target is a live child; the caller was blocked and will retry.
     Wait,
     /// Errored with an errno.
@@ -1579,7 +1654,7 @@ pub fn waitpid(cpid: usize) -> WaitResult {
     if let Some(&(owner, status)) = g.zombies.get(&target) {
         if owner == self_id {
             g.zombies.remove(&target);
-            return WaitResult::Reaped(status);
+            return WaitResult::Reaped(target, status);
         }
         return WaitResult::Err(crate::abi::errno::ECHILD);
     }
@@ -1609,7 +1684,7 @@ pub fn waitpid(cpid: usize) -> WaitResult {
             .find(|(_t, &(owner, _))| owner == self_id)
         {
             g.zombies.remove(&tid);
-            return WaitResult::Reaped(status);
+            return WaitResult::Reaped(tid, status);
         }
     }
     let child = if any_child {
@@ -1625,11 +1700,21 @@ pub fn waitpid(cpid: usize) -> WaitResult {
     };
 
     // Live child: block and hand the CPU back; the child's exit will wake us.
+    // For "any child" the waiter is parked on the sentinel, not on one task:
+    // a specific-target wake would fire only when that one child ended, and
+    // the others -- an older or younger sibling of the parked target -- would
+    // each die silently into the zombie list while the parent slept on. A
+    // shell's next `wait` for another child just sleeps forever; `xinit`'s
+    // wait for the manager never sees the client's end, or the reverse. The
+    // sentinel holds no pid a scheduler would ever hand out, and the wake
+    // path matches it against the dying task's parent, which is the same
+    // test this scan just used to pick the oldest live child.
     let Some(child) = child else {
         return WaitResult::Err(crate::abi::errno::ECHILD);
     };
+    let parked_on = if any_child { TaskId(usize::MAX) } else { child };
     g.tasks.get_mut(&self_id).expect("unknown task").state = State::Blocked;
-    g.waiters.push((self_id, child));
+    g.waiters.push((self_id, parked_on));
     drop(g);
     crate::log::kdebug!(
         "sched: waitpid {:?} blocking on kernel task {:?}",
