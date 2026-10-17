@@ -113,6 +113,13 @@ Button2 = : iconmgr : f.iconify
 # environment. So they need nothing on the command line to find the display, and
 # `st` additionally takes a font, which it does have an option for.
 #
+# feh, the image viewer, is the same shape though the argument differs: the
+# wallpaper file is the one image the system carries in itself, so it is the
+# thing a viewer is for first; calling feh with it and nothing else opens that
+# file in a browsing window of its own. The file argument is spelled out rather
+# than defaulted: feh-with-no-arguments reads `~/.fehbg` or does nothing, and a
+# desktop with a file to show names a file.
+#
 # The font on the `st` line is the same one `init` starts the first terminal with,
 # and for the same reason. A terminal started from here and the one started at
 # boot must look alike, or which window you got is a question with a visual
@@ -138,6 +145,7 @@ menu "defops"
 "st"		f.exec "/usr/bin/st -f monospace:pixelsize=16:antialias=true:hinting=true:autohint=false &"
 "xclock"	f.exec "/usr/bin/xclock &"
 "xeyes"	f.exec "/usr/bin/xeyes &"
+"feh (view the wallpaper)"	f.exec "/usr/bin/feh /usr/share/feh/wallpaper &"
 ""		f.nop
 "Iconify"	f.iconify
 "Resize"	f.resize

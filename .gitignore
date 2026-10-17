@@ -10,6 +10,10 @@
 # grub/ holds the prebuilt boot stub, not build products, so it stays tracked
 # despite the *.o / *.bin rules above.
 !grub/**
+/user/twm-data.c
+/user/twm-data.h
+/user/font-data.c
+/user/font-data.h
 /7d3f9a2c
 /DONTTOUCH.md
 /scripts

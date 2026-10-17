@@ -211,7 +211,7 @@ user-bins: $(PORT_STAMPS)
 	@# "what the manifest declares" but "what is installed and usable", and a port
 	@# that is built but not declared should reach the machine rather than be
 	@# silently dropped.
-	@for prog in twm st xclock xeyes fontdraw bash ptyprobe; do \
+	@for prog in twm st xclock xeyes fontdraw bash ptyprobe feh; do \
 	    if [ -x build/sysroot/usr/bin/$$prog ]; then \
 	        cp build/sysroot/usr/bin/$$prog target/user-$$prog.elf; \
 	    else \

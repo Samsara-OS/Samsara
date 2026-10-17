@@ -127,6 +127,11 @@ pub const PROG_XPROBE: usize = 31;
 /// Appended last, like every index here.
 pub const PROG_XINIT: usize = 32;
 
+/// Index of `feh`, the image viewer.
+///
+/// Appended last, like every index here.
+pub const PROG_FEH: usize = 33;
+
 /// A boot-time user-space program.
 pub(crate) struct Program {
     name: &'static str,
@@ -138,7 +143,7 @@ pub(crate) struct Program {
     pub(crate) image: &'static [u8],
 }
 
-pub(crate) const PROGRAMS: [Program; 33] = [
+pub(crate) const PROGRAMS: [Program; 34] = [
     Program {
         name: "hello",
         endpoint: None,
@@ -468,6 +473,22 @@ pub(crate) const PROGRAMS: [Program; 33] = [
         root: false,
         image: include_bytes!("../../target/user-xinit.elf"),
     },
+    // feh, the image viewer -- and the wallpaper-setter -- at the end of the
+    // codec chain this tree staged: libpng and libjpeg decode, imlib2 renders,
+    // and this one owns the window and the event loop. Browsing is a window;
+    // the wallpaper is a root-window blit, which is the other thing the
+    // viewer's menu entry and the session start both ask it for.
+    //
+    // Not started by the kernel, for the same reasons twm and st are not: it
+    // opens a display, and a display takes about twenty seconds to bind one.
+    // The session starts it with a file argument, or the shell points it at
+    // whatever file the person sitting there wants to see.
+    Program {
+        name: "feh",
+        endpoint: None,
+        root: false,
+        image: include_bytes!("../../target/user-feh.elf"),
+    },
 ];
 
 /// Check that every `PROG_*` constant is the index of the entry it names.
@@ -541,6 +562,7 @@ const _: () = {
         else if same!(n, "xprobe") { PROG_XPROBE }
         else if same!(n, "fontdraw") { PROG_FONTDRAW }
         else if same!(n, "xinit") { PROG_XINIT }
+        else if same!(n, "feh") { PROG_FEH }
                 else { i };
         assert!(
             i == expected,

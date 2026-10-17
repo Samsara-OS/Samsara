@@ -3,7 +3,7 @@
 <img src="samsara.svg" width="200" height="200" alt="Samsara logo">
 
 Samsara/Nutcracker is a 64-bit, POSIX-compliant microkernel-inspired monolithic kernel. It's a kernel and an official, author-written reference distro and operating system. Samsara is the kernel. Nutcracker is the userspace + ports tree.
-It does implement some extensions from Linux and BSD. It can run a decent amount of software. it can also run other cool stuff like X11 ported to it with very minimal to no patching at all. Samsara code is well commented and almost every line of code is explained. this is to preserve the mental model of the project. the project is intentionally thick commented on purpose.
+It does implement some extensions from Linux and BSD. It can run a decent amount of software. it can also run other cool stuff like X11 ported to it with very minimal to no patching at all. 
 
 ![Screenie](screenshots/screenshot2.jpg)<br>
 *Running fastfetch on a TTY terminal (FbTerm)*<br>
@@ -38,6 +38,8 @@ Port's tree can be found [here](https://gitlab.com/monderasdor/samsara-ports). I
 First of all. Thanks for considering contributing to Samsara ! Secondly. When contributing. You are asked to follow the [CODE_OF_CONDUCT](CODE_OF_CONDUCT.md) in behavior. If you dont read it you might violate the code of conduct unintentionally. The code of conduct applies to ALL spaces related to Samsara and it's authors.<br>
 
 When contributing to Samsara. We demand quality in code and safe code whenever is possible. Samsara is currently within active development and is not stable yet. so its very likely for issue's to appear. if you want to help. then this is the chance. We also demand that when using AI in contributions. You are hereby fully responsible to the code you open a merge request for. opening a merge request automatically means that if your code was written with the help of an agentic tool. You are also hereby required to be direct about usage of LLM's. And it's your responsibility that the code you submit be correct in all ways that matter. We want Samsara to be a clean non toxic workspace where everyone debates and argues as pears. Not as rivals or opponents. Samsara is maintained by only 3 passionate members. We dont want conflicts to destroy our care and passion for this project. If you want to be none-constructive. Toxic. Or act in bad faith. or chat around and try to "socialize" then please keep it away from this repo and project. chatting should only be done through official channels where its allowed. not in discussions. not in merge requests. Not anywhere else. the burden of maintaining this project alone is heavy enough. we are not looking for people who make it worse. breaking the code of conduct. Using ai without clear disclosure and (optionally but preferably) exact model name. would result in the person getting black listed from the project. Samsara is an opinionated project. I hope everyone reading this understands.<br>
+
+Samsara prioritizes good commenting and documentation over anything. This started as a learning project. Its here mainly to teach us and other people new stuff. This means that its expected to see thick commenting everywhere. And this also means that your code and patches must follow the same commenting style and tone when contributing.
 
 ---
 ## Maintainers<br>
