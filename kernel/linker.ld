@@ -42,6 +42,19 @@ SECTIONS
     . += KERNEL_VIRT;
     __kernel_vma_start = .;
 
+    /*
+     * AP startup trampoline: the assembled blob (code page + its own page
+     * tables) that `smp::startup::prepare` copies to physical 0x8000 and
+     * SIPIs vector 8 at. It is linked in the higher half like the rest of
+     * the kernel — an extra low LOAD segment is a shape the Multiboot2 ELF
+     * loader in GRUB 2.14 declines silently, which reads as "Booting
+     * 'Samsara'…" and a frozen screen — and the copy reads it back through
+     * `phys_to_virt`, so the high link costs nothing but the LMA.
+     */
+    .apboot : AT(ADDR(.apboot) - KERNEL_VIRT) ALIGN(4K) {
+        *(.apboot)
+    }
+
     .text : AT(ADDR(.text) - KERNEL_VIRT) ALIGN(4K) {
         __text_start = .;
         *(.text .text.*)

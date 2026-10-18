@@ -136,6 +136,18 @@ unsafe fn load() {
     asm!("lidt [{}]", in(reg) &p, options(nostack));
 }
 
+/// Load the shared IDT on a CPU that is not the boot processor.
+///
+/// The table itself is one global: gates are static behavior, and a gate's
+/// only per-CPU ingredient — the IST stack of an entry — resolves against
+/// *that CPU's* own TSS, so each CPU loads this same table and never shares
+/// a stack by accident. Called from `smp`'s `ap_entry` after its GDT/TSS are
+/// live.
+pub fn ap_load() {
+    // SAFETY: the GDT is installed by the time an AP runs its own code.
+    unsafe { load() };
+}
+
 #[repr(C)]
 struct InterruptFrame {
     rip: usize,
@@ -615,6 +627,17 @@ pub fn init() {
     // harmless while the PIC-only path keeps them masked.
     set_entry_ist(0xFE, lapic_error as usize, 0);
     set_entry_ist(0xFF, spurious as usize, 0);
+
+    // Inter-processor vectors (0xF0..0xFF local-APIC reserved range).
+    // Registered here rather than lazily by `smp`, because the APs bring up
+    // against this table and a late registration would be a silent window in
+    // which an AP's first IPI falls into `unexpected_vector`.
+    set_entry_ist(crate::smp::ipi::RESCHED_VECTOR, crate::smp::ipi::resched_ipi as usize, 0);
+    set_entry_ist(
+        crate::smp::ipi::SHOOTDOWN_VECTOR,
+        crate::smp::ipi::shootdown_ipi as usize,
+        0,
+    );
 
     // Hardware IRQ vectors live at 0x20.. after the PIC remap.
     set_entry_ist(32 + 0, timer as usize, 0);

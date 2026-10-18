@@ -57,6 +57,10 @@ pub struct BootInfo {
     /// `/boot/rootfs.tar` with the label `rootfs`); the boot uses it to plant
     /// the program images the old PROGRAMS table carried in the kernel.
     pub modules: [Option<BootModule>; MAX_MODULES],
+    /// Physical address of the ACPI root system description pointer (RSDP),
+    /// from the RSDP tags; 0 when the bootloader gave none. The SMP CPU
+    /// enumeration walks RSDP → XSDT/RSDT → MADT from here.
+    pub rsdp: u64,
 }
 
 /// A Multiboot2 `module` tag: one blob of boot data and the command line that
@@ -95,6 +99,8 @@ const TAG_BOOTLOADER_NAME: u32 = 2;
 const TAG_MODULE: u32 = 3;
 const TAG_MEMORY_MAP: u32 = 6;
 const TAG_FRAMEBUFFER: u32 = 8;
+const TAG_RSDP_OLD: u32 = 14;
+const TAG_RSDP_NEW: u32 = 15;
 
 // Memory map entry types.
 const MMAP_AVAILABLE: u32 = 1;
@@ -189,6 +195,27 @@ pub fn parse(mbi_phys: u64) -> BootInfo {
                     }
                     entry += 24;
                 }
+            }
+            TAG_RSDP_OLD | TAG_RSDP_NEW => {
+                // Layout per the MB2 spec: header(8) | RSDP physical
+                // address(8). GRUB 2.14 instead embeds the RSDP structure
+                // itself at tag+8 — the same "spec says pointer, GRUB shoves
+                // the data" non-conformance its module tags have (and which
+                // the module handler already tolerates). Discriminate by
+                // content: if the qword at +8 *is* the RSDP signature, the
+                // structure is embedded and the RSDP's physical address is
+                // the tag's position; otherwise trust the address.
+                let word = unsafe { read_u64(base + offset + 8) };
+                const RSDP_SIG: u64 = 0x2052_5450_2044_5352; // b"RSD PTR "
+                let addr = if word == RSDP_SIG {
+                    (base + offset + 8) as u64
+                } else {
+                    word
+                };
+                if tag_type == TAG_RSDP_NEW || info.rsdp == 0 {
+                    info.rsdp = addr;
+                }
+                crate::log::kdebug!("multiboot2: rsdp at {:#x} (tag {})", addr, tag_type);
             }
             TAG_FRAMEBUFFER => {
                 // header(8) | addr(8) pitch(4) width(4) height(4) |

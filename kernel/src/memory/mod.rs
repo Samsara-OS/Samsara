@@ -12,8 +12,9 @@
 //!                                                  higher-half kernel image
 //! ```
 //!
-//! The current physical map covers the first GiB of memory; extending it to
-//! all of physical memory is planned alongside SMP support.
+//! The current physical map covers the first 4 GiB of physical memory in one
+//! shot from the boot stub; extending it further is moot on any machine the
+//! kernel is likely to meet below the 64-bit MMIO hole.
 
 pub mod heap;
 pub mod pmm;
@@ -27,7 +28,13 @@ use crate::multiboot2::BootInfo;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// Offset added to physical addresses to reach them through the physical map.
-pub const PHYSMAP_BASE: usize = 0xFFFF_FFFF_8000_0000;
+///
+/// Four directory pages, a GiB each, at PML4[511].PDPT[256..260], built by
+/// the boot stub; the kernel's own higher-half window at PDPT[510] sits
+/// outside the span, so `phys + PHYSMAP_BASE` never collides with a
+/// kernel-image alias. The window lies in the upper canonical half, so every
+/// physical address below 4 GiB maps to a canonical virtual address.
+pub const PHYSMAP_BASE: usize = 0xFFFFFFC000000000;
 
 /// Base virtual address of the kernel heap.
 pub const HEAP_VIRT_BASE: usize = 0xFFFF_FF00_0000_0000;
@@ -96,7 +103,7 @@ pub fn map_device_mmio(phys: usize, size: usize) -> usize {
 }
 
 /// Highest physical address managed by the allocator.
-const MAX_MANAGED_PHYS: u64 = 0x4000_0000; // 1 GiB
+pub const MAX_MANAGED_PHYS: u64 = 0x4000_0000; // 1 GiB
 
 /// Classification of a firmware memory region.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

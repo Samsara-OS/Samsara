@@ -104,6 +104,14 @@ impl TaskStateSegment {
             io_bitmap: [0xFF; 129],
         }
     }
+
+    /// A zeroed TSS with every I/O port denied: the per-CPU areas SMP bring-up
+    /// builds need `new()`'s shape from a different module, and a TSS whose
+    /// I/O bitmap was *permissive* would turn a missing init into ports-permit
+    /// behavior rather than a fault.
+    pub(crate) const fn fresh() -> Self {
+        Self::new()
+    }
 }
 
 impl TaskStateSegment {
@@ -243,4 +251,29 @@ pub fn set_io_bitmap(allowed: &[u8; 128]) {
     unsafe {
         (*(&raw mut TSS)).set_io_bitmap(allowed);
     }
+}
+
+/// Fill a per-CPU GDT with the same selector layout `init` loads, naming the
+/// TSS at `tss_addr`.
+///
+/// Every CPU must have its own GDT because its own TSS names its own stacks;
+/// sharing one means a context switch on the BSP silently rewrites stack
+/// state another core's interrupt handler is mid-flight into. The selector
+/// values are the *same* on every CPU, so the IDT, `STAR`, and every literal
+/// in the kernel that says `KERNEL_CODE` need no comparison.
+///
+/// # Safety (convention, not runtime)
+/// `tss_addr` must be the address of a live [`TaskStateSegment`]; the limits
+/// here are computed from its actual size.
+pub(crate) fn build_cpu_gdt(gdt_area: &mut [u64; 8], tss_addr: usize) {
+    gdt_area[0] = Entry::NULL.0;
+    gdt_area[1] = Entry::KERNEL_CODE.0;
+    gdt_area[2] = Entry::KERNEL_DATA.0;
+    gdt_area[3] = Entry::USER_DATA.0;
+    gdt_area[4] = Entry::USER_CODE.0;
+    let sys = Entry::system(tss_addr, size_of::<TaskStateSegment>() - 1);
+    gdt_area[5] = sys.0;
+    // Upper half of the 16-byte TSS descriptor: base[63:32], rest zero.
+    gdt_area[6] = ((tss_addr as u64) >> 32) & 0xFFFF_FFFF;
+    gdt_area[7] = Entry::NULL.0;
 }

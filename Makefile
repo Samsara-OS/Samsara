@@ -244,12 +244,14 @@ user-bins: $(PORT_STAMPS)
 kernel: user-bins
 	cd kernel && CARGO_TARGET_DIR="$(CURDIR)/target" cargo build --release
 	nasm -f elf64 -g -F dwarf boot/boot.s -o target/boot.o
+	nasm -f elf64 -g -F dwarf boot/ap_boot.s -o target/ap_boot.o
 
 $(KERNEL_ELF): kernel
 	@mkdir -p target
 	$(LLD) -nostdlib -static --gc-sections --no-dynamic-linker \
 	       -z noexecstack -T kernel/linker.ld \
 	       target/boot.o \
+	       target/ap_boot.o \
 	       target/x86_64-unknown-none/release/libsamsara.a \
 	       -o $(KERNEL_ELF)
 
@@ -296,4 +298,4 @@ debug: iso
 
 clean:
 	cargo clean 2>/dev/null || true
-	rm -rf target/boot.o $(ISODIR) $(ISO) $(KERNEL_ELF)
+	rm -rf target/boot.o target/ap_boot.o $(ISODIR) $(ISO) $(KERNEL_ELF)

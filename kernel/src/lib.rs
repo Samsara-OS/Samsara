@@ -45,6 +45,7 @@ pub mod multiboot2;
 pub mod pipe;
 pub mod rtc;
 pub mod sig;
+pub mod smp;
 pub mod socket;
 pub mod sync;
 pub mod task;
@@ -112,6 +113,12 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
 
     // ---- system call ABI ---------------------------------------------------
     abi::register_defaults();
+
+    // ---- SMP ---------------------------------------------------------------
+    // Before userland spawns: the APs must exist before a fork could be
+    // assigned to them, and after the IDT/LAPIC/GDT they extend. Failing to
+    // enumerate is a single-core boot, not a fatal one.
+    smp::init(&boot_info);
 
     // ---- virtual filesystem ------------------------------------------------
     vfs::init(vfs::ramfs::new_root());

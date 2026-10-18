@@ -161,7 +161,14 @@ pub fn log(level: Level, args: fmt::Arguments<'_>) {
     let _ = lw.write_str("\x1b[0m\n");
     let line_len = lw.pos;
 
-    crate::io::uart::write(&line[..line_len]);
+    // The console mirrors to the serial line when the framebuffer console
+    // is detached, so writing the serial here unconditionally would double
+    // every line in exactly that state; the direct write is only needed
+    // while a framebuffer console holds the console and would swallow the
+    // line from the serial reader's point of view.
+    if crate::console::active() {
+        crate::io::uart::write(&line[..line_len]);
+    }
     crate::console::write(&line[..line_len]);
 }
 

@@ -307,6 +307,32 @@ pub fn init() -> bool {
     true
 }
 
+/// Bring the LAPIC up on an application processor: software-enable, LVT
+/// sources masked, done. No calibration (that read the TSC against a live
+/// timer and is the BSP's job — the measured bus frequency is the same
+/// hardware clock either way) and no tick (per-CPU timers come with the
+/// scheduler; until then the APs stay silent and only take IPIs).
+pub fn ap_enable() -> bool {
+    enable_lapic()
+}
+
+/// Send an inter-processor interrupt. `icr_low` carries the delivery mode;
+/// [`crate::smp`] owns the mode constants so the ICR layout stays next to
+/// the users of it.
+///
+/// The ICR write is the send; reading bit 12 (delivery status) is how the
+/// sender learns the interrupt left the register. Without that wait, two
+/// sends in a row can drop the first on wedged firmware — and an IPI that
+/// silently never lands defeats every protocol built on it.
+pub fn send_ipi(target: u8, icr_low: u32) {
+    write(REG_ICR_HI, (target as u32) << 24);
+    write(REG_ICR_LO, icr_low);
+    // Delivery status is read-only in the register.
+    while read(REG_ICR_LO) & (1 << 12) != 0 {
+        core::hint::spin_loop();
+    }
+}
+
 /// Send end-of-interrupt to the local APIC.
 pub fn end_of_interrupt() {
     write(REG_EOI, 0);
