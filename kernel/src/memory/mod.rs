@@ -165,8 +165,32 @@ pub fn kernel_phys_end() -> usize {
     unsafe { &__kernel_lma_end as *const u8 as usize }
 }
 
-/// Bring up the whole memory stack from the firmware-provided boot info.
+
+/// The bootloader's Multiboot2 module list, kept past `kmain`'s local
+/// `BootInfo`: `pmm::init` reserves the frames the modules occupy, and `bootfs`
+/// reads the archive out of that same memory later in the boot. Set once by
+/// [`init`], before the first allocation can hand those frames to anyone.
+///
+/// Written once before the scheduler exists and read-only afterwards; that
+/// shape is what makes the `static mut` sound.
+static mut BOOT_MODULES: [Option<crate::multiboot2::BootModule>; 8] = [None; 8];
+
+/// The modules the bootloader handed to the kernel, or an empty list before
+/// `init` populated it.
+pub fn boot_modules() -> &'static [Option<crate::multiboot2::BootModule>; 8] {
+    // SAFETY: written once in `init` (single-threaded boot, before any
+    // allocation), read-only from there on.
+    unsafe { &*core::ptr::addr_of!(BOOT_MODULES) }
+}
+
+/// Bring up the whole memory stack from the firmware-provided boot info:
+/// frame allocator, page tables and kernel heap.
 pub fn init(boot_info: &BootInfo) {
+    // SAFETY: boot initialization; no scheduler, no other writer.
+    unsafe {
+        BOOT_MODULES = boot_info.modules;
+    }
+
     // 1. Physical memory: bitmap frame allocator over usable regions.
     pmm::init(
         &boot_info.regions[..boot_info.region_count],

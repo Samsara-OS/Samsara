@@ -1753,49 +1753,15 @@ fn with_program_name(name: &str, args: Vec<String>) -> Vec<String> {
     }
 }
 
-/// The name embedded program `prog` is registered under, or `"?"` if the index is
-/// out of range. `exec_current` has already validated the index, so the fallback
-/// is unreachable; it exists because this returns a `&str` rather than an
-/// `Option` and a panic on a validated input would be worse than a wrong name.
-fn registered_name(prog: usize) -> &'static str {
-    crate::user::program_name(prog).unwrap_or("?")
-}
-
-/// Replace the current process image in place: swap in a freshly built address
-/// space for embedded program `prog`, restage this task as a first-run user
-/// process, and drop to ring 3. The syscall frame and the old address space
-/// are abandoned. Never returns on success.
-///
-/// The index-based exec: the program is one the kernel already carries, named by
-/// its slot in the program table. For a program named by *path* see
-/// [`exec_path`], which is the one a shell needs.
-pub fn exec_current(prog: usize, args: Vec<String>) -> Result<(), i64> {
-    let cur = CURRENT_ID.load(Ordering::Relaxed);
-    if cur == SCHEDULER_ID {
-        return Err(crate::abi::errno::EPERM);
-    }
-    let args = with_program_name(registered_name(prog), args);
-    // `EXEC` names a program but carries no new environment, so the exec'd
-    // image inherits the caller's envp the way it inherits its credentials.
-    let env = task_env(cur);
-    if env.is_empty() {
-        let cwd = current_cwd();
-        let loaded = crate::user::build_image(prog, &args, &crate::user::default_env(&cwd))?;
-        return exec_finish(cur, loaded, args, Vec::new());
-    }
-    let loaded = crate::user::build_image(prog, &args, &env)?;
-    exec_finish(cur, loaded, args, env)
-}
-
 /// Replace the calling process with the ELF in `image`.
 ///
-/// The path-based counterpart to [`exec_current`], and the reason a file in the
+/// The exec loader behind `execve`, and the reason a file in the
 /// filesystem can be run at all. Everything about the swap -- the signal reset,
 /// the address-space teardown, the ring-3 drop -- is [`exec_finish`], so there is
 /// one implementation of "become a different program" rather than two.
 ///
 /// `name` is for the log line only. Environment is inherited, as with
-/// [`exec_current`]: an exec'd image gets the caller's envp, which is what makes
+/// exec paths: an exec'd image gets the caller's envp, which is what makes
 /// the two calls consistent with each other.
 pub fn exec_path(image: Vec<u8>, args: Vec<String>, name: &str) -> Result<(), i64> {
     let cur = CURRENT_ID.load(Ordering::Relaxed);
@@ -1847,7 +1813,7 @@ pub fn exec_path_with_env(
 }
 
 /// Swap task `cur` onto a freshly loaded image and drop to ring 3. Split out of
-/// [`exec_current`] so the envp-staging decision stays with its caller.
+/// the exec paths, so the envp-staging decision stays with its caller.
 fn exec_finish(
     cur: usize,
     loaded: crate::elf::Loaded,

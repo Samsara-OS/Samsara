@@ -51,7 +51,31 @@ pub struct BootInfo {
     pub region_count: usize,
     /// Bootloader-provided graphics mode, if any.
     pub framebuffer: Option<FramebufferInfo>,
+    /// Boot modules, in the order the bootloader listed them.
+    ///
+    /// One of these is the root filesystem image (`grub.cfg` calls it
+    /// `/boot/rootfs.tar` with the label `rootfs`); the boot uses it to plant
+    /// the program images the old PROGRAMS table carried in the kernel.
+    pub modules: [Option<BootModule>; MAX_MODULES],
 }
+
+/// A Multiboot2 `module` tag: one blob of boot data and the command line that
+/// names it. The whole point of carrying the command line is that it is the
+/// only ridge the module can be picked out by -- a kernel with several modules
+/// cannot assume order, and `grub.cfg` labels ours.
+#[derive(Debug, Copy, Clone)]
+pub struct BootModule {
+    /// Physical start address of the module image.
+    pub start: u64,
+    /// Length of the module image in bytes.
+    pub length: u64,
+    /// The `module2 <file> <string>` string GRUB carried. `'static'` through
+    /// the higher-half identity map; anything read from the module has to go
+    /// through `phys_to_virt` first.
+    pub name: Option<&'static str>,
+}
+
+const MAX_MODULES: usize = 8;
 
 impl BootInfo {
     fn push_region(&mut self, region: MemRegion) {
@@ -68,6 +92,7 @@ const MAX_REGIONS: usize = 32;
 const TAG_END: u32 = 0;
 const TAG_CMDLINE: u32 = 1;
 const TAG_BOOTLOADER_NAME: u32 = 2;
+const TAG_MODULE: u32 = 3;
 const TAG_MEMORY_MAP: u32 = 6;
 const TAG_FRAMEBUFFER: u32 = 8;
 
@@ -93,6 +118,48 @@ pub fn parse(mbi_phys: u64) -> BootInfo {
             TAG_BOOTLOADER_NAME => {
                 if let Some(s) = unsafe { read_cstr(base + offset + 8) } {
                     info.bootloader_name = Some(s);
+                }
+            }
+            TAG_MODULE => {
+                // The spec layout is header(8) | start(8) | end(8) | cmdline,
+                // `size` counting the header; module-scoped minimum is 25 bytes
+                // for an empty command line. GRUB 2.14 instead writes 32-bit
+                // `mod_start`/`mod_end` and *excludes* the header from `size`
+                // (a "rootfs"-labeled module arrives as size 23), which puts
+                // the command line at +16 rather than +24. Both are accepted:
+                // the tag's own size is the discriminator, 32 and up means the
+                // spec is being honoured.
+                let (start, end, str_off) = if tag_size >= 32 {
+                    (
+                        unsafe { read_u64(base + offset + 8) },
+                        unsafe { read_u64(base + offset + 16) },
+                        offset + 24,
+                    )
+                } else {
+                    (
+                        unsafe { read_u32(base + offset + 8) } as u64,
+                        unsafe { read_u32(base + offset + 12) } as u64,
+                        offset + 16,
+                    )
+                };
+                let name = unsafe { read_cstr(base + str_off) };
+                crate::log::kdebug!(
+                    "multiboot2: module at {:#x}, {} bytes ({} bytes by tag), name: {:?}",
+                    start,
+                    end.saturating_sub(start),
+                    tag_size,
+                    name
+                );
+                let module = BootModule {
+                    start,
+                    length: end.saturating_sub(start),
+                    name,
+                };
+                for slot in info.modules.iter_mut() {
+                    if slot.is_none() {
+                        *slot = Some(module);
+                        break;
+                    }
                 }
             }
             TAG_CMDLINE => {

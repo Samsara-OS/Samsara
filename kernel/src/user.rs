@@ -3,11 +3,18 @@
 
 //! User-space process loader.
 //!
-//! Every ring-3 server is a static-position-independent ELF64 binary produced
-//! by the `user/` workspace and embedded here. Each runs in its own address
-//! space; [`crate::elf`] maps the `PT_LOAD` segments, acts as the dynamic
-//! linker (resolving `.rela.dyn`/`.rela.plt`) and stages the initial stack.
-//! this file's only purpose is to hook with the userspace. I have spent alot of time on the comments so its readable and maintainable for the future.
+//! A program is a file in the filesystem, and starting one means reading that
+//! file and handing it to [`crate::elf`], which maps the `PT_LOAD` segments,
+//! acts as the dynamic linker (resolving `.rela.dyn`/`.rela.plt`) and stages
+//! the initial stack. The images themselves are not here: they are built into
+//! `target/user-*.elf` and the ports' outputs, packed into `target/rootfs.tar`
+//! by `tools/gen-rootfs.py`, and GRUB delivers that archive as a Multiboot2
+//! module which the boot unpacks into the ramfs. The one thing this file still
+//! carries is the *boot-spawn list* -- the handful of programs the kernel
+//! starts before there is a user to ask for them, with the two facts the spawn
+//! needs (pinned IPC endpoint and privilege).
+
+
 
 use alloc::string::String;
 use alloc::vec;
@@ -18,557 +25,81 @@ pub const USER_STACK_END: usize = 0x0000_0080_0000_0000;
 /// Size of the user stack region.
 pub const USER_STACK_SIZE: usize = 1 * 1024 * 1024;
 
-/// Index of the hello-world example process.
-pub const PROG_HELLO: usize = 0;
-/// Index of the ring-3 console server (endpoint [`crate::ipc::EP_CONSOLED`]).
-pub const PROG_CONSOLED: usize = 1;
-/// Index of the ring-3 PS/2 keyboard driver (endpoint [`crate::ipc::EP_INPUTD`]).
-pub const PROG_INPUTD: usize = 2;
-/// Index of the fork/exec/waitpid example process.
-pub const PROG_FORKX: usize = 3;
-/// Index of the pipe exercise process.
-pub const PROG_PIPETEST: usize = 4;
-/// Index of the credential/permission exercise process (spawned as root).
-pub const PROG_CREDTST: usize = 5;
-/// Index of the signal-delivery exercise process.
-pub const PROG_SIGNALTST: usize = 6;
-/// Index of the PTY termios ABI exercise process.
-pub const PROG_TERMIOS_TST: usize = 7;
-/// Index of the `poll` multiplexing exercise process.
-pub const PROG_POLLTEST: usize = 8;
-/// Index of the standalone shell, run directly on the console PTY.
-pub const PROG_SHELL: usize = 9;
-/// Index of the bounded exec target (reached via `exec()` from `forkx`).
-pub const PROG_EXECTST: usize = 10;
-/// Index of `chello`, the C program linked against the mlibc port. It is the
-/// only non-Rust user image, so it is what proves the libc port runs rather
-/// than merely links; the installer runs it as a boot self-test.
-pub const PROG_CHELLO: usize = 11;
-/// Index of `fbterm`, the ported Linux terminal emulator. Present in the table
-/// unconditionally so the index is stable whether or not the port has been
-/// built; see the table entry for how the image is gated.
-pub const PROG_FBTERM: usize = 12;
-/// Index of `busybox`, the ported multi-call binary and the system userland.
-/// One image; the applet is chosen by `argv[0]`, which is why every name under
-/// `/bin` is a symlink to it rather than a copy.
-pub const PROG_BUSYBOX: usize = 15;
-/// Index of `mkpasswd`, the helper that turns a password into a `crypt(3)` hash.
-///
-/// A separate program rather than part of the installer because the installer is
-/// Rust and the Rust programs here do not link mlibc, so it cannot call `crypt(3)`
-/// itself. Hashing stays in user space, in a program that can be checked against
-/// a reference implementation, rather than in the kernel.
-pub const PROG_MKPASSWD: usize = 13;
-/// Index of `getty`, the program that fronts a terminal and runs a login.
-pub const PROG_GETTY: usize = 14;
-/// Index of `fastfetch`, the ported system information tool.
-pub const PROG_FASTFETCH: usize = 16;
-/// Index of `init`, the first program to run: it builds the filesystem and then
-/// becomes the login prompt.
-pub const PROG_INIT: usize = 17;
-/// Index of `socktest`, the C program that exercises the socket syscalls.
-///
-/// Appended last, as every index here is: the numbers are part of the ABI,
-/// because `proc_spawn` takes one.
-pub const PROG_SOCKTEST: usize = 18;
-/// Index of the X server, from ports/xserver.
-///
-/// Root, for two reasons that are separate but both necessary. It creates
-/// `/tmp/.X11-unix` and binds a socket into it, and the root directory is the
-/// only writable one at that point. And it checks its effective uid and refuses
-/// to start if it has one, because a display server that others log into must
-/// not be something an unprivileged process can open -- that check is the
-/// whole of its privilege-separation mechanism, and there is no other one.
-pub const PROG_XSERVER: usize = 19;
-/// Index of `xkbcomp`, the keymap compiler the display server shells out to.
-///
-/// Root because it runs before a session exists, and because it writes the
-/// compiled keymap into `/usr/share/X11/xkb/compiled`, which is root-owned.
-pub const PROG_XKBCOMP: usize = 20;
-/// Index of `xrootblue`, the X client that paints the root window.
-pub const PROG_XROOTBLUE: usize = 21;
-/// Index of `mousetest`, the program that reads the pointing device's event
-/// stream.
-pub const PROG_MOUSETEST: usize = 22;
-/// Index of `twm`, the window manager.
-pub const PROG_TWM: usize = 23;
-/// Index of `st`, the terminal.
-pub const PROG_ST: usize = 24;
-/// Index of `fonttest`, which walks the font stack and says where it got to.
-///
-/// Appended last, like every index here.
-pub const PROG_FONTTEST: usize = 25;
-/// Index of `xclock`, the clock.
-///
-/// Appended last, like every index here.
-pub const PROG_XCLOCK: usize = 27;
-/// Index of `xeyes`, the pair of eyes that follows the pointer.
-///
-/// Appended last, like every index here.
-pub const PROG_XEYES: usize = 28;
-/// Index of `fontdraw`, the drawing test for the terminal's font path.
-///
-/// Appended last, like every index here.
-pub const PROG_FONTDRAW: usize = 26;
-/// Index of `bash`, the system shell.
-///
-/// Appended last, like every index here.
-pub const PROG_BASH: usize = 30;
-/// Index of `ptyprobe`, the pseudo-terminal test for shells.
-///
-/// Appended last, like every index here.
-pub const PROG_PTYPROBE: usize = 29;
-/// Index of `xprobe`, the X client library test for the display server.
-///
-/// Appended last, like every index here.
-pub const PROG_XPROBE: usize = 31;
-/// Index of `xinit`, which starts an X11 session from a login shell.
-///
-/// Appended last, like every index here.
-pub const PROG_XINIT: usize = 32;
+/// Index into [`BOOT_PROGRAMS`] of the console server, which owns the master
+/// of pty pair 0 and turns keystrokes into the console stream.
+pub(crate) const BOOT_CONSOLED: usize = 0;
+/// Index of the input server, which feeds the console pty from the keyboard
+/// and mouse hardware.
+pub(crate) const BOOT_INPUTD: usize = 1;
+/// Index of `socktest`, the socket self-test run at boot while the device
+/// nodes are the only filesystem there is.
+pub(crate) const BOOT_SOCKTEST: usize = 2;
+/// Index of `init`, which builds the rest of the filesystem and execs the
+/// getty: the first program the kernel starts that is not a device server.
+pub(crate) const BOOT_INIT: usize = 3;
+/// Index of `fbterm`, the terminal emulator, drawn on the console pty after
+/// the login prompt is on it.
+pub(crate) const BOOT_FBTERM: usize = 4;
 
-/// Index of `feh`, the image viewer.
+/// A program the kernel starts at boot, named by the path it is installed at.
 ///
-/// Appended last, like every index here.
-pub const PROG_FEH: usize = 33;
-
-/// A boot-time user-space program.
-pub(crate) struct Program {
-    name: &'static str,
-    /// Endpoint pinned for boot servers (spawned dynamically for the rest).
+/// The old `PROGRAMS` table carried the *images* -- one `include_bytes!` per
+/// program, thirty-four of them -- which made the kernel binary the
+/// distribution medium: a port could not add a program without relinking the
+/// kernel, and every binary in the root filesystem existed twice. The table is
+/// now five rows of bookkeeping. What each row names is a file the rootfs
+/// module put in the ramfs, and starting one reads the file exactly the way
+/// `execve` always read a program from disk.
+///
+/// The paths have to agree with `tools/gen-rootfs.py`, which is the one place
+/// that decides where a program image is installed. A mismatch fails here at
+/// boot with an ENOENT naming the path, not somewhere subtler.
+pub(crate) struct BootProgram {
+    /// Where the program lives in the root filesystem.
+    path: &'static str,
+    /// Endpoint pinned for boot servers (nothing else in the list has one).
     endpoint: Option<crate::ipc::EndpointId>,
     /// Spawn with the root identity instead of the default user.
     root: bool,
-    /// Embedded static-PIE ELF image.
-    pub(crate) image: &'static [u8],
 }
 
-pub(crate) const PROGRAMS: [Program; 34] = [
-    Program {
-        name: "hello",
-        endpoint: None,
-        root: false,
-        image: include_bytes!("../../target/user-hello.elf"),
-    },
-    Program {
-        name: "consoled",
+pub(crate) const BOOT_PROGRAMS: [BootProgram; 5] = [
+    BootProgram {
+        path: "/bin/consoled",
         endpoint: Some(crate::ipc::EP_CONSOLED),
         root: false,
-        image: include_bytes!("../../target/user-consoled.elf"),
     },
-    Program {
-        name: "inputd",
+    BootProgram {
+        path: "/bin/inputd",
         endpoint: Some(crate::ipc::EP_INPUTD),
         root: false,
-        image: include_bytes!("../../target/user-inputd.elf"),
     },
-    Program {
-        name: "forkx",
-        endpoint: None,
-        root: false,
-        image: include_bytes!("../../target/user-forkx.elf"),
-    },
-    Program {
-        name: "pipetest",
-        endpoint: None,
-        root: false,
-        image: include_bytes!("../../target/user-pipetest.elf"),
-    },
-    Program {
-        name: "credtst",
+    // socktest, the socket self-test. Root, because it runs before a session
+    // exists and has to create the directory its filesystem cases bind into:
+    // the root directory is writable only by root, and those cases were
+    // written for the boot-order nothing-else-exists-yet machine.
+    BootProgram {
+        path: "/test/socktest",
         endpoint: None,
         root: true,
-        image: include_bytes!("../../target/user-credtst.elf"),
     },
-    Program {
-        name: "signaltst",
-        endpoint: None,
-        root: false,
-        image: include_bytes!("../../target/user-signaltst.elf"),
-    },
-    Program {
-        name: "termiostst",
-        endpoint: None,
-        root: false,
-        image: include_bytes!("../../target/user-termiostst.elf"),
-    },
-    Program {
-        name: "polltest",
-        endpoint: None,
-        root: false,
-        image: include_bytes!("../../target/user-polltest.elf"),
-    },
-    Program {
-        name: "sh",
-        endpoint: None,
-        root: false,
-        image: include_bytes!("../../target/user-sh.elf"),
-    },
-    Program {
-        name: "exectst",
-        endpoint: None,
-        root: false,
-        image: include_bytes!("../../target/user-exectst.elf"),
-    },
-    // The C smoke test. Not a boot server and not spawned at boot: the
-    // installer launches it with the rest of the self-tests, which is where a
-    // pass/fail result is actually collected and shown.
-    Program {
-        name: "chello",
-        endpoint: None,
-        root: false,
-        image: include_bytes!("../../target/user-chello.elf"),
-    },
-    // The ported Linux terminal emulator, from ports/fbterm. Feature-gated
-    // because it is not a cargo target: it is built by ports/fbterm/build.sh
-    // against the mlibc sysroot, and making `make` depend on that would force
-    // a libc port on anyone building the tree. `make fbterm` builds it and
-    // `make fbterm-run` rebuilds the kernel with the feature so the image is
-    // actually present.
-    //
-    // Without the feature the image is empty rather than absent, which keeps
-    // this array a fixed size and keeps every other index stable. Spawning an
-    // empty image fails in the ELF loader, which is the honest outcome: the
-    // program is not there, and nothing pretends otherwise.
-    Program {
-        name: "fbterm",
-        endpoint: None,
-        root: false,
-        image: include_bytes!("../../target/user-fbterm.elf"),
-    },
-    // busybox, the ported multi-call binary from ports/busybox. This is the
-    // system userland: `/bin/ls`, `/bin/cat` and the rest are all this one image,
-    // reached by name through symlinks, and busybox selects the applet from
-    // argv[0]. A copy per applet would be 106 copies of a 1 MB binary and a
-    // package manager to keep them in step.
-    //
-    // Like fbterm it is not a cargo target, so it is built by its port's own
-    // script and copied into place by the Makefile. The image is embedded
-    // unconditionally, which is what makes `make` fail loudly rather than boot a
-    // kernel whose userland is missing.
-    Program {
-        name: "mkpasswd",
-        endpoint: None,
-        // Run as root: it is fed a password and asked for a hash, and there is
-        // no reason for it to hold the session user's identity while it does.
-        root: true,
-        image: include_bytes!("../../target/user-mkpasswd.elf"),
-    },
-    Program {
-        name: "getty",
-        endpoint: None,
-        // Root, because a getty has to be able to become any user it admits:
-        // it reads the passwd database, authenticates, and drops privileges with
-        // setuid. A getty that started unprivileged could never log anyone in.
-        root: true,
-        image: include_bytes!("../../target/user-getty.elf"),
-    },
-    Program {
-        name: "busybox",
-        endpoint: None,
-        root: false,
-        image: include_bytes!("../../target/user-busybox.elf"),
-    },
-    // fastfetch, the ported system information tool from ports/fastfetch. Embedded
-    // unconditionally, like busybox and for the same reason: a port whose image is
-    // missing should fail the build, not produce a kernel whose /bin is one program
-    // short.
-    Program {
-        name: "fastfetch",
-        endpoint: None,
-        // Not root: it reads world-readable files and is run by whoever is logged
-        // in, and its whole output is a description of the machine.
-        root: false,
-        image: include_bytes!("../../target/fastfetch.elf"),
-    },
-    // init, the first program to run. It creates every directory and writes every
-    // configuration file, installs the applet links, and then execs the getty, so
-    // the namespace is a user space decision from end to end.
-    //
-    // Root, because all of that is writing system state under /etc, /root and
-    // /usr, and because the getty it becomes has to be privileged to admit anyone.
-    Program {
-        name: "init",
+    // init, the first program to run. Root, because it creates every
+    // directory and writes every configuration file, and because the getty it
+    // execs has to be privileged to admit anyone.
+    BootProgram {
+        path: "/bin/init",
         endpoint: None,
         root: true,
-        image: include_bytes!("../../target/user-init.elf"),
     },
-    // socktest, the socket self-test. Not spawned at boot by the normal path: it
-    // forks, binds names and waits on peers, so its result is read by whoever
-    // ran it.
-    //
-    // Root, because it runs before a session exists and has to create the
-    // directory its filesystem cases bind into. The root directory is writable
-    // only by root, so an unprivileged socktest would report EACCES for a
-    // directory that is simply not there yet.
-    Program {
-        name: "socktest",
-        endpoint: None,
-        root: true,
-        image: include_bytes!("../../target/user-socktest.elf"),
-    },
-    // The X server, from ports/xserver. Embedded unconditionally, like busybox
-    // and fastfetch: a port whose image is missing should fail the build rather
-    // than produce a kernel that boots to a login prompt and silently has no
-    // display server in it.
-    Program {
-        name: "Xfbdev",
-        endpoint: None,
-        root: true,
-        image: include_bytes!("../../target/user-xserver.elf"),
-    },
-    // xkbcomp, the keymap compiler. Not a boot program: `init` runs it once, to
-    // turn the keyboard database into the keymap the server then loads.
-    //
-    // It is a separate program because the server *shells out* to it rather than
-    // linking it -- `XkbRunXkbComp` in Xext/xkeyboard/ddxLoad.c writes the
-    // keymap source into a pipe and runs `/usr/bin/xkbcomp` -- so it has to be on
-    // the filesystem under the name the server looks for, and a server started
-    // without it stops with "XKB: Failed to compile keymap".
-    Program {
-        name: "xkbcomp",
-        endpoint: None,
-        root: true,
-        image: include_bytes!("../../target/user-xkbcomp.elf"),
-    },
-    // xrootblue, the client that fills the root window with blue. It is the
-    // other half of the display server's existence: the server listening proves
-    // it bound a socket, and this proves a client can connect over it and that
-    // what it draws reaches the screen.
-    Program {
-        name: "xrootblue",
+    // fbterm, the terminal emulator. Not privileged: it draws to the
+    // framebuffer the console hands it and reads the pty pair.
+    BootProgram {
+        path: "/usr/bin/fbterm",
         endpoint: None,
         root: false,
-        image: include_bytes!("../../target/user-xrootblue.elf"),
-    },
-    // mousetest, which reads `/dev/mouse0` and `/dev/input/event0` and prints
-    // what arrives. Spawned at boot like socktest, and for the same reason: the
-    // driver can decode every packet correctly and still be unreachable from
-    // user space, and only a program that opens the node can tell those apart.
-    //
-    // Root, because it reads the controller's devices before a session exists
-    // and the input nodes are only reachable before the filesystem is built.
-    Program {
-        name: "mousetest",
-        endpoint: None,
-        root: true,
-        image: include_bytes!("../../target/user-mousetest.elf"),
-    },
-    // twm, the window manager. The first program here that exists to make the
-    // display usable rather than to prove it works: everything above it draws
-    // directly onto the framebuffer through the protocol, and this one asks the
-    // server to place, decorate and manage windows on its behalf.
-    //
-    // Not a boot server, so no pinned endpoint: `init` spawns it once the display
-    // socket exists, and a window manager that starts before the server has bound
-    // that socket exits with "Can't open display" and takes the whole desktop
-    // with it.
-    Program {
-        name: "twm",
-        endpoint: None,
-        root: false,
-        image: include_bytes!("../../target/user-twm.elf"),
-    },
-    // st, the terminal. The one program in this list that runs a shell and keeps
-    // a grid of characters, which makes it the only place the keyboard, the
-    // pointer, a window manager and a font all have to work at once: a keystroke
-    // goes in as an event, comes out as a cell, the cell is rasterised from a font
-    // file the server has never seen, and the result is drawn into a window some
-    // other program is deciding where to put.
-    //
-    // Not started by the kernel, for the same reason twm is not: it opens a
-    // display, and the display takes about twenty seconds to bind one.
-    Program {
-        name: "st",
-        endpoint: None,
-        root: false,
-        image: include_bytes!("../../target/user-st.elf"),
-    },
-    // fonttest, which performs the steps a font client performs in the order it
-    // performs them and reports which one it is in.
-    //
-    // Not decoration. A font client that hangs reports nothing -- there is no
-    // return, so there is no message -- and the symptom is a window that never
-    // appears and a process that is still there. Which of the steps it is stuck in
-    // decides what to look at, and this is what says.
-    Program {
-        name: "fonttest",
-        endpoint: None,
-        root: false,
-        image: include_bytes!("../../target/user-fonttest.elf"),
-    },
-    // xclock and xeyes, the two demonstration clients the window manager's menu
-    // offers.
-    //
-    // Neither is started at boot. They are started by a menu entry, which is a
-    // different thing: a program that opens a display is spawned on demand and
-    // killed with its window, and one that is started at boot and never used
-    // would be a window on the desktop nobody asked for.
-    //
-    // They are here rather than left to the shell for the same reason twm is.
-    // All three are ports: static executables linked against mlibc, not cargo
-    // targets, and the only difference between them and a program in this list
-    // that is hand-written is where the source came from.
-    // fontdraw, which draws the same string twice on the terminal's cell grid --
-    // once from the regular face and once from the bold one -- and reports the
-    // cell it derived. Not decoration: the two faces rasterise correctly in
-    // isolation, so anything visible in a terminal that is not visible here is in
-    // the code that draws them rather than in the faces, and this is the only
-    // way to see that code's output.
-    Program {
-        name: "fontdraw",
-        endpoint: None,
-        root: false,
-        image: include_bytes!("../../target/user-fontdraw.elf"),
-    },
-    Program {
-        name: "xclock",
-        endpoint: None,
-        root: false,
-        image: include_bytes!("../../target/user-xclock.elf"),
-    },
-    Program {
-        name: "xeyes",
-        endpoint: None,
-        root: false,
-        image: include_bytes!("../../target/user-xeyes.elf"),
-    },
-    // ptyprobe, which runs a shell on a real pseudo-terminal and reports what
-    // came back. A shell that works under `bash -c` and dies on a terminal has
-    // a fault in the terminal, not in the script, and the difference is a
-    // controlling tty, a window size, a TERM and a readable stdin.
-    Program {
-        name: "ptyprobe",
-        endpoint: None,
-        root: false,
-        image: include_bytes!("../../target/user-ptyprobe.elf"),
-    },
-    // bash, the system shell.
-    Program {
-        name: "bash",
-        endpoint: None,
-        root: false,
-        image: include_bytes!("../../target/user-bash.elf"),
-    },
-    // xprobe, which asks the display server a series of questions that each need
-    // an answer and each writes a line naming the call that returned. A client
-    // that hangs is hanging on a reply that does not arrive, and this says
-    // which request is the one.
-    Program {
-        name: "xprobe",
-        endpoint: None,
-        root: false,
-        image: include_bytes!("../../target/user-xprobe.elf"),
-    },
-    // xinit, which starts a display server, a window manager and one client
-    // from a login shell, and stops all three when the client exits. It is how
-    // a graphical session is started here: not by init, which would put the
-    // session ahead of the login prompt and leave nowhere to ask what happened
-    // if it did not come up.
-    //
-    // Not a cargo target -- it is C, linking the same libc as everything else.
-    Program {
-        name: "xinit",
-        endpoint: None,
-        root: false,
-        image: include_bytes!("../../target/user-xinit.elf"),
-    },
-    // feh, the image viewer, at the end of the codec chain this tree staged:
-    // libpng and libjpeg decode, imlib2 renders, and this one owns the window
-    // and the event loop.
-    //
-    // Not started by the kernel, for the same reasons twm and st are not: it
-    // opens a display, and a display takes about twenty seconds to bind one.
-    // The session starts it with a file argument, or the shell points it at
-    // whatever file the person sitting there wants to see.
-    Program {
-        name: "feh",
-        endpoint: None,
-        root: false,
-        image: include_bytes!("../../target/user-feh.elf"),
     },
 ];
 
-/// Check that every `PROG_*` constant is the index of the entry it names.
-///
-/// These constants are plain integers indexing a plain array, and nothing in the
-/// type system connects an index to the entry it refers to. Two programs were
-/// once added to the table ahead of `busybox` rather than after it, and every
-/// index from there on silently pointed one or two entries off. The symptoms
-/// were two unrelated-looking failures with nothing in common: `/bin/getty` was
-/// seeded with the busybox image, so a terminal reported "applet not found", and
-/// spawning `mkpasswd` ran the getty image instead, which read the keyboard
-/// where the password should have been and so reported that no password could be
-/// hashed at all. Neither pointed at an index.
-///
-/// This is the check that turns that class of mistake into a compile error.
-const _: () = {
-    // Compared as bytes rather than as `&str`: matching on a string is not
-    // const-stable, and a const `PartialEq` on `str` is not either. The
-    // table's names are literals, so this is comparing constant data to
-    // constant data and the compiler folds all of it away.
-    macro_rules! same {
-        ($name:expr, $s:literal) => {{
-            let a = $name.as_bytes();
-            let b = $s.as_bytes();
-            a.len() == b.len() && {
-                let mut k = 0;
-                let mut eq = true;
-                while k < a.len() {
-                    if a[k] != b[k] {
-                        eq = false;
-                    }
-                    k += 1;
-                }
-                eq
-            }
-        }};
-    }
-    let mut i = 0;
-    while i < PROGRAMS.len() {
-        let n = PROGRAMS[i].name;
-        let expected = if same!(n, "hello") { PROG_HELLO }
-        else if same!(n, "consoled") { PROG_CONSOLED }
-        else if same!(n, "inputd") { PROG_INPUTD }
-        else if same!(n, "forkx") { PROG_FORKX }
-        else if same!(n, "pipetest") { PROG_PIPETEST }
-        else if same!(n, "credtst") { PROG_CREDTST }
-        else if same!(n, "signaltst") { PROG_SIGNALTST }
-        else if same!(n, "termiostst") { PROG_TERMIOS_TST }
-        else if same!(n, "polltest") { PROG_POLLTEST }
-        else if same!(n, "sh") { PROG_SHELL }
-        else if same!(n, "exectst") { PROG_EXECTST }
-        else if same!(n, "chello") { PROG_CHELLO }
-        else if same!(n, "fbterm") { PROG_FBTERM }
-        else if same!(n, "mkpasswd") { PROG_MKPASSWD }
-        else if same!(n, "getty") { PROG_GETTY }
-        else if same!(n, "busybox") { PROG_BUSYBOX }
-        else if same!(n, "fastfetch") { PROG_FASTFETCH }
-        else if same!(n, "init") { PROG_INIT }
-        else if same!(n, "socktest") { PROG_SOCKTEST }
-        else if same!(n, "Xfbdev") { PROG_XSERVER }
-        else if same!(n, "xkbcomp") { PROG_XKBCOMP }
-        else if same!(n, "xrootblue") { PROG_XROOTBLUE }
-        else if same!(n, "mousetest") { PROG_MOUSETEST }
-        else if same!(n, "twm") { PROG_TWM }
-        else if same!(n, "st") { PROG_ST }
-        else if same!(n, "fonttest") { PROG_FONTTEST }
-        else if same!(n, "xclock") { PROG_XCLOCK }
-        else if same!(n, "xeyes") { PROG_XEYES }
-        else if same!(n, "bash") { PROG_BASH }
-        else if same!(n, "ptyprobe") { PROG_PTYPROBE }
-        else if same!(n, "xprobe") { PROG_XPROBE }
-        else if same!(n, "fontdraw") { PROG_FONTDRAW }
-        else if same!(n, "xinit") { PROG_XINIT }
-        else if same!(n, "feh") { PROG_FEH }
-                else { i };
-        assert!(
-            i == expected,
-            "a PROG_* constant does not match its entry in PROGRAMS"
-        );
-        i += 1;
-    }
-};
 
 /// Default search path for spawned programs. The userland and the shell both
 /// live in `/bin`; `/usr/bin` is included so a later port has somewhere
@@ -611,76 +142,69 @@ pub fn default_env(cwd: &str) -> Vec<String> {
     ]
 }
 
-/// The raw image bytes of embedded program `index`.
+/// The bytes of the program at `path`, read the way `execve` reads a program.
 ///
-/// Exists for the one caller that needs the program *as a file* rather than as
-/// something to run: the boot-time userland seeding, which writes `/bin/busybox`
-/// into the filesystem. A spawned program gets its image from the ELF loader and
-/// never reads this.
-///
-/// The alternative -- spawning busybox and having it ask the kernel for its own
-/// image -- would need a syscall to read a program's bytes, which is a way for a
-/// process to reach kernel memory layout. The kernel already has the image; a
-/// process has no business asking for it.
-/// The name embedded program `index` is registered under.
-///
-/// Used as a substitute `argv[0]` for a program spawned without arguments, since
-/// a process cannot have `argc == 0` and every C runtime expects at least
-/// `argv[0]`.
-pub fn program_name(index: usize) -> Option<&'static str> {
-    PROGRAMS.get(index).map(|p| p.name)
+/// The whole file, in one vector: `elf::load` wants a slice, and a program is
+/// not going to be executed while it is being rewritten. Mirrors the execve
+/// body in `abi` -- resolve, refuse a directory with `EACCES`, refuse an empty
+/// file with `ENOEXEC`, read until the file says it is done -- so a spawn and
+/// an exec of the same path cannot disagree about what that path means.
+fn read_program_image(path: &str) -> Result<alloc::vec::Vec<u8>, i64> {
+    let node = crate::vfs::resolve(path).map_err(i64::from)?;
+    if node.kind() == crate::vfs::NodeKind::Dir {
+        crate::log::kdebug!("user: {} is a directory", path);
+        return Err(crate::abi::errno::EACCES as i64);
+    }
+    let size = node.size_hint() as usize;
+    if size == 0 {
+        crate::log::kdebug!("user: {} is empty", path);
+        return Err(crate::abi::errno::ENOEXEC as i64);
+    }
+    let mut image = alloc::vec![0u8; size];
+    let mut filled = 0usize;
+    while filled < size {
+        match node.read_at(filled as u64, &mut image[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) => return Err(i64::from(e)),
+        }
+    }
+    image.truncate(filled);
+    if image.is_empty() {
+        return Err(crate::abi::errno::ENOEXEC as i64);
+    }
+    Ok(image)
 }
 
-/// The raw image bytes of embedded program `index`.
+/// Build a fresh address space for boot program `index`: the file named by its
+/// [`BootProgram::path`] is read out of the filesystem and loaded like any
+/// other ELF -- mapped and linked by [`crate::elf`], which stages the initial
+/// stack and thread block.
 ///
-/// Exists for the one caller that needs the program *as a file* rather than as
-/// something to run: the boot-time userland seeding, which writes `/bin/busybox`
-/// into the filesystem. A spawned program gets its image from the ELF loader and
-/// never reads this.
-///
-/// The alternative -- spawning busybox and having it ask the kernel for its own
-/// image -- would need a syscall to read a program's bytes, which is a way for a
-/// process to reach kernel memory layout. The kernel already has the image; a
-/// process has no business asking for it.
-pub fn image(index: usize) -> Option<&'static [u8]> {
-    PROGRAMS.get(index).map(|p| &p.image[..])
-}
-
-/// Build a fresh address space for embedded program `index`: the loader maps
-/// and links the ELF, then maps a stack and a thread block. Shared with `exec`,
-/// which swaps a process onto this image in place.
-pub(crate) fn build_image(
+/// The boot path and `execve` now speak the same language: a path into the
+/// filesystem. The historical split -- the boot named programs by index into a
+/// table of embedded bytes and must not reach the filesystem, while `execve`
+/// named one by path and must not reach the table -- dissolved when the table
+/// stopped carrying images: there is one program record left (the boot-spawn
+/// list, above) and one way to load a program (a path).
+pub(crate) fn build_boot_image(
     index: usize,
     args: &[String],
     env: &[String],
 ) -> Result<crate::elf::Loaded, i64> {
-    let p = PROGRAMS
+    let p = BOOT_PROGRAMS
         .get(index)
         .ok_or(crate::abi::errno::ENOENT as i64)?;
-    let stack_base = USER_STACK_END - USER_STACK_SIZE;
-    let loaded = crate::elf::load(p.image, stack_base, USER_STACK_END, args, env, p.name)?;
-    crate::log::kdebug!(
-        "user: staged \"{}\" ({} bytes) at {:#x}, cr3={:#x}, fs={:#x}",
-        p.name,
-        p.image.len(),
-        loaded.entry,
-        loaded.cr3,
-        loaded.fs_base
-    );
-    Ok(loaded)
+    let image = read_program_image(p.path)?;
+    build_image_bytes(&image, p.path, args, env)
 }
 
 /// Build a fresh address space for an ELF image held in memory.
 ///
-/// The counterpart to [`build_image`], for a program that came out of the
-/// filesystem rather than out of this table. The split is deliberate: the boot
-/// path names programs by index and must not be able to reach the filesystem,
-/// while `execve` names one by path and must not be able to reach the table --
-/// a program that ran "whatever the kernel happens to carry" would make the
-/// filesystem a suggestion.
-///
-/// `name` is only for the log line. A path is already in the log from the
-/// syscall that got here.
+/// The loader backend for both callers: [`build_boot_image`] (a boot spawn,
+/// which read its file out of the rootfs module) and `exec_path` (an execve,
+/// whose file came from the same filesystem). `name` is only for the log line;
+/// a path is already in the log from the call that got here.
 pub(crate) fn build_image_bytes(
     image: &[u8],
     name: &str,
@@ -700,7 +224,7 @@ pub(crate) fn build_image_bytes(
     Ok(loaded)
 }
 
-/// Spawn a process from the embedded program table. Returns its task id.
+/// Spawn a program from the boot list. Returns its task id.
 pub fn spawn_program(index: usize) -> Result<crate::task::TaskId, i32> {
     spawn_program_args(index, alloc::vec::Vec::new(), None)
 }
@@ -709,25 +233,17 @@ pub fn spawn_program(index: usize) -> Result<crate::task::TaskId, i32> {
 ///
 /// For the boot-time setup steps, which write into directories the session user
 /// has no business writing: `/bin` is root-owned and mode 0755, so a program
-/// running as uid 1000 cannot create a link in it. The programs used this way are
-/// the embedded images the kernel chose to run at boot, not anything a session
-/// asked for.
+/// running as uid 1000 cannot create a link in it.
 pub fn spawn_program_args_as_root(
     index: usize,
     args: Vec<String>,
 ) -> Result<crate::task::TaskId, i32> {
-    let as_root = match index {
-        // A table entry that is already privileged needs nothing done to it.
-        i if PROGRAMS[i].root => i,
-        _ => {
-            let Ok(task) = spawn_program_args(index, args, None) else {
-                return Err(-9);
-            };
-            crate::cred::seed_root(task.0);
-            return Ok(task);
-        }
+    let task = match spawn_program_args(index, args, None) {
+        Ok(t) => t,
+        Err(e) => return Err(e),
     };
-    spawn_program_args(as_root, args, None)
+    crate::cred::seed_root(task.0);
+    Ok(task)
 }
 
 /// Spawn a program whose three standard descriptors are a terminal rather than
@@ -740,10 +256,11 @@ pub fn spawn_program_on_terminal(
     spawn_program_args(index, alloc::vec::Vec::new(), Some(tty))
 }
 
-/// Spawn a process from the embedded program table with an argument vector.
-/// The newborn inherits the caller's working directory (or `/`, when spawned
-/// from kernel boot where there is no current user task) and the caller's
-/// environment; a boot-spawned process gets [`default_env`].
+/// Spawn boot program `index` (a [`BOOT_PROGRAMS`] row, named by its
+/// filesystem path) with an argument vector. The newborn inherits the caller's
+/// working directory (or `/`, when spawned from kernel boot where there is no
+/// current user task) and the caller's environment; a boot-spawned process
+/// gets [`default_env`].
 pub fn spawn_program_args(
     index: usize,
     args: Vec<String>,
@@ -775,7 +292,7 @@ pub fn spawn_program_args_split(
     stdin: Option<crate::vfs::VnodeRef>,
     stdio: Option<crate::vfs::VnodeRef>,
 ) -> Result<crate::task::TaskId, i32> {
-    // The env has to exist before `build_image`, because it goes onto the
+    // The env has to exist before the image is built, because it goes onto the
     // newborn's initial stack. A parent's env is inherited verbatim; `PWD` is
     // refreshed to match the inherited cwd so the two never disagree.
     let (cwd, mut env) = match crate::task::sched::current_task_id() {
@@ -790,27 +307,24 @@ pub fn spawn_program_args_split(
     } else if let Some(pwd) = env.iter_mut().find(|e| e.starts_with("PWD=")) {
         *pwd = String::from("PWD=") + &cwd;
     }
-    // A process cannot have argc == 0; see `sched::with_program_name`. Substituted
-    // here as well as in `exec_current` because this is the path the boot servers
-    // and the self-tests take, and they are C-free only by accident of what they
-    // happen to use.
+    // A process cannot have argc == 0; see `sched::with_program_name`.
+    // Substituted here as well as in the exec paths because this is the path
+    // the boot servers take, and the file name of the program is the argv[0]
+    // convention works from: applet dispatch is entirely argv[0].
     let args = if args.is_empty() {
-        match program_name(index) {
-            Some(n) => vec![String::from(n)],
-            None => args,
-        }
+        vec![String::from(BOOT_PROGRAMS[index].path)]
     } else {
         args
     };
-    let loaded = build_image(index, &args, &env).map_err(|e| e as i32)?;
-    let p = &PROGRAMS[index];
+    let loaded = build_boot_image(index, &args, &env).map_err(|e| e as i32)?;
+    let p = &BOOT_PROGRAMS[index];
     // Whether there is a parent decides the descriptor table, and it has to be
     // read *before* the spawn: `spawn_user_ep` copies the caller's table when
     // there is one, and the question of what to do about descriptors 0-2 is
     // answered differently in the two cases.
     let parent = crate::task::sched::current_task_id();
     let tid = crate::task::sched::spawn_user_ep(
-        p.name,
+        p.path,
         loaded.cr3,
         loaded.entry,
         loaded.rsp,
@@ -945,21 +459,27 @@ fn install_standard_fds(task: usize, node: crate::vfs::VnodeRef) {
 /// cosmetic gap -- a self-test that cannot start is the whole reason to notice,
 /// and the failure looks exactly like a self-test that hung.
 fn spawn_or_warn(index: usize) {
+    let name = match BOOT_PROGRAMS.get(index) {
+        Some(p) => p.path,
+        None => "?",
+    };
     if let Err(e) = spawn_program(index) {
-        let name = PROGRAMS.get(index).map(|p| p.name).unwrap_or("?");
         crate::log::kwarn!("user: could not start \"{}\": {}", name, errno_name(e));
     }
 }
 
 /// As [`spawn_or_warn`], for a program that needs the console attached.
 fn spawn_on_terminal_or_warn(index: usize, slave: crate::vfs::VnodeRef) -> bool {
+    let name = match BOOT_PROGRAMS.get(index) {
+        Some(p) => p.path,
+        None => "?",
+    };
     match spawn_program_on_terminal(index, slave) {
         Ok(tid) => {
             note_console_tenant(tid);
             true
         }
         Err(e) => {
-            let name = PROGRAMS.get(index).map(|p| p.name).unwrap_or("?");
             crate::log::kwarn!("user: could not start \"{}\": {}", name, errno_name(e));
             false
         }
@@ -999,15 +519,15 @@ fn errno_name(e: i32) -> &'static str {
 /// Start the programs that make up the first user session, in the order they
 /// depend on each other.
 pub fn start_first_user() {
-    spawn_or_warn(PROG_CONSOLED);
-    spawn_or_warn(PROG_INPUTD);
+    spawn_or_warn(BOOT_CONSOLED);
+    spawn_or_warn(BOOT_INPUTD);
 
     // socktest, the socket self-test. Run here rather than on demand because
     // there is currently no way to ask for one: a program in this table is
     // reached by index through `proc_spawn`, and no libc sysdep exists for that,
     // so a user program cannot start any of them. Spawned as the first user so
     // its result lands on the console before anything else writes there.
-    spawn_or_warn(PROG_SOCKTEST);
+    spawn_or_warn(BOOT_SOCKTEST);
 
     // mousetest, which opens the pointing device's node and reports what comes
     // out. Same reasoning as socktest: a driver can be correct and unreachable,
@@ -1086,7 +606,7 @@ pub fn start_first_user() {
     // records which task is the console tenant (`note_console_tenant`), so
     // its ending is knowable and the scheduler can put a fresh prompt back
     // when the person logs out.
-    spawn_on_terminal_or_warn(PROG_INIT, slave.clone());
+    spawn_on_terminal_or_warn(BOOT_INIT, slave.clone());
 
     // The terminal, drawing the master.
     //
@@ -1135,7 +655,7 @@ pub fn start_first_user() {
     // something that paints the screen has to be reported.
     let console = crate::vfs::devfs::console_node().ok();
     let spawned = spawn_program_args_split(
-        PROG_FBTERM,
+        BOOT_FBTERM,
         args,
         Some(slave.clone()),
         console,
@@ -1244,7 +764,7 @@ pub fn respawn_console_tenant() {
             return;
         }
     };
-    let Ok(tid) = spawn_program_on_terminal(PROG_INIT, slave) else {
+    let Ok(tid) = spawn_program_on_terminal(BOOT_INIT, slave) else {
         crate::log::kwarn!("user: console tenant ended; respawn failed");
         return;
     };

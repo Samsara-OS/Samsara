@@ -185,8 +185,12 @@ pub mod nr {
     pub const IPC_REPLY: u64 = 11;
     /// Synchronous request/response: send a `Call` and block for the reply.
     pub const IPC_CALL: u64 = 12;
-    /// Spawn a user process from the embedded program table.
-    pub const PROC_SPAWN: u64 = 13;
+    /// Retired: spawn-by-index into the kernel's program table.
+    ///
+    /// The table is gone -- programs are filesystem files delivered by the
+    /// rootfs module -- so there is no table to index into, and nothing left
+    /// for this number to mean. It is kept defined so the ABI register stays
+    /// readable as a list; the number is unimplemented and returns ENOSYS.
     /// Terminate the calling process.
     pub const PROC_EXIT: u64 = 14;
     /// Return this process's IPC endpoint id (`0x8000...` on failure).
@@ -217,8 +221,11 @@ pub mod nr {
     pub const CLONE: u64 = 120;
     /// Linux's `futex(2)`: `(uaddr, op, val, timeout, uaddr2, val3) -> ...`.
     pub const FUTEX: u64 = 202;
-    /// Replace the calling process's image with embedded program `prog`.
-    pub const EXEC: u64 = 24;
+    /// Retired: exec-by-index into the kernel's program table.
+    ///
+    /// Same story as [`PROC_SPAWN`]: the embedded table is gone, `execve`
+    /// (`EXECVE`) is the one way to start a program, and this number is kept
+    /// only so the register list stays complete.
     /// Block until process `pid` exits: `(pid, status_ptr)` -> 0.
     pub const WAITPID: u64 = 25;
     /// Create a pipe: `(pair: ptr to two u32)` -> 0; stores read then write fd.
@@ -522,10 +529,9 @@ pub mod nr {
     pub const LSTAT: u64 = 93;
     /// `execve(2)`: `(path, path_len, argv) -> never` on success.
     ///
-    /// Exec a program *by path*. [`EXEC`] names a program by its index in the
-    /// kernel's embedded table, which is how the boot servers and the self-tests
-    /// are started; this is the other thing a Unix has, and without it a file in
-    /// the filesystem cannot be run at all.
+    /// Exec a program *by path*. Every program is a filesystem file now --
+    /// the rootfs module plants them and this is the only way anything is
+    /// started -- without it a file in the filesystem cannot be run at all.
     ///
     /// Without it the whole of a userland is decorative. `/bin/ls` can be a symlink
     /// to `/bin/busybox` and resolve correctly, and still be unrunnable, because
@@ -993,7 +999,6 @@ pub fn register_defaults() {
     register(nr::IPC_RECV, sys_ipc_recv);
     register(nr::IPC_REPLY, sys_ipc_reply);
     register(nr::IPC_CALL, sys_ipc_call);
-    register(nr::PROC_SPAWN, sys_proc_spawn);
     register(nr::PROC_EXIT, sys_proc_exit);
     register(nr::GET_EPID, sys_get_epid);
     register(nr::PORT_ALLOW, sys_port_allow);
@@ -1007,7 +1012,6 @@ pub fn register_defaults() {
     register(nr::FORK, sys_fork);
     register(nr::CLONE, sys_clone);
     register(nr::FUTEX, sys_futex);
-    register(nr::EXEC, sys_exec);
     register(nr::WAITPID, sys_waitpid);
     register(nr::POLL, sys_poll);
     register(nr::IOCTL, sys_ioctl);
@@ -3894,23 +3898,13 @@ fn sys_futex(
     }
 }
 
-fn sys_exec(prog: u64, argv: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    // argv is a user pointer to the new image's argument vector; the array and
-    // its strings are copied before the address space is abandoned.
-    let args = unsafe { read_argv(argv) };
-    match crate::task::sched::exec_current(prog as usize, args) {
-        // exec_current only returns on failure; success abandons this frame.
-        Err(e) => e,
-        Ok(()) => errno::ENOENT,
-    }
-}
-
 /// `execve(2)`: replace this process with the program at `path`.
 ///
 /// The image is read out of the filesystem and loaded like any other, so the
-/// program is whatever the path resolves to. That is the whole difference from
-/// [`EXEC`], which loads one of the kernel's own embedded images, and it is what
-/// lets a shell run a file it found rather than one the kernel happened to carry.
+/// program is whatever the path resolves to, and a shell can run a file it
+/// found rather than only what the kernel happened to carry. [`EXEC`] would
+/// have named one of the kernel's own embedded images; that table is gone, and
+/// this is the one way to start a program.
 fn sys_execve(path: u64, path_len: u64, argv: u64, envp: u64, _a5: u64, _a6: u64) -> i64 {
     let task = match current_task() {
         Ok(t) => t,
@@ -4069,14 +4063,6 @@ fn sys_waitpid(pid: u64, status_ptr: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64
             crate::task::sched::WaitResult::Wait => continue,
             crate::task::sched::WaitResult::Err(e) => return e,
         }
-    }
-}
-
-fn sys_proc_spawn(prog: u64, argv: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    let args = unsafe { read_argv(argv) };
-    match crate::user::spawn_program_args(prog as usize, args, None) {
-        Ok(pid) => pid.0 as i64,
-        Err(_) => errno::ENOENT,
     }
 }
 

@@ -157,6 +157,21 @@ pub fn init(regions: &[MemRegion], kernel_start: usize, kernel_end: usize) {
         guard.mark_range(0, 0x100000);
         guard.mark_range(kernel_start, kernel_end - kernel_start);
         guard.mark_range(bitmap_phys, bitmap_size);
+        // The bootloader's Multiboot2 modules: the root filesystem archive
+        // lives here, and its pages are only read -- every frame in them is
+        // reserved at least until `bootfs` has copied the archive into the
+        // ramfs, which is the only consumer. Handing these frames out was a
+        // silent corruption: the PMM saw ordinary free RAM, and the first
+        // heap/paging allocation landed partway through the tar, which then
+        // failed its header checksum halfway through the boot.
+        for module in super::boot_modules().iter().flatten() {
+            guard.mark_range(module.start as usize, module.length as usize);
+            crate::log::kdebug!(
+                "pmm: reserved boot module [{:#x}..{:#x})",
+                module.start,
+                module.start + module.length
+            );
+        }
         crate::log::kdebug!(
             "pmm: {} frames ({} KiB), bitmap at phys {:#x}, kernel [{:#x}..{:#x})",
             guard.total_frames,

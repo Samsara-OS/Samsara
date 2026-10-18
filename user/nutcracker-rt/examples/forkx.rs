@@ -5,7 +5,7 @@
 //
 //   1. the parent forks; the child proves it runs by exiting with status 7,
 //   2. the parent blocks in waitpid and reaps that exact status,
-//   3. the parent exec's a *different* embedded image ("exectst") in place,
+//   3. the parent exec's a *different* program (/test/exectst) in place,
 //      proving the address space is rebuilt and control transfers to it. The
 //      exec target is bounded (it exits 0), so a reaper such as the
 //      installer's self-test runner can reap the whole chain successfully.
@@ -15,10 +15,6 @@
 
 use nutcracker_rt::println;
 use nutcracker_rt::syscall;
-
-/// Embedded program table index of the bounded `exectst` image (matches
-/// `kernel/src/user.rs`), the replacement for the looping `hello` demo.
-const PROG_EXECTST: u64 = 11;
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
@@ -55,7 +51,7 @@ pub extern "C" fn _start() -> ! {
         "[forkx] parent exec'ing \"exectst\" image with {} args",
         argv.len() - 1
     );
-    match syscall::exec(PROG_EXECTST, Some(&argv)) {
+    match syscall::execve("/test/exectst", &argv) {
         Ok(()) => unreachable!("exec returned without error"),
         Err(e) => {
             println!("[forkx] exec failed: {}", e);

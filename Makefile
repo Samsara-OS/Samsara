@@ -47,8 +47,11 @@ export PATH := $(HOME)/.cargo/bin:$(PATH)
 #   * example programs — crates under user/nutcracker-rt/examples/ (self-tests
 #     and the shell). Nothing here is needed to boot or to be usable: they exist
 #     to be run and checked, not to set the system up.
-# All are static-position-independent ELFs embedded in the kernel, which acts
-# as their dynamic linker (mapping PT_LOADs + resolving .rela). Their flags
+# All are static-position-independent ELFs; the kernel acts as their dynamic
+# linker (mapping PT_LOADs + resolving .rela). None of them live in the kernel
+# any more: user-bins produces target/user-*.elf, target/rootfs.tar packs them
+# (tools/gen-rootfs.py), and the packer's DISTRIBUTION table decides where each
+# is installed so the boot unpack and the build cannot drift apart. Their flags
 # live in user/.cargo/config.toml (built from `user/`); the kernel's
 # code-model=kernel config is scoped to kernel/.cargo/config.toml.
 USER_SERVERS   := consoled inputd
@@ -56,6 +59,13 @@ USER_EXAMPLES  := hello forkx exectst pipetest credtst signaltst polltest termio
 
 .PHONY: all kernel iso run run-fbterm debug clean user-bins fbterm-run
 .PHONY: mlibc fbterm busybox
+
+# The root filesystem: every program image packed into one POSIX ustar tar by
+# tools/gen-rootfs.py, so the kernel boots from a module instead of carrying
+# each binary inside itself. Depends on user-bins (the images) and the kernel,
+# in that order, which is what the plan below spells out.
+target/rootfs.tar: user-bins
+	@python3 tools/gen-rootfs.py
 
 all: iso
 
@@ -66,9 +76,9 @@ all: iso
 # ports/ports.conf. Naming a capability rather than a port is what lets a port be
 # added without editing this file.
 #
-# `sysinfo` is on by default for the same reason the other two are: the kernel
-# embeds that image with include_bytes!, so dropping the capability without also
-# editing the program table turns a smaller build into a compile error.
+# `sysinfo` is on by default for the same reason the other two are: the packer
+# expects that image, so dropping the capability turns a smaller build into a
+# clear failure naming the missing file.
 #   x11clock, x11eyes    the two demonstration clients in the window manager's
 #                        menu. They are named as capabilities rather than as ports
 #                        because they are things a desktop offers, and a build
@@ -126,7 +136,7 @@ endef
 $(foreach p,$(PORT_NAMES),$(eval $(call PORT_FORCE_RULE,$(p))))
 
 # Build fbterm into a standalone ISO without disturbing the default build.
-# Kept for bisecting: a boot that misbehaves with fbterm embedded can be compared
+# Kept for bisecting: a boot that misbehaves with fbterm can be compared
 # against one that only has the kernel console.
 fbterm-run: build/.fbterm.stamp   # bisecting against a kernel-console-only boot
 	@mkdir -p target/fbterm
@@ -147,12 +157,12 @@ fbterm-run: build/.fbterm.stamp   # bisecting against a kernel-console-only boot
 	@echo "run it with: make run-fbterm"
 
 # Build the Nutcracker user images (example programs and servers) as static-PIE
-# ELFs for the kernel loader. `chello` is built here too even though it is the
-# one C image rather than a Rust one: the kernel embeds every program in its
-# image, so a missing user-*.elf is a build failure, not a skipped step.
-# The libc and the terminal are prerequisites, not optional extras: the kernel
-# embeds fbterm's image unconditionally, so a `make` that skipped the ports would
-# fail at the include_bytes! in kernel/src/user.rs. Ordering them here means a
+# ELFs for the rootfs packer. `chello` is built here too even though it is the
+# one C image rather than a Rust one: every program the packer lists is
+# expected, so a missing user-*.elf is a build failure, not a skipped step.
+# The libc and the terminal are prerequisites, not optional extras: the packer
+# expects fbterm's image unconditionally, so a `make` that skipped the ports
+# would fail only at gen-rootfs.py. Ordering them here means a
 # clean tree still builds with one command, at the cost of needing git, meson,
 # ninja and a freestanding clang -- which the mlibc port already required.
 # Every port the manifest selected, as a prerequisite. `$(PORT_STAMPS)` is the
@@ -192,27 +202,27 @@ user-bins: $(PORT_STAMPS)
 	@sh user/build-getty.sh
 	@# fbterm is a ported C++ program built by ports/fbterm/build.sh against the
 	@# mlibc sysroot, not a cargo target, so it is copied into place here. The
-	@# kernel embeds it unconditionally as the system terminal.
+	@# kernel starts it as the system terminal, and the packer expects it.
 	@cp build/fbterm-build/fbterm.elf target/user-fbterm.elf
-	@# busybox likewise is a ported program built by its own script, and the
-	@# kernel embeds it as the system userland. It has to be *the* image under
+	@# busybox likewise is a ported program built by its own script, packed as
+	@# the system userland. It has to be *the* image under
 	@# /bin: /bin/ls and its siblings are symlinks to /bin/busybox, and busybox
 	@# picks the applet from argv[0]. A stale copy here would be a userland that
 	@# disagrees with the port that is supposed to have built it.
 	@cp target/busybox.elf target/user-busybox.elf
-	@# The X server, likewise a ported program built by its own script. The
-	@# kernel starts it last and it paints over everything else, so the copy has
-	@# to be in place before the kernel is linked rather than after.
+	@# The X server, likewise a ported program built by its own script. getty's
+	@# session can start it, so the copy has to be in place before the archive
+	@# is packed rather than after.
 	@if [ -x build/sysroot/usr/bin/xkbcomp ]; then \
 	    cp build/sysroot/usr/bin/xkbcomp target/user-xkbcomp.elf; \
 	 else \
-	    echo "note: xkbcomp is not built, so the kernel will not have a keymap compiler."; \
+	    echo "note: xkbcomp is not built, so the rootfs will not have a keymap compiler."; \
 	    echo "      Run ports/xkbcomp/build.sh to get one."; \
 	 fi
 	@if [ -x build/sysroot/usr/bin/Xfbdev ]; then \
 	    cp build/sysroot/usr/bin/Xfbdev target/user-xserver.elf; \
 	 else \
-	    echo "note: Xfbdev is not built, so the kernel will not have an X server."; \
+	    echo "note: Xfbdev is not built, so the rootfs will not have an X server."; \
 	    echo "      Run ports/xserver/build.sh to get one."; \
 	 fi
 	@# The X clients, one line each, from a single list rather than a block per
@@ -225,7 +235,7 @@ user-bins: $(PORT_STAMPS)
 	    if [ -x build/sysroot/usr/bin/$$prog ]; then \
 	        cp build/sysroot/usr/bin/$$prog target/user-$$prog.elf; \
 	    else \
-	        echo "note: $$prog is not built, so the kernel will not have it."; \
+	        echo "note: $$prog is not built, so the rootfs will not have it."; \
 	        echo "      Run ports/$$prog/build.sh to build it."; \
 	    fi; \
 	 done
@@ -243,10 +253,11 @@ $(KERNEL_ELF): kernel
 	       target/x86_64-unknown-none/release/libsamsara.a \
 	       -o $(KERNEL_ELF)
 
-iso: $(KERNEL_ELF)
+iso: $(KERNEL_ELF) target/rootfs.tar
 	rm -rf $(ISODIR)
 	mkdir -p $(ISODIR)/boot/grub
 	cp $(KERNEL_ELF) $(ISODIR)/boot/samsara.bin
+	cp target/rootfs.tar $(ISODIR)/boot/rootfs.tar
 	cp grub/grub.cfg $(ISODIR)/boot/grub/grub.cfg
 	grub-mkrescue -o $(ISO) $(ISODIR) 2>/dev/null
 	@echo "created $(ISO)"
@@ -263,7 +274,7 @@ run: iso# `+rdseed,+rdrand` asks QEMU to present the hardware entropy instructio
 	    -display none \
 	    -no-reboot
 
-# Boot the ISO built by `make fbterm-run`, which has the ported fbterm embedded.
+# Boot the ISO built by `make fbterm-run`, whose userland carries the ported fbterm.
 run-fbterm:
 	qemu-system-x86_64 \
 	    -cdrom samsara-fbterm.iso \

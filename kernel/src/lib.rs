@@ -28,6 +28,7 @@ use alloc::sync::Arc;
 use driver_common::{BlockDevice, CharDevice, Vnode, VnodeRef};
 
 pub mod abi;
+pub mod bootfs;
 pub mod console;
 pub mod cred;
 pub mod devices;
@@ -141,7 +142,11 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
         alloc::sync::Arc::new(vfs::devfs::ConsoleDevice) as alloc::sync::Arc<dyn driver_common::CharDevice>,
     );
     // ---- the userland ------------------------------------------------------
-    seed_userland();
+    // Plant the root filesystem: the Multiboot2 module carrying every program
+    // image (`target/rootfs.tar`, unpacked by `bootfs`) into the freshly
+    // mounted ramfs, before anything can ask for a program. The boot spawns
+    // that follow resolve them the ordinary way, through the filesystem.
+    seed_userland(&boot_info);
 
     // ---- block devices (NVMe, AHCI/SATA) ------------------------------------
     drivers::nvme::init();
@@ -198,138 +203,25 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
 /// inside it fails, and the cause is several steps from the symptom. One warning
 /// here saves that search; a missing image means the Makefile did not copy one,
 /// which is a build problem and should read as one.
-fn seed_userland() {
-    // One `write_at` per image, not a loop: ramfs grows the file to fit, so this
-    // is both correct and the cheapest thing available. A chunked loop would be
-    // correct too and would exist only to reimplement a copy that is already a
-    // copy.
-    fn place(image: &[u8], path: &str) {
-        if image.is_empty() {
-            log::kwarn!("userland: no image for {path}");
-            return;
-        }
-        match vfs::create_as(path, vfs::NodeKind::File, 0, 0, 0o755) {
-            Ok(node) => {
-                if let Err(e) = node.write_at(0, image) {
-                    log::kwarn!("userland: {path} write failed: {:?}", e);
-                } else {
-                    log::kdebug!("userland: {path} placed, {} bytes", image.len());
-                }
-            }
-            Err(e) => log::kwarn!("userland: could not create {path}: {:?}", e),
-        }
-    }
-
-    // `create_as` resolves the parent rather than creating it, so the whole chain
-    // to each image's directory has to exist first. `/usr` and `/usr/bin` are
-    // here for the display server alone, and are the kernel's because the
-    // server is placed before user space runs; `user/init.c` also creates them,
-    // and its `mkdir` then finds them already there and says nothing.
-    for d in ["/bin", "/test", "/usr", "/usr/bin"] {
-        let _ = vfs::create_as(d, vfs::NodeKind::Dir, 0, 0, 0o755);
-    }
-
-    // The one real binary the rest of the system is built on. Everything else
-    // under `/bin` is a symlink to it, and `user/init.c` asks busybox to make
-    // those links rather than the kernel keeping a list of its own: a kernel-side
-    // list would be a second copy of busybox's applet table, stale the moment the
-    // port's config changes, and a stale list means `/bin/ls` missing while
-    // `busybox ls` works -- which reads as a broken kernel rather than a
-    // forgotten regeneration step.
-    place(crate::user::PROGRAMS[crate::user::PROG_BUSYBOX].image, "/bin/busybox");
-
-    // The display server, under `/usr/bin` because it is not the system userland
-    // and belongs at its `pkg-config` name. Placed as a file rather than only
-    // embedded so that `user/init.c` can start it, which it must: the keyboard
-    // database the server needs does not exist until user space has written it,
-    // and the kernel cannot wait for that -- it starts this program's siblings
-    // and then hands the CPU to the scheduler, so a wait here is a wait before
-    // anything can make the thing being waited for happen.
-    place(crate::user::PROGRAMS[crate::user::PROG_XSERVER].image, "/usr/bin/Xfbdev");
-
-    // xkbcomp, next to the server that runs it. The server writes a keymap
-    // source into a pipe and executes this by absolute path, so the name is not
-    // a convention -- it is the string in the server's own binary.
-    place(crate::user::PROGRAMS[crate::user::PROG_XKBCOMP].image, "/usr/bin/xkbcomp");
-
-    // The client that paints the root window. Under /usr/bin with the rest of
-    // this system's programs rather than as an applet, because it is one of
-    // ours and not one of busybox's.
-    place(crate::user::PROGRAMS[crate::user::PROG_XROOTBLUE].image, "/usr/bin/xrootblue");
-
-    // twm, the window manager. Started by path because `init` starts it the same
-    // way it starts the server -- once there is a display to connect to -- and a
-    // program started by index cannot be waited for that long.
-    place(crate::user::PROGRAMS[crate::user::PROG_TWM].image, "/usr/bin/twm");
-
-    // st, the terminal, next to the window manager it draws inside.
-    place(crate::user::PROGRAMS[crate::user::PROG_ST].image, "/usr/bin/st");
-
-    // fonttest, the font stack's own diagnostic.
-    place(crate::user::PROGRAMS[crate::user::PROG_FONTTEST].image, "/usr/bin/fonttest");
-
-    // xclock and xeyes, the two demonstration clients the window manager's menu
-    // offers. Placed next to the manager that starts them rather than in /bin,
-    // because nothing else on this system looks in /bin for an X program: they
-    // are not applets, they are not on busybox's applet list, and a menu entry
-    // that named them by bare word would be relying on a PATH that init sets for
-    // the terminal's benefit.
-    place(crate::user::PROGRAMS[crate::user::PROG_XCLOCK].image, "/usr/bin/xclock");
-    place(crate::user::PROGRAMS[crate::user::PROG_XEYES].image, "/usr/bin/xeyes");
-
-    // fontdraw, which draws the same string from the regular face and from the
-    // bold one on the terminal's cell grid, so a defect in the bold path can be
-    // seen rather than described.
-    place(crate::user::PROGRAMS[crate::user::PROG_FONTDRAW].image, "/usr/bin/fontdraw");
-
-
-    // mkpasswd and getty are this system's own programs rather than applets, so
-    // they are real images. getty in particular could not be a link: the session's
-    // login shell *is* /bin/getty, so a link would make every terminal run an
-    // applet that is not compiled in, and the symptom would be a terminal that
-    // comes up and then does nothing.
-    place(crate::user::PROGRAMS[crate::user::PROG_MKPASSWD].image, "/bin/mkpasswd");
-    place(crate::user::PROGRAMS[crate::user::PROG_GETTY].image, "/bin/getty");
-
-    // init, the first program to run: it builds the filesystem and then becomes
-    // the login prompt. fastfetch, which reports on the machine.
-    place(crate::user::PROGRAMS[crate::user::PROG_INIT].image, "/bin/init");
-    place(crate::user::PROGRAMS[crate::user::PROG_BASH].image, "/usr/bin/bash");
-    place(crate::user::PROGRAMS[crate::user::PROG_PTYPROBE].image, "/usr/bin/ptyprobe");
-    place(crate::user::PROGRAMS[crate::user::PROG_XPROBE].image, "/usr/bin/xprobe");
-    // The program that starts an X11 session from a login shell. Not started
-    // by anything here: it is run by whoever logs in, so that the terminal
-    // they are sitting at is the one the session's output arrives on.
-    place(crate::user::PROGRAMS[crate::user::PROG_XINIT].image, "/usr/bin/xinit");
-    // feh, the image viewer, next to the display world it belongs to.
-    place(crate::user::PROGRAMS[crate::user::PROG_FEH].image, "/usr/bin/feh");
-
-    place(crate::user::PROGRAMS[crate::user::PROG_FASTFETCH].image, "/bin/fastfetch");
-
-    // The self-test programs, under `/test` rather than `/bin`.
-    //
-    // They are images the kernel already carries, and the installer used to be
-    // what ran them -- its diagnostics menu was the only path that reached a tty,
-    // because a boot-spawned test does not: three tty bugs survived a green suite
-    // that way. With the installer gone they have to be run by someone at a login
-    // prompt instead, and that requires the images to be files.
-    //
-    // `/bin` is the wrong place for them. It is where `busybox --install` puts
-    // its links, and a test binary sitting there would be indistinguishable from
-    // an applet -- and `PROG_CHELLO` in particular is a different program from
-    // anything busybox ships, so nothing would say which is which.
-    let tests: [(usize, &str); 7] = [
-        (crate::user::PROG_CHELLO, "chello"),
-        (crate::user::PROG_FORKX, "forkx"),
-        (crate::user::PROG_PIPETEST, "pipetest"),
-        (crate::user::PROG_CREDTST, "credtst"),
-        (crate::user::PROG_SIGNALTST, "signaltst"),
-        (crate::user::PROG_TERMIOS_TST, "termiostst"),
-        (crate::user::PROG_EXECTST, "exectst"),
-    ];
-    for (prog, name) in tests {
-        place(crate::user::PROGRAMS[prog].image, &alloc::format!("/test/{name}"));
-    }
+/// Plant the boot's filesystem.
+///
+/// The root filesystem arrives as a Multiboot2 module -- `target/rootfs.tar`,
+/// packed by `tools/gen-rootfs.py` from the same program images this function
+/// used to copy out of the kernel binary one `include_bytes!` at a time -- and
+/// `bootfs::unpack` puts it into the ramfs. What the kernel contributes to the
+/// namespace is therefore still small and still deliberate: an unpacker's
+/// worth, not a directory tree's worth. Every other directory, every
+/// configuration file, every symlink, and the list of names under `/bin` is
+/// still `user/init.c`'s.
+///
+/// Failure is reported rather than swallowed, and `bootfs::unpack` already
+/// reports loudly: a missing module means grub.cfg changed without the archive
+/// being rebuilt, and a checksum failure means a truncated one. The numbers
+/// here are the two things worth one line each -- which entries went in.
+fn seed_userland(info: &multiboot2::BootInfo) -> usize {
+    let planted = bootfs::unpack(info);
+    log::kdebug!("userland: rootfs module unpacked, {} entries", planted);
+    planted
 }
 
 /// Log the active framebuffer console's grid size, if one is up.

@@ -907,39 +907,9 @@ fn nul_terminated<'a>(argv: Option<&[&str]>) -> (Vec<u8>, Vec<*const u8>) {
     (backing, ptrs)
 }
 
-/// Replace this process's image with embedded program `prog`, handing it
-/// `argv` (argv[0] is conventionally the command name).
-///
-/// The argv array and its strings must remain valid for the duration of the
-/// call; the kernel copies them before abandoning this address space. Never
-/// returns on success (the kernel abandons this context); the `Ok(())` arm is
-/// only reachable if the kernel ever changes that contract. `None` runs the
-/// program with an empty argument vector.
-pub fn exec(prog: u64, argv: Option<&[&str]>) -> Result<(), i64> {
-    let (_backing, ptrs) = nul_terminated(argv);
-    // SAFETY: kernel validates the program index, then abandons this context.
-    let r = unsafe { raw(EXEC, prog, ptrs.as_ptr() as u64, 0, 0, 0, 0) };
-    if r < 0 {
-        Err(r)
-    } else {
-        Ok(())
-    }
-}
-
-/// Spawn embedded program `prog` (an index into the kernel's program table):
-/// a fresh address space and identity, made a child of this process so it can
-/// be reaped with [`waitpid`]. The newborn receives `argv` (see [`exec`];
-/// `None` = empty args). Returns the new pid or a negative errno.
-pub fn proc_spawn(prog: u64, argv: Option<&[&str]>) -> Result<u64, i64> {
-    let (_backing, ptrs) = nul_terminated(argv);
-    // SAFETY: the kernel validates the program index and adopts the child.
-    let r = unsafe { raw(PROC_SPAWN, prog, ptrs.as_ptr() as u64, 0, 0, 0, 0) };
-    if r < 0 {
-        Err(r)
-    } else {
-        Ok(r as u64)
-    }
-}
+// The index-based EXEC (24) and PROC_SPAWN (13) syscalls are retired: the
+// kernel no longer carries program images since release 0.1.0, so there is no table to index into.
+// `execve` is the one way to start a program.
 
 /// Replace this process with the program at `path`, resolving symbolic links.
 ///

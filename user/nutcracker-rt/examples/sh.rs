@@ -9,7 +9,7 @@
 // dropped so they never end up in a command line.
 //
 // Commands live OUTSIDE the shell: the fork/exec/waitpid trio runs the
-// `busybox` multi-call binary (PROG_BUSYBOX) with an argv whose argv[0]
+// `/bin/<command>` -- the busybox multi-call binary -- with an argv whose argv[0]
 // names the command and whose remaining entries are its arguments. Only `cd`
 // (which must change the shell's own working directory) and `exit` are
 // builtins. The prompt is bash/zsh-flavoured: a green `user@host`-style label
@@ -33,13 +33,10 @@ use nutcracker_rt::syscall::{self, poll_events, PollFd};
 
 const MAX_LINE: usize = 512;
 /// Index of `busybox`, the multi-call binary this shell runs its commands
-/// through (matches kernel `PROG_BUSYBOX`).
 ///
 /// busybox and not the old hand-written utility binary: this is the system's
 /// userland, it is what `/bin/sh` itself is a link to, and a second set of
 /// commands beside it meant two answers to "what does `ls` do here".
-const PROG_BUSYBOX: u64 = 17;
-
 /// Write the whole slice to `fd`, tolerating short writes.
 fn write_all(fd: usize, bytes: &[u8]) {
     let mut off = 0;
@@ -148,11 +145,30 @@ fn run_line(fd: usize, line: &[u8]) {
 fn run_external(fd: usize, cmd: &str, words: &[String]) {
     // argv[0] is the command name (busybox dispatches on it), like bash.
     let argv: Vec<&str> = words.iter().map(|w| w.as_str()).collect();
+    // The applet host is a filesystem file like any other program: the child
+    // execs /bin/<command>, and busybox selects the applet from argv[0].
+    let mut path_buf = [0u8; 5 + 16];
+    let path = {
+        let mut n = 0;
+        for (i, b) in b"/bin/".iter().enumerate() {
+            path_buf[i] = *b;
+            n = i + 1;
+        }
+        for b in cmd.as_bytes() {
+            path_buf[n] = *b;
+            n += 1;
+        }
+        #[allow(unused_unsafe)]
+        match core::str::from_utf8(&path_buf[..n]) {
+            Ok(s) => s,
+            Err(_) => return,
+        }
+    };
 
     match syscall::fork() {
-        // Child: replace this image with busybox. Only exec failure returns.
+        // Child: replace this image with the applet host. Only exec failure returns.
         0 => {
-            if let Err(e) = syscall::exec(PROG_BUSYBOX, Some(&argv)) {
+            if let Err(e) = syscall::execve(path, &argv) {
                 let mut w = SlaveWriter { fd };
                 let _ = write!(w, "sh: {}: {}\n", cmd, errstr(e));
                 syscall::proc_exit_code(127);
