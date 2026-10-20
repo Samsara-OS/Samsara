@@ -248,20 +248,17 @@ fn release_parked_locked(g: &mut Scheduler, now: u64) {
 /// A stage is held by its owner cpu until that cpu's next tick, which for a
 /// live owner is within one tick period. If an owner stops ticking -- a cpu
 /// whose handler wedged or whose timer went quiet -- its staged threads stay
-/// Ready but never enqueued, which parks their dependents forever while
-/// every other thread in the system idles correctly: the exact shape the
-/// held-boot freezes take. Every tick drains any staged pair that has
-/// outlived a generous owner turnaround (ten ticks at 100 Hz); releasing it
+/// Released-ready-but-enquer-enqueued, which parks their dependents forever
+/// while every other thread in the system idles correctly: the exact shape
+/// the held-boot freezes take. Every tick drains any staged pair that has
+/// outlived a generous owner turnaround (10 ticks at 100 Hz); releasing it
 /// is idempotent (`release_one_locked` only enqueues when the state is
 /// Ready), and the safety property the staging exists for -- never resume a
 /// park whose `saved_rsp` has not landed -- is a snapshot-park guarantee,
 /// not a timer guarantee: a pair this old has certainly finished parking.
-///
-/// Runs under the caller's held `[SCHED]` guard, side by side with
-/// [`release_parked_locked`]; re-locking the scheduler here would deadlock
-/// the very tick that drives the sweep.
-fn release_stale_parked_locked(g: &mut Scheduler, now: u64) {
+pub(crate) fn release_stale_parked(now: u64) {
     const STALE_TICKS: u64 = 10;
+    let mut g = SCHED.lock();
     let mut ids: Vec<TaskId> = Vec::new();
     {
         let mut staged = PARKED.lock();
@@ -277,8 +274,10 @@ fn release_stale_parked_locked(g: &mut Scheduler, now: u64) {
     }
     for id in ids {
         record_park(b'Y', this_cpu(), id, State::Blocked);
-        release_one_locked(g, id, now);
+        release_one_locked(&mut g, id, now);
     }
+    drop(g);
+    kick_idle();
 }
 
 // ---------------------------------------------------------------------------
@@ -1162,7 +1161,7 @@ pub fn on_timer_tick() {
         release_parked_locked(&mut s, now);
         // Ownership-agnostic sweep: staged pairs whose owner cpu stopped
         // draining its own stage get released here, bounded by age.
-        release_stale_parked_locked(&mut s, now);
+        release_stale_parked(now);
 
         // Wake expired sleepers: shared table; any tick can do it, whoever
         // gets the lock first. The deadline clock ticks only on CPU 0
