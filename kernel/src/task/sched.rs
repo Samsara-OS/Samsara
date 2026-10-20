@@ -153,7 +153,7 @@ static SCHED: Spinlock<Scheduler> = Spinlock::new(Scheduler::new());
 ///
 /// Lock order is always `[SCHED]` then `[PARKED]`, so a staging push under
 /// the scheduler lock and a staged release can never deadlock.
-static PARKED: Spinlock<Vec<(u8, TaskId)>> = Spinlock::new(Vec::new());
+static PARKED: Spinlock<Vec<(u8, TaskId, u64)>> = Spinlock::new(Vec::new());
 
 /// Stage a thread this cpu is about to stop running, to be released by the
 /// next drain of this cpu's tick. Must be called (or called from code) with
@@ -161,9 +161,12 @@ static PARKED: Spinlock<Vec<(u8, TaskId)>> = Spinlock::new(Vec::new());
 fn park_for_release(g: &mut Scheduler, id: TaskId) {
     let before = g.tasks.get(&id).map(|t| t.state).unwrap_or(State::Blocked);
     record_park(b'S', this_cpu(), id, before);
-    PARKED.lock().push((this_cpu() as u8, id));
+    PARKED
+        .lock()
+        .push((this_cpu() as u8, id, crate::time::ticks()));
     let _ = g;
 }
+
 /// Shared release body: push every id that is now `Ready`, keep the rest.
 fn release_one_locked(g: &mut Scheduler, id: TaskId, now: u64) {
     let state = g.tasks.get_mut(&id).map(|t| {
@@ -187,13 +190,13 @@ fn release_parked(cpu: usize) {
     // Take the ids first, alone, so the SCHED lock afterward nests cleanly.
     let mine: Vec<TaskId> = {
         let mut staged = PARKED.lock();
-        let mut keep: Vec<(u8, TaskId)> = Vec::new();
+        let mut keep: Vec<(u8, TaskId, u64)> = Vec::new();
         let mut mine: Vec<TaskId> = Vec::new();
-        for (owner, id) in staged.drain(..) {
+        for (owner, id, _at) in staged.drain(..) {
             if owner as usize == cpu {
                 mine.push(id);
             } else {
-                keep.push((owner, id));
+                keep.push((owner, id, _at));
             }
         }
         *staged = keep;
@@ -216,15 +219,15 @@ fn release_parked(cpu: usize) {
 /// (the tick, exit).
 fn release_parked_locked(g: &mut Scheduler, now: u64) {
     let cpu = this_cpu() as u8;
-    let mut keep: Vec<(u8, TaskId)> = Vec::new();
+    let mut keep: Vec<(u8, TaskId, u64)> = Vec::new();
     let ids: Vec<TaskId> = {
         let mut staged = PARKED.lock();
         let mut mine: Vec<TaskId> = Vec::new();
-        for (owner, id) in staged.drain(..) {
+        for (owner, id, _at) in staged.drain(..) {
             if owner == cpu {
                 mine.push(id);
             } else {
-                keep.push((owner, id));
+                keep.push((owner, id, _at));
             }
         }
         *staged = keep;
@@ -238,6 +241,43 @@ fn release_parked_locked(g: &mut Scheduler, now: u64) {
         // Blocked-not-yet-woken tasks keep waiting *off* the shared
         // queues; their eventual `wake` re-stages them.
     }
+}
+
+/// Release staged threads whose owner cpu stopped servicing its stage.
+///
+/// A stage is held by its owner cpu until that cpu's next tick, which for a
+/// live owner is within one tick period. If an owner stops ticking -- a cpu
+/// whose handler wedged or whose timer went quiet -- its staged threads stay
+/// Released-ready-but-enquer-enqueued, which parks their dependents forever
+/// while every other thread in the system idles correctly: the exact shape
+/// the held-boot freezes take. Every tick drains any staged pair that has
+/// outlived a generous owner turnaround (10 ticks at 100 Hz); releasing it
+/// is idempotent (`release_one_locked` only enqueues when the state is
+/// Ready), and the safety property the staging exists for -- never resume a
+/// park whose `saved_rsp` has not landed -- is a snapshot-park guarantee,
+/// not a timer guarantee: a pair this old has certainly finished parking.
+pub(crate) fn release_stale_parked(now: u64) {
+    const STALE_TICKS: u64 = 10;
+    let mut g = SCHED.lock();
+    let mut ids: Vec<TaskId> = Vec::new();
+    {
+        let mut staged = PARKED.lock();
+        let mut keep: Vec<(u8, TaskId, u64)> = Vec::new();
+        for (owner, id, at) in staged.drain(..) {
+            if now.saturating_sub(at) >= STALE_TICKS {
+                ids.push(id);
+            } else {
+                keep.push((owner, id, at));
+            }
+        }
+        *staged = keep;
+    }
+    for id in ids {
+        record_park(b'Y', this_cpu(), id, State::Blocked);
+        release_one_locked(&mut g, id, now);
+    }
+    drop(g);
+    kick_idle();
 }
 
 // ---------------------------------------------------------------------------
@@ -1085,11 +1125,6 @@ pub fn try_wake(id: TaskId) -> bool {
 /// thread's slice, and — if the slice is exhausted or a better thread is
 /// runnable — switches to it. Contended ticks are skipped to avoid
 /// IRQ-context deadlock.
-/// The per-tick scheduler service, driven by every core's LAPIC timer at 100
-/// Hz: drains the legacy input controllers on CPU 0, ages each running
-/// thread's slice, and — if the slice is exhausted or a better thread is
-/// runnable — switches to it. Contended ticks are skipped to avoid
-/// IRQ-context deadlock.
 pub fn on_timer_tick() {
     let cpu = this_cpu();
     let now = crate::time::ticks();
@@ -1124,6 +1159,9 @@ pub fn on_timer_tick() {
         // staging cpu stopped running it interrupts-off inside `do_switch`,
         // and this is a later tick on the same cpu.
         release_parked_locked(&mut s, now);
+        // Ownership-agnostic sweep: staged pairs whose owner cpu stopped
+        // draining its own stage get released here, bounded by age.
+        release_stale_parked(now);
 
         // Wake expired sleepers: shared table; any tick can do it, whoever
         // gets the lock first. The deadline clock ticks only on CPU 0
