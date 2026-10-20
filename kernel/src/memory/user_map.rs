@@ -916,7 +916,68 @@ pub fn clone_user_as(parent_root: usize) -> Result<usize, i64> {
 /// the root PML4. The kernel half is shared and left untouched. Shared-memory
 /// frames are returned through their region refcount: one release per distinct
 /// region this address space mapped.
+///
+/// Only for a root no CPU has installed. The three paths that destroy an
+/// address space a CPU may still be running on (`exit_current`, `terminate`,
+/// `exec`'s old image) call [`destroy_user_as_deferred_root`] instead.
 pub fn destroy_user_as(root: usize) {
+    teardown_user_space(root, true);
+}
+
+/// Destroy an address space a CPU may still be executing on.
+///
+/// Every user-half teardown step of [`destroy_user_as`] runs immediately --
+/// the process is not going to touch its user half again, by construction of
+/// the paths that call this -- and the shared kernel half is live in every
+/// address space anyway. Only the root PML4 cannot be reclaimed inline: its
+/// next instruction fetch walks it, across CPUs, until the task's CR3 is
+/// switched away, and the frame is back under the allocator's cursor in the
+/// opposite order. So the root is parked here and [`reap_dead_user_roots`]
+/// returns it to the PMM, once no CPU has it installed. A task removed or
+/// re-rooted by these paths is never scheduled again, so the reaper's
+/// no-CPU-has-it test is what actually holds, and it is the same test a
+/// `mov cr3` would race.
+static DEFERRED_ROOTS: Spinlock<Vec<(usize, u64)>> = Spinlock::new(Vec::new());
+
+/// Destroy a root a CPU may still be executing on: user-half teardown
+/// immediately, root PML4 released later by [`reap_dead_user_roots`].
+pub fn destroy_user_as_deferred_root(root: usize) {
+    teardown_user_space(root, false);
+    DEFERRED_ROOTS
+        .lock()
+        .push((root, crate::time::ticks()));
+}
+
+/// Return deferred root PML4s to the PMM.
+///
+/// Two conditions must both hold before a root is released: every CPU has
+/// switched away from it, and the wait outlasted any turn-around a paranoid
+/// reader of CR3 could need. The tick calls this; by the time the grace
+/// expires every context switch on every CPU has long stored its fresh
+/// `active_cr3`, and a root whose task is gone cannot be reloaded.
+pub fn reap_dead_user_roots(now: u64) {
+    if DEFERRED_ROOTS.lock().is_empty() {
+        return;
+    }
+    const GRACE_TICKS: u64 = 40;
+    let mut keep: Vec<(usize, u64)> = Vec::new();
+    let mut dead: Vec<usize> = Vec::new();
+    for (root, at) in DEFERRED_ROOTS.lock().drain(..) {
+        let installed = (0..crate::smp::cpu_count().min(crate::smp::MAX_CPUS))
+            .any(|c| crate::task::sched::active_root(c) == Some(root));
+        if now.saturating_sub(at) < GRACE_TICKS || installed {
+            keep.push((root, at));
+        } else {
+            dead.push(root);
+        }
+    }
+    *DEFERRED_ROOTS.lock() = keep;
+    for root in dead {
+        pmm::free_frame(root);
+    }
+}
+
+fn teardown_user_space(root: usize, drop_root: bool) {
     let shared: Vec<usize> = active_shared_map().values().copied().collect();
     let space = vmm::AddressSpace::from_root(root);
     let mut shared_leaf_vas: BTreeSet<usize> = BTreeSet::new();
@@ -930,7 +991,11 @@ pub fn destroy_user_as(root: usize) {
         }
         pmm::free_frame(phys);
     });
-    space.for_each_user_table(&mut |table_phys| pmm::free_frame(table_phys));
+    if drop_root {
+        space.for_each_user_table(&mut |table_phys| pmm::free_frame(table_phys));
+    } else {
+        space.for_each_user_table_keep_root(&mut |table_phys| pmm::free_frame(table_phys));
+    }
     // Release exactly one mapping set per region per VA this address space
     // actually held — a process may legitimately hold several (a region's
     // `SHM_CREATE` internal mapping plus explicit `SHM_MAP`s).

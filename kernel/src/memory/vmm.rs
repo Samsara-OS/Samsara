@@ -444,6 +444,48 @@ impl AddressSpace {
         }
         f(self.root_phys);
     }
+
+    /// The same walk as [`Self::for_each_user_table`], but the root PML4 is
+    /// reported to the caller, not freed as a side effect.
+    ///
+    /// The immediate caller needs the root returned rather than released: a
+    /// teardown that runs while any CPU still has this root installed would
+    /// reclaim the very table that CPU is walking, and re-use of the frame
+    /// zeroes the shared kernel-half entries out from under it -- observed as
+    /// a ring-0 fault on the *instruction fetch* the instant after teardown
+    /// returns, and then a double fault, because delivery needs the same
+    /// tables.
+    pub fn for_each_user_table_keep_root(&self, f: &mut dyn FnMut(usize)) {
+        let pml4 = unsafe { &*(super::phys_to_virt(self.root_phys) as *const Table) };
+        for &pml4e in pml4.0[..256].iter() {
+            if pml4e & PRESENT == 0 {
+                continue;
+            }
+            let pdpt_phys = (pml4e as usize) & 0x000F_FFFF_FFFF_F000;
+            let pdpt = Self::table_at(pml4e);
+            for &e2 in pdpt.0.iter() {
+                if e2 & PRESENT == 0 {
+                    continue;
+                }
+                if e2 & HUGE_PAGE != 0 {
+                    continue;
+                }
+                let pd_phys = (e2 as usize) & 0x000F_FFFF_FFFF_F000;
+                let pd = Self::table_at(e2);
+                for &e3 in pd.0.iter() {
+                    if e3 & PRESENT == 0 {
+                        continue;
+                    }
+                    if e3 & HUGE_PAGE != 0 {
+                        continue;
+                    }
+                    f((e3 as usize) & 0x000F_FFFF_FFFF_F000);
+                }
+                f(pd_phys);
+            }
+            f(pdpt_phys);
+        }
+    }
 }
 
 static ACTIVE_SPACE: OnceCell<Spinlock<AddressSpace>> = OnceCell::new();

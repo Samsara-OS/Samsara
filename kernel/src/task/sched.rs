@@ -306,6 +306,22 @@ pub struct PcpuSyscall {
     pub scratch: RawWord,
 }
 
+/// The root page table a CPU last loaded, for readers outside the scheduler
+/// that need to know whether a root is still installed on any CPU.
+///
+/// `None` for a CPU that has not performed its first switch yet (a root is
+/// never 0), `Some(root)` otherwise. Loads may run while the owner stores a
+/// fresh value: callers pair this with the grace period in
+/// `user_map::reap_dead_user_roots`, so a torn read is bounded and handled.
+pub fn active_root(cpu: usize) -> Option<usize> {
+    let v = CPUS[cpu].active_cr3.load(Ordering::Acquire);
+    if v == 0 {
+        None
+    } else {
+        Some(v)
+    }
+}
+
 /// The syscall plumbing table itself (16-byte stride, `repr(C)`).
 pub static PCPU: [PcpuSyscall; crate::smp::MAX_CPUS] = {
     const S0: PcpuSyscall = PcpuSyscall {
@@ -1125,6 +1141,12 @@ pub fn on_timer_tick() {
         // and this is a later tick on the same cpu.
         release_parked_locked(&mut s, now);
 
+        // User-half page-table roots whose owning process just ended wait
+        // here until their CR3 is provably off every CPU; see
+        // `destroy_user_as_deferred_root`. This is the only place with a
+        // periodic clock to spare for bookkeeping of that class.
+        crate::memory::user_map::reap_dead_user_roots(now);
+
         // Wake expired sleepers: shared table; any tick can do it, whoever
         // gets the lock first. The deadline clock ticks only on CPU 0
         // (time::tick), but waking *owed* sleepers is per-tick good.
@@ -1337,7 +1359,10 @@ pub fn terminate(pid: usize, status: i32) {
     // easier to reach than it looks: any signal handler that calls `exit`, and
     // every `kill`.
     if let Some(root) = as_root_of(pid) {
-        crate::memory::user_map::destroy_user_as(root);
+        // The target may still be scheduled on another CPU, and a CPU is
+        // always executing under its task's CR3; tearing the root out from
+        // under it handed non-present user tables to a live walker.
+        crate::memory::user_map::destroy_user_as_deferred_root(root);
     }
 
     let mut g = SCHED.lock();
@@ -1755,7 +1780,12 @@ pub fn exit_current(status: i32) -> ! {
     // *kernel* stack is leaked deliberately; the user half has no such problem.
     if !is_thread(cur) {
         if let Some(root) = as_root_of(cur) {
-            crate::memory::user_map::destroy_user_as(root);
+            // This CPU, and possibly a sibling thread's, is still walking
+            // that root until the switch below leaves the dying task. The
+            // inline free of the root was the fork-crash: re-use of the
+            // recycled PML4 frame wiped the shared kernel-half entries and
+            // the very next kernel instruction fetch faulted, unhandled.
+            crate::memory::user_map::destroy_user_as_deferred_root(root);
         }
     }
 
@@ -2313,7 +2343,10 @@ fn exec_finish(
     let ktop = current_kstack_top();
     if let Some(old) = old_root {
         if old != cr3 {
-            crate::memory::user_map::destroy_user_as(old);
+            // A sibling thread of this process may still be running on
+            // `old` on another CPU; the root is reaped by the tick once no
+            // CPU has it installed.
+            crate::memory::user_map::destroy_user_as_deferred_root(old);
         }
     }
 
