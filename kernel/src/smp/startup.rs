@@ -98,6 +98,24 @@ impl CpuArea {
 static mut CPU_AREAS: [CpuArea; MAX_CPUS] = [const { CpuArea::new() }; MAX_CPUS];
 static mut IDLE_STACKS: [Stack; MAX_CPUS] = [[0; IDLE_STACK_SIZE]; MAX_CPUS];
 
+/// Raw pointer to CPU `idx`'s per-CPU TSS.
+///
+/// The scheduler writes RSP0/io-bitmap on its *own* CPU's TSS; CPU 0 has no
+/// area of its own (it runs the boot GDT built in `interrupts::init`), whose
+/// static is handed to it by `set_rsp0`'s dispatch — this accessor therefore
+/// covers indexes `1..MAX_CPUS` only.
+///
+/// # Safety
+/// The TSS is plain memory; concurrent CPU access is by construction only to
+/// each CPU's own slot. The returned pointer is only embedded in GDT setup
+/// and scheduler bookkeeping, so no serialization is needed beyond the IF=0
+/// the callers run in.
+pub fn cpu_tss(idx: usize) -> *mut crate::interrupts::gdt::TaskStateSegment {
+    debug_assert!(idx > 0, "cpu 0 owns the boot GDT's static TSS");
+    // SAFETY: static cell, read-only use as a raw pointer to its field.
+    unsafe { &raw mut CPU_AREAS[idx].tss }
+}
+
 /// Double-fault (IST 1) stacks, one per CPU: IST entries resolve through the
 /// CPU's *own* TSS, so a shared stack is a disguised single point of failure.
 static mut DF_STACKS: [Stack; MAX_CPUS] = [[0; IDLE_STACK_SIZE]; MAX_CPUS];
@@ -287,22 +305,27 @@ unsafe extern "C" fn ap_entry(apic_id: u8) -> ! {
     // CPU's exception gates resolve through ITS TSS's IST entries.
     crate::interrupts::idt::ap_load();
 
-    // LAPIC up. All LVT sources stay masked, so the scheduler tick remains a
-    // BSP concern until per-CPU timers exist; EOI and IPI delivery work.
+    // LAPIC up, and its periodic timer armed with the BSP-calibrated bus
+    // frequency — the tick is a per-CPU facility now, not a BSP monopoly.
     if crate::interrupts::apic::ap_enable() {
-        crate::log::kdebug!("smp: ap {} lapic up", apic_id);
+        if crate::interrupts::apic::ap_arm_timer() {
+            crate::log::kdebug!("smp: ap {} lapic up, tick armed", apic_id);
+        } else {
+            crate::log::kwarn!("smp: ap {} lapic up (no calibration tick)", apic_id);
+        }
     } else {
         crate::log::kwarn!("smp: ap {} (apic id {}) has no usable LAPIC", idx, apic_id);
     }
 
+    // Syscall/STAR/SFMASK/LSTAR live per-CPU as well: arm this CPU's stub.
+    crate::abi::arm_syscall_cpu(idx);
+
     ONLINE[idx].store(true, Ordering::Release);
     crate::log::kinfo!("smp: ap {} (apic id {}) online", idx, apic_id);
 
-    // Idle forever. IPIs arrive here and are acked by their own handlers;
-    // nothing else is scheduled on this CPU yet.
-    loop {
-        asm!("sti", "hlt", options(nomem, nostack));
-    }
+    // Hand this CPU to the scheduler. IPIs (resched / shootdown) and the tick
+    // arrive over the LAPIC from here on.
+    crate::task::sched::ap_run(idx);
 }
 
 /// `lgdt`/`lidt` operand layout (also how `idt::load` and `gdt::init` build

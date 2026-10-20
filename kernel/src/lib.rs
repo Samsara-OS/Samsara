@@ -185,9 +185,10 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
     log::kinfo!("Samsara initialized successfully");
 
     // ---- scheduler takes over ----------------------------------------------
-    task::sched::spawn_idle();
     crate::user::start_first_user();
     log::kinfo!("scheduler online; handing over CPU");
+    // No idle task exists anymore: this loop context IS the BSP's idle, and
+    // every AP parks the same way from `ap_entry` once its LAPIC is up.
     task::sched::enter_scheduler();
 }
 

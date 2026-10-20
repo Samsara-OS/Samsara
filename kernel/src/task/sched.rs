@@ -21,11 +21,12 @@
 //! previous cooperative design and avoiding IRQ-context deadlock.
 
 use super::context;
-use super::{State, Task, TaskId};
+use super::{KSTACK_SIZE, State, Task, TaskId};
 use crate::sync::Spinlock;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// Number of feedback levels (0 is highest priority).
@@ -35,7 +36,8 @@ pub const SLICES: [usize; LEVELS] = [1, 2, 4, 8];
 /// A ready thread older than this is promoted one level.
 const AGING_TICKS: u64 = 100;
 
-/// Sentinel value of [`CURRENT_ID`] meaning "the scheduler/boot context",
+/// Sentinel of each CPU's `current` meaning "the scheduling loop (or a
+/// task-level park) owns this CPU",
 /// which has no [`Task`] entry of its own.
 /// Task id of the scheduler's own context. Not a process: it has no address
 /// space, and anything that attributes a fault to it is looking at the wrong
@@ -52,7 +54,6 @@ struct Scheduler {
     zombies: BTreeMap<TaskId, (TaskId, i32)>,
     /// `(waiter, target)` pairs for processes blocked in `waitpid`.
     waiters: Vec<(TaskId, TaskId)>,
-    current: Option<TaskId>,
     next_id: usize,
 }
 
@@ -64,7 +65,6 @@ impl Scheduler {
             sleepers: Vec::new(),
             zombies: BTreeMap::new(),
             waiters: Vec::new(),
-            current: None,
             next_id: 1,
         }
     }
@@ -76,6 +76,7 @@ impl Scheduler {
     }
 
     fn enqueue(&mut self, id: TaskId) {
+        let before = self.tasks.get(&id).map(|t| t.state).unwrap_or(State::Blocked);
         let lvl = match self.tasks.get_mut(&id) {
             Some(t) => {
                 t.state = State::Ready;
@@ -86,6 +87,7 @@ impl Scheduler {
             None => return,
         };
         self.queues[lvl].push(id);
+        record_push(b'n', this_cpu(), id, before);
     }
 
     fn dequeue_best(&mut self) -> Option<TaskId> {
@@ -123,6 +125,7 @@ impl Scheduler {
                     t.level -= 1;
                     t.enqueued_at = now;
                     self.queues[t.level].push(id);
+                    record_push(b'a', this_cpu(), id, State::Ready);
                 }
             }
         }
@@ -131,170 +134,512 @@ impl Scheduler {
 
 static SCHED: Spinlock<Scheduler> = Spinlock::new(Scheduler::new());
 
-/// ID of the thread physically executing on this (single) CPU.
-static CURRENT_ID: AtomicUsize = AtomicUsize::new(SCHEDULER_ID);
+/// Threads parked out of contention (yielded, tick-preempted, woken from a
+/// block) awaiting release back onto the shared run queues.
+///
+/// The entries are `(staging cpu, task)` and are drained by the *staging*
+/// cpu's own tick — a task parked on cpu A must only become shared-queue
+/// visible once A's context switch has written its `saved_rsp`, and only
+/// A's tick is guaranteed to run after that write.
+///
+/// The invariant these entries guard: a thread's queue entry promises the
+/// *stored* `saved_rsp`, which `switch_raw` writes *after* the scheduler
+/// lock is dropped. Directly enqueueing a still-running thread lets another
+/// core dequeue it in that window and resume it from the previous park —
+/// two cores then share one kstack, and the first entries each side pushes
+/// into the shared tail region read back as the other's frame (observed as
+/// the mixed rflags-in-one-slot dumps of the first SMP preemptions). Never
+/// publish what this cpu is still running.
+///
+/// Lock order is always `[SCHED]` then `[PARKED]`, so a staging push under
+/// the scheduler lock and a staged release can never deadlock.
+static PARKED: Spinlock<Vec<(u8, TaskId)>> = Spinlock::new(Vec::new());
 
-/// Kernel stack top the `syscall` stub should use while servicing the
-/// currently running thread. Updated on every context switch so each thread
-/// syscalls onto its own kernel stack.
-pub static CURRENT_KSTACK_TOP: AtomicUsize = AtomicUsize::new(0);
+/// Stage a thread this cpu is about to stop running, to be released by the
+/// next drain of this cpu's tick. Must be called (or called from code) with
+/// `[SCHED]` held, per the lock-order rule on `PARKED`.
+fn park_for_release(g: &mut Scheduler, id: TaskId) {
+    let before = g.tasks.get(&id).map(|t| t.state).unwrap_or(State::Blocked);
+    record_park(b'S', this_cpu(), id, before);
+    PARKED.lock().push((this_cpu() as u8, id));
+    let _ = g;
+}
+/// Shared release body: push every id that is now `Ready`, keep the rest.
+fn release_one_locked(g: &mut Scheduler, id: TaskId, now: u64) {
+    let state = g.tasks.get_mut(&id).map(|t| {
+        if t.state == State::Ready {
+            t.slice_used = 0;
+            t.enqueued_at = now;
+            let lvl = t.level.min(LEVELS - 1);
+            g.queues[lvl].push(id);
+        }
+        t.state
+    });
+    // State only still matters for the forensic ring, not correctness.
+    let _ = state;
+}
 
-/// Kernel stack top for the currently running thread (see
-/// [`CURRENT_KSTACK_TOP`]).
+/// Release every staged thread owned by `cpu` that is now runnable, pushing
+/// it onto the shared queues as the owner. Call with `[SCHED]` free; takes
+/// both locks in the declared order.
+fn release_parked(cpu: usize) {
+    let now = crate::time::ticks();
+    // Take the ids first, alone, so the SCHED lock afterward nests cleanly.
+    let mine: Vec<TaskId> = {
+        let mut staged = PARKED.lock();
+        let mut keep: Vec<(u8, TaskId)> = Vec::new();
+        let mut mine: Vec<TaskId> = Vec::new();
+        for (owner, id) in staged.drain(..) {
+            if owner as usize == cpu {
+                mine.push(id);
+            } else {
+                keep.push((owner, id));
+            }
+        }
+        *staged = keep;
+        mine
+    };
+    if mine.is_empty() {
+        return;
+    }
+    let mut g = SCHED.lock();
+    for id in mine {
+        let before = g.tasks.get(&id).map(|t| t.state).unwrap_or(State::Blocked);
+        record_park(b'R', cpu, id, before);
+        release_one_locked(&mut g, id, now);
+    }
+    kick_idle();
+}
+
+/// Shared-queue release of all *this cpu's* staged threads, under a held
+/// scheduler lock. Used by contexts that already hold `[SCHED]`
+/// (the tick, exit).
+fn release_parked_locked(g: &mut Scheduler, now: u64) {
+    let cpu = this_cpu() as u8;
+    let mut keep: Vec<(u8, TaskId)> = Vec::new();
+    let ids: Vec<TaskId> = {
+        let mut staged = PARKED.lock();
+        let mut mine: Vec<TaskId> = Vec::new();
+        for (owner, id) in staged.drain(..) {
+            if owner == cpu {
+                mine.push(id);
+            } else {
+                keep.push((owner, id));
+            }
+        }
+        *staged = keep;
+        mine
+    };
+    for id in ids {
+        let before = g.tasks.get(&id).map(|t| t.state).unwrap_or(State::Blocked);
+        let kind = if before == State::Ready { b'R' } else { b'K' };
+        record_park(kind, this_cpu() as usize, id, before);
+        release_one_locked(g, id, now);
+        // Blocked-not-yet-woken tasks keep waiting *off* the shared
+        // queues; their eventual `wake` re-stages them.
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-CPU scheduling state
+// ---------------------------------------------------------------------------
+
+/// One machine word touched only by its owning CPU with interrupts off.
+///
+/// Not an [AtomicUsize] because every access is context-dependent (IF=0, task
+/// or IRQ dispatch on the owning CPU) and a plain load is the cheapest form.
+struct RawWord(UnsafeCell<usize>);
+unsafe impl Sync for RawWord {}
+
+/// Per-CPU scheduler state ([`MAX_CPUS`] entries, indexed by `` [`smp::this_cpu`](crate::smp::this_cpu) ``).
+///
+/// Phase 1 shares one global run queue under [`SCHED`] and one global task
+/// table; everything that describes what is *physically executing here* —
+/// the running task, its kernel stack top, the loaded CR3 — is indexed by
+/// CPU, because two cores switch concurrently.
+struct CpuSched {
+    /// Task id physically running on this CPU, or [`SCHEDULER_ID`] inside
+    /// the scheduling-loop/idle context.
+    current: AtomicUsize,
+    /// CR3 value currently loaded on this CPU, used to avoid needless TLB
+    /// flushes. Initialized from the kernel AS at that CPU's scheduler start.
+    active_cr3: AtomicUsize,
+    /// Saved stack pointer of this CPU's scheduling-loop context. Written by
+    /// `switch_raw` as it saves the loop context away; parked forever after
+    /// the first hand-off (see `sched_loop`).
+    sched_rsp: RawWord,
+}
+
+/// Zeroed per-CPU state (const context; see `CPUS`).
+const fn cpu_sched_new() -> CpuSched {
+    CpuSched {
+        current: AtomicUsize::new(SCHEDULER_ID),
+        active_cr3: AtomicUsize::new(0),
+        sched_rsp: RawWord(UnsafeCell::new(0)),
+    }
+}
+
+/// Per-CPU scheduler slots 0..MAX_CPUS.
+#[allow(clippy::declare_interior_mutable_const)]
+static CPUS: [CpuSched; crate::smp::MAX_CPUS] = {
+    #[allow(clippy::declare_interior_mutable_const)]
+    const S0: CpuSched = cpu_sched_new();
+    [S0, S0, S0, S0, S0, S0, S0, S0]
+};
+
+/// Initializing an array of RawWord by cloning is unavailable in const, so
+/// each slot is materialized again: see `cpu_sched_new`.
+fn this_cpu_sched() -> &'static CpuSched {
+    &CPUS[this_cpu()]
+}
+
+/// The kernel stack top this CPU's syscall stub must use for the running
+/// task. One slot per CPU, referenced *directly from `syscall_entry`'s
+/// assembly* ([`crate::abi`]) — never removed or reordered.
+#[repr(C)]
+pub struct PcpuSyscall {
+    /// Kernel stack top for the currently running task on this CPU.
+    pub kstack: AtomicUsize,
+    /// Scratch the stub saves the user `%rsp` to before switching to
+    /// `kstack`. Touched only by its owning CPU, in the cold few
+    /// instructions of syscall entry, well before any preemption point.
+    pub scratch: RawWord,
+}
+
+/// The syscall plumbing table itself (16-byte stride, `repr(C)`).
+pub static PCPU: [PcpuSyscall; crate::smp::MAX_CPUS] = {
+    const S0: PcpuSyscall = PcpuSyscall {
+        kstack: AtomicUsize::new(0),
+        scratch: RawWord(UnsafeCell::new(0)),
+    };
+    [S0, S0, S0, S0, S0, S0, S0, S0]
+};
+
+/// Which scheduler slot physically executes now (BSP = 0 before the LAPIC
+/// is live).
+#[inline]
+fn this_cpu() -> usize {
+    crate::smp::this_cpu()
+}
+
+/// Task id physically running on this CPU (raw; [`SCHEDULER_ID`] in the
+/// scheduling loop).
+#[inline]
+fn current_raw() -> usize {
+    this_cpu_sched().current.load(Ordering::Relaxed)
+}
+
+/// Kernel stack top for the currently running thread (this CPU's).
 pub fn current_kstack_top() -> usize {
-    CURRENT_KSTACK_TOP.load(Ordering::Relaxed)
+    PCPU[this_cpu()].kstack.load(Ordering::Relaxed)
 }
 
-/// CR3 value currently loaded in the (single) CPU's MMU, used to avoid
-/// needless TLB flushes. Initialized from the kernel AS at scheduler start.
-static ACTIVE_CR3: AtomicUsize = AtomicUsize::new(0);
+/// Nudge every other CPU parked in its scheduling loop with a resched IPI.
+///
+/// A parked CPU is hidden behind `hlt` and only surfaces on an interrupt;
+/// its own 100 Hz LAPIC tick bounds how stale that state would otherwise
+/// stay, which is a bad deal for latency exactly when a wake happens between
+/// ticks. Idleness is read as `current == SCHEDULER_ID` on the other CPU's
+/// slot: both the parking loop and the hlt-in-task sites have that as the
+/// resting shape (the latter via `block_*`'s `pick_next` None path).
+///
+/// The IPI is harmless to a busy CPU too (it costs an ack), and only idle
+/// ones are ever targeted here.
+fn kick_idle() {
+    let me = this_cpu();
+    for idx in 0..crate::smp::cpu_count().min(crate::smp::MAX_CPUS) {
+        if idx == me || !crate::smp::online(idx) {
+            continue;
+        }
+        if CPUS[idx].current.load(Ordering::Acquire) == SCHEDULER_ID {
+            crate::smp::kick(idx);
+        }
+    }
+}
 
-/// Saved stack pointer of the scheduler/boot context, resumed whenever we
-/// switch away from it and back. Written by `switch_raw` as it saves.
-static mut SCHED_SAVED_RSP: usize = 0;
-
-/// Set when a tick/wakeup requests a switch; consumed by cooperative paths.
-static NEED_RESCHED: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-
-/// Flagging that a switch is desired at the next safe point.
+/// Flagging that work has arrived somewhere: wake every parked CPU.
+///
+/// There is no per-CPU "pending resched" bit to consume anymore — a parked
+/// scheduling loop is woken by the IPI itself and immediately re-picks from
+/// the queues, which subsumes the flag's only consumer (the old idle loop's
+/// `yield_now`).
 pub fn request_resched() {
-    NEED_RESCHED.store(true, Ordering::Release);
+    kick_idle();
 }
 
-/// True (and clears) whether a switch was requested.
-pub fn take_resched() -> bool {
-    NEED_RESCHED.swap(false, Ordering::AcqRel)
+/// Ring of recent context switches, for post-mortems. One record per
+/// completed resume decision: `(cpu, next task, the saved_rsp it resumed
+/// from)`. On a suspected-poison resume this names the switch that wrote the
+/// value, instead of leaving the coroner to guess which path stored it.
+struct SwitchRec {
+    cpu: u8,
+    next: u64,
+    rsp: usize,
+}
+#[derive(Clone, Copy)]
+struct RingRec {
+    cpu: u8,
+    next: u64,
+    rsp: usize,
+    ktop: usize,
+    ret: usize,
+}
+static SWITCH_RING: Spinlock<([Option<RingRec>; 32], usize)> =
+    Spinlock::new(([None; 32], 0));
+
+fn record_switch(cpu: u8, next: TaskId, rsp: usize, ktop: usize, ret: usize) {
+    let rec = RingRec { cpu, next: next.0 as u64, rsp, ktop, ret };
+    let mut r = SWITCH_RING.lock();
+    let idx = (r.1 % 32) as usize;
+    r.1 += 1;
+    r.0[idx] = Some(rec);
 }
 
-/// Switch the CPU to `next` (already `Running`), saving the current thread's
-/// context onto its own kernel stack.
+/// Dump the last `n` switch records (newest last) on a poisoned resume.
+fn dump_switch_ring(n: usize) {
+    let (ring, cnt) = { let r = SWITCH_RING.lock(); (r.0, r.1) };
+    let start = cnt.saturating_sub(n);
+    for k in start..cnt {
+        if let Some(rec) = ring[(k % 32) as usize] {
+            crate::log::kerror!(
+                "switch[{}] cpu={} next={} rsp={:#x} ktop={:#x} ret={:#x}",
+                k, rec.cpu, TaskId(rec.next as usize).0, rec.rsp, rec.ktop, rec.ret
+            );
+        }
+    }
+}
+
+/// Ring of staging events: when a thread was parked for release (S = staged,
+/// `[SCHED]` held) and when a drain released it (R = released onto the shared
+/// queues, or K = kept back because it was not Ready). One line each side of
+/// every resume, so a poisoned resume names the staging decision that
+/// published it.
+#[derive(Clone, Copy)]
+struct ParkRec {
+    kind: u8, // b'S', b'R', b'K'
+    cpu: u8,
+    id: u64,
+    before: u8, // 1 running, 2 ready, 3 blocked
+}
+static PARK_RING: Spinlock<([Option<ParkRec>; 64], usize)> =
+    Spinlock::new(([None; 64], 0));
+
+fn state_num(state: State) -> u8 {
+    match state {
+        State::Running => 1,
+        State::Ready => 2,
+        State::Blocked => 3,
+    }
+}
+
+fn record_park(kind: u8, cpu: usize, id: TaskId, before: State) {
+    let rec = ParkRec { kind: kind, cpu: cpu as u8, id: id.0 as u64, before: state_num(before) };
+    let mut r = PARK_RING.lock();
+    let idx = (r.1 % 64) as usize;
+    r.1 += 1;
+    r.0[idx] = Some(rec);
+}
+
+/// Log a direct shared-queue push into the same ring, with a site tag:
+/// `p` = poll/deadline wake (tick), `a` = aging promotion, `n` =
+/// Scheduler::enqueue, `s` = kernel spawn, `u` = user spawn, `t` = thread
+/// clone, `f` = fork. Direct pushes bypass staging entirely, so every one of
+/// them must be accountable at a glance when a resume poisons.
+fn record_push(kind: u8, cpu: usize, id: TaskId, state: State) {
+    let rec = ParkRec { kind: kind, cpu: cpu as u8, id: id.0 as u64, before: state_num(state) };
+    let mut r = PARK_RING.lock();
+    let idx = (r.1 % 64) as usize;
+    r.1 += 1;
+    r.0[idx] = Some(rec);
+}
+
+fn dump_park_ring(n: usize) {
+    let (ring, cnt) = { let r = PARK_RING.lock(); (r.0, r.1) };
+    let start = cnt.saturating_sub(n);
+    for k in start..cnt {
+        if let Some(rec) = ring[(k % 64) as usize] {
+            crate::log::kerror!(
+                "park[{}] cpu={} kind={} id={} state-before={}",
+                k, rec.cpu, rec.kind as char, rec.id, rec.before
+            );
+        }
+    }
+}
+
+/// Switch this CPU to `next` (already `Running`), saving the current
+/// thread's context onto its own kernel stack.
 ///
 /// Must be called with interrupts disabled. Never returns until the current
 /// thread is later switched back to; it resumes right after the internal
 /// [`context::switch_raw`].
 fn do_switch(next: TaskId) {
-    let prev_id = CURRENT_ID.load(Ordering::Relaxed);
-    if prev_id == next.0 {
-        return;
-    }
-
-    // A raw stack swap is only safe with interrupts disabled: a timer IRQ
-    // landing between `CURRENT_ID`/`RSP0` being armed for `next` and the
-    // swap itself would nest a second switch on this stack and save a bogus
-    // context for `next`. Most callers already run with IF=0 (timer handler,
-    // syscalls), but cooperative paths (e.g. `idle_main` -> `yield_now`) may
-    // not, so pin IF down for the whole switch and restore it on resume.
+    let cpu = this_cpu();
+    // Interrupts down *before* reading "who am I" or any slot: a timer IPI
+    // landing mid-switch would nest a second switch on this stack and save a
+    // bogus context for `next`. The old code did this after probing GLOBAL
+    // current; with per-CPU current there is no single-probe shortcut, so the
+    // pin comes first and everything below runs in the pinned window.
     let flags: usize;
     unsafe {
         core::arch::asm!("pushfq; pop {0}; cli", out(reg) flags, options(nomem));
     }
 
-    let (
-        next_rsp,
-        first_run,
-        next_kstack_top,
-        prev_slot,
-        next_as,
-        next_user,
-        next_first,
-        next_io,
-        next_fs,
-    ) = {
-        let mut g = SCHED.lock();
-        // Park the outgoing thread's thread pointer before loading anyone
-        // else's. `%fs` is per-CPU, so a process that installed a TCB and was
-        // then preempted would otherwise resume holding whatever the next
-        // process installed. Read it under the lock, alongside the rest of the
-        // outgoing state, so the save and the switch cannot interleave.
-        if prev_id != SCHEDULER_ID {
-            if let Some(pt) = g.tasks.get_mut(&TaskId(prev_id)) {
-                pt.fs_base = context::read_fs_base();
+    let prev_id = CPUS[cpu].current.load(Ordering::Relaxed);
+    if prev_id != next.0 {
+        let (
+            next_rsp,
+            next_kstack_top,
+            prev_slot,
+            next_as,
+            next_fs,
+            next_io,
+        ) = {
+            let mut g = SCHED.lock();
+
+            // Save the outgoing thread's thread pointer before loading
+            // anyone else's. `%fs` is per-CPU, so a process that installed a
+            // TCB and was then preempted would otherwise resume holding
+            // whatever the next process installed. Read under the lock,
+            // alongside the rest of the outgoing state, so the save and the
+            // switch cannot interleave.
+            if prev_id != SCHEDULER_ID {
+                if let Some(pt) = g.tasks.get_mut(&TaskId(prev_id)) {
+                    pt.fs_base = context::read_fs_base();
+                    // This task's switch-out is imminent: `switch_raw` below
+                    // writes its continuation into its slot with interrupts
+                    // off, then nothing runs it again until a do_switch
+                    // resumes it. Between the write and the next resume, the
+                    // slot read is a valid resume point; advertise that so
+                    // wake/dispatch paths may publish the task. Cleared again
+                    // as soon as this switch resumes `next`, so a parked
+                    // pointer cannot be dispatched twice against a stack
+                    // that a live syscall frame now occupies.
+                    pt.parked = true;
+                }
             }
-        }
-        let (rsp, first, top, first_ever) = {
-            let nt = g.tasks.get_mut(&next).expect("switch to unknown task");
-            let fe = !nt.started;
-            nt.started = true;
-            (nt.saved_rsp, nt.entry.take(), nt.kstack_top(), fe)
-        };
-        let (as_root, user, fs) = {
-            let nt = g.tasks.get(&next).expect("switch to unknown task");
-            (nt.as_root, nt.user, nt.fs_base)
-        };
-        let io = g
-            .tasks
-            .get(&next)
-            .map(|t| t.io_allow)
-            .unwrap_or([0xFFu8; 128]);
-        let pslot = if prev_id == SCHEDULER_ID {
-            // SAFETY: single CPU, interrupts off; only the scheduler writes
-            // this slot.
-            unsafe { &raw mut SCHED_SAVED_RSP as *mut usize }
-        } else {
-            let pt = g
+
+            let (rsp, top) = {
+                let nt = g.tasks.get_mut(&next).expect("switch to unknown task");
+                (nt.saved_rsp, nt.kstack_top())
+            };
+            // Resuming `next` consumes its parked context: whatever is now in
+            // `saved_rsp` stops being a resume point from this instant (the
+            // first run's trampoline stage, or a stack the task is about to
+            // execute on). Clear the flag here, where the decision is
+            // synchronized with every dispatcher under `[SCHED]`.
+            g.tasks.get_mut(&next).expect("switch to unknown task").parked = false;
+            let next_as = g.tasks.get(&next).expect("switch to unknown task").as_root;
+            let next_fs = g.tasks.get(&next).map(|t| t.fs_base).unwrap_or(0);
+            let io = g
                 .tasks
-                .get_mut(&TaskId(prev_id))
-                .expect("unknown running task");
-            &mut pt.saved_rsp as *mut usize
+                .get(&next)
+                .map(|t| t.io_allow)
+                .unwrap_or([0xFFu8; 128]);
+            // The restore slot: the task's own frame, or the scheduling loop's
+            // side stack when this CPU switched out from the loop.
+            let pslot: *mut usize = if prev_id == SCHEDULER_ID {
+                // SAFETY: interrupts off, this CPU owns the slot; only its
+                // own (or a preemption racing in from its own tick, which
+                // resumes identically here) writer exists.
+                unsafe { CPUS[cpu].sched_rsp.0.get() as *mut usize }
+            } else {
+                let pt = g
+                    .tasks
+                    .get_mut(&TaskId(prev_id))
+                    .expect("unknown running task");
+                &mut pt.saved_rsp as *mut usize
+            };
+            (rsp, top, pslot, next_as, next_fs, io)
         };
-        (rsp, first, top, pslot, as_root, user, first_ever, io, fs)
-    };
 
-    if let Some((entry, arg)) = first_run {
-        context::stage_entry(entry, arg);
-    }
-    if next_first {
-        // First time this thread runs: stage whichever trampoline it needs.
-        if let Some(u) = next_user {
-            crate::log::kdebug!(
-                "sched: first-run user {} entry={:#x} stack={:#x} fs={:#x}",
-                next.0,
-                u.entry,
-                u.stack_top,
-                next_fs
+        // Switch to the thread's address space (user threads have their own;
+        // kernel threads use the kernel AS). Only write CR3 when it changes —
+        // the cache is per-CPU, since that is what MMU state is per-CPU.
+        let target_cr3 = next_as.unwrap_or_else(crate::memory::vmm::kernel_root);
+        let active = CPUS[cpu].active_cr3.load(Ordering::Relaxed);
+        if target_cr3 != active {
+            unsafe {
+                core::arch::asm!("mov cr3, {}", in(reg) target_cr3, options(nomem, nostack));
+            }
+            CPUS[cpu].active_cr3.store(target_cr3, Ordering::Release);
+        }
+
+        // ...and to its thread pointer, same shape. Baseline: a thread that
+        // has never installed a TCB wants base 0 ("no thread pointer"), not
+        // the previous task's board.
+        if next_fs != context::read_fs_base() {
+            // SAFETY: ring 0, this CPU, interrupts off.
+            unsafe { context::write_fs_base(next_fs) };
+        }
+
+        // Point the TSS at the next thread's kernel stack for any ring-0
+        // entry, and tell the syscall stub which stack to use. User tasks
+        // must use their *own* kstack here, not the shared IST-0 stack:
+        // ring-3 interrupts land on RSP0, and a shared stack lets the next
+        // task's interrupt frame overwrite the preempted task's saved
+        // context. Both writes go to *this* CPU's TSS/slot.
+        crate::interrupts::gdt::set_rsp0(next_kstack_top);
+        crate::interrupts::gdt::set_io_bitmap(&next_io);
+        PCPU[cpu].kstack.store(next_kstack_top, Ordering::Release);
+        CPUS[cpu].current.store(next.0, Ordering::Release);
+
+        // Defense in depth for the restored `saved_rsp`: it must name memory
+        // inside the *next* task's own kernel stack box. A resume pointer
+        // outside that box means some writer published garbage or another
+        // task's stack address (the double-run race this kernel once had);
+        // switching into it would fault deep in `switch_raw`'s pops with the
+        // registers of unrelated code. Fail here, loudly, with both stacks'
+        // bounds instead.
+        if next_rsp >= next_kstack_top
+            || next_rsp < next_kstack_top - KSTACK_SIZE
+        {
+            panic!(
+                "sched: switch to {:?} via saved_rsp {:#x} outside its kstack [{:#x},{:#x}) (prev={:#x} cpu={})",
+                next, next_rsp, next_kstack_top - KSTACK_SIZE, next_kstack_top, prev_id, cpu
             );
-            context::stage_user_entry(u.entry, u.stack_top, next_fs);
         }
-    }
 
-    // Switch to the thread's address space (user threads have their own;
-    // kernel threads use the kernel AS). Only write CR3 when it changes.
-    let target_cr3 = next_as.unwrap_or_else(crate::memory::vmm::kernel_root);
-    let active = ACTIVE_CR3.load(Ordering::Relaxed);
-    if target_cr3 != active {
+        // Second guard: what `switch_raw`'s `ret` will pop as the next rip.
+        // Every legitimate park leaves a kernel-text return address there --
+        // a C-chain resume (return into scheduler code), one of the
+        // trampolines, or a fork child's `fork_return_trampoline`. A value
+        // outside kernel text means the park region was overwritten after the
+        // `saved_rsp` pointer was published (observed: a syscall frame's nr
+        // slot, whose value then becomes the executed rip). Catching it here
+        // dumps the resume plus the recent-switch and staging rings, with the
+        // kstack as a system, not as a wild #PF half a second later.
+        let ret_target = unsafe { core::ptr::read_volatile((next_rsp + 48) as *const usize) };
+        record_switch(cpu as u8, next, next_rsp, next_kstack_top, ret_target);
+        if ret_target < 0xffff8000_0000_0000usize {
+            crate::log::kerror!(
+                "sched: poisoned resume: next={:?} saved_rsp={:#x} ret={:#x} kstack_top={:#x} prev={:#x} cpu={}",
+                next, next_rsp, ret_target, next_kstack_top, prev_id, cpu
+            );
+            for i in 0..8 {
+                let v = unsafe { core::ptr::read_volatile((next_rsp + i * 8) as *const usize) };
+                crate::log::kerror!("resume[{}] = {:#x}", i, v);
+            }
+            dump_switch_ring(32);
+            dump_park_ring(64);
+            panic!(
+                "sched: resume of {:?} would ret into non-kernel text {:#x}",
+                next, ret_target
+            );
+        }
+
+        // SAFETY: interrupts are off and the collected pointers are stable
+        // (no collection mutation happens while they are in use here).
         unsafe {
-            core::arch::asm!("mov cr3, {}", in(reg) target_cr3, options(nomem, nostack));
+            context::switch_raw(prev_slot, next_rsp);
+            // Resumed here when this thread is switched back to (first-run
+            // threads resume in their trampoline and never reach this).
+            core::arch::asm!("push {0}; popfq", in(reg) flags, options(nomem));
         }
-        ACTIVE_CR3.store(target_cr3, Ordering::Release);
-    }
-
-    // ... and to its thread pointer, for the same reason and with the same
-    // "only when it changes" shape. A thread that has never installed a TCB
-    // legitimately wants base 0 ("no thread pointer"), so this is not
-    // conditional on the value being non-zero.
-    if next_fs != context::read_fs_base() {
-        // SAFETY: ring 0, single CPU, interrupts off.
-        unsafe { context::write_fs_base(next_fs) };
-    }
-
-    // Point the TSS at the next thread's kernel stack for any ring-0 entry,
-    // and tell the syscall stub which stack to use. User tasks must use their
-    // *own* kstack here, not the shared IST-0 stack: ring-3 interrupts land on
-    // RSP0, and a shared stack lets the next task's interrupt frame overwrite
-    // the preempted task's saved context.
-    crate::interrupts::gdt::set_rsp0(next_kstack_top);
-    crate::interrupts::gdt::set_io_bitmap(&next_io);
-    CURRENT_KSTACK_TOP.store(next_kstack_top, Ordering::Release);
-    CURRENT_ID.store(next.0, Ordering::Release);
-
-    // SAFETY: interrupts are off and the collected pointers are stable (no
-    // collection mutation happens while they are in use here).
-    unsafe {
-        context::switch_raw(prev_slot, next_rsp);
-        // Resumed here when this thread is switched back to (first-run
-        // threads resume in their trampoline and never reach this).
-        core::arch::asm!("push {0}; popfq", in(reg) flags, options(nomem));
+    } else {
+        // Same-task switch: nothing to do, restore the interrupted flag.
+        unsafe {
+            core::arch::asm!("push {0}; popfq", in(reg) flags, options(nomem));
+        }
     }
 }
 
@@ -306,13 +651,9 @@ fn pick_next() -> Option<TaskId> {
         Some(id) => {
             let t = g.tasks.get_mut(&id).expect("dequeued unknown task");
             t.state = State::Running;
-            g.current = Some(id);
             Some(id)
         }
-        None => {
-            g.current = None;
-            None
-        }
+        None => None,
     }
 }
 
@@ -325,21 +666,10 @@ pub fn spawn(name: &str, entry: fn(usize), arg: usize) -> TaskId {
     s.tasks.insert(id, task);
     let lvl = 0;
     s.queues[lvl].push(id);
+    record_push(b's', this_cpu(), id, State::Blocked);
     crate::log::kdebug!("sched: spawned \"{}\" as {:?}", name, id);
     drop(s);
     request_resched();
-    id
-}
-
-/// Spawn the idle thread at the lowest level.
-pub fn spawn_idle() -> TaskId {
-    let mut s = SCHED.lock();
-    let id = s.alloc_id();
-    let mut task = Task::new(id, "idle", idle_main, 0);
-    task.level = LEVELS - 1;
-    s.tasks.insert(id, task);
-    let lvl = LEVELS - 1;
-    s.queues[lvl].push(id);
     id
 }
 
@@ -382,8 +712,8 @@ pub fn spawn_user_ep(
 ) -> TaskId {
     let mut s = SCHED.lock();
     let id = s.alloc_id();
-    let mut task = Task::new_user(id, name, as_root, entry, stack_top);
-    task.fs_base = fs_base.unwrap_or(0);
+    let fs = fs_base.unwrap_or(0);
+    let mut task = Task::new_user(id, name, as_root, entry, stack_top, fs);
     task.args = args;
     task.env = env;
     task.cwd = cwd;
@@ -391,7 +721,7 @@ pub fn spawn_user_ep(
     // signals reach it before it has had any chance to rearrange itself. A
     // task spawned from kernel boot has no creator and becomes its own group
     // and session leader.
-    let (pgid, sid) = match CURRENT_ID.load(Ordering::Relaxed) {
+    let (pgid, sid) = match current_raw() {
         SCHEDULER_ID => (id.0 as u32, id.0 as u32),
         parent => match s.tasks.get(&TaskId(parent)) {
             Some(p) => (p.pgid, p.sid),
@@ -414,6 +744,7 @@ pub fn spawn_user_ep(
     s.tasks.insert(id, task);
     let lvl = 0;
     s.queues[lvl].push(id);
+    record_push(b'u', this_cpu(), id, State::Blocked);
     crate::log::kdebug!(
         "sched: spawned user \"{}\" as {:?} (cr3={:#x}, entry={:#x}, ep={})",
         name,
@@ -427,78 +758,78 @@ pub fn spawn_user_ep(
     id
 }
 
-fn idle_main(_arg: usize) {
-    loop {
-        // Poll legacy devices whose IRQ lines may not be connected, then park
-        // the CPU until the next interrupt. Skip any device whose IRQ is owned
-        // by a user-space driver (inputd binds IRQ 1), otherwise this fallback
-        // would steal scancodes out from under it.
-        if !crate::interrupts::idt::irq_is_bound(1) {
-            crate::devices::keyboard::poll();
-        }
-        // Unconditional: the mouse has no user-space driver to steal from.
-        crate::devices::mouse::poll();
-        unsafe {
-            core::arch::asm!("sti", options(nomem, nostack));
-            core::arch::asm!("hlt", options(nomem, nostack));
-        }
-        if take_resched() {
-            yield_now();
-        }
-    }
-}
-
-/// Run the scheduler forever. Must be the last call from the bootstrap.
+/// Run the scheduler forever. Must be the last call from the bootstrap, and
+/// the first call of every application processor once it has its LAPIC,
+/// syscall plumbing and per-CPU state up.
 ///
-/// The boot context doubles as the scheduler: it repeatedly picks the best
-/// runnable thread and switches to it, resuming whenever that thread is
-/// preempted and yields the CPU back.
-pub fn enter_scheduler() -> ! {
-    // Record the kernel AS as the currently loaded MMU state before the
-    // first context switch, so CR3 is only rewritten when it actually changes.
-    ACTIVE_CR3.store(crate::memory::vmm::kernel_root(), Ordering::Release);
+/// The loop here is the last thing this CPU runs before handing itself to a
+/// thread: it picks the best runnable task and `do_switch`-es into it, and
+/// never gets to resume *the loop body* again — the switch returns control
+/// only to a thread whose own continuation sits inside a `do_switch` of its
+/// own, and nothing ever switches back to the loop's parked rsp. Injury-free:
+/// every future preemption is a task→task switch, and empty runs park the CPU
+/// under `hlt` in *this* stack.
+///
+/// `pick_next` marks the winner `Running`; the switch (`do_switch`) then
+/// installs it as this CPU's `current`. No idle task is spawned anywhere: the
+/// loop itself is the idle context, which is why nothing pins the boot task id
+/// here.
+fn sched_loop(cpu: usize) -> ! {
     loop {
-        // No respawn check here. This loop ran once and handed the CPU away
-        // with `do_switch`; a switch returns control only to a thread whose
-        // saved continuation sits inside a `do_switch` of ITS OWN -- and no
-        // code switches to the scheduler's saved state ever again, so this
-        // body is boot-time-only. The exit paths consume the tenant flag
-        // themselves, in the one window where a spawn has the boot-spawn
-        // shape (see `exit_current`).
-        match pick_next() {
-            Some(id) => do_switch(id),
-            None => {
-                // Nothing runnable (idle not yet spawned, or all blocked):
-                // wait for an interrupt, then re-check.
-                unsafe {
-                    core::arch::asm!("sti", options(nomem, nostack));
-                    core::arch::asm!("hlt", options(nomem, nostack));
-                    core::arch::asm!("cli", options(nomem, nostack));
-                }
+        // Release anything this cpu parked since the last pass: a staged
+        // (yielded / preempted / woken) thread would otherwise wait for the
+        // idle cpu's tick when the loop can pick it a cycle earlier.
+        release_parked(cpu);
+        if let Some(id) = pick_next() {
+            do_switch(id);
+        } else {
+            // Nothing runnable anywhere. A `kick_idle` (from `wake`) or this
+            // CPU's own tick wakes us up to look again — so no flag polling.
+            unsafe {
+                core::arch::asm!("sti; hlt", options(nomem, nostack));
             }
         }
     }
 }
 
+/// Run the scheduler forever on the bootstrap processor.
+pub fn enter_scheduler() -> ! {
+    // Record the kernel AS as the currently loaded MMU state before the
+    // first switch, so CR3 is only rewritten when it actually changes.
+    CPUS[0].active_cr3.store(crate::memory::vmm::kernel_root(), Ordering::Release);
+    sched_loop(0)
+}
+
+/// Same, for an application processor that just finished `ap_entry`.
+pub fn ap_run(cpu: usize) -> ! {
+    // The trampoline loaded the kernel page tables; advertise them to this
+    // CPU's CR3 cache so its first switch only fires on divergence.
+    CPUS[cpu].active_cr3.store(crate::memory::vmm::kernel_root(), Ordering::Release);
+    CPUS[cpu].current.store(SCHEDULER_ID, Ordering::Release);
+    sched_loop(cpu)
+}
+
 /// Cooperative yield: requeue the current thread to the back of its queue and
 /// switch to the best runnable thread.
 pub fn yield_now() {
-    let cur = CURRENT_ID.load(Ordering::Relaxed);
+    let cur = current_raw();
     if cur == SCHEDULER_ID {
         return;
     }
     let next = {
         let mut g = SCHED.lock();
-        let (lvl, id) = {
+        let id = {
             let t = g.tasks.get_mut(&TaskId(cur)).expect("unknown task");
             t.state = State::Ready;
             t.slice_used = 0;
             t.enqueued_at = crate::time::ticks();
-            (t.level.min(LEVELS - 1), TaskId(cur))
+            TaskId(cur)
         };
-        let _ = id;
-        g.queues[lvl].push(TaskId(cur));
-        g.current = None;
+        // `cur` is still executing *right now*; pushing it on the shared
+        // queues would offer another core a saved_rsp this park has not
+        // written yet. Stage the release instead: this cpu's next tick
+        // requeues it, after `switch_raw` below has landed the park.
+        park_for_release(&mut g, id);
         g.dequeue_best()
     };
     if let Some(n) = next {
@@ -506,7 +837,6 @@ pub fn yield_now() {
             let mut g = SCHED.lock();
             let t = g.tasks.get_mut(&n).expect("unknown task");
             t.state = State::Running;
-            g.current = Some(n);
         }
         do_switch(n);
     }
@@ -514,7 +844,7 @@ pub fn yield_now() {
 
 /// Mark the current thread blocked and switch to the best runnable thread.
 pub fn block_current() {
-    let cur = CURRENT_ID.load(Ordering::Relaxed);
+    let cur = current_raw();
     if cur == SCHEDULER_ID {
         return;
     }
@@ -562,7 +892,7 @@ pub fn pending() -> bool {
 /// drop meeting the deadline early by clearing the entry, then re-checking its
 /// condition (see [`clear_timeout`]), exactly like [`sleep_ticks_interruptible`].
 pub fn block_until(deadline: Option<u64>) {
-    let cur = CURRENT_ID.load(Ordering::Relaxed);
+    let cur = current_raw();
     if cur == SCHEDULER_ID {
         return;
     }
@@ -621,7 +951,7 @@ pub fn block_until(deadline: Option<u64>) {
 /// that park with [`block_until`] and wake early must prune the entry so the
 /// timer stops re-waking the thread across later iterations.
 pub fn clear_timeout() {
-    let cur = CURRENT_ID.load(Ordering::Relaxed);
+    let cur = current_raw();
     if cur == SCHEDULER_ID {
         return;
     }
@@ -631,7 +961,7 @@ pub fn clear_timeout() {
 
 /// Park the current thread for at least `ticks` timer ticks.
 pub fn sleep_ticks(ticks: u64) {
-    let cur = CURRENT_ID.load(Ordering::Relaxed);
+    let cur = current_raw();
     if cur == SCHEDULER_ID {
         return;
     }
@@ -650,7 +980,7 @@ pub fn sleep_ticks(ticks: u64) {
 /// deliverable signal is pending, pruning the sleeper entry so the timer
 /// stops re-waking the task. Never restarts; the caller surfaces `EINTR`.
 pub fn sleep_ticks_interruptible(ticks: u64) -> bool {
-    let cur = CURRENT_ID.load(Ordering::Relaxed);
+    let cur = current_raw();
     if cur == SCHEDULER_ID {
         return false;
     }
@@ -683,20 +1013,40 @@ pub fn sleep_ticks_interruptible(ticks: u64) -> bool {
 
 /// Wake a blocked thread into its level's queue and request a reschedule.
 pub fn wake(id: TaskId) {
-    let mut s = SCHED.lock();
-    if let Some(t) = s.tasks.get_mut(&id) {
-        // Record the wake even if the target has not parked yet: the ensuing
-        // `block_current` observes this and returns instead of sleeping.
-        t.wake_pending = true;
-        if t.state == State::Blocked {
-            t.state = State::Ready;
-            t.slice_used = 0;
-            t.enqueued_at = crate::time::ticks();
-            let lvl = t.level.min(LEVELS - 1);
-            s.queues[lvl].push(id);
-            request_resched();
+    let staged = {
+        let mut s = SCHED.lock();
+        let mut staged = false;
+        if let Some(t) = s.tasks.get_mut(&id) {
+            // Record the wake even if the target has not parked yet: the ensuing
+            // `block_current` observes this and returns instead of sleeping.
+            t.wake_pending = true;
+            if t.state == State::Blocked {
+                if t.parked {
+                    t.state = State::Ready;
+                    t.slice_used = 0;
+                    t.enqueued_at = crate::time::ticks();
+                    // NOT a shared-queue push: the target may still be inside the
+                    // tail of its own park (state written, `saved_rsp` not yet).
+                    // Another core dequeuing it in that window resumes the
+                    // previous park's context. Staging hands the release to the
+                    // next tick, after the park write is certain to have landed.
+                    park_for_release(&mut s, id);
+                    staged = true;
+                }
+                // `parked == false`: the target is Blocked *and idle* as the
+                // current of its own cpu, inside block_until/block_current's
+                // empty-queue hlt. It never left its context, so nothing may
+                // be resumed on its behalf; the queued `wake_pending` alone
+                // suffices -- the very next tick (or any interrupt) returns
+                // it from hlt and its block tail consumes the flag.
+            }
         }
-    }
+        staged
+    };
+    let _ = staged;
+    // The lock is fine to hold across the send (the handler never takes
+    // SCHED): a parked CPU must hear about the queue before its next tick.
+    kick_idle();
 }
 
 /// Interrupt-context variant of [`wake`]: never spins on a contended
@@ -707,19 +1057,26 @@ pub fn try_wake(id: TaskId) -> bool {
         Some(g) => g,
         None => return false,
     };
+    let mut staged = false;
     if let Some(t) = s.tasks.get_mut(&id) {
         t.wake_pending = true;
         if t.state == State::Blocked {
-            t.state = State::Ready;
-            t.slice_used = 0;
-            t.enqueued_at = crate::time::ticks();
-            let lvl = t.level.min(LEVELS - 1);
-            s.queues[lvl].push(id);
-            request_resched();
-            return true;
+            if t.parked {
+                t.state = State::Ready;
+                t.slice_used = 0;
+                t.enqueued_at = crate::time::ticks();
+                // Same reasoning as `wake`: no direct shared-queue push from the
+                // still-running owner's window. An unparked (hlt-idle, own-cpu
+                // current) target gets `wake_pending` only -- see `wake`.
+                park_for_release(&mut s, id);
+                staged = true;
+            }
         }
     }
-    false
+    drop(s);
+    let _ = staged;
+    kick_idle();
+    true
 }
 
 /// Timer tick bookkeeping + preemption. Runs in interrupt context.
@@ -729,28 +1086,43 @@ pub fn try_wake(id: TaskId) -> bool {
 /// runnable — switches to it. Contended ticks are skipped to avoid
 /// IRQ-context deadlock.
 pub fn on_timer_tick() {
+    let cpu = this_cpu();
     let now = crate::time::ticks();
 
-    // Drain the legacy input controllers on every tick, not only when the CPU
-    // would otherwise be idle.
-    //
-    // The idle loop already does this, and doing it there is enough for a
-    // machine that is otherwise doing nothing -- which is not this one. A display
-    // server is ready essentially all the time, so there is no idle moment to
-    // poll in, and the controller is left holding a packet that nobody is
-    // looking for.
-    crate::devices::mouse::poll();
-    if !crate::interrupts::idt::irq_is_bound(1) {
-        crate::devices::keyboard::poll();
+    // Drain the legacy input controllers — on CPU 0 only. The controllers are
+    // single port devices polled from interrupt context; having every CPU
+    // race to read the same ports would corrupt the protocol, and the tick
+    // fires 100 times a second on every core, so "nobody polled while the
+    // display server hogged CPU 1" cannot happen: core 0 ticks regardless of
+    // its load.
+    if cpu == 0 {
+        crate::devices::mouse::poll();
+        if !crate::interrupts::idt::irq_is_bound(1) {
+            crate::devices::keyboard::poll();
+        }
     }
 
-
-    // Wake expired sleepers (separate short critical sections).
-    let due: Vec<TaskId> = {
+    // Slice accounting + preemption decision, per CPU: the tick that runs here
+    // belongs to *this* core's LAPIC, so "current" below is already the shared
+    // window's tenant... which is exactly `CPUS[cpu].current`. Contended ticks
+    // (this core's interrupted task held the global lock) are skipped via
+    // `try_lock` — the same tick fires again in ten milliseconds, losing one
+    // aging/preempt pass never starves anything.
+    let switch_to = {
         let mut s = match SCHED.try_lock() {
             Some(g) => g,
             None => return,
         };
+        // Release this cpu's staged threads first, so the accounting and the
+        // dequeue below see everyone that parked here. A staged thread is
+        // guaranteed to have *completed* its `switch_raw` park by now: the
+        // staging cpu stopped running it interrupts-off inside `do_switch`,
+        // and this is a later tick on the same cpu.
+        release_parked_locked(&mut s, now);
+
+        // Wake expired sleepers: shared table; any tick can do it, whoever
+        // gets the lock first. The deadline clock ticks only on CPU 0
+        // (time::tick), but waking *owed* sleepers is per-tick good.
         let due: Vec<TaskId> = s
             .sleepers
             .iter()
@@ -760,47 +1132,112 @@ pub fn on_timer_tick() {
         if !due.is_empty() {
             s.sleepers.retain(|(_, at)| *at > now);
         }
-        due
-    };
-    for id in due {
-        wake(id);
-    }
+        for id in due {
+            if let Some(t) = s.tasks.get_mut(&id) {
+                // The sleeper may already be runnable (a wake raced the tick);
+                // the wake won that race through wake_pending, preserved here.
+                t.wake_pending = true;
+                if t.state == State::Blocked {
+                    if t.parked {
+                        let lvl_wake = t.level.min(LEVELS - 1);
+                        t.state = State::Ready;
+                        t.slice_used = 0;
+                        t.enqueued_at = now;
+                        // Deadline wake: the sleeper parked a tick or more ago (its
+                        // park landed with its `block_until`), so a direct shared
+                        // push cannot race its context save.
+                        s.queues[lvl_wake].push(id);
+                        record_push(b'd', cpu, id, State::Blocked);
+                    } else {
+                        // The sleeper is Blocked but never parked: it is STILL
+                        // the running current of its own cpu idling in
+                        // block_until's empty-queue hlt. Do not publish a
+                        // resume point it does not have (their `saved_rsp` is
+                        // whatever stale stage its last switch used -- the
+                        // syscall-frame poison). The `wake_pending` above is
+                        // all the "timeout" it needs: the next tick returns
+                        // it from hlt, the block tail consumes the flag, and
+                        // its poll re-checks the (now expired) deadline.
+                    }
+                }
+            }
+        }
 
-    // Slice accounting + preemption decision.
-    let next = {
-        let mut s = match SCHED.try_lock() {
-            Some(g) => g,
-            None => return,
-        };
         s.apply_aging(now);
 
-        if let Some(cur) = s.current {
-            let t = s.tasks.get_mut(&cur).expect("running task missing");
+        let cur = CPUS[cpu].current.load(Ordering::Relaxed);
+        let mut switch_to: Option<TaskId> = None;
+        if cur != SCHEDULER_ID {
+            let t = match s.tasks.get_mut(&TaskId(cur)) {
+                Some(t) => t,
+                None => {
+                    // The running task vanished mid-run — it was reaped by a
+                    // concurrently exiting counterpart on the shared lock;
+                    // this CPU still names it until its own switch arms the
+                    // next id. Skip the accounting pass for this tick.
+                    crate::log::kdebug!("sched: tick raced exit on pid {}", cur);
+                    return;
+                }
+            };
             t.slice_used += 1;
-            let exhausted = t.slice_used >= SLICES[t.level.min(LEVELS - 1)];
-            if exhausted {
+            if t.slice_used >= SLICES[t.level.min(LEVELS - 1)] {
                 if t.level < LEVELS - 1 {
                     t.level += 1;
                 }
                 t.state = State::Ready;
                 t.enqueued_at = now;
-                let lvl = t.level;
-                s.queues[lvl].push(cur);
-                s.current = None;
+                let lvl = t.level.min(LEVELS - 1);
+                let _ = lvl;
+                // Preempt WITHOUT the old `s.queues[lvl].push(cur)`: the
+                // preempted thread is still executing on this cpu right here,
+                // inside this handler, until `do_switch` parks it. A shared
+                // queue entry made now can be picked by another core before
+                // this core's `switch_raw` saves the interrupted context, and
+                // the other core then resumes a `saved_rsp` belonging to a
+                // *previous* park mid-override — two cores inside one kstack.
+                // (First SMP crash: fault rip = a frame's user-rsp slot.)
+                // Staged; this cpu's next tick releases it.
+                park_for_release(&mut s, TaskId(cur));
                 match s.dequeue_best() {
                     Some(i) => {
-                        s.tasks.get_mut(&i).expect("dequeued unknown").state = State::Running;
-                        s.current = Some(i);
+                        s.tasks.get_mut(&i).expect("dequeued unknown").state =
+                            State::Running;
+                        switch_to = Some(i);
                     }
-                    None => {}
+                    None => {
+                        // Nobody else runnable: let this thread keep the cpu.
+                        // The staged entry self-cleans (release only requeues
+                        // Ready threads), so revert the demotion and re-arm
+                        // the slice.
+                        let t = s.tasks.get_mut(&TaskId(cur)).expect("unknown task");
+                        t.state = State::Running;
+                        t.slice_used = 0;
+                        switch_to = None;
+                    }
                 }
             }
+        } else {
+            // The scheduling loop owns the CPU (nothing running to account);
+            // use the tick to swap in whoever has become runnable since the
+            // pick came up empty.
+            match s.dequeue_best() {
+                Some(i) => {
+                    s.tasks.get_mut(&i).expect("dequeued unknown").state =
+                        State::Running;
+                    switch_to = Some(i);
+                }
+                None => {}
+            }
         }
-        s.current
+        switch_to
     };
 
-    if let Some(n) = next {
-        let running = CURRENT_ID.load(Ordering::Relaxed);
+    // Sleepers/aging may have queued work even without an exhausted slice:
+    // a tick with a mid-slice running task but a freshly woken higher-priority
+    // task should not wait the rest of the slice. `dequeue_best` above picks
+    // whoever the MLFQ puts first — same result, one switch.
+    if let Some(n) = switch_to {
+        let running = current_raw();
         if running != n.0 {
             do_switch(n);
         }
@@ -829,7 +1266,7 @@ pub fn snapshot() -> Vec<(usize, String, &'static str, usize)> {
 
 /// Identifier of the currently executing thread, if any.
 pub fn current_task_id() -> Option<TaskId> {
-    let id = CURRENT_ID.load(Ordering::Relaxed);
+    let id = current_raw();
     if id == SCHEDULER_ID {
         None
     } else {
@@ -880,7 +1317,7 @@ fn as_root_of(pid: usize) -> Option<usize> {
 /// stack and so cannot free that stack.
 pub fn terminate(pid: usize, status: i32) {
     let id = TaskId(pid);
-    let cur = CURRENT_ID.load(Ordering::Relaxed);
+    let cur = current_raw();
     if cur == SCHEDULER_ID || cur == pid {
         return; // self-termination uses exit_current
     }
@@ -943,7 +1380,7 @@ pub fn terminate(pid: usize, status: i32) {
 
 /// Name of the currently executing thread.
 pub fn current_name() -> String {
-    let id = CURRENT_ID.load(Ordering::Relaxed);
+    let id = current_raw();
     if id == SCHEDULER_ID {
         return String::from("scheduler");
     }
@@ -956,7 +1393,7 @@ pub fn current_name() -> String {
 
 /// IPC endpoint of the currently executing process, if any.
 pub fn current_endpoint() -> Option<crate::ipc::EndpointId> {
-    let id = CURRENT_ID.load(Ordering::Relaxed);
+    let id = current_raw();
     if id == SCHEDULER_ID {
         return None;
     }
@@ -975,7 +1412,7 @@ pub fn set_parent(child: TaskId, parent: TaskId) {
 
 /// Mutate the currently executing process's state.
 pub fn with_current<F: FnOnce(&mut Task)>(f: F) {
-    let id = CURRENT_ID.load(Ordering::Relaxed);
+    let id = current_raw();
     if id == SCHEDULER_ID {
         return;
     }
@@ -1038,7 +1475,7 @@ pub fn clone_current(
     share_memory: bool,
     share_files: bool,
 ) -> Result<TaskId, i64> {
-    let cur = CURRENT_ID.load(Ordering::Relaxed);
+    let cur = current_raw();
     if cur == SCHEDULER_ID {
         return Err(crate::abi::errno::EPERM);
     }
@@ -1153,6 +1590,7 @@ pub fn clone_current(
     // faulted and not exited. It has never run. There is no state in which
     // anything is wrong and no message that anything is.
     g.queues[0].push(id);
+    record_push(b't', this_cpu(), id, State::Blocked);
     drop(g);
     // Only meaningful once the lock is gone: the reschedule request is read
     // without it.
@@ -1185,7 +1623,7 @@ static FUTEX_WAITS: Spinlock<BTreeMap<u64, Vec<TaskId>>> =
 /// first sets `wake_pending` (see [`block_until`]), which turns the park into a
 /// return.
 pub fn futex_wait(phys: u64) {
-    let cur_id = CURRENT_ID.load(Ordering::Relaxed);
+    let cur_id = current_raw();
     if cur_id == SCHEDULER_ID {
         return;
     }
@@ -1242,7 +1680,7 @@ pub fn wake_futex_waiters(_phys: usize) -> usize {
 ///
 /// None for the scheduler itself, which has no user half.
 pub fn current_as_root() -> Option<usize> {
-    let id = CURRENT_ID.load(Ordering::Relaxed);
+    let id = current_raw();
     if id == SCHEDULER_ID {
         return None;
     }
@@ -1253,7 +1691,7 @@ pub fn current_as_root() -> Option<usize> {
 /// Copy the current process's I/O permission bitmap into the TSS so ring-3
 /// `in`/`out` reflects the latest grants immediately.
 pub fn refresh_io_bitmap() {
-    let id = CURRENT_ID.load(Ordering::Relaxed);
+    let id = current_raw();
     if id == SCHEDULER_ID {
         return;
     }
@@ -1267,7 +1705,7 @@ pub fn refresh_io_bitmap() {
 /// `waitpid` callers, and switch to the next best runnable thread. Never
 /// returns.
 pub fn exit_current(status: i32) -> ! {
-    let cur = CURRENT_ID.load(Ordering::Relaxed);
+    let cur = current_raw();
     assert!(cur != SCHEDULER_ID, "scheduler context cannot exit");
     let id = TaskId(cur);
 
@@ -1321,6 +1759,9 @@ pub fn exit_current(status: i32) -> ! {
     // Staged under the lock, then left stored: the spawn below needs the lock
     // itself, so the dequeue result is computed here and switched to after.
     let mut g = SCHED.lock();
+    // Release this cpu's staged threads before picking the successor: a
+    // thread this cpu yielded/preempted may be the one that should run next.
+    release_parked_locked(&mut g, crate::time::ticks());
     let parent = g.tasks.get(&id).and_then(|t| t.parent);
     if let Some(t) = g.tasks.remove(&id) {
         // We are still executing on this very stack; freeing it here
@@ -1359,25 +1800,27 @@ pub fn exit_current(status: i32) -> ! {
         wake_locked(&mut g, waiter);
     }
 
-    g.current = None;
-    let staged_next: Option<(usize, Option<(fn(usize), usize)>, usize, Option<usize>, Option<crate::task::UserState>, bool, [u8; 128], usize, usize)> = {
+    // Present this CPU as ownerless for the remainder of the teardown, exactly
+    // mirroring the old `g.current = None`: the dying task leaves the table
+    // NOW but keeps running until the switch below, and a tick arriving in
+    // that window must not try to account (or even see) it. The switch tail
+    // re-arms the slot with the next task's id.
+    CPUS[this_cpu()].current.store(SCHEDULER_ID, Ordering::Release);
+    let staged_next: Option<(usize, usize, Option<usize>, [u8; 128], usize, usize)> = {
         match g.dequeue_best() {
             Some(n) => {
-                let (rsp, first, top, first_ever) = {
+                let (rsp, top) = {
                     let nt = g.tasks.get_mut(&n).unwrap();
-                    let fe = !nt.started;
-                    nt.started = true;
-                    (nt.saved_rsp, nt.entry.take(), nt.kstack_top(), fe)
+                    (nt.saved_rsp, nt.kstack_top())
                 };
-                let (as_root, user, fs) = {
+                let (as_root, fs) = {
                     let nt = g.tasks.get(&n).unwrap();
-                    (nt.as_root, nt.user, nt.fs_base)
+                    (nt.as_root, nt.fs_base)
                 };
                 let io = g.tasks.get(&n).map(|t| t.io_allow).unwrap_or([0xFF; 128]);
                 let nt = g.tasks.get_mut(&n).unwrap();
                 nt.state = State::Running;
-                g.current = Some(n);
-                Some((rsp, first, top, as_root, user, first_ever, io, n.0, fs))
+                Some((rsp, top, as_root, io, n.0, fs))
             }
             None => None,
         }
@@ -1399,42 +1842,39 @@ pub fn exit_current(status: i32) -> ! {
         // The reload of `%gs`/scheduler identity the boot spawn relies on:
         // present the CPU as the scheduler itself, then let the steps below
         // re-arm it for whichever thread actually runs next.
-        CURRENT_ID.store(SCHEDULER_ID, Ordering::Release);
+        CPUS[this_cpu()].current.store(SCHEDULER_ID, Ordering::Release);
         crate::user::respawn_console_tenant();
     }
 
-    // The respawn may have queued the newborn login prompt after the dequeue
-    // above found nothing. Take the thread it queued now; a tenant exiting an
-    // otherwise-silent system must bring its own replacement to the front,
-    // not sit one hlt loop behind it.
+    // The respawn above may have queued a newborn login prompt after the
+    // first dequeue found nothing. Retry once: a tenant exiting an
+    // otherwise-silent system brings its replacement to the front rather than
+    // sitting one hlt loop behind it.
     let staged_next = match staged_next {
         Some(t) => Some(t),
         None => {
             let mut g = SCHED.lock();
             let staged = match g.dequeue_best() {
                 Some(n) => {
-                    let (rsp, first, top, first_ever) = {
+                    let (rsp, top) = {
                         let nt = g.tasks.get_mut(&n).unwrap();
-                        let fe = !nt.started;
-                        nt.started = true;
-                        (nt.saved_rsp, nt.entry.take(), nt.kstack_top(), fe)
+                        (nt.saved_rsp, nt.kstack_top())
                     };
-                    let (as_root, user, fs) = {
+                    let (as_root, fs) = {
                         let nt = g.tasks.get(&n).unwrap();
-                        (nt.as_root, nt.user, nt.fs_base)
+                        (nt.as_root, nt.fs_base)
                     };
                     let io = g.tasks.get(&n).map(|t| t.io_allow).unwrap_or([0xFF; 128]);
                     let nt = g.tasks.get_mut(&n).unwrap();
                     nt.state = State::Running;
-                    g.current = Some(n);
-                    Some((rsp, first, top, as_root, user, first_ever, io, n.0, fs))
+                    Some((rsp, top, as_root, io, n.0, fs))
                 }
                 None => None,
             };
             staged
         }
     };
-    let Some((next_rsp, first_run, next_kstack_top, next_as, next_user, next_first, next_io, next_id, next_fs)) =
+    let Some((next_rsp, next_kstack_top, next_as, next_io, next_id, next_fs)) =
         staged_next
     else {
         // Nothing left runnable at all: park the CPU until an interrupt
@@ -1449,33 +1889,27 @@ pub fn exit_current(status: i32) -> ! {
         }
     };
 
-    if let Some((entry, arg)) = first_run {
-        context::stage_entry(entry, arg);
-    }
-    if next_first {
-        if let Some(u) = next_user {
-            context::stage_user_entry(u.entry, u.stack_top, next_fs);
-        }
-    }
-
+    // The CPU index is stable to the end of this function: the dying task
+    // owns this stack, and nothing preempts between here and the switch.
+    let cpu = this_cpu();
     let target_cr3 = next_as.unwrap_or_else(crate::memory::vmm::kernel_root);
-    let active = ACTIVE_CR3.load(Ordering::Relaxed);
+    let active = CPUS[cpu].active_cr3.load(Ordering::Relaxed);
     if target_cr3 != active {
         unsafe {
             core::arch::asm!("mov cr3, {}", in(reg) target_cr3, options(nomem, nostack));
         }
-        ACTIVE_CR3.store(target_cr3, Ordering::Release);
+        CPUS[cpu].active_cr3.store(target_cr3, Ordering::Release);
     }
 
     crate::interrupts::gdt::set_rsp0(next_kstack_top);
     crate::interrupts::gdt::set_io_bitmap(&next_io);
-    CURRENT_KSTACK_TOP.store(next_kstack_top, Ordering::Release);
-    CURRENT_ID.store(next_id, Ordering::Release);
+    PCPU[cpu].kstack.store(next_kstack_top, Ordering::Release);
+    CPUS[cpu].current.store(next_id, Ordering::Release);
 
     // The dead process's thread pointer dies with it; hand the CPU the next
-    // task's. Same per-CPU-register problem as in `do_switch`.
+    // task's. Same per-CPU-register care as in `do_switch`.
     if next_fs != context::read_fs_base() {
-        // SAFETY: ring 0, single CPU, interrupts off.
+        // SAFETY: ring 0, this CPU, interrupts off.
         unsafe { context::write_fs_base(next_fs) };
     }
 
@@ -1491,11 +1925,18 @@ pub fn exit_current(status: i32) -> ! {
 fn wake_locked(g: &mut Scheduler, id: TaskId) {
     if let Some(t) = g.tasks.get_mut(&id) {
         if t.state == State::Blocked {
-            t.state = State::Ready;
-            t.slice_used = 0;
-            t.enqueued_at = crate::time::ticks();
-            let lvl = t.level.min(LEVELS - 1);
-            g.queues[lvl].push(id);
+            t.wake_pending = true;
+            if t.parked {
+                t.state = State::Ready;
+                t.slice_used = 0;
+                t.enqueued_at = crate::time::ticks();
+                // No direct shared-queue push (see `wake`): the target's own
+                // park may not have landed. Staged for the next tick release.
+                // An unparked (hlt-idle, own-cpu current) target keeps only
+                // the `wake_pending` above -- it never left its own context,
+                // so it cannot be resumed from here.
+                park_for_release(g, id);
+            }
         }
     }
 }
@@ -1512,7 +1953,7 @@ fn wake_locked(g: &mut Scheduler, id: TaskId) {
 /// slot zeroed — so the child resumes in user land right after the `fork`
 /// syscall with a return value of 0. Returns the child's task id.
 pub fn fork_current() -> Result<TaskId, i64> {
-    let cur = CURRENT_ID.load(Ordering::Relaxed);
+    let cur = current_raw();
     if cur == SCHEDULER_ID {
         return Err(crate::abi::errno::EPERM);
     }
@@ -1612,6 +2053,7 @@ pub fn fork_current() -> Result<TaskId, i64> {
 
     g.tasks.insert(id, task);
     g.queues[0].push(id);
+    record_push(b'f', this_cpu(), id, State::Blocked);
     crate::log::kinfo!(
         "sched: fork \"{}\" {:?} -> child {:?} (cr3={:#x})",
         name,
@@ -1642,7 +2084,7 @@ pub enum WaitResult {
 /// Re-states after each wake, so the caller loops until [`WaitResult::Wait`]
 /// stops appearing.
 pub fn waitpid(cpid: usize) -> WaitResult {
-    let cur = CURRENT_ID.load(Ordering::Relaxed);
+    let cur = current_raw();
     if cur == SCHEDULER_ID {
         return WaitResult::Err(crate::abi::errno::EPERM);
     }
@@ -1764,7 +2206,7 @@ fn with_program_name(name: &str, args: Vec<String>) -> Vec<String> {
 /// exec paths: an exec'd image gets the caller's envp, which is what makes
 /// the two calls consistent with each other.
 pub fn exec_path(image: Vec<u8>, args: Vec<String>, name: &str) -> Result<(), i64> {
-    let cur = CURRENT_ID.load(Ordering::Relaxed);
+    let cur = current_raw();
     if cur == SCHEDULER_ID {
         return Err(crate::abi::errno::EPERM);
     }
@@ -1797,7 +2239,7 @@ pub fn exec_path_with_env(
     name: &str,
     env: Vec<String>,
 ) -> Result<(), i64> {
-    let cur = CURRENT_ID.load(Ordering::Relaxed);
+    let cur = current_raw();
     if cur == SCHEDULER_ID {
         return Err(crate::abi::errno::EPERM);
     }
@@ -1829,7 +2271,10 @@ fn exec_finish(
         let mut g = SCHED.lock();
         let t = g.tasks.get_mut(&TaskId(cur)).expect("unknown running task");
         let old = t.as_root;
-        let new_saved = context::initial_user_saved_rsp(t.kstack_top());
+        // Frame staged onto the new image's stack once and for all: on SMP a
+        // first run can no longer rest on a pre-switch global stage.
+        let new_saved =
+            context::initial_user_saved_rsp(t.kstack_top(), entry, rsp, loaded.fs_base);
         t.as_root = Some(cr3);
         // The thread pointer belongs to the new image's thread block, not to the
         // process: an exec replaces the address space, and the old block went
@@ -1860,14 +2305,13 @@ fn exec_finish(
     // From here on the old image can never run again: re-point the TSS, switch
     // page tables, stage a fresh ring-3 entry and take off without returning.
     crate::interrupts::gdt::set_rsp0(ktop);
-    let active = ACTIVE_CR3.load(Ordering::Relaxed);
+    let active = CPUS[this_cpu()].active_cr3.load(Ordering::Relaxed);
     if cr3 != active {
         unsafe {
             core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nomem, nostack));
         }
-        ACTIVE_CR3.store(cr3, Ordering::Release);
+        CPUS[this_cpu()].active_cr3.store(cr3, Ordering::Release);
     }
-    context::stage_user_entry(entry, rsp, loaded.fs_base);
     unsafe {
         context::switch_to_thread(new_saved);
     }
@@ -1876,7 +2320,7 @@ fn exec_finish(
 
 /// Read the current thread's working directory (a normalized absolute path).
 pub fn current_cwd() -> String {
-    let cur = CURRENT_ID.load(Ordering::Relaxed);
+    let cur = current_raw();
     SCHED
         .lock()
         .tasks
@@ -1918,7 +2362,7 @@ pub fn task_cwd(task: usize) -> String {
 /// Read the calling process's environment, for `GET_ENV` and for seeding a
 /// newborn. Empty when there is no current user task.
 pub fn current_env() -> alloc::vec::Vec<String> {
-    let cur = CURRENT_ID.load(Ordering::Relaxed);
+    let cur = current_raw();
     if cur == SCHEDULER_ID {
         return alloc::vec::Vec::new();
     }
@@ -1934,7 +2378,7 @@ pub fn current_env() -> alloc::vec::Vec<String> {
 
 /// The calling process's group id. Equals its pid when it leads its group.
 pub fn current_pgid() -> u32 {
-    let cur = CURRENT_ID.load(Ordering::Relaxed);
+    let cur = current_raw();
     SCHED
         .lock()
         .tasks
@@ -1958,7 +2402,7 @@ pub fn task_session_info(id: usize) -> Option<(u32, u32, bool)> {
 
 /// The calling process's session id.
 pub fn current_sid() -> u32 {
-    let cur = CURRENT_ID.load(Ordering::Relaxed);
+    let cur = current_raw();
     SCHED
         .lock()
         .tasks
@@ -2008,7 +2452,7 @@ pub fn task_groups(task: usize) -> Groups {
 /// process could escape the terminal whose signals it is supposed to receive.
 /// Returns `false` when the move is not permitted.
 pub fn setpgid(target: usize, pgid: u32) -> bool {
-    let cur = CURRENT_ID.load(Ordering::Relaxed);
+    let cur = current_raw();
     if cur == SCHEDULER_ID || target == SCHEDULER_ID {
         return false;
     }
@@ -2093,7 +2537,7 @@ pub fn setpgid(target: usize, pgid: u32) -> bool {
 /// any controlling terminal. This is how a shell starts a job with job control
 /// disabled, and how `daemon`-style programs escape the terminal's signals.
 pub fn setsid() -> Result<u32, i64> {
-    let cur = CURRENT_ID.load(Ordering::Relaxed);
+    let cur = current_raw();
     if cur == SCHEDULER_ID {
         return Err(crate::abi::errno::EPERM);
     }
@@ -2142,7 +2586,7 @@ pub fn group_alive(pgid: u32) -> bool {
 /// Replace the current thread's working directory. The caller passes an
 /// absolute, already-normalized path that has been validated as a directory.
 pub fn set_current_cwd(cwd: String) {
-    let cur = CURRENT_ID.load(Ordering::Relaxed);
+    let cur = current_raw();
     SCHED
         .lock()
         .tasks

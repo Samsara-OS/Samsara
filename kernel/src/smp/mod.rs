@@ -54,6 +54,25 @@ pub fn online(index: usize) -> bool {
     index < MAX_CPUS && startup::online(index)
 }
 
+/// Index of the scheduler slot physically executing this code.
+///
+/// Every CPU answers by reading its own LAPIC ID (fixed MMIO, no shared
+/// state) and looking it up in the MADT-discovered id table. That read is
+/// authoritative from task context and from interrupt handlers alike — both
+/// are exactly "executing now" — and costs one local MMIO access per switch
+/// or tick rather than any per-CPU shadow that would need an invariant to
+/// maintain. Before the LAPIC is enabled the read returns the reset id (0),
+/// which maps to the BSP's slot 0; also correct.
+pub fn this_cpu() -> usize {
+    let id = crate::interrupts::apic::local_id();
+    index_of(id).unwrap_or(0)
+}
+
+/// Kick CPU `index` with a resched IPI (no posted job — just "look again").
+pub fn kick(index: usize) {
+    crate::interrupts::apic::send_ipi(apic_id(index), crate::smp::ipi::RESCHED_VECTOR as u32);
+}
+
 /// Bring up SMP. Called once from `kmain`, after the IDT, LAPIC and GDT are
 /// live and the VMM owns CR3: the world every AP lands in.
 pub fn init(info: &crate::multiboot2::BootInfo) {

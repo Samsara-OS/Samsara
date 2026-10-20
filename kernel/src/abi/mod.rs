@@ -24,7 +24,14 @@ use alloc::string::String;
 use core::arch::asm;
 
 unsafe extern "C" {
-    fn syscall_entry();
+    fn syscall_entry_0();
+    fn syscall_entry_1();
+    fn syscall_entry_2();
+    fn syscall_entry_3();
+    fn syscall_entry_4();
+    fn syscall_entry_5();
+    fn syscall_entry_6();
+    fn syscall_entry_7();
 }
 
 /// Error convention: results are negated errno-style values.
@@ -1077,7 +1084,7 @@ pub fn register_defaults() {
     register(nr::DUPFD, sys_dupfd);
 
     unsafe {
-        enable_syscall_instruction();
+        arm_syscall_cpu(0);
     }
     // Counted from the table rather than written down, because a hand-maintained
     // number here is wrong the moment a syscall is added and nothing notices: it
@@ -5874,7 +5881,30 @@ unsafe fn wrmsr(msr: u32, value: u64) {
 ///   with `0xFFFC` on `syscall` and derives `SS = CS + 8` (`KERNEL_DATA`).
 /// * bits 63:48 — the `sysret` base selector; SYSRET derives the ring-3
 ///   selectors as SS = base+8 and CS = base+16.
-unsafe fn enable_syscall_instruction() {
+/// Enable `syscall`/`sysret` for CPU `cpu` and point its LSTAR at *its own*
+/// stub.
+///
+/// One stub per CPU is forced, not stylistic: `syscall_entry` has no registers
+/// spare at entry (every one is live user state), so it cannot compute a
+/// per-CPU index arithmetically the way an IRQ handler can, and a shared
+/// global scratch for the user `%rsp` would race the moment two cores took a
+/// syscall in flight. Each stub's first four instructions therefore reference,
+/// in pure rip-relative address arithmetic, the fixed cpu-slice of
+/// `crate::task::sched::PCPU` — its kstack top and its scratch — before
+/// jumping into the shared body.
+pub(crate) unsafe fn arm_syscall_cpu(cpu: usize) {
+    let entry = match cpu {
+        0 => syscall_entry_0 as usize,
+        1 => syscall_entry_1 as usize,
+        2 => syscall_entry_2 as usize,
+        3 => syscall_entry_3 as usize,
+        4 => syscall_entry_4 as usize,
+        5 => syscall_entry_5 as usize,
+        6 => syscall_entry_6 as usize,
+        7 => syscall_entry_7 as usize,
+        _ => panic!("cpu {} beyond MAX_CPUS cannot take syscalls", cpu),
+    };
+
     let kcode_sel = super::interrupts::gdt::KERNEL_CODE as u64;
     // SYSRET loads CS = STAR[63:48] + 16 and SS = STAR[63:48] + 8 (RPL forced
     // to 3). We keep USER_DATA one selector below USER_CODE, so choosing
@@ -5891,24 +5921,88 @@ unsafe fn enable_syscall_instruction() {
     wrmsr(MSR_EFER, efer | EFER_SCE);
 
     wrmsr(MSR_STAR, star);
-    wrmsr(
-        MSR_LSTAR,
-        syscall_entry as usize as u64,
-    );
+    wrmsr(MSR_LSTAR, entry as u64);
     wrmsr(MSR_SFMASK, SYSCALL_RFLAGS_MASK);
-
-    // The kernel stack the syscall stub runs on is taken from the scheduler's
-    // per-thread `CURRENT_KSTACK_TOP`, updated on every context switch so
-    // each thread syscalls onto its own kernel stack.
 }
 
 
 core::arch::global_asm!(
     ".section .text",
-    ".globl syscall_entry",
-    ".type syscall_entry, @function",
-    "syscall_entry:",
-    // Entry state: rax = nr, rcx = user rip, r11 = user rflags.
+    // Per-CPU syscall entry. There are eight (MAX_CPUS) of these, one per
+    // slot; each does the only two things a syscall entry must do per-CPU —
+    // stash the user %rsp in ITS OWN scratch slot and switch to ITS OWN
+    // kernel stack — then falls through to the shared body.
+    //
+    // All per-cpu references are rip-relative with a literal displacement
+    // into `crate::task::sched::PCPU` (16-byte slots: kstack at +0, scratch
+    // at +8); no register is touched here, because at syscall entry every
+    // register is live user state (rax = nr, rcx = rip, r11 = rflags, the
+    // rest syscall args).
+    //
+    // PCPU[c].kstack is kept in exact lockstep with the per-CPU TSS RSP0 by
+    // the scheduler's switch (the same value written twice, once as raw
+    // memory for this stub, once as the CPU's hardware stack pointer).
+    ".globl syscall_entry_0",
+    ".globl syscall_entry_1",
+    ".globl syscall_entry_2",
+    ".globl syscall_entry_3",
+    ".globl syscall_entry_4",
+    ".globl syscall_entry_5",
+    ".globl syscall_entry_6",
+    ".globl syscall_entry_7",
+    ".type syscall_entry_0, @function",
+        "syscall_entry_0:",
+    "mov [rip + {pcpu} + 8], rsp",
+    "mov rsp, [rip + {pcpu} + 0]",
+    "push qword ptr 0",
+    "push qword ptr [rip + {pcpu} + 8]",
+    "jmp syscall_common",
+        "syscall_entry_1:",
+    "mov [rip + {pcpu} + 24], rsp",
+    "mov rsp, [rip + {pcpu} + 16]",
+    "push qword ptr 0",
+    "push qword ptr [rip + {pcpu} + 24]",
+    "jmp syscall_common",
+        "syscall_entry_2:",
+    "mov [rip + {pcpu} + 40], rsp",
+    "mov rsp, [rip + {pcpu} + 32]",
+    "push qword ptr 0",
+    "push qword ptr [rip + {pcpu} + 40]",
+    "jmp syscall_common",
+        "syscall_entry_3:",
+    "mov [rip + {pcpu} + 56], rsp",
+    "mov rsp, [rip + {pcpu} + 48]",
+    "push qword ptr 0",
+    "push qword ptr [rip + {pcpu} + 56]",
+    "jmp syscall_common",
+        "syscall_entry_4:",
+    "mov [rip + {pcpu} + 72], rsp",
+    "mov rsp, [rip + {pcpu} + 64]",
+    "push qword ptr 0",
+    "push qword ptr [rip + {pcpu} + 72]",
+    "jmp syscall_common",
+        "syscall_entry_5:",
+    "mov [rip + {pcpu} + 88], rsp",
+    "mov rsp, [rip + {pcpu} + 80]",
+    "push qword ptr 0",
+    "push qword ptr [rip + {pcpu} + 88]",
+    "jmp syscall_common",
+        "syscall_entry_6:",
+    "mov [rip + {pcpu} + 104], rsp",
+    "mov rsp, [rip + {pcpu} + 96]",
+    "push qword ptr 0",
+    "push qword ptr [rip + {pcpu} + 104]",
+    "jmp syscall_common",
+        "syscall_entry_7:",
+    "mov [rip + {pcpu} + 120], rsp",
+    "mov rsp, [rip + {pcpu} + 112]",
+    "push qword ptr 0",
+    "push qword ptr [rip + {pcpu} + 120]",
+    "jmp syscall_common",
+    "syscall_common:",
+    // Entry state: rax = nr, rcx = user rip, r11 = user rflags. On arrival
+    // rsp is the running task's kernel stack and the two placeholder/user-rsp
+    // pushes below were performed by the per-CPU stub that jumped here.
     //
     // Trap frame built on the kernel stack (offsets from final rsp):
     //   +000 original rax          +056 original r10
@@ -5921,10 +6015,6 @@ core::arch::global_asm!(
     //   +112 syscall nr            +120 user rip
     //   +128 user cs (placeholder) +136 user rflags
     //   +144 user rsp              +152 ss (placeholder)
-    "mov [rip + {scratch}], rsp",
-    "mov rsp, [rip + {kstack}]",
-    "push qword ptr 0",                      // ss placeholder
-    "push qword ptr [rip + {scratch}]",          // user rsp
     "push r11",                              // user rflags
     "push qword ptr 0x18",                       // user cs placeholder
     "push rcx",                              // user rip
@@ -5983,10 +6073,10 @@ core::arch::global_asm!(
     "pop rsp",                               // back to the user stack
     "sysretq",
     ".size syscall_entry, . - syscall_entry",
-    scratch = sym SCRATCH_SLOT,
-    kstack = sym crate::task::sched::CURRENT_KSTACK_TOP,
+    pcpu = sym crate::task::sched::PCPU,
     dispatch = sym samsara_dispatch,
     post = sym samsara_post_syscall,
 );
 
-static mut SCRATCH_SLOT: usize = 0;
+// (The multi-CPU stubs use per-CPU scratch slots in `crate::task::sched::PCPU`
+// instead of the single global this used to be.)

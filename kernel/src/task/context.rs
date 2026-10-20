@@ -148,29 +148,17 @@ pub unsafe fn switch_to_thread(next_rsp: SavedRsp) {
     }
 }
 
-/// Global entry/argument handed to a fresh thread on its very first switch.
-/// Only meaningful during the brief window before a never-run thread is
-/// switched to (single CPU, interrupts off).
-static ENTRY_FN: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-static ENTRY_ARG: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-
-/// Stage the entry point + argument for a thread about to run for the first
-/// time.
-pub(crate) fn stage_entry(entry: fn(usize), arg: usize) {
-    ENTRY_FN.store(entry as usize, core::sync::atomic::Ordering::Relaxed);
-    ENTRY_ARG.store(arg, core::sync::atomic::Ordering::Relaxed);
-}
-
 global_asm!(
     ".section .text",
     ".align 16",
     ".globl kernel_thread_trampoline",
     ".type kernel_thread_trampoline, @function",
+    // Entered by `switch_to_thread`'s `ret` with rdi = arg, rax = entry fn,
+    // both popped off this thread's own kernel stack (see
+    // [`initial_saved_rsp`]).
     "kernel_thread_trampoline:",
-    "mov rax, [rip + {efn}]",
-    "mov rdi, [rip + {earg}]",
+    "pop rdi",
+    "pop rax",
     "call rax",
     // If the thread function ever returns, park this CPU forever.
     "1:",
@@ -178,8 +166,6 @@ global_asm!(
     "hlt",
     "jmp 1b",
     ".size kernel_thread_trampoline, . - kernel_thread_trampoline",
-    efn = sym ENTRY_FN,
-    earg = sym ENTRY_ARG,
 );
 
 /// Build an initial saved-rsp for a brand-new thread whose kernel stack ends
@@ -187,14 +173,20 @@ global_asm!(
 /// [`switch_raw`] will resume from.
 ///
 /// Layout on the (empty) kernel stack, from low to high address:
-/// `rbp, rbx, r12, r13, r14, r15, trampoline`.
-pub fn initial_saved_rsp(stack_end: usize) -> usize {
-    let sp = stack_end - CTX_WORDS * 8;
+/// `rbp, rbx, r12, r13, r14, r15, trampoline, arg, entry`.
+///
+/// The entry point and argument ride *on the thread's own stack* rather than
+/// in scheduler globals: with SMP, two CPUs can first-run two never-run
+/// threads concurrently, and a shared staging slot would hand one of them the
+/// other's entry point.
+pub fn initial_saved_rsp(stack_end: usize, entry: fn(usize), arg: usize) -> usize {
+    let words = CTX_WORDS + 2;
+    let sp = stack_end - words * 8;
     unsafe {
-        // Place the trampoline return address at the top of the context.
-        (sp as *mut usize)
-            .add(CTX_WORDS - 1)
-            .write(kernel_thread_trampoline as *const () as usize);
+        let base = sp as *mut usize;
+        base.add(CTX_WORDS - 1).write(kernel_thread_trampoline as *const () as usize);
+        base.add(CTX_WORDS).write(arg);
+        base.add(CTX_WORDS + 1).write(entry as *const () as usize);
     }
     sp
 }
@@ -203,34 +195,6 @@ pub fn initial_saved_rsp(stack_end: usize) -> usize {
 // User threads
 // ---------------------------------------------------------------------------
 
-/// Global user entry / stack staged for a fresh user thread before its first
-/// switch.
-static USER_ENTRY: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-static USER_STACK: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-/// The thread pointer (`IA32_FS_BASE`) to install for that same first switch.
-///
-/// Staged alongside the entry point and stack top because it is installed by the
-/// same trampoline, at the same moment, from ring 0 -- and ring 3 has no way to
-/// install it for itself: `wrmsr` is not privileged in the sense that helps here
-/// (it is a ring-0 instruction at all) and `wrfsbase` needs a CR4 bit this kernel
-/// does not set.
-static USER_FS_BASE: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-
-/// Stage the ring-3 entry point, stack top and thread pointer for a thread about
-/// to run for the first time as a user process.
-///
-/// `fs_base` is the address the loader put the thread-control block at, or 0 for
-/// an image with no thread-local storage. Zero is the right value there and not
-/// merely a placeholder: it means "no thread pointer", which is a defined state
-/// that a libc can detect, rather than a wild pointer.
-pub(crate) fn stage_user_entry(entry: usize, stack_top: usize, fs_base: usize) {
-    USER_ENTRY.store(entry, core::sync::atomic::Ordering::Relaxed);
-    USER_STACK.store(stack_top, core::sync::atomic::Ordering::Relaxed);
-    USER_FS_BASE.store(fs_base, core::sync::atomic::Ordering::Relaxed);
-}
 
 global_asm!(
     ".section .text",
@@ -240,10 +204,16 @@ global_asm!(
     // Resumed by switch_raw for a thread that has never run: hand control to
     // ring 3 via an iretq frame built on this thread's kernel stack.
     "user_entry_trampoline:",
-    "mov rax, [rip + {uentry}]",     // user rip
-    "mov rbx, [rip + {ustack}]",     // user rsp
-    "mov rdx, [rip + {ucs}]",
-    "mov rcx, [rip + {uss}]",
+    // On arrival here rsp points at this thread's staged first-run frame:
+    // rip, user rsp, cs, ss, fs base (see `initial_user_saved_rsp`). All five
+    // values ride on the thread's own kernel stack -- the same reason as the
+    // kernel trampoline: two CPUs can first-run two threads at once, and a
+    // global staging slot would hand one the other's user state.
+    "mov rax, [rsp]",                // user rip
+    "mov rbx, [rsp + 8]",            // user rsp
+    "mov rdx, [rsp + 16]",           // cs
+    "mov rcx, [rsp + 24]",           // ss
+    "mov r11, [rsp + 32]",           // IA32_FS_BASE for this image
     // Establish ring-3 data segments before dropping to CPL 3.
     "mov ds, rcx",
     "mov es, rcx",
@@ -279,17 +249,12 @@ global_asm!(
     // the low half happens to look like a plausible address, which is why this
     // is worth spelling out rather than leaving to the obvious-looking `wrmsr`.
     "mov ecx, 0xc0000100",           // IA32_FS_BASE
-    "mov rax, [rip + {ufsbase}]",
+    "mov rax, r11",
     "mov rdx, rax",
     "shr rdx, 32",
     "wrmsr",
     "iretq",
     ".size user_entry_trampoline, . - user_entry_trampoline",
-    uentry = sym USER_ENTRY,
-    ustack = sym USER_STACK,
-    ufsbase = sym USER_FS_BASE,
-    ucs = sym USER_CS_VALUE,
-    uss = sym USER_SS_VALUE,
 );
 global_asm!(
     ".section .text",
@@ -297,10 +262,13 @@ global_asm!(
     ".globl user_entry_trampoline_noif",
     ".type user_entry_trampoline_noif, @function",
     "user_entry_trampoline_noif:",
-    "mov rax, [rip + {uentry}]",
-    "mov rbx, [rip + {ustack}]",
-    "mov rdx, [rip + {ucs}]",
-    "mov rcx, [rip + {uss}]",
+    // Same staged frame as `user_entry_trampoline`; only the initial rflags
+    // value (below) differs.
+    "mov rax, [rsp]",
+    "mov rbx, [rsp + 8]",
+    "mov rdx, [rsp + 16]",
+    "mov rcx, [rsp + 24]",
+    "mov r11, [rsp + 32]",
     "mov ds, rcx",
     "mov es, rcx",
     "mov fs, rcx",
@@ -312,17 +280,12 @@ global_asm!(
     "push rdx",
     "push rax",
     "mov ecx, 0xc0000100",
-    "mov rax, [rip + {ufsbase}]",
+    "mov rax, r11",
     "mov rdx, rax",
     "shr rdx, 32",
     "wrmsr",
     "iretq",
     ".size user_entry_trampoline_noif, . - user_entry_trampoline_noif",
-    uentry = sym USER_ENTRY,
-    ustack = sym USER_STACK,
-    ufsbase = sym USER_FS_BASE,
-    ucs = sym USER_CS_VALUE,
-    uss = sym USER_SS_VALUE,
 );
 
 /// Ring-3 code selector (with RPL bits).
@@ -334,12 +297,26 @@ static USER_SS_VALUE: core::sync::atomic::AtomicUsize =
 
 /// Build an initial saved-rsp for a brand-new *user* thread. The fabricated
 /// context resumes into [`user_entry_trampoline`], which transfers to ring 3.
-pub fn initial_user_saved_rsp(stack_end: usize) -> usize {
-    let sp = stack_end - CTX_WORDS * 8;
+pub fn initial_user_saved_rsp(
+    stack_end: usize,
+    entry: usize,
+    stack_top: usize,
+    fs_base: usize,
+) -> usize {
+    // Frame above the context, low to high: rip, user rsp, cs, ss, fs base.
+    // The cs/ss values are the same for every task, but they are written into
+    // the frame rather than read by the trampoline as constants so one
+    // trampoline shape serves both variants.
+    let words = CTX_WORDS + 5;
+    let sp = stack_end - words * 8;
     unsafe {
-        (sp as *mut usize)
-            .add(CTX_WORDS - 1)
-            .write(user_entry_trampoline as *const () as usize);
+        let base = sp as *mut usize;
+        base.add(CTX_WORDS - 1).write(user_entry_trampoline as *const () as usize);
+        base.add(CTX_WORDS).write(entry);
+        base.add(CTX_WORDS + 1).write(stack_top);
+        base.add(CTX_WORDS + 2).write(USER_CS_VALUE.load(core::sync::atomic::Ordering::Relaxed));
+        base.add(CTX_WORDS + 3).write(USER_SS_VALUE.load(core::sync::atomic::Ordering::Relaxed));
+        base.add(CTX_WORDS + 4).write(fs_base);
     }
     sp
 }

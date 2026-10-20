@@ -316,6 +316,37 @@ pub fn ap_enable() -> bool {
     enable_lapic()
 }
 
+/// Arm this CPU's LAPIC timer as the periodic tick source.
+///
+/// The BSP runs a full calibration (TSC-measured bus frequency) in
+/// `calibrate_and_start_timer`; an AP cannot re-run that (it would need a
+/// live tick to piggy-back on), but it does not have to: the measurement is a
+/// *silicon* property of dev bus speed, and `TIMER_BUS_HZ` was stored by the
+/// BSP before the first SIPI went out. Programming the same periodic vector
+/// on every CPU means the scheduler tick (and with it slice accounting,
+/// aging and sleep wakeup) is a per-core facility — the whole point of this
+/// function.
+///
+/// Returns false (arming nothing) when the calibration has not run yet.
+pub fn ap_arm_timer() -> bool {
+    let bus_hz = TIMER_BUS_HZ.load(Ordering::Acquire);
+    if bus_hz == 0 {
+        return false;
+    }
+    let mut dcr = DCR_DIV1;
+    let mut count = bus_hz / (crate::time::TIMER_HZ as usize);
+    if count > 0xFFFF_FFFF {
+        dcr = DCR_DIV16;
+        count /= 16;
+    }
+    write(REG_TIMER_DCR, dcr);
+    // Periodic, vector 0x20 (the kernel's timer IRQ), unmasked — the exact
+    // LVT shape the BSP program wrote.
+    write(REG_LVT_TIMER, 0x20 | LVT_TIMER_PERIODIC);
+    write(REG_TIMER_ICR, count as u32);
+    true
+}
+
 /// Send an inter-processor interrupt. `icr_low` carries the delivery mode;
 /// [`crate::smp`] owns the mode constants so the ICR layout stays next to
 /// the users of it.

@@ -69,8 +69,17 @@ pub fn init() {
 }
 
 /// Invoke the periodic timer bookkeeping from the IRQ0 handler.
+///
+/// Every CPU arms its own LAPIC at the same period, so this runs 100 times a
+/// second *per core*. The global tick count (`time::tick`) stays the wall
+/// clock of the machine and is advanced by CPU 0 only — every CPU calling
+/// would advance it N times faster and corrupt every deadline in the system.
+/// The per-CPU part (slice accounting, aging, sleepers, preemption) happens
+/// on every core via `sched::on_timer_tick`.
 pub(crate) fn on_timer_irq() {
-    time::tick();
+    if crate::smp::this_cpu() == 0 {
+        time::tick();
+    }
     crate::task::sched::on_timer_tick();
 }
 

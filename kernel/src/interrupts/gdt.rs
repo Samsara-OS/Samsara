@@ -227,15 +227,25 @@ pub fn current_ist0() -> usize {
     tss_addr().ist[0]
 }
 
-/// Set the kernel stack pointer (RSP0) the CPU uses on any ring-0 entry.
+/// Set the kernel stack pointer (RSP0) this CPU uses on any ring-0 entry.
 ///
 /// The scheduler updates this before every context switch so a user thread's
-/// syscall/interrupt lands on *its own* kernel stack.
+/// syscall/interrupt lands on *its own* kernel stack. Dispatch is per-CPU:
+/// CPU 0 runs the boot GDT's static TSS, every other CPU runs its own area
+/// from `smp::startup`. The choice is made by reading the local APIC — the
+/// caller is by definition switching *itself*, so one MMIO read pins the
+/// right TSS with no other state involved.
 pub fn set_rsp0(rsp0: usize) {
-    // SAFETY: the TSS is owned by this module and the write is a plain
-    // ring-0 field update; the scheduler calls this once per switch.
+    // SAFETY: per-cpu selection as above; the write is a plain ring-0 field
+    // update the scheduler performs once per switch, interrupts off.
     unsafe {
-        (*(&raw mut TSS)).rsp[0] = rsp0;
+        let cpu = crate::smp::this_cpu();
+        let tss: *mut TaskStateSegment = if cpu == 0 {
+            &raw mut TSS
+        } else {
+            crate::smp::startup::cpu_tss(cpu)
+        };
+        (*tss).rsp[0] = rsp0;
     }
 }
 
@@ -246,10 +256,17 @@ pub fn set_rsp0(rsp0: usize) {
 ///
 /// [`PORT_ALLOW`]: crate::abi::nr::PORT_ALLOW
 pub fn set_io_bitmap(allowed: &[u8; 128]) {
-    // SAFETY: single CPU; the scheduler calls this between switching away and
-    // resuming a user process, when the TSS is not in use by hardware.
+    // SAFETY: the scheduler calls this between switching away and resuming a
+    // user process, when the TSS is not in use by hardware. Same per-CPU
+    // dispatch as `set_rsp0`: whichever CPU is switching owns the TSS written.
     unsafe {
-        (*(&raw mut TSS)).set_io_bitmap(allowed);
+        let cpu = crate::smp::this_cpu();
+        let tss: *mut TaskStateSegment = if cpu == 0 {
+            &raw mut TSS
+        } else {
+            crate::smp::startup::cpu_tss(cpu)
+        };
+        (*tss).set_io_bitmap(allowed);
     }
 }
 

@@ -326,6 +326,17 @@ extern "x86-interrupt" fn page_fault(frame: InterruptFrame, error: u64) {
             crate::log::kerror!("#PF frame[{}] = {:#x}", name, v);
         }
     }
+    // Kernel stack walk-down: 24 quadwords below the faulting rsp. The first
+    // frames usually say enough (saved rsp, IRQ frame words, return
+    // addresses), and 0x3a-shaped values identify a resumption that popped
+    // into a syscall frame's nr slot.
+    unsafe {
+        let mut base = frame.rsp & !7;
+        for i in 0..24 {
+            let v = core::ptr::read_volatile((base + i * 8) as *const usize);
+            crate::log::kerror!("#PF stack[-{}] = {:#x}", i, v);
+        }
+    }
     handle_user_fault(frame, cr2, error);
     die("unhandled page fault", error);
 }

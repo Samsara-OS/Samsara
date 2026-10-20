@@ -48,6 +48,15 @@ pub struct Task {
     /// closing the lost-wakeup window between registering as a waiter and
     /// actually blocking.
     pub wake_pending: bool,
+    /// Whether the thread's parked context summary sits in `saved_rsp`:
+    /// `true` only after a full switch-out (its park write has landed under
+    /// interrupts-off), reset on resume. A `Blocked`-but-unparked thread is
+    /// still the running current idling in `block_until`/`block_current`'s
+    /// empty-queue `hlt` loop, so wake/deadline events for it may only set
+    /// `wake_pending` -- never a Ready promotion that another core would
+    /// dispatch against whatever stale pointer sits in `saved_rsp` (the
+    /// syscall-frame-poison double-run).
+    pub parked: bool,
     /// MLFQ priority level this thread queues at (0 = highest).
     pub level: usize,
     /// Ticks consumed of the current time slice.
@@ -59,7 +68,9 @@ pub struct Task {
     /// Stack pointer to resume at on the next switch (offset addressing into
     /// `kstack`). Initialized to the fabricated trampoline context.
     pub saved_rsp: usize,
-    /// Entry point invoked when the thread first runs.
+    #[allow(dead_code)]
+    /// Entry point invoked when the thread first runs (kernel threads only;
+    /// the staged frame carries it to the trampoline now).
     pub entry: Option<(fn(usize), usize)>,
     /// Whether the thread has executed at least once (its `saved_rsp` is a
     /// live context rather than a fabricated first-run frame).
@@ -146,12 +157,13 @@ impl Task {
     pub fn new(id: TaskId, name: &str, entry: fn(usize), arg: usize) -> Self {
         let kstack = vec![0u8; KSTACK_SIZE].into_boxed_slice();
         let stack_end = kstack.as_ptr().addr() + KSTACK_SIZE;
-        let saved_rsp = context::initial_saved_rsp(stack_end);
+        let saved_rsp = context::initial_saved_rsp(stack_end, entry, arg);
         Task {
             id,
             name: String::from(name),
             state: State::Ready,
             wake_pending: false,
+            parked: false,
             level: 0,
             slice_used: 0,
             enqueued_at: 0,
@@ -184,15 +196,17 @@ impl Task {
         as_root: usize,
         entry: usize,
         stack_top: usize,
+        fs_base: usize,
     ) -> Self {
         let kstack = vec![0u8; KSTACK_SIZE].into_boxed_slice();
         let stack_end = kstack.as_ptr().addr() + KSTACK_SIZE;
-        let saved_rsp = context::initial_user_saved_rsp(stack_end);
+        let saved_rsp = context::initial_user_saved_rsp(stack_end, entry, stack_top, fs_base);
         Task {
             id,
             name: String::from(name),
             state: State::Ready,
             wake_pending: false,
+            parked: false,
             level: 0,
             slice_used: 0,
             enqueued_at: 0,
@@ -201,7 +215,7 @@ impl Task {
             entry: None,
             started: false,
             as_root: Some(as_root),
-            fs_base: 0,
+            fs_base,
             user_stack: None,
             is_thread: false,
             user: Some(UserState {
@@ -232,6 +246,7 @@ impl Task {
             name: String::from(name),
             state: State::Ready,
             wake_pending: false,
+            parked: false,
             level: 0,
             slice_used: 0,
             enqueued_at: 0,
