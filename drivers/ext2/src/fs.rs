@@ -420,14 +420,6 @@ impl Vnode for FileVnode {
         }
         let want = (file_size - offset).min(buf.len() as u64) as usize;
 
-        // TEMP: step-trace for the boot-thread read wedge; remove with the fix.
-        driver_common::kdebug!(
-            "ext2: rdbg enter ino {} off {} want {} size {}",
-            self.ino,
-            offset,
-            want,
-            file_size
-        );
         // Fetching one fs block per transfer made megabyte reads I/O-latency
         // bound: resolve_block already knows which on-disk blocks are
         // consecutive, so accumulate that proof and read the whole run in a
@@ -467,16 +459,6 @@ impl Vnode for FileVnode {
                     let bytes = run * bs;
                     let mut all = alloc::vec![0u8; bytes];
                     self.sb.read_block_run(disk0, run, &mut all)?;
-                    // TEMP: one line per completed run; the last printed
-                    // logical block pins where the read stops.
-                    driver_common::kdebug!(
-                        "ext2: rdbg ino {} done {} logical {} disk {} run {}",
-                        self.ino,
-                        done,
-                        logical,
-                        disk0,
-                        run
-                    );
                     buf[done..done + bytes].copy_from_slice(&all);
                     done += bytes;
                     continue;
@@ -485,9 +467,6 @@ impl Vnode for FileVnode {
             let mut scratch = alloc::vec![0u8; bs];
             self.sb.read_block(disk0, &mut scratch)?;
             buf[done..done + chunk].copy_from_slice(&scratch[within..within + chunk]);
-            // TEMP: one line per completed fs block; the last printed
-            // logical block pins where the read stops.
-            driver_common::kdebug!("ext2: rdbg ino {} done {} logical {} disk {}", self.ino, done, logical, disk0);
             done += chunk;
         }
         Ok(done)
@@ -496,16 +475,6 @@ impl Vnode for FileVnode {
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, FsError> {
         if buf.is_empty() {
             return Ok(0);
-        }
-        // TEMP: step-trace for the write EINVAL chase; remove with the fix.
-        fn step<T>(label: &str, ino: u32, r: Result<T, FsError>) -> Result<T, FsError> {
-            match r {
-                Ok(v) => Ok(v),
-                Err(e) => {
-                    driver_common::kdebug!("ext2: write_dbg ino {} step {} err {:?}", ino, label, e);
-                    Err(e)
-                }
-            }
         }
         // End offset arithmetic with an explicit ceiling: a u64 wrap here
         // would otherwise pretend a write past infinity must succeed.
@@ -519,68 +488,42 @@ impl Vnode for FileVnode {
             let logical = (offset + done as u64) / bs as u64;
             let within = ((offset + done as u64) % bs as u64) as usize;
             let chunk = (buf.len() - done).min(bs - within);
-            driver_common::kdebug!(
-                "ext2: write_dbg ino {} logical {} within {} chunk {}",
-                self.ino,
-                logical,
-                within,
-                chunk
-            );
 
             // Per-block re-read: an allocation in an earlier iteration moved
             // the on-disk tree, and a stale copy would clobber it.
-            let mut inode = step("read_inode", self.ino, self.sb.read_inode(self.ino))?;
-            let disk = step("resolve", self.ino, self.sb.resolve_block(&inode, logical))?;
+            let mut inode = self.sb.read_inode(self.ino)?;
+            let disk = self.sb.resolve_block(&inode, logical)?;
             let disk = if disk == 0 {
-                let (_updated, blk) =
-                    step("alloc", self.ino, self.sb.alloc_block_for_inode(self.ino, logical))?;
+                let (_updated, blk) = self.sb.alloc_block_for_inode(self.ino, logical)?;
                 blk
             } else {
                 disk
             };
 
             if chunk == bs && within == 0 {
-                if let Err(e) = self.sb.write_fs_block(disk, &buf[done..done + chunk]) {
-                    driver_common::kdebug!(
-                        "ext2: write_full ino {} disk {} lba {} len {} err {:?}",
-                        self.ino,
-                        disk,
-                        disk * self.sb.block_size as u64 / 512,
-                        chunk,
-                        e
-                    );
-                    return Err(e);
-                }
+                self.sb.write_fs_block(disk, &buf[done..done + chunk])?;
             } else {
                 // Write straddling a block edge: read-modify-write. A single
                 // short write through to the media would slash whatever the
                 // rest of that block holds.
                 let mut scratch = alloc::vec![0u8; bs];
-                step("rmw_read", self.ino, self.sb.read_block(disk, &mut scratch))?;
+                self.sb.read_block(disk, &mut scratch)?;
                 scratch[within..within + chunk].copy_from_slice(&buf[done..done + chunk]);
-                step(
-                    "rmw_write",
-                    self.ino,
-                    self.sb.write_fs_block(disk, &scratch),
-                )?;
+                self.sb.write_fs_block(disk, &scratch)?;
             }
             done += chunk;
         }
 
         // Grown writes must be advertised by the inode, or a later reader
         // stops at the old size and sees nothing.
-        let inode = step("grow_read_inode", self.ino, self.sb.read_inode(self.ino))?;
+        let inode = self.sb.read_inode(self.ino)?;
         if end > inode.size() {
             let mut inode = inode;
             inode.i_size = end as u32;
             if inode.i_mode & S_IFMT == S_IFREG {
                 inode.i_dir_acl = (end >> 32) as u32;
             }
-            step(
-                "grow_write_inode",
-                self.ino,
-                self.sb.write_inode_full(self.ino, &inode),
-            )?;
+            self.sb.write_inode_full(self.ino, &inode)?;
         }
         Ok(buf.len())
     }
