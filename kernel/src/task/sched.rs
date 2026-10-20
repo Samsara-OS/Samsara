@@ -2161,6 +2161,16 @@ pub fn waitpid(cpid: usize) -> WaitResult {
     };
     let parked_on = if any_child { TaskId(usize::MAX) } else { child };
     g.tasks.get_mut(&self_id).expect("unknown task").state = State::Blocked;
+    // One entry per waiter, no more. The wake path (`wake`, futex wakes,
+    // exit's scan) does not all consume the parked entry -- `wake` in
+    // particular flips the task back to Ready and leaves the pair -- and
+    // every later syscall retry lands here again. Without the dedupe the
+    // queue grows by one entry per retry, which in a boot where a parent
+    // waits while its child serves connections is 149k+ entries and a heap
+    // that eventually takes the machine down. A waiter can be blocked in at
+    // most one place, so anything older naming this task is stale; and a
+    // stale pair points at a target the caller no longer parked on.
+    g.waiters.retain(|&(w, _)| w != self_id);
     g.waiters.push((self_id, parked_on));
     drop(g);
     crate::log::kdebug!(
