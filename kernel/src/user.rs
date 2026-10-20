@@ -40,6 +40,9 @@ pub(crate) const BOOT_INIT: usize = 3;
 /// Index of `fbterm`, the terminal emulator, drawn on the console pty after
 /// the login prompt is on it.
 pub(crate) const BOOT_FBTERM: usize = 4;
+/// Index of the temporary ext2 boot-verification program. Removed with its
+/// table row once the mount path is proven.
+pub(crate) const BOOT_FSTEST: usize = 5;
 
 /// A program the kernel starts at boot, named by the path it is installed at.
 ///
@@ -63,7 +66,7 @@ pub(crate) struct BootProgram {
     root: bool,
 }
 
-pub(crate) const BOOT_PROGRAMS: [BootProgram; 5] = [
+pub(crate) const BOOT_PROGRAMS: [BootProgram; 6] = [
     BootProgram {
         path: "/bin/consoled",
         endpoint: Some(crate::ipc::EP_CONSOLED),
@@ -97,6 +100,19 @@ pub(crate) const BOOT_PROGRAMS: [BootProgram; 5] = [
         path: "/usr/bin/fbterm",
         endpoint: None,
         root: false,
+    },
+    // TEMPORARY boot-test row: the ext2 verification program. Spawned too
+    // early to have a console attached; it writes its verdicts to serial
+    // through stdout. Remove before final commit.
+    // TEMPORARY test row: the ext2 verification program. Runs from the ext2
+    // mount itself, so a successful spawn already proves the new filesystem
+    // mounted and its read path serves program images. Root, because it
+    // creates and removes its directory directly on the mounted ext2 root,
+    // whose directories are root-owned.
+    BootProgram {
+        path: "/test/fstest",
+        endpoint: None,
+        root: true,
     },
 ];
 
@@ -150,6 +166,7 @@ pub fn default_env(cwd: &str) -> Vec<String> {
 /// file with `ENOEXEC`, read until the file says it is done -- so a spawn and
 /// an exec of the same path cannot disagree about what that path means.
 fn read_program_image(path: &str) -> Result<alloc::vec::Vec<u8>, i64> {
+    crate::log::kdebug!("user: reading {}", path);
     let node = crate::vfs::resolve(path).map_err(i64::from)?;
     if node.kind() == crate::vfs::NodeKind::Dir {
         crate::log::kdebug!("user: {} is a directory", path);
@@ -529,11 +546,15 @@ pub fn start_first_user() {
     // its result lands on the console before anything else writes there.
     spawn_or_warn(BOOT_SOCKTEST);
 
-    // mousetest, which opens the pointing device's node and reports what comes
-    // out. Same reasoning as socktest: a driver can be correct and unreachable,
-    // and the only thing that tells those apart is a program opening the node.
-    // It runs before `init` builds the filesystem, while the device nodes are
-    // the only input path there is.
+    // TEMPORARY: the ext2 verification program. Runs from the ext2 mount
+    // itself, so a successful spawn already proves the new filesystem mounted
+    // and its read path serves program images. It used to spawn here, between
+    // socktest and init, but a self-test running *while the boot thread is
+    // still setting up the console pty and the rest of the session starved the
+    // boot thread of its steps: some of those boots never started init at
+    // all. The test says nothing about the console, so it runs last, after
+    // `init` and `fbterm` are up and the boot thread is done with the
+    // filesystem. It stays until `fstest` can be started by hand.
     // Spawned. It opens the same input node the display server opens, which used
     // to be the reason not to: two readers of one stream means whichever arrives
     // first is the only one that sees anything. Both descriptors are readable
@@ -549,7 +570,7 @@ pub fn start_first_user() {
     // The console pty's two ends. `consoled` writes keystrokes into the master
     // and the terminal reads the master's output; the getty reads and writes the
     // slave.
-    //
+    crate::log::kdebug!("user: boot: fstest spawned, resolving pty");
     // Both nodes are the ones already published as `/dev/pts/0` and
     // `/dev/ptmx0`. Resolving the registered names rather than building fresh
     // wrappers is what makes this the same pair the console server is using:
@@ -583,6 +604,7 @@ pub fn start_first_user() {
     // report through the console, and their startup messages are the last thing
     // worth seeing there.
     crate::console::detach();
+    crate::log::kdebug!("user: boot: console detached, spawning init");
 
     // init, on the console pty slave, and the only program the kernel starts that
     // is not a device server.
@@ -679,6 +701,11 @@ pub fn start_first_user() {
         // the console server asks that question for every keystroke.
         crate::framebuffer::set_console_terminal(tid.0);
     }
+
+    // The ext2 self-test, last so its loop never races the boot thread inside
+    // the pty setup above. Its output goes to the kernel console, which after
+    // `detach` is the serial line -- exactly where a boot self-test belongs.
+    spawn_or_warn(BOOT_FSTEST);
 
 }
 
