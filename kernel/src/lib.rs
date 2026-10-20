@@ -163,8 +163,14 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
     drivers::pty::init();
 
     // ---- persistent filesystem (ext2) ---------------------------------------
-    if let Err(e) = drivers::ext2::try_mount_first() {
-        log::kdebug!("ext2: no mountable filesystem found: {:?}", e);
+    // The mount walk gets device handles directly from devfs — probing media
+    // for an ext2 signature is raw block reads, not vnode traffic.
+    {
+        let candidates = crate::vfs::devfs::block_devices();
+        match drivers::ext2::mount_first("/", &candidates) {
+            Ok(()) => {}
+            Err(e) => log::kdebug!("ext2: no mountable filesystem found: {:?}", e),
+        }
     }
 
     // ---- input drivers ------------------------------------------------------
@@ -495,6 +501,12 @@ pub extern "Rust" fn phys_to_virt(phys: u64) -> u64 {
     crate::memory::phys_to_virt(phys as usize) as u64
 }
 
+/// Map an MMIO window uncached (see `memory::map_device_mmio`).
+#[no_mangle]
+pub extern "Rust" fn map_device_mmio(phys: u64, size: u64) -> Option<u64> {
+    Some(crate::memory::map_device_mmio(phys as usize, size as usize) as u64)
+}
+
 /// Translate a physical-map kernel virtual address back to physical.
 #[no_mangle]
 pub extern "Rust" fn virt_to_phys(virt: u64) -> u64 {
@@ -577,15 +589,12 @@ pub extern "Rust" fn vfs_resolve(path: &str) -> Result<VnodeRef, i32> {
     crate::vfs::resolve(path).map_err(|e| e.into())
 }
 
-/// Mount a driver-provided filesystem root at `path`.
-///
-/// `root` must be a `Box::into_raw`'d `Arc<dyn Vnode>` produced by the driver.
+/// Mount a filesystem root at `path`; the root vnode arrives from the driver
+/// side as an `Arc<dyn Vnode>` (the fat pointer crosses the boundary by
+/// value, exactly as [`driver_common`]'s extern declares it).
 #[no_mangle]
-pub extern "Rust" fn vfs_mount(path: &str, root: *mut ()) -> Result<(), i32> {
-    // SAFETY: `root` must be a `Box<Arc<dyn Vnode>>` produced by the driver side
-    // via `Box::into_raw`. The box is consumed here and the `Arc` adopted.
-    let boxed = unsafe { Box::from_raw(root as *mut Arc<dyn Vnode>) };
-    crate::vfs::mount(path, *boxed).map_err(|e| e.into())
+pub extern "Rust" fn vfs_mount(path: &str, root: Arc<dyn Vnode>) -> Result<(), i32> {
+    crate::vfs::mount(path, root).map_err(|e| e.into())
 }
 
 /// Create a node at `path`; `kind` is 0=file, 1=dir, 2=char device.

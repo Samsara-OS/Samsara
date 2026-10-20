@@ -336,17 +336,28 @@ fn resolve_mount_root(norm: &str) -> Result<(VnodeRef, &str), FsError> {
     let mut node = root;
     let mut best_len = 0usize;
     for (mp, mvnode) in m.mounts.iter() {
-        let matches = norm == mp.as_str() || norm.starts_with(&alloc::format!("{}/", mp));
+        // A mount at "/" replaces the base filesystem itself, so its match
+        // rule is "every absolute path": the older scheme keyed prefixes off
+        // `format!("{}/", mp)`, which for the root mount spelled `//` and
+        // never matched anything, silently leaving every lookup on the seed.
+        let matches = if mp == "/" {
+            true
+        } else {
+            norm == mp.as_str() || norm.starts_with(&alloc::format!("{}/", mp))
+        };
         if matches && mp.len() > best_len {
             best_len = mp.len();
             node = mvnode.clone();
         }
     }
     let rest = if best_len > 0 {
+        // The part of the path inside the winning mount. For the root mount
+        // (`best_len == 1`) the slice is the path minus its leading slash,
+        // and must stay as-is: collapsing it to "" resolved every lookup on
+        // the mount to the mount's root directory.
         match norm[best_len..].strip_prefix('/') {
             Some(stripped) => stripped,
-            // Path is exactly the mount point itself.
-            None => "",
+            None => &norm[best_len..],
         }
     } else {
         norm.strip_prefix('/').unwrap_or("")
