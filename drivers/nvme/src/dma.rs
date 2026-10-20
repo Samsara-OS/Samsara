@@ -3,7 +3,6 @@
 
 //! Page-aligned, physically-contiguous DMA buffers for NVMe transfers.
 
-#![no_std]
 
 use driver_common::{DriverError, DriverResult, alloc_dma_pages, free_dma_pages, phys_to_virt};
 

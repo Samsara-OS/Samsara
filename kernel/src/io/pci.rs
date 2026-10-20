@@ -100,42 +100,69 @@ impl PciDevice {
         outl(CONFIG_DATA, value);
     }
 
-    fn read_bar(&self, index: usize) -> u64 {
+    /// Base address of the BAR whose config word starts at `0x10 + index*4`,
+    /// with type flags stripped: the low nibble of a memory BAR holds decode
+    /// mode bits, not address bits — leaving them in put one device's register
+    /// map four bytes past its true base, and the 64-bit upper half of the
+    /// address lives in the *next* config word, which is not a BAR of its own.
+    /// Returns the address and whether this BAR spans the next config word.
+    fn bar_address(&self, index: usize) -> (u64, bool) {
         let offset = 0x10 + index * 4;
         let lo = self.read_config32(offset as u8);
-        let bar_type = lo & 0x1;
-        if bar_type == 0 {
-            lo as u64
+        if lo & 0x1 != 0 {
+            // I/O-space BAR: ports, translated as-is.
+            ((lo & 0xFFFF_FFFC) as u64, false)
+        } else if lo & 0x6 == 0x4 {
+            // 64-bit memory BAR: consume the adjacent config word.
+            let hi = self.read_config32(offset as u8 + 4) as u64;
+            ((hi << 32) | (lo & 0xFFFF_FFF0) as u64, true)
         } else {
-            let hi = self.read_config32(offset as u8 + 4);
-            ((hi as u64) << 32) | (lo as u64)
+            ((lo & 0xFFFF_FFF0) as u64, false)
         }
     }
 
-    fn probe_bar_size(&mut self, index: usize) -> u64 {
+    /// Size of the BAR starting at config word `index`, probed by the
+    /// standard mask trick. Writes `!0` into both halves of a 64-bit BAR and
+    /// restores whatever was there; a device that answers the probe finds its
+    /// config space exactly as it was.
+    fn bar_probe(&mut self, index: usize) -> u64 {
         let offset = 0x10 + index * 4;
         let original = self.read_config32(offset as u8);
-        let bar_type = original & 0x1;
-        
-        if bar_type == 0 {
-            self.write_config32(offset as u8, 0xFFFFFFFF);
-            let size = (!self.read_config32(offset as u8)).wrapping_add(1) as u64;
+        if original & 0x1 != 0 {
+            self.write_config32(offset as u8, 0xFFFF_FFFF);
+            let mask = self.read_config32(offset as u8);
             self.write_config32(offset as u8, original);
-            size
-        } else {
+            return (!mask).wrapping_add(1) as u64;
+        }
+        if original & 0x6 == 0x4 {
             let original_hi = self.read_config32(offset as u8 + 4);
-            self.write_config32(offset as u8, 0xFFFFFFFF);
-            self.write_config32(offset as u8 + 4, 0xFFFFFFFF);
-            let size = (!self.read_config32(offset as u8)).wrapping_add(1) as u64;
+            self.write_config32(offset as u8, 0xFFFF_FFFF);
+            self.write_config32(offset as u8 + 4, 0xFFFF_FFFF);
+            let mask_lo = self.read_config32(offset as u8);
+            let mask_hi = self.read_config32(offset as u8 + 4);
             self.write_config32(offset as u8, original);
             self.write_config32(offset as u8 + 4, original_hi);
-            size
+            let mask = (((mask_hi as u64) << 32) | (mask_lo as u64)) & !0xF;
+            if mask == u64::MAX {
+                return 0;
+            }
+            return (!mask).wrapping_add(1);
         }
+        self.write_config32(offset as u8, 0xFFFF_FFFF);
+        // 32-bit arithmetic: an unimplemented BAR (reads 0) must size to 0,
+        // and a u64 `!0` would hand back 2^64-ig bytes.
+        let mask = self.read_config32(offset as u8) & !0xF;
+        self.write_config32(offset as u8, original);
+        (!mask).wrapping_add(1) as u32 as u64
     }
 
     fn find_capability(&mut self, cap_id: u8) -> Option<u8> {
+        // Same guard as `enumerate`'s walk: a device advertising a cyclic
+        // capability list would spin here forever.
         let mut cap_ptr = self.read_config8(0x34);
-        while cap_ptr != 0 && cap_ptr != 0xFF {
+        let mut taken: [bool; 256] = [false; 256];
+        while cap_ptr != 0 && cap_ptr != 0xFF && !taken[cap_ptr as usize] {
+            taken[cap_ptr as usize] = true;
             let cap = self.read_config8(cap_ptr);
             if cap == cap_id {
                 return Some(cap_ptr);
@@ -216,29 +243,48 @@ pub fn enumerate() -> Vec<PciDevice> {
                     pcie_cap_offset: None,
                 };
                 
-                for i in 0..6 {
-                    pci_dev.bar[i] = pci_dev.read_bar(i);
-                    pci_dev.bar_size[i] = pci_dev.probe_bar_size(i);
+                let mut word = 0;
+                while word < 6 {
+                    let (addr, spans_hi) = pci_dev.bar_address(word);
+                    pci_dev.bar[word] = addr;
+                    pci_dev.bar_size[word] = pci_dev.bar_probe(word);
+                    if spans_hi {
+                        // The next config word is this BAR's upper half; it
+                        // must not be re-probed as an independent BAR, or the
+                        // size probes of both halves corrupt each other.
+                        word += 1;
+                        pci_dev.bar[word] = 0;
+                        pci_dev.bar_size[word] = 0;
+                    }
+                    word += 1;
                 }
                 
                 pci_dev.irq_line = pci_dev.read_config8(0x3C);
                 pci_dev.irq_pin = pci_dev.read_config8(0x3D);
                 
+                // The capability walk is bounded twice: config space holds at
+                // most 256 offsets, and a device that points a capability's
+                // next field back at an earlier entry would otherwise grow
+                // `capabilities` forever — the exact 256 MiB allocation
+                // failure a QEMU NVMe model exposed here. A device with a
+                // broken list is enumerated as-is, minus its untrusted tail.
                 let mut cap_ptr = pci_dev.read_config8(0x34);
-                while cap_ptr != 0 && cap_ptr != 0xFF {
+                let mut cap_seen: [bool; 256] = [false; 256];
+                while cap_ptr != 0 && cap_ptr != 0xFF && !cap_seen[cap_ptr as usize] {
+                    cap_seen[cap_ptr as usize] = true;
                     let cap_id = pci_dev.read_config8(cap_ptr);
                     pci_dev.capabilities.push(PciCapability {
                         cap_id,
                         offset: cap_ptr,
                     });
-                    
+
                     match cap_id {
                         PCI_CAP_ID_MSI => pci_dev.msi_cap_offset = Some(cap_ptr),
                         PCI_CAP_ID_MSIX => pci_dev.msix_cap_offset = Some(cap_ptr),
                         PCI_CAP_ID_PCIE => pci_dev.pcie_cap_offset = Some(cap_ptr),
                         _ => {}
                     }
-                    
+
                     cap_ptr = pci_dev.read_config8(cap_ptr + 1);
                 }
                 

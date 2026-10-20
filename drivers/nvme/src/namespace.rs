@@ -1,258 +1,324 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! NVMe namespace management
+//! NVMe namespace as a Samsara block device.
+//!
+//! Transfers are byte-exact against the `BlockDevice` contract: a caller asks
+//! for an arbitrary byte range at an LBA boundary, and this layer maps that
+//! onto whole-LBA NVMe commands with physically contiguous DMA staging
+//! buffers, because PRP entries are built from page bases and nothing else.
+//! The two places where byte-exactness and whole-LBA hardware disagree are
+//! handled explicitly:
+//!
+//!  * a partial *final* LBA on a read is staged through a full LBA and copied
+//!    out short — the controller is required to write every byte of every LBA
+//!    it was told to transfer, so short buffers are never handed to it
+//!    directly;
+//!  * a partial final LBA on a write is read-modify-write: the tail LBA is
+//!    read into a staging buffer, patched with the caller's bytes, and written
+//!    back whole. Writing a short buffer in one command would silently
+//!    corrupt the tail bytes the caller did not provide.
+//!
+//! Everything runs serialized through the controller's single I/O queue
+//! mutex: the phase-tag completion protocol relies on one command in flight,
+//! and a synchronous interface gains nothing from more.
 
-#![no_std]
 #![allow(missing_docs)]
 
 extern crate alloc;
 
-use core::ptr::NonNull;
+use alloc::string::String;
+use alloc::sync::Arc;
 
-use driver_common::{DriverError, DriverResult};
-use crate::commands::*;
+use driver_common::{
+    BlockDevice, DeviceCapabilities, DeviceClass, DeviceId, DeviceInfo, DriverError, DriverResult,
+};
+
+use crate::controller::Controller;
 use crate::dma::DmaBuf;
-use crate::registers::{CompletionQueueEntry, NvmeCommand, PrpEntry};
+use crate::queue::{FlushCommand, ReadWriteCommand};
 
-/// NVMe namespace
-#[derive(Clone)]
+/// PRP entries are page bases on a 4 KiB page.
+const PRP_PAGE_SIZE: usize = 0x1000;
+
+/// One logical namespace of an NVMe controller.
 pub struct Namespace {
-    id: u32,
-    size: u64,
-    capacity: u64,
-    block_size: u32,
-    features: NamespaceFeatures,
-    lba_format: LbaFormat,
+    controller: Arc<Controller>,
+    /// Namespace id handed to every NVM command.
+    nsid: u32,
+    /// log2 of the LBA size.
+    lba_shift: u8,
+    /// Total logical blocks.
+    lba_count: u64,
+    /// Largest single transfer, in bytes (controller `MDTS` and the PRP
+    /// capacity, both already applied).
+    max_transfer_bytes: usize,
+    /// `/dev` label this namespace registers under.
+    label: String,
 }
 
-/// Namespace features
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NamespaceFeatures {
-    pub thin_provisioning: bool,
-    pub deallocate: bool,
-    pub write_protected: bool,
-    pub format_in_progress: bool,
+/// A built PRP pair plus the list page backing it, kept alive for the
+/// duration of one transfer.
+struct PrpPlan {
+    prp1: u64,
+    prp2: u64,
+    _list: Option<DmaBuf>,
+}
+
+/// Build the PRP1/PRP2 pair for a page-aligned, physically contiguous staging
+/// buffer of `len` bytes. Pages past the second go through one PRP list page:
+/// the buffer is contiguous, so every page base is `base + i * 4096` and no
+/// scattered physical addresses ever need expressing. `len` is bounded by the
+/// controller's transfer cap, so the list always fits one page.
+fn build_prps(dma: &DmaBuf, list_space: Option<DmaBuf>) -> DriverResult<PrpPlan> {
+    let base = dma.phys();
+    let bytes = dma.as_slice().len();
+    let pages = bytes.div_ceil(PRP_PAGE_SIZE);
+
+    match pages {
+        // Whole transfer inside PRP1.
+        0 | 1 => Ok(PrpPlan { prp1: base, prp2: 0, _list: None }),
+        // Second page direct in PRP2.
+        2 => Ok(PrpPlan { prp1: base, prp2: base + PRP_PAGE_SIZE as u64, _list: None }),
+        _ => {
+            // Two to 512 intermediate pages: one list page holds them as
+            // u64 entries, each the physical base of a following data page.
+            let mut list = match list_space {
+                Some(l) => l,
+                None => DmaBuf::new(PRP_PAGE_SIZE)?,
+            };
+            {
+                let slice = list.as_mut_slice();
+                for i in 0..pages - 1 {
+                    let entry = base + ((i + 1) * PRP_PAGE_SIZE) as u64;
+                    let off = i * 8;
+                    slice[off..off + 8].copy_from_slice(&entry.to_le_bytes());
+                }
+            }
+            Ok(PrpPlan { prp1: base, prp2: list.phys(), _list: Some(list) })
+        }
+    }
 }
 
 impl Namespace {
-/// Create a new namespace by sending Identify command
-    pub fn new(controller: &mut crate::NvmeController, nsid: u32) -> DriverResult<Self> {
-        let buf = DmaBuf::new(4096)?;
+    /// Build the namespace description; registering it as a block device is
+    /// the caller's job.
+    pub fn new(
+        controller: Arc<Controller>,
+        nsid: u32,
+        lba_shift: u8,
+        lba_count: u64,
+        max_transfer_bytes: usize,
+    ) -> Self {
+        Namespace {
+            controller,
+            nsid,
+            lba_shift,
+            lba_count,
+            max_transfer_bytes: max_transfer_bytes.max(PRP_PAGE_SIZE),
+            label: String::new(),
+        }
+    }
 
-        let mut admin_cmd = identify_namespace(nsid);
-        admin_cmd.prp1 = buf.phys();
-        admin_cmd.cid = controller.admin_queue.submit(admin_cmd)?;
-        controller.admin_queue.ring_doorbell(unsafe { controller.registers.as_ref() });
+    /// Attach the `/dev` label, reported through `device_info`.
+    pub fn set_label(&mut self, label: String) {
+        self.label = label;
+    }
 
-        if !controller.wait_for_admin_completion(admin_cmd.cid)? {
+    /// Namespace id, as the controller knows it.
+    pub fn nsid(&self) -> u32 {
+        self.nsid
+    }
+
+    /// LBA size in bytes.
+    fn lba_size(&self) -> usize {
+        1usize << self.lba_shift
+    }
+
+    /// One whole-LBA transfer, submitted and awaited. `lbas` whole LBAs must
+    /// be covered by `dma`, whose pages the PRP plan describes. The I/O
+    /// queue mutex is held across submit and wait, preserving the one
+    /// command in flight invariant the completion protocol needs.
+    fn run_transfer(
+        &self,
+        do_write: bool,
+        start_lba: u64,
+        lbas: usize,
+        dma: &DmaBuf,
+    ) -> DriverResult<()> {
+        let list_space = if dma.as_slice().len().div_ceil(PRP_PAGE_SIZE) > 2 {
+            Some(DmaBuf::new(PRP_PAGE_SIZE)?)
+        } else {
+            None
+        };
+        let plan = build_prps(dma, list_space)?;
+        let submission = ReadWriteCommand {
+            do_write,
+            nsid: self.nsid,
+            start_lba,
+            num_lbas: lbas,
+            prp1: plan.prp1,
+            prp2: plan.prp2,
+        };
+
+        let mut queue = self.controller.io_queue.lock();
+        queue.submit_cmd(&submission)?;
+        let completion = queue.next_completion()?;
+        drop(queue);
+
+        if !completion.is_success() {
+            driver_common::kerror!(
+                "nvme: namespace {}: {} at lba {} ({} lbas) failed, status {:#x}",
+                self.label,
+                if do_write { "write" } else { "read" },
+                start_lba,
+                lbas,
+                completion.status,
+            );
             return Err(DriverError::IoError);
         }
-
-        let ident_data =
-            unsafe { &*(buf.as_slice().as_ptr() as *const IdentifyNamespaceData) };
-        
-        let flbas = ident_data.flbas;
-        // Copy the LBA format array out of the packed struct before indexing it.
-        let lbaf_arr = ident_data.lbaf;
-        let lbaf = lbaf_arr[flbas as usize & 0xF];
-        let block_size = 1u32 << lbaf.lbads;
-        
-        let features = NamespaceFeatures {
-            thin_provisioning: ident_data.nsfeat & 0x01 != 0,
-            deallocate: ident_data.nsfeat & 0x02 != 0,
-            write_protected: ident_data.nsfeat & 0x08 != 0,
-            format_in_progress: ident_data.nsfeat & 0x10 != 0,
-        };
-        
-        Ok(Self {
-            id: nsid,
-            size: ident_data.nsze,
-            capacity: ident_data.ncap,
-            block_size,
-            features,
-            lba_format: lbaf,
-        })
+        Ok(())
     }
 
-    /// Get namespace ID
-    pub fn id(&self) -> u32 {
-        self.id
-    }
-
-    /// Get namespace size in blocks
-    pub fn size(&self) -> u64 {
-        self.size
-    }
-
-    /// Get namespace capacity
-    pub fn capacity(&self) -> u64 {
-        self.capacity
-    }
-
-    /// Get block size
-    pub fn block_size(&self) -> u32 {
-        self.block_size
-    }
-
-    /// Get namespace features
-    pub fn features(&self) -> &NamespaceFeatures {
-        &self.features
-    }
-
-    /// Read from namespace using PRP lists
-    pub fn read(&self, controller: &mut crate::NvmeController, lba: u64, buf: &mut [u8]) -> DriverResult<usize> {
-        if buf.len() % self.block_size as usize != 0 {
-            return Err(DriverError::AlignmentError);
+    /// The read half of the block contract, byte exact.
+    fn read_bytes(&self, lba: u64, buf: &mut [u8]) -> DriverResult<usize> {
+        if buf.is_empty() {
+            return Ok(0);
         }
-
-        let num_blocks = buf.len() / self.block_size as usize;
-        if num_blocks == 0 {
+        let bs = self.lba_size();
+        if self.lba_count == 0 {
+            return Ok(0);
+        }
+        // Reads past the end are EOF-shaped: return what fits, report nothing
+        // read when nothing fits.
+        let remaining_lbas = self.lba_count - lba.min(self.lba_count);
+        let avail = (remaining_lbas.saturating_mul(bs as u64)).min(usize::MAX as u64) as usize;
+        let len = buf.len().min(avail);
+        if len == 0 {
             return Ok(0);
         }
 
-        if lba + num_blocks as u64 > self.size {
-            return Err(DriverError::InvalidArgument);
+        let mut off = 0;
+        while off < len {
+            // Chunking is always in whole-LBA units so successive transfers
+            // continue on an LBA boundary; only the very last chunk copies a
+            // partial tail out of its fully-staged final LBA.
+            let remaining = len - off;
+            let lbas = remaining
+                .div_ceil(bs)
+                .min(self.max_transfer_bytes / bs)
+                .max(1);
+            let transfer_bytes = lbas * bs;
+            let dma = DmaBuf::new(transfer_bytes)?;
+            self.run_transfer(false, lba + (off / bs) as u64, lbas, &dma)?;
+            let n = remaining.min(transfer_bytes);
+            buf[off..off + n].copy_from_slice(&dma.as_slice()[..n]);
+            off += n;
         }
-
-// Use first available I/O queue
-        let qid = controller.io_queues.keys().next().copied().unwrap_or(1);
-        let queue = controller.io_queues.get_mut(&qid).ok_or(DriverError::NotReady)?;
-
-        // Bounce through page-aligned, physically contiguous DMA memory: the
-        // caller's slice lives in the kernel heap, whose pages are neither.
-        let mut dma = DmaBuf::new(buf.len())?;
-        let (prp1, prp2) =
-            queue.build_prp(dma.phys(), buf.len(), controller.page_size as usize)?;
-
-        let cmd = read(self.id, lba, num_blocks as u16, prp1, prp2);
-        let mut io_cmd = cmd;
-        io_cmd.cid = queue.submit(io_cmd)?;
-        queue.ring_doorbell(unsafe { controller.registers.as_ref() });
-
-        // Wait for completion (polling for now)
-        let n = self.wait_for_completion(controller, qid, io_cmd.cid, buf.len())?;
-        buf.copy_from_slice(dma.as_slice());
-        Ok(n)
+        Ok(len)
     }
 
-    /// Write to namespace using PRP lists
-    pub fn write(&self, controller: &mut crate::NvmeController, lba: u64, buf: &[u8]) -> DriverResult<usize> {
-        if buf.len() % self.block_size as usize != 0 {
-            return Err(DriverError::AlignmentError);
-        }
-
-        let num_blocks = buf.len() / self.block_size as usize;
-        if num_blocks == 0 {
+    /// The write half of the block contract, byte exact.
+    fn write_bytes(&self, lba: u64, buf: &[u8]) -> DriverResult<usize> {
+        if buf.is_empty() {
             return Ok(0);
         }
-
-        if lba + num_blocks as u64 > self.size {
-            return Err(DriverError::InvalidArgument);
+        let bs = self.lba_size();
+        let needed_lbas = buf.len().div_ceil(bs) as u64;
+        match lba.checked_add(needed_lbas) {
+            Some(end) if end <= self.lba_count => {}
+            _ => return Err(DriverError::InvalidArgument),
         }
 
-let qid = controller.io_queues.keys().next().copied().unwrap_or(1);
-        let queue = controller.io_queues.get_mut(&qid).ok_or(DriverError::NotReady)?;
+        let mut off = 0;
+        while off < buf.len() {
+            // Whole-LBA chunks, for the same continuation reason as reads:
+            // the only non-whole-LBA anything is the final chunk's tail lba,
+            // handled by read-modify-write below.
+            let remaining = buf.len() - off;
+            let lbas = remaining
+                .div_ceil(bs)
+                .min(self.max_transfer_bytes / bs)
+                .max(1);
+            let transfer_bytes = lbas * bs;
+            let n = remaining.min(transfer_bytes);
+            let whole = (n / bs) * bs;
+            let tail = n - whole;
+            let start = lba + (off / bs) as u64;
 
-        // Same story as read(): the caller's data must land in DMA memory
-        // before the controller is allowed anywhere near it.
-        let mut dma = DmaBuf::new(buf.len())?;
-        dma.as_mut_slice().copy_from_slice(buf);
-        let (prp1, prp2) =
-            queue.build_prp(dma.phys(), buf.len(), controller.page_size as usize)?;
-
-        let cmd = write(self.id, lba, num_blocks as u16, prp1, prp2, true);
-        let mut io_cmd = cmd;
-        io_cmd.cid = queue.submit(io_cmd)?;
-        queue.ring_doorbell(unsafe { controller.registers.as_ref() });
-
-        self.wait_for_completion(controller, qid, io_cmd.cid, buf.len())
-    }
-
-    /// Flush namespace
-    pub fn flush(&self, controller: &mut crate::NvmeController) -> DriverResult<()> {
-        let qid = controller.io_queues.keys().next().copied().unwrap_or(1);
-        let queue = controller.io_queues.get_mut(&qid).ok_or(DriverError::NotReady)?;
-
-        let cmd = flush(self.id);
-        let mut io_cmd = cmd;
-        io_cmd.cid = queue.submit(io_cmd)?;
-        queue.ring_doorbell(unsafe { controller.registers.as_ref() });
-
-        self.wait_for_completion(controller, qid, io_cmd.cid, 0).map(|_| ())
-    }
-
-    /// Dataset management (TRIM)
-    pub fn trim(&self, controller: &mut crate::NvmeController, ranges: &[DsmRange]) -> DriverResult<()> {
-        if !self.features.deallocate {
-            return Err(DriverError::UnsupportedFeature);
-        }
-
-let qid = controller.io_queues.keys().next().copied().unwrap_or(1);
-        let queue = controller.io_queues.get_mut(&qid).ok_or(DriverError::NotReady)?;
-
-        // Serialize the ranges into DMA memory; the controller reads the range
-        // list straight off the bus.
-        let range_size = ranges.len() * core::mem::size_of::<DsmRange>();
-        let mut dma = DmaBuf::new(range_size)?;
-        {
-            let dst = dma.as_mut_slice();
-            for (i, range) in ranges.iter().enumerate() {
-                let offset = i * core::mem::size_of::<DsmRange>();
-                // SAFETY: `dst[offset..offset + size_of::<DsmRange>()]` fits
-                // by construction; the source is a valid `DsmRange`.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        range as *const DsmRange as *const u8,
-                        dst.as_mut_ptr().add(offset),
-                        core::mem::size_of::<DsmRange>(),
-                    );
+            if tail == 0 {
+                let mut dma = DmaBuf::new(n)?;
+                dma.as_mut_slice()[..n].copy_from_slice(&buf[off..off + n]);
+                self.run_transfer(true, start, lbas, &dma)?;
+            } else {
+                if whole > 0 {
+                    let mut dma = DmaBuf::new(whole)?;
+                    dma.as_mut_slice()[..whole].copy_from_slice(&buf[off..off + whole]);
+                    self.run_transfer(true, start, whole / bs, &dma)?;
                 }
-            }
-        }
-
-        let (prp1, prp2) =
-            queue.build_prp(dma.phys(), range_size, controller.page_size as usize)?;
-
-        let cmd = dataset_management(self.id, ranges.len() as u32, prp1, prp2);
-        let mut io_cmd = cmd;
-        io_cmd.cid = queue.submit(io_cmd)?;
-        queue.ring_doorbell(unsafe { controller.registers.as_ref() });
-
-        self.wait_for_completion(controller, qid, io_cmd.cid, 0).map(|_| ())
-    }
-
-    /// Wait for I/O completion
-    fn wait_for_completion(
-        &self,
-        controller: &mut crate::NvmeController,
-        qid: u16,
-        cid: u16,
-        expected_bytes: usize,
-    ) -> DriverResult<usize> {
-        let deadline = driver_common::ticks() + driver_common::timer_hz() * 30; // 30 second timeout
-        
-        loop {
-            let completions = controller.poll_io_completions(qid);
-            for cqe in completions {
-                if cqe.cid == cid {
-                    if cqe.success() {
-                        return Ok(expected_bytes);
-                    } else {
-                        driver_common::kerror!("nvme: command failed with status {:04x}", cqe.status_code());
-                        return Err(DriverError::IoError);
-                    }
+                let tail_lba = start + (whole / bs) as u64;
+                let mut dma = DmaBuf::new(bs)?;
+                self.run_transfer(false, tail_lba, 1, &dma)?;
+                {
+                    let slice = dma.as_mut_slice();
+                    slice[..tail].copy_from_slice(&buf[off + whole..off + n]);
                 }
+                self.run_transfer(true, tail_lba, 1, &dma)?;
             }
-            
-            if driver_common::ticks() >= deadline {
-                return Err(DriverError::Timeout);
-            }
-            core::hint::spin_loop();
+            off += n;
         }
+        Ok(buf.len())
     }
 }
 
-// Identify data structures (`IdentifyControllerData`, `IdentifyNamespaceData`,
-// `LbaFormat`, `PowerStateDescriptor`) are defined in `crate::commands` and
-// re-used here through `use crate::commands::*`.
+impl BlockDevice for Namespace {
+    fn read_blocks(&self, lba: u64, blocks: &mut [u8]) -> DriverResult<usize> {
+        self.read_bytes(lba, blocks)
+    }
+
+    fn write_blocks(&self, lba: u64, blocks: &[u8]) -> DriverResult<usize> {
+        self.write_bytes(lba, blocks)
+    }
+
+    fn flush(&self) -> DriverResult<()> {
+        // A flush command through the I/O queue: the controller commits every
+        // write up to its current SQ head. Waiting for the completion makes
+        // the call synchronous-correct, not a fire-and-forget hint.
+        let mut queue = self.controller.io_queue.lock();
+        queue.submit_cmd(&FlushCommand { nsid: self.nsid })?;
+        let completion = queue.next_completion()?;
+        drop(queue);
+        if !completion.is_success() {
+            return Err(DriverError::IoError);
+        }
+        Ok(())
+    }
+
+    fn block_size(&self) -> u32 {
+        self.lba_size() as u32
+    }
+
+    fn num_blocks(&self) -> u64 {
+        self.lba_count
+    }
+
+    fn device_info(&self) -> DeviceInfo {
+        DeviceInfo {
+            id: DeviceId::new(self.nsid as u32, 0, 0),
+            class: DeviceClass::Nvme,
+            vendor_id: 0,
+            device_id: 0,
+            revision: 0,
+            capabilities: DeviceCapabilities::READ
+                | DeviceCapabilities::WRITE
+                | DeviceCapabilities::DMA
+                | DeviceCapabilities::FLUSH,
+            name: alloc::format!(
+                "NVMe namespace {} ({})",
+                self.label.clone(),
+                self.controller.model().clone()
+            ),
+            driver_name: Some(String::from("nvme")),
+        }
+    }
+}

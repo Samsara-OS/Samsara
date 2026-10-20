@@ -60,17 +60,37 @@ impl FrameAllocator {
     }
 
     fn alloc_contiguous(&mut self, count: usize) -> Option<usize> {
-        'outer: for base in 0..self.total_frames.saturating_sub(count) {
+        if count == 0 {
+            return None;
+        }
+        let total = self.total_frames;
+        if count > total {
+            return None;
+        }
+        // One rotation-invariant pass over the bitmap, starting at the
+        // allocation hint. A workload that allocates and frees the same
+        // window over and over — the per-transfer DMA buffers of a storage
+        // driver are exactly that — then reuses its just-freed block on the
+        // next call, instead of re-testing every frame below the hint on a
+        // scan that always started at zero: a full 262k-frame sweep per
+        // transfer, which under emulation alone is minutes per file read.
+        // Windows that would run past the end of the bitmap are skipped:
+        // contiguous physical memory cannot wrap the region it lives in.
+        'search: for skip in 0..total {
+            let base = (self.hint + skip) % total;
+            if base + count > total {
+                continue;
+            }
             for k in 0..count {
                 if self.test(base + k) {
-                    continue 'outer;
+                    continue 'search;
                 }
             }
             for k in 0..count {
                 self.set(base + k);
             }
             self.used_frames += count;
-            self.hint = (base + count) % self.total_frames.max(1);
+            self.hint = (base + count) % total.max(1);
             return Some(base * FRAME_SIZE);
         }
         None
@@ -82,6 +102,12 @@ impl FrameAllocator {
         debug_assert!(self.test(index), "double free of frame {:#x}", phys);
         self.clear(index);
         self.used_frames -= 1;
+        // A freed frame is the most attractive place for the next search to
+        // start whenever it sits below the current hint; skewed this way the
+        // hint tends to hover over the densest churn region of the map.
+        if index < self.hint {
+            self.hint = index;
+        }
     }
 }
 

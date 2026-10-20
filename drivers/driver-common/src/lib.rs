@@ -251,6 +251,12 @@ extern "Rust" {
 
     /// Convert kernel virtual address to physical address
     pub fn virt_to_phys(virt: u64) -> u64;
+
+    /// Map an MMIO register window with uncached semantics and return its
+    /// kernel virtual base. Device registers read their own state back into
+    /// the CPU caches if they ride the ordinary cached physical map, so any
+    /// polling path must come through here instead.
+    pub fn map_device_mmio(phys: u64, size: u64) -> Option<u64>;
 }
 
 /// Block device trait for storage drivers

@@ -3,15 +3,11 @@
 
 //! PCI device abstraction for NVMe driver using kernel PCI subsystem.
 
-#![no_std]
 #![allow(missing_docs)]
 
 extern crate alloc;
 
-use core::fmt;
 use alloc::vec::Vec;
-
-use driver_common::{DriverError, DriverResult};
 
 /// PCI device representation
 #[derive(Debug, Clone)]
@@ -88,11 +84,13 @@ impl PciDevice {
     }
 
     /// Read an 8-bit value from PCI config space
+    #[allow(dead_code)]
     fn read_config8(&self, offset: u8) -> u8 {
         self.read_config32(offset) as u8
     }
 
     /// Write an 8-bit value to PCI config space
+    #[allow(dead_code)]
     fn write_config8(&self, offset: u8, value: u8) {
         self.write_config32(offset, value as u32);
     }
@@ -104,6 +102,7 @@ impl PciDevice {
     }
 
     /// Disable bus mastering
+    #[allow(dead_code)]
     fn disable_bus_master(&mut self) {
         let cmd = self.read_config16(0x04);
         self.write_config16(0x04, cmd & !0x0004);
