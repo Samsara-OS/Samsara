@@ -38,6 +38,15 @@ pub fn node_for(sb: &Arc<Ext2Super>, ino: u32) -> Result<VnodeRef, FsError> {
 // directory
 // ---------------------------------------------------------------------------
 
+/// A directory on disk.
+///
+/// A directory entry written to disk has to name an inode *of this
+/// filesystem*, which is why `attach_child` refuses foreign vnodes that carry
+/// a foreign identity: a link count or an inode number pointing into ramfs
+/// would be corruption waiting for the next fsck. But a `bind(2)` of a UNIX
+/// socket is a legitimate child of any directory, and its vnode -- an
+/// in-memory endpoint, not a stored file -- has no identity to write down.
+/// See `Ext2Super::linked` for the list those entries live in.
 pub struct DirVnode {
     sb: Arc<Ext2Super>,
     ino: u32,
@@ -156,6 +165,11 @@ impl Vnode for DirVnode {
     }
 
     fn lookup(&self, name: &str) -> Result<VnodeRef, FsError> {
+        // An attached child is found first: a socket bound over a name means
+        // the name is the socket's, and there is no disk entry to shadow it.
+        if let Some(node) = self.sb.linked_lookup(self.ino, name) {
+            return Ok(node);
+        }
         for (ino, _ft, ename) in self.sb.read_dir_entries(self.ino)? {
             if ename == name.as_bytes() {
                 return crate::fs::node_for(&self.sb, ino);
@@ -174,6 +188,12 @@ impl Vnode for DirVnode {
             }
             let kind = self.kind_of(ino, ft)?;
             out.push((String::from_utf8_lossy(&ename).into_owned(), kind));
+        }
+        for (name, node) in self.sb.linked_list(self.ino) {
+            // `attach_child` refused a name the disk already holds, so an
+            // attached entry cannot have a disk shadow; nothing needs
+            // de-duplicating here.
+            out.push((name, node.kind()));
         }
         Ok(out)
     }
@@ -205,6 +225,12 @@ impl Vnode for DirVnode {
     }
 
     fn remove_child(&self, name: &str) -> Result<(), FsError> {
+        // An attached child has no inode to release: removing the name is
+        // the whole removal. Its link model is the socket's own, and the
+        // socket finds out through the VFS that the name is gone.
+        if self.sb.linked_remove(self.ino, name) {
+            return Ok(());
+        }
         // Find the child by name first; the kind decides the semantics.
         let mut child_ino: u32 = 0;
         for (ino, _ft, ename) in self.sb.read_dir_entries(self.ino)? {
@@ -224,10 +250,15 @@ impl Vnode for DirVnode {
         };
 
         if child_kind == NodeKind::Dir {
-            if !self.sb.dir_is_empty(child_ino)? {
-                // Linux-compatible ENOTEMPTY: the name was fine and the
-                // object exists, so neither EINVAL nor EEXIST can explain
-                // why a directory that looks removable will not go.
+            // Linux-compatible ENOTEMPTY: the name was fine and the
+            // object exists, so neither EINVAL nor EEXIST can explain
+            // why a directory that looks removable will not go. An attached
+            // entry makes the directory as non-empty as a disk file would:
+            // POSIX counts a bound socket's name, and the socket holding it
+            // is exactly what would be stranded.
+            if self.sb.linked_any(child_ino)
+                || !self.sb.dir_is_empty(child_ino)?
+            {
                 return Err(FsError::DirectoryNotEmpty);
             }
         }
@@ -325,15 +356,23 @@ impl Vnode for DirVnode {
     }
 
     /// A hard link: bump the child's link count, then add the entry. Only a
-    /// node that identifies itself as belonging to *this* filesystem is
-    /// accepted -- the identity carries the superblock's address, so an
-    /// `attach_child` of a foreign (or ramfs-seeded) vnode is refused rather
-    /// than written down as a number that names some other file on this
-    /// storage.
+    /// node that identifies itself as belonging to *this* filesystem may be
+    /// written down on disk -- the identity carries the superblock's address,
+    /// so an `attach_child` of a foreign vnode from another ext2 would be
+    /// stored as a number that names some other filesystem's file. A vnode
+    /// with no identity at all is not refused, though: those are the in-memory
+    /// kinds (a bound socket, principally), and the entry they need lives in
+    /// [`DirVnode::linked`], where its author and the parent filesystem agree
+    /// the name is as temporary as the socket behind it.
     fn attach_child(&self, name: &str, node: VnodeRef) -> Result<(), FsError> {
         let (tag, ino, ft) = match node.disk_identity() {
             Some(id) => id,
-            None => return Err(FsError::NotSupported),
+            None => {
+                // Same refusal a second `bind` meets for a name the disk
+                // holds: the name is taken, and this filesystem does not
+                // overwrite entries behind their owners' backs.
+                return self.sb.linked_attach(self.ino, name, node);
+            }
         };
         if tag != fs_tag(&self.sb) {
             return Err(FsError::NotSupported);

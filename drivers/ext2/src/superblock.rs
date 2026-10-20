@@ -23,12 +23,13 @@
 
 extern crate alloc;
 
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use spin::Mutex;
 
 use driver_common::{
-    BlockDevice, DriverError, FsError, kerror, kinfo,
+    BlockDevice, DriverError, FsError, NodeKind, Vnode, VnodeRef, kerror, kinfo,
 };
 
 use crate::structs::*;
@@ -72,6 +73,18 @@ pub struct Ext2Super {
     /// Indirect pointer block cache. Every cache line lives here; entries
     /// are evicted round-robin and updated in place by pointer writes.
     ptr_cache: Mutex<(PtrCache, u64)>,
+    /// Entries this filesystem holds only in memory, keyed by parent inode.
+    ///
+    /// `bind(2)` of a UNIX socket attaches an in-memory endpoint vnode to a
+    /// directory. The entry cannot go on disk -- it does not name an ext2
+    /// inode -- and cannot live on the directory vnode either, because a
+    /// lookup constructs a fresh vnode object each time and the name would
+    /// evaporate between the bind and the peer's connect. This list is the
+    /// one object that lives as long as the mount, so the entry lives as
+    /// long as the socket does: POSIX says the name lasts until the socket
+    /// is closed or unlinked, and the mount being unmounted is the socket's
+    /// lifetime ending anyway.
+    linked: Mutex<Vec<(u32, String, VnodeRef)>>,
 }
 
 impl Ext2Super {
@@ -194,7 +207,79 @@ impl Ext2Super {
             ptr_cache: Mutex::new(
                 (alloc::vec![None; PTR_CACHE_SLOTS], 0),
             ),
+            linked: Mutex::new(Vec::new()),
         }))
+    }
+
+    // ---- entries held only in memory ---------------------------------------
+
+    /// The vnode attached to `parent` under `name`, if one is.
+    pub fn linked_lookup(&self, parent: u32, name: &str) -> Option<VnodeRef> {
+        self.linked
+            .lock()
+            .iter()
+            .find(|(p, n, _)| *p == parent && n == name)
+            .map(|(_, _, node)| Arc::clone(node))
+    }
+
+    /// Whether any attached entry survives under `parent`.
+    pub fn linked_any(&self, parent: u32) -> bool {
+        self.linked.lock().iter().any(|(p, _, _)| *p == parent)
+    }
+
+    /// Attach `node` under `parent` as `name`, refusing a name the disk or
+    /// the list already holds: a socket appears at a path once, and a caller
+    /// re-taking a stale name goes through unlink or `SO_REUSEADDR`, not
+    /// through a silent overwrite.
+    pub fn linked_attach(
+        &self,
+        parent: u32,
+        name: &str,
+        node: VnodeRef,
+    ) -> Result<(), FsError> {
+        for (_ft, ename) in {
+            self.read_dir_entries(parent)?
+                .into_iter()
+                .map(|(_, ft, ename)| (ft, ename))
+        } {
+            if ename == name.as_bytes() {
+                return Err(FsError::Exists);
+            }
+        }
+        let mut linked = self.linked.lock();
+        if linked.iter().any(|(p, n, _)| *p == parent && n == name) {
+            return Err(FsError::Exists);
+        }
+        linked.push((parent, String::from(name), node));
+        Ok(())
+    }
+
+    /// Drop the attached entry under `parent` at `name`, if one is there.
+    /// Unlinking a socket vnode unbinds it: the VFS reports the name gone and
+    /// the endpoint loses its last address, which is the POSIX behaviour for
+    /// unlinking a bound socket.
+    pub fn linked_remove(&self, parent: u32, name: &str) -> bool {
+        let mut linked = self.linked.lock();
+        match linked.iter().position(|(p, n, _)| *p == parent && n == name) {
+            Some(i) => {
+                linked.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The entries attached under `parent`, in attach order. `add_dir_entry`
+    /// already wrote its names before this was consulted for the same
+    /// directory, so no de-duplication with the disk list is needed: an
+    /// attach over an occupied name was refused before it got here.
+    pub fn linked_list(&self, parent: u32) -> Vec<(String, VnodeRef)> {
+        self.linked
+            .lock()
+            .iter()
+            .filter(|(p, _, _)| *p == parent)
+            .map(|(_, n, node)| (n.clone(), Arc::clone(node)))
+            .collect()
     }
 
     /// The backing device.
