@@ -225,9 +225,10 @@ impl Vnode for DirVnode {
 
         if child_kind == NodeKind::Dir {
             if !self.sb.dir_is_empty(child_ino)? {
-                // POSIX ENOTEMPTY has no exact shape here yet; `Exists` is
-                // the closest lie and `Invalid` no lie at all.
-                return Err(FsError::Invalid);
+                // Linux-compatible ENOTEMPTY: the name was fine and the
+                // object exists, so neither EINVAL nor EEXIST can explain
+                // why a directory that looks removable will not go.
+                return Err(FsError::DirectoryNotEmpty);
             }
         }
 
@@ -486,11 +487,17 @@ impl Vnode for FileVnode {
             };
 
             if chunk == bs && within == 0 {
-                step(
-                    "write_full",
-                    self.ino,
-                    self.sb.write_fs_block(disk, &buf[done..done + chunk]),
-                )?;
+                if let Err(e) = self.sb.write_fs_block(disk, &buf[done..done + chunk]) {
+                    driver_common::kdebug!(
+                        "ext2: write_full ino {} disk {} lba {} len {} err {:?}",
+                        self.ino,
+                        disk,
+                        disk * self.sb.block_size as u64 / 512,
+                        chunk,
+                        e
+                    );
+                    return Err(e);
+                }
             } else {
                 // Write straddling a block edge: read-modify-write. A single
                 // short write through to the media would slash whatever the
