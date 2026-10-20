@@ -502,14 +502,7 @@ pub fn write_offset(task: usize, fd: usize, buf: &[u8], offset: i64) -> Result<u
     if offset < 0 {
         return Err(FsError::Invalid);
     }
-    let (node, access) = {
-        let tables = TABLES.lock();
-        let h = tables
-            .get(&key(task))
-            .and_then(|t| t.get(fd))
-            .ok_or(FsError::BadDescriptor)?;
-        (h.node.clone(), h.access)
-    };
+    let (node, access) = get_with_access(task, fd)?;
     if access == super::O_RDONLY {
         return Err(FsError::BadDescriptor);
     }
@@ -524,14 +517,7 @@ pub fn read_offset(task: usize, fd: usize, buf: &mut [u8], offset: i64) -> Resul
     if offset < 0 {
         return Err(FsError::Invalid);
     }
-    let (node, access) = {
-        let tables = TABLES.lock();
-        let h = tables
-            .get(&key(task))
-            .and_then(|t| t.get(fd))
-            .ok_or(FsError::BadDescriptor)?;
-        (h.node.clone(), h.access)
-    };
+    let (node, access) = get_with_access(task, fd)?;
     if access == super::O_WRONLY {
         return Err(FsError::BadDescriptor);
     }
