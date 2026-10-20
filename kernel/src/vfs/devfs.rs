@@ -16,6 +16,10 @@ use driver_common::{BlockDevice, CharDevice};
 
 struct DevDir {
     devices: Spinlock<BTreeMap<String, VnodeRef>>,
+    /// Block devices, kept in a separate registry: a filesystem driver needs
+    /// device handles, not vnodes, and filtering vnodes after the fact has no
+    /// sound downcast available on trait objects.
+    blocks: Spinlock<BTreeMap<String, Arc<dyn BlockDevice>>>,
 }
 
 /// A vnode wrapping one registered character device.
@@ -580,6 +584,7 @@ static DEV_DIR: Spinlock<Option<Arc<DevDir>>> = Spinlock::new(None);
 pub fn new_root() -> VnodeRef {
     let dir = Arc::new(DevDir {
         devices: Spinlock::new(BTreeMap::new()),
+        blocks: Spinlock::new(BTreeMap::new()),
     });
     *DEV_DIR.lock() = Some(dir.clone());
     dir
@@ -1041,6 +1046,30 @@ pub fn register_block(name: &str, dev: Arc<dyn BlockDevice>) -> Result<(), FsErr
         return Err(FsError::Exists);
     }
     crate::log::kdebug!("devfs: registered /dev/{} (block)", name);
-    devs.insert(String::from(name), Arc::new(BlockDeviceNode { dev }));
+    devs.insert(String::from(name), Arc::new(BlockDeviceNode { dev: Arc::clone(&dev) }));
+    dir.blocks.lock().insert(String::from(name), dev);
     Ok(())
+}
+
+/// Every registered block device, with its `/dev` name.
+///
+/// Filesystem drivers need device handles, not vnodes: probing media for a
+/// signature is metadata-free raw block reads, and a vnode path (`read_at` at
+/// byte offsets, as the old mount path used) layered block semantics over
+/// block semantics pointlessly. This is the direct answer: name plus trait
+/// object, one entry per registered block device.
+pub fn block_devices() -> Vec<(String, Arc<dyn BlockDevice>)> {
+    let guard = DEV_DIR.lock();
+    let dir = match guard.as_ref() {
+        Some(d) => d,
+        None => return Vec::new(),
+    };
+    // A locked map guard must not dangle into the tail-expression position
+    // where locals (the DEV_DIR guard) already began their drop order: bind
+    // and build the answer explicitly.
+    let blocks = dir.blocks.lock();
+    blocks
+        .iter()
+        .map(|(name, dev)| (name.clone(), Arc::clone(dev)))
+        .collect()
 }
