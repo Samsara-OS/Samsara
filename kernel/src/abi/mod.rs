@@ -4344,8 +4344,20 @@ fn sys_rmdir(dirfd: u64, path: u64, path_len: u64, _a4: u64, _a5: u64, _a6: u64)
     // A directory that still has entries is not removed. Recursing here instead
     // would delete a tree the caller may not have meant to delete, and would do
     // it in a half-finished state if it ran out of room partway.
+    //
+    // `.` and `..` are entries every populated directory carries, not content;
+    // counting them declares every directory in the system unremovable. The
+    // filesystem's own removal path re-checks emptiness under its metadata
+    // lock, so this pre-check only answers the *normal* case: the caller is
+    // told ENOTEMPTY without the lock churn of walking to the remove path.
     match node.list() {
-        Ok(entries) if !entries.is_empty() => return errno::ENOTEMPTY,
+        Ok(entries)
+            if entries
+                .iter()
+                .any(|(name, _)| !matches!(name.as_str(), "." | "..")) =>
+        {
+            return errno::ENOTEMPTY
+        }
         Ok(_) => {}
         Err(e) => return e.into(),
     }
