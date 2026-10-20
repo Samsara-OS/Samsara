@@ -2211,7 +2211,34 @@ pub fn waitpid(cpid: usize) -> WaitResult {
     if let Some(n) = pick_next() {
         crate::log::kdebug!("sched: waitpid picked {:?} for {:?}", n, self_id);
         do_switch(n);
+    } else {
+        // Every other thread is blocked and no idle exists yet. Falling
+        // through here would return `Wait` with this task still *running* --
+        // state says Blocked, the CPU keeps executing it -- and the
+        // caller would re-enter this function forever, one full
+        // zombie-scan-and-print cycle per iteration. That loop was observed
+        // at over a thousand `blocking` prints per second on a machine where
+        // nothing else was ready, with the "runnable" waiter never actually
+        // yielding. Park here for one interrupt, exactly the way
+        // `block_current` treats an empty queue: the tick returns, the
+        // re-check that follows sees either an exit (zombie reaped) or the
+        // block resumes honestly.
+        unsafe {
+            core::arch::asm!("sti", options(nomem, nostack));
+            core::arch::asm!("hlt", options(nomem, nostack));
+            core::arch::asm!("cli", options(nomem, nostack));
+        }
     }
+    // A wake that arrived between parks set `wake_pending` rather than
+    // staging a release (the task is Blocked but its own cpu's current, with
+    // no saved context to resume); consume it here, or the next park in this
+    // sys_waitpid loop would return instantly and spin.
+    SCHED
+        .lock()
+        .tasks
+        .get_mut(&self_id)
+        .expect("unknown task")
+        .wake_pending = false;
     WaitResult::Wait
 }
 
