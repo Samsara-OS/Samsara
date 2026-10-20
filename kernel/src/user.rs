@@ -183,9 +183,19 @@ fn read_program_image(path: &str) -> Result<alloc::vec::Vec<u8>, i64> {
         match node.read_at(filled as u64, &mut image[filled..]) {
             Ok(0) => break,
             Ok(n) => filled += n,
-            Err(e) => return Err(i64::from(e)),
+            Err(e) => {
+                crate::log::kdebug!(
+                    "user: {} read failed at {} of {}: {:?}",
+                    path,
+                    filled,
+                    size,
+                    e
+                );
+                return Err(i64::from(e));
+            }
         }
     }
+    crate::log::kdebug!("user: {} read complete ({} bytes)", path, filled);
     image.truncate(filled);
     if image.is_empty() {
         return Err(crate::abi::errno::ENOEXEC as i64);
