@@ -806,6 +806,17 @@ pub trait Vnode: Send + Sync {
     fn attach_child(&self, _name: &str, _node: VnodeRef) -> Result<(), FsError> {
         Err(FsError::NotSupported)
     }
+    /// The on-disk identity a hard link names. `None` for everything virtual
+    /// or foreign; a filesystem directory attaching a child through
+    /// [`Vnode::attach_child`] accepts only nodes that speak the same
+    /// filesystem, so the tuple carries the filesystem's own tag (its
+    /// superblock's address) and not just the inode number -- two filesystems
+    /// could otherwise hand the same number to two different files, and an
+    /// entry built from a foreign inode would name whatever that number
+    /// happens to be on the storage the directory lives on.
+    fn disk_identity(&self) -> Option<(u64, u64, u32)> {
+        None
+    }
     /// Permission mode bits (see the `S_*` constants). `0` = no metadata.
     fn mode(&self) -> u32 {
         0
