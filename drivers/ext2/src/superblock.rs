@@ -604,8 +604,8 @@ impl Ext2Super {
     /// `fresh` list), leaving pre-existing data untouched.
     pub fn alloc_block_for_inode(&self, ino: u32, logical: u64) -> Result<(Ext2Inode, u64), FsError> {
         let mut inode = self.read_inode(ino)?;
-        self.grow_inode_locked(ino, &mut inode, logical)?;
-        Ok((inode, inode.i_block[logical as usize] as u64))
+        let block = self.grow_inode_locked(ino, &mut inode, logical)?;
+        Ok((inode, block))
     }
 
     /// The executor behind [`Self::grow_inode`]; takes `meta` itself and
