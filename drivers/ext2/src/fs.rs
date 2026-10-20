@@ -142,6 +142,14 @@ fn entry_as_bytes(entry: &Ext2DirEntry) -> [u8; 8] {
     out
 }
 
+// Every `disk_identity` calls this for the filesystem half of the tuple. The
+// superblock's address is stable for as long as any vnode of the filesystem
+// exists (each holds the [`Arc`]), which is exactly how long the identity can
+// be asked about.
+fn fs_tag(sb: &Arc<Ext2Super>) -> u64 {
+    core::ptr::from_ref(sb.as_ref()) as u64
+}
+
 impl Vnode for DirVnode {
     fn kind(&self) -> NodeKind {
         NodeKind::Dir
@@ -314,6 +322,42 @@ impl Vnode for DirVnode {
     fn gid(&self) -> u32 {
         self.sb.read_inode(self.ino).map(|i| i.gid()).unwrap_or(0)
     }
+
+    /// A hard link: bump the child's link count, then add the entry. Only a
+    /// node that identifies itself as belonging to *this* filesystem is
+    /// accepted -- the identity carries the superblock's address, so an
+    /// `attach_child` of a foreign (or ramfs-seeded) vnode is refused rather
+    /// than written down as a number that names some other file on this
+    /// storage.
+    fn attach_child(&self, name: &str, node: VnodeRef) -> Result<(), FsError> {
+        let (tag, ino, ft) = match node.disk_identity() {
+            Some(id) => id,
+            None => return Err(FsError::NotSupported),
+        };
+        if tag != fs_tag(&self.sb) {
+            return Err(FsError::NotSupported);
+        }
+        let ino = ino as u32;
+        self.sb.link_inode(ino)?;
+        match self
+            .sb
+            .add_dir_entry(self.ino, ino, ft as u8, name.as_bytes())
+        {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                // The count was raised but the entry did not land; put the
+                // count back so the inode is not pinned by a link that does
+                // not exist. `unlink_inode` only decrements above one link,
+                // which is exactly the band this rollback lives in.
+                let _ = self.sb.unlink_inode(ino);
+                Err(e)
+            }
+        }
+    }
+
+    fn disk_identity(&self) -> Option<(u64, u64, u32)> {
+        Some((fs_tag(&self.sb), self.ino as u64, EXT2_FT_DIR as u32))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -352,6 +396,21 @@ impl Vnode for FileVnode {
         self.raw().map(|i| i.size()).unwrap_or(0)
     }
 
+    /// A regular file relocates freely: stdio asks this to choose its
+    /// buffering, and a file that answers unseekable quietly turns every
+    /// `fseek` into `ESPIPE`.
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn file_size(&self) -> u64 {
+        self.raw().map(|i| i.size() as u64).unwrap_or(0)
+    }
+
+    fn disk_identity(&self) -> Option<(u64, u64, u32)> {
+        Some((fs_tag(&self.sb), self.ino as u64, EXT2_FT_REG_FILE as u32))
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         let inode = self.raw()?;
         let file_size = inode.size();
@@ -384,6 +443,16 @@ impl Vnode for FileVnode {
         if buf.is_empty() {
             return Ok(0);
         }
+        // TEMP: step-trace for the write EINVAL chase; remove with the fix.
+        fn step<T>(label: &str, ino: u32, r: Result<T, FsError>) -> Result<T, FsError> {
+            match r {
+                Ok(v) => Ok(v),
+                Err(e) => {
+                    driver_common::kdebug!("ext2: write_dbg ino {} step {} err {:?}", ino, label, e);
+                    Err(e)
+                }
+            }
+        }
         // End offset arithmetic with an explicit ceiling: a u64 wrap here
         // would otherwise pretend a write past infinity must succeed.
         let end = offset
@@ -396,42 +465,62 @@ impl Vnode for FileVnode {
             let logical = (offset + done as u64) / bs as u64;
             let within = ((offset + done as u64) % bs as u64) as usize;
             let chunk = (buf.len() - done).min(bs - within);
+            driver_common::kdebug!(
+                "ext2: write_dbg ino {} logical {} within {} chunk {}",
+                self.ino,
+                logical,
+                within,
+                chunk
+            );
 
             // Per-block re-read: an allocation in an earlier iteration moved
             // the on-disk tree, and a stale copy would clobber it.
-            let mut inode = self.sb.read_inode(self.ino)?;
-            let disk = self.sb.resolve_block(&inode, logical)?;
+            let mut inode = step("read_inode", self.ino, self.sb.read_inode(self.ino))?;
+            let disk = step("resolve", self.ino, self.sb.resolve_block(&inode, logical))?;
             let disk = if disk == 0 {
-                let (_updated, blk) = self.sb.alloc_block_for_inode(self.ino, logical)?;
+                let (_updated, blk) =
+                    step("alloc", self.ino, self.sb.alloc_block_for_inode(self.ino, logical))?;
                 blk
             } else {
                 disk
             };
 
             if chunk == bs && within == 0 {
-                self.sb.write_fs_block(disk, &buf[done..done + chunk])?;
+                step(
+                    "write_full",
+                    self.ino,
+                    self.sb.write_fs_block(disk, &buf[done..done + chunk]),
+                )?;
             } else {
                 // Write straddling a block edge: read-modify-write. A single
                 // short write through to the media would slash whatever the
                 // rest of that block holds.
                 let mut scratch = alloc::vec![0u8; bs];
-                self.sb.read_block(disk, &mut scratch)?;
+                step("rmw_read", self.ino, self.sb.read_block(disk, &mut scratch))?;
                 scratch[within..within + chunk].copy_from_slice(&buf[done..done + chunk]);
-                self.sb.write_fs_block(disk, &scratch)?;
+                step(
+                    "rmw_write",
+                    self.ino,
+                    self.sb.write_fs_block(disk, &scratch),
+                )?;
             }
             done += chunk;
         }
 
         // Grown writes must be advertised by the inode, or a later reader
         // stops at the old size and sees nothing.
-        let inode = self.sb.read_inode(self.ino)?;
+        let inode = step("grow_read_inode", self.ino, self.sb.read_inode(self.ino))?;
         if end > inode.size() {
             let mut inode = inode;
             inode.i_size = end as u32;
             if inode.i_mode & S_IFMT == S_IFREG {
                 inode.i_dir_acl = (end >> 32) as u32;
             }
-            self.sb.write_inode_full(self.ino, &inode)?;
+            step(
+                "grow_write_inode",
+                self.ino,
+                self.sb.write_inode_full(self.ino, &inode),
+            )?;
         }
         Ok(buf.len())
     }
@@ -462,6 +551,10 @@ pub struct SymlinkVnode {
 impl Vnode for SymlinkVnode {
     fn kind(&self) -> NodeKind {
         NodeKind::Symlink
+    }
+
+    fn disk_identity(&self) -> Option<(u64, u64, u32)> {
+        Some((fs_tag(&self.sb), self.ino as u64, EXT2_FT_SYMLINK as u32))
     }
 
     fn symlink_target(&self) -> Option<String> {

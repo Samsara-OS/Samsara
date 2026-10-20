@@ -843,6 +843,19 @@ impl Ext2Super {
         self.write_inode_locked(ino, &inode)
     }
 
+    /// Raise the link count of `ino` by one: the `link(2)` step that runs
+    /// before the new directory entry is written, so an entry that names an
+    /// inode with one link can never dangle.
+    pub fn link_inode(&self, ino: u32) -> Result<(), FsError> {
+        let _guard = self.meta.lock();
+        let mut inode = self.read_inode(ino)?;
+        if inode.i_links_count == 0 {
+            return Err(FsError::NotFound);
+        }
+        inode.i_links_count = inode.i_links_count.saturating_add(1);
+        self.write_inode_locked(ino, &inode)
+    }
+
     /// Reduce the parent's link count when a child directory disappears (its
     /// `..` pointed back here).
     pub fn drop_dir_link(&self, parent_ino: u32) -> Result<(), FsError> {
