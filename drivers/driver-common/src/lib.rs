@@ -615,6 +615,11 @@ pub enum FsError {
     /// elsewhere; a caller that gets `ELOOP` knows its own link chain is wrong.
     /// -1 on the wire, which is `ELOOP`'s value.
     TooManyLinks = -40,
+    /// Removal refused because a directory still has entries (POSIX
+    /// `ENOTEMPTY`). `Exists` would say the name is taken, `Invalid` would say
+    /// the argument is nonsense; neither tells a caller the one thing rmdir
+    /// and rename need to know, that the object is in the way as a directory.
+    DirectoryNotEmpty = -39,
 
     // Socket errors, named after the POSIX error rather than after the internal
     // cause: the name is the contract a caller branches on.
