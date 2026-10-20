@@ -166,7 +166,6 @@ pub fn default_env(cwd: &str) -> Vec<String> {
 /// file with `ENOEXEC`, read until the file says it is done -- so a spawn and
 /// an exec of the same path cannot disagree about what that path means.
 fn read_program_image(path: &str) -> Result<alloc::vec::Vec<u8>, i64> {
-    crate::log::kdebug!("user: reading {}", path);
     let node = crate::vfs::resolve(path).map_err(i64::from)?;
     if node.kind() == crate::vfs::NodeKind::Dir {
         crate::log::kdebug!("user: {} is a directory", path);
@@ -183,19 +182,9 @@ fn read_program_image(path: &str) -> Result<alloc::vec::Vec<u8>, i64> {
         match node.read_at(filled as u64, &mut image[filled..]) {
             Ok(0) => break,
             Ok(n) => filled += n,
-            Err(e) => {
-                crate::log::kdebug!(
-                    "user: {} read failed at {} of {}: {:?}",
-                    path,
-                    filled,
-                    size,
-                    e
-                );
-                return Err(i64::from(e));
-            }
+            Err(e) => return Err(i64::from(e)),
         }
     }
-    crate::log::kdebug!("user: {} read complete ({} bytes)", path, filled);
     image.truncate(filled);
     if image.is_empty() {
         return Err(crate::abi::errno::ENOEXEC as i64);
@@ -556,15 +545,13 @@ pub fn start_first_user() {
     // its result lands on the console before anything else writes there.
     spawn_or_warn(BOOT_SOCKTEST);
 
-    // TEMPORARY: the ext2 verification program. Runs from the ext2 mount
-    // itself, so a successful spawn already proves the new filesystem mounted
-    // and its read path serves program images. It used to spawn here, between
-    // socktest and init, but a self-test running *while the boot thread is
-    // still setting up the console pty and the rest of the session starved the
-    // boot thread of its steps: some of those boots never started init at
-    // all. The test says nothing about the console, so it runs last, after
-    // `init` and `fbterm` are up and the boot thread is done with the
-    // filesystem. It stays until `fstest` can be started by hand.
+    // fstest, the ext2 self-test, right behind socktest for the same reason
+    // both exist: the result has to land on the console before anything else
+    // writes there, and there is no way to ask for one later. It runs while
+    // the filesystem is quiet -- before init builds directories and execs the
+    // install -- because that is the only window in which the boot thread's
+    // own spawn works and the test holds the disk to itself.
+    spawn_or_warn(BOOT_FSTEST);
     // Spawned. It opens the same input node the display server opens, which used
     // to be the reason not to: two readers of one stream means whichever arrives
     // first is the only one that sees anything. Both descriptors are readable
@@ -580,7 +567,6 @@ pub fn start_first_user() {
     // The console pty's two ends. `consoled` writes keystrokes into the master
     // and the terminal reads the master's output; the getty reads and writes the
     // slave.
-    crate::log::kdebug!("user: boot: fstest spawned, resolving pty");
     // Both nodes are the ones already published as `/dev/pts/0` and
     // `/dev/ptmx0`. Resolving the registered names rather than building fresh
     // wrappers is what makes this the same pair the console server is using:
@@ -711,11 +697,6 @@ pub fn start_first_user() {
         // the console server asks that question for every keystroke.
         crate::framebuffer::set_console_terminal(tid.0);
     }
-
-    // The ext2 self-test, last so its loop never races the boot thread inside
-    // the pty setup above. Its output goes to the kernel console, which after
-    // `detach` is the serial line -- exactly where a boot self-test belongs.
-    spawn_or_warn(BOOT_FSTEST);
 
 }
 
