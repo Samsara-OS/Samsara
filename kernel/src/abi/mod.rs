@@ -226,6 +226,10 @@ pub mod nr {
     /// outside. Both matter for a thread and neither matters for a process, so
     /// this is a second entry point rather than a change to `fork`.
     pub const CLONE: u64 = 120;
+    /// `pwrite(2)`: `(fd, buf, len, offset)` -> bytes written, cursor untouched.
+    pub const PWRITE: u64 = 121;
+    /// `pread(2)`: `(fd, buf, len, offset)` -> bytes read, cursor untouched.
+    pub const PREAD: u64 = 122;
     /// Linux's `futex(2)`: `(uaddr, op, val, timeout, uaddr2, val3) -> ...`.
     pub const FUTEX: u64 = 202;
     /// Retired: exec-by-index into the kernel's program table.
@@ -1053,6 +1057,8 @@ pub fn register_defaults() {
     register(nr::RMDIR, sys_rmdir);
     register(nr::RENAME, sys_rename);
     register(nr::LINK, sys_link);
+    register(nr::PWRITE, sys_pwrite);
+    register(nr::PREAD, sys_pread);
     register(nr::SOCKET, sys_socket);
     register(nr::SOCKETPAIR, sys_socketpair);
     register(nr::BIND, sys_bind);
@@ -5375,6 +5381,37 @@ fn sys_link(
         Err(e) => {
                     e.into()
         }
+    }
+}
+
+fn sys_pwrite(fd: u64, buf: u64, len: u64, offset: u64, _a5: u64, _a6: u64) -> i64 {
+    let task = match current_task() {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let mem = match unsafe { user_bytes(buf, len) } {
+        Some(m) => m,
+        None => return crate::abi::errno::EINVAL,
+    };
+    // `offset` is signed on the wire, two's complement for a negative value.
+    match crate::vfs::fdtab::write_offset(task, fd as usize, mem, offset as i64) {
+        Ok(n) => n as i64,
+        Err(e) => e.into(),
+    }
+}
+
+fn sys_pread(fd: u64, buf: u64, len: u64, offset: u64, _a5: u64, _a6: u64) -> i64 {
+    let task = match current_task() {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let mem = match unsafe { user_bytes(buf, len) } {
+        Some(m) => m,
+        None => return crate::abi::errno::EINVAL,
+    };
+    match crate::vfs::fdtab::read_offset(task, fd as usize, mem, offset as i64) {
+        Ok(n) => n as i64,
+        Err(e) => e.into(),
     }
 }
 

@@ -493,6 +493,51 @@ pub fn write(task: usize, fd: usize, buf: &[u8]) -> Result<usize, FsError> {
     Ok(n)
 }
 
+/// `pwrite(2)`'s engine: write through `fd` at an explicit offset without
+/// reading or moving the descriptor's cursor. A negative offset is a caller
+/// bug, and a write-only descriptor stays write-only -- `pwrite` is about the
+/// *cursor*, not about relaxing the access modes the descriptor was opened
+/// with.
+pub fn write_offset(task: usize, fd: usize, buf: &[u8], offset: i64) -> Result<usize, FsError> {
+    if offset < 0 {
+        return Err(FsError::Invalid);
+    }
+    let (node, access) = {
+        let tables = TABLES.lock();
+        let h = tables
+            .get(&key(task))
+            .and_then(|t| t.get(fd))
+            .ok_or(FsError::BadDescriptor)?;
+        (h.node.clone(), h.access)
+    };
+    if access == super::O_RDONLY {
+        return Err(FsError::BadDescriptor);
+    }
+    node.write_at(offset as u64, buf)
+}
+
+/// `pread(2)`'s engine: the read-side mirror of [`write_offset`]. No terminal
+/// wait either -- a positional read on a terminal has no meaning, and a
+/// terminal's `read_at` reports what it has, so the promise "the cursor does
+/// not move" is kept exactly by never consulting it.
+pub fn read_offset(task: usize, fd: usize, buf: &mut [u8], offset: i64) -> Result<usize, FsError> {
+    if offset < 0 {
+        return Err(FsError::Invalid);
+    }
+    let (node, access) = {
+        let tables = TABLES.lock();
+        let h = tables
+            .get(&key(task))
+            .and_then(|t| t.get(fd))
+            .ok_or(FsError::BadDescriptor)?;
+        (h.node.clone(), h.access)
+    };
+    if access == super::O_WRONLY {
+        return Err(FsError::BadDescriptor);
+    }
+    node.read_at(offset as u64, buf)
+}
+
 /// Copy the whole descriptor table (with open file offsets) from `src` to
 /// `dst`, creating `dst`'s table if it does not exist yet. Used by `fork` so
 /// the child starts with a snapshot of the parent's open files.
