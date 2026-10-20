@@ -44,6 +44,13 @@ fn to_fs_error(e: DriverError) -> FsError {
     }
 }
 
+/// Raw contents of one indirect pointer block, cached by fs block number.
+/// Sized for sequential walks: a sequential file touches one L2 block plus
+/// the L1 block under the current L2 slot, so a handful of slots absorb
+/// entire megabytes of otherwise disk-bound resolution.
+const PTR_CACHE_SLOTS: usize = 16;
+type PtrCache = Vec<Option<(u64, Vec<u8>)>>;
+
 /// The live filesystem: a validated device plus parsed superblock state.
 pub struct Ext2Super {
     device: Arc<dyn BlockDevice>,
@@ -62,6 +69,9 @@ pub struct Ext2Super {
     /// Guards all allocator mutation and inode-table writes.
     meta: Mutex<()>,
     device_block_size: u64,
+    /// Indirect pointer block cache. Every cache line lives here; entries
+    /// are evicted round-robin and updated in place by pointer writes.
+    ptr_cache: Mutex<(PtrCache, u64)>,
 }
 
 impl Ext2Super {
@@ -181,6 +191,9 @@ impl Ext2Super {
             group_count,
             meta: Mutex::new(()),
             device_block_size,
+            ptr_cache: Mutex::new(
+                (alloc::vec![None; PTR_CACHE_SLOTS], 0),
+            ),
         }))
     }
 
@@ -201,6 +214,22 @@ impl Ext2Super {
         let mut tmp = alloc::vec![0u8; lba_count * self.device_block_size as usize];
         self.device.read_blocks(lba, &mut tmp).map_err(to_fs_error)?;
         buf[..self.block_size].copy_from_slice(&tmp[..self.block_size]);
+        Ok(())
+    }
+
+    /// Read `count` consecutively-numbered fs blocks into `buf`. Callers
+    /// establish physical consecutiveness first: this is for runs a resolve
+    /// walk proved contiguous, and turns N sequential block reads into one
+    /// large transfer. Requires `count * block_size <= buf.len()`.
+    pub fn read_block_run(&self, start_block: u64, count: usize, buf: &mut [u8]) -> Result<(), FsError> {
+        if count == 0 || buf.len() < count * self.block_size {
+            return Err(FsError::Invalid);
+        }
+        let lba = (start_block * self.block_size as u64) / self.device_block_size;
+        let lba_count = (count as u64 * self.block_size as u64).div_ceil(self.device_block_size);
+        let mut tmp = alloc::vec![0u8; lba_count as usize * self.device_block_size as usize];
+        self.device.read_blocks(lba, &mut tmp).map_err(to_fs_error)?;
+        buf[..count * self.block_size].copy_from_slice(&tmp[..count * self.block_size]);
         Ok(())
     }
 
@@ -306,22 +335,38 @@ impl Ext2Super {
     // ---- indirect trees ----------------------------------------------------
 
     /// Read a single u32 pointer out of an indirect block.
+    /// Read one u32 pointer out of an indirect block. Pointer blocks are
+    /// cached whole: a sequential walk re-reads the same L1 (and, for doubly
+    /// indirect spans, L2) block once per data block if it always went to
+    /// disk, which at transfer speeds turns megabyte reads into minutes.
     fn read_block_ptr(&self, block: u64, index: usize) -> Result<u64, FsError> {
-        let mut buf = alloc::vec![0u8; self.block_size];
-        self.read_block(block, &mut buf)?;
         let off = index * 4;
-        if off + 4 > buf.len() {
+        if off + 4 > self.block_size {
             return Err(FsError::Invalid);
         }
-        Ok(u32::from_le_bytes([
-            buf[off],
-            buf[off + 1],
-            buf[off + 2],
-            buf[off + 3],
-        ]) as u64)
+        {
+            let cache = self.ptr_cache.lock();
+            for e in cache.0.iter().flatten() {
+                if e.0 == block {
+                    let b = &e.1;
+                    return Ok(u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+                        as u64);
+                }
+            }
+        }
+        let mut buf = alloc::vec![0u8; self.block_size];
+        self.read_block(block, &mut buf)?;
+        let v = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as u64;
+        let mut cache = self.ptr_cache.lock();
+        let slot = (cache.1 % PTR_CACHE_SLOTS as u64) as usize;
+        cache.1 += 1;
+        cache.0[slot] = Some((block, buf));
+        Ok(v)
     }
 
-    /// Write a single u32 pointer into an indirect block.
+    /// Write a single u32 pointer into an indirect block. The cached copy of
+    /// the pointer block, if resident, is rewritten too: a cache that a
+    /// writer forgets hands out stale disk mappings to every later read.
     fn write_block_ptr(&self, block: u64, index: usize, value: u64) -> Result<(), FsError> {
         let mut buf = alloc::vec![0u8; self.block_size];
         self.read_block(block, &mut buf)?;
@@ -330,7 +375,15 @@ impl Ext2Super {
             return Err(FsError::Invalid);
         }
         buf[off..off + 4].copy_from_slice(&(value as u32).to_le_bytes());
-        self.write_fs_block(block, &buf)
+        self.write_fs_block(block, &buf)?;
+        let mut cache = self.ptr_cache.lock();
+        for e in cache.0.iter_mut().flatten() {
+            if e.0 == block {
+                e.1.copy_from_slice(&buf);
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Resolve a logical file block to its physical fs block; 0 = sparse.

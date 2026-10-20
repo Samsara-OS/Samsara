@@ -420,21 +420,74 @@ impl Vnode for FileVnode {
         }
         let want = (file_size - offset).min(buf.len() as u64) as usize;
 
+        // TEMP: step-trace for the boot-thread read wedge; remove with the fix.
+        driver_common::kdebug!(
+            "ext2: rdbg enter ino {} off {} want {} size {}",
+            self.ino,
+            offset,
+            want,
+            file_size
+        );
+        // Fetching one fs block per transfer made megabyte reads I/O-latency
+        // bound: resolve_block already knows which on-disk blocks are
+        // consecutive, so accumulate that proof and read the whole run in a
+        // single transfer.
+        const RUN_BLOCKS: usize = 128;
         let bs = self.sb.block_size;
         let mut done = 0;
         while done < want {
-            let logical = (offset + done as u64) / bs as u64;
-            let within = ((offset + done as u64) % bs as u64) as usize;
+            let abs = offset + done as u64;
+            let logical = abs / bs as u64;
+            let within = ((abs % bs as u64) as usize);
             // Bytes available in fs-block-carry: the inode's own end cap.
-            let chunk = want.min(bs - within).min((file_size - offset - done as u64) as usize);
-            let disk = self.sb.resolve_block(&inode, logical)?;
-            if disk == 0 {
+            let chunk = (want - done)
+                .min(bs - within)
+                .min((file_size - abs) as usize);
+            let disk0 = self.sb.resolve_block(&inode, logical)?;
+            if disk0 == 0 {
                 buf[done..done + chunk].fill(0);
-            } else {
-                let mut scratch = alloc::vec![0u8; bs];
-                self.sb.read_block(disk, &mut scratch)?;
-                buf[done..done + chunk].copy_from_slice(&scratch[within..within + chunk]);
+                done += chunk;
+                continue;
             }
+            // A chunk that starts a whole block can extend across block
+            // boundaries; earlier chunks (buffer/carry split) read singly.
+            if within == 0 {
+                let cap = RUN_BLOCKS
+                    .min((want - done) / bs)
+                    .min(((file_size - abs) / bs as u64) as usize);
+                let mut run = 1usize;
+                while run < cap {
+                    match self.sb.resolve_block(&inode, logical + run as u64)? {
+                        0 => break,
+                        d if d == disk0 + run as u64 => run += 1,
+                        _ => break,
+                    }
+                }
+                if run > 1 {
+                    let bytes = run * bs;
+                    let mut all = alloc::vec![0u8; bytes];
+                    self.sb.read_block_run(disk0, run, &mut all)?;
+                    // TEMP: one line per completed run; the last printed
+                    // logical block pins where the read stops.
+                    driver_common::kdebug!(
+                        "ext2: rdbg ino {} done {} logical {} disk {} run {}",
+                        self.ino,
+                        done,
+                        logical,
+                        disk0,
+                        run
+                    );
+                    buf[done..done + bytes].copy_from_slice(&all);
+                    done += bytes;
+                    continue;
+                }
+            }
+            let mut scratch = alloc::vec![0u8; bs];
+            self.sb.read_block(disk0, &mut scratch)?;
+            buf[done..done + chunk].copy_from_slice(&scratch[within..within + chunk]);
+            // TEMP: one line per completed fs block; the last printed
+            // logical block pins where the read stops.
+            driver_common::kdebug!("ext2: rdbg ino {} done {} logical {} disk {}", self.ino, done, logical, disk0);
             done += chunk;
         }
         Ok(done)
