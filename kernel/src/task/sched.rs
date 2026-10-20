@@ -1085,6 +1085,11 @@ pub fn try_wake(id: TaskId) -> bool {
 /// thread's slice, and — if the slice is exhausted or a better thread is
 /// runnable — switches to it. Contended ticks are skipped to avoid
 /// IRQ-context deadlock.
+/// The per-tick scheduler service, driven by every core's LAPIC timer at 100
+/// Hz: drains the legacy input controllers on CPU 0, ages each running
+/// thread's slice, and — if the slice is exhausted or a better thread is
+/// runnable — switches to it. Contended ticks are skipped to avoid
+/// IRQ-context deadlock.
 pub fn on_timer_tick() {
     let cpu = this_cpu();
     let now = crate::time::ticks();
