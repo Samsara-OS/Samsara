@@ -12,6 +12,7 @@
 extern crate alloc;
 
 use core::hint::spin_loop;
+use core::ptr;
 use core::sync::atomic::{AtomicU16, Ordering};
 
 use alloc::sync::Arc;
@@ -319,8 +320,11 @@ impl VirtQueue {
     /// Submit a descriptor chain to the available ring and notify the device.
     pub fn submit(&self, regs: u64, desc_index: u16) {
         let avail_idx = self.avail_idx.load(Ordering::Relaxed) as usize;
-        let avail_ring = unsafe { &mut *self.avail_ring_ptr() };
-        avail_ring.ring[avail_idx % self.max_size as usize] = desc_index;
+        // Use raw pointer arithmetic for the variable-length ring array.
+        let ring_slot = unsafe {
+            &mut *((self.avail_ring as *mut u8).add(6 + 2 * avail_idx) as *mut u16)
+        };
+        *ring_slot = desc_index;
         // Release: make the descriptor write visible before the avail index.
         self.avail_idx
             .store((avail_idx + 1) as u16, Ordering::Release);
@@ -351,15 +355,16 @@ impl VirtQueue {
             return None;
         }
 
-        let used_ring = unsafe { &*self.used_ring_ptr() };
-        let elem = used_ring.ring[used_idx % self.max_size as usize];
+        // Read used ring entry using raw pointer arithmetic.
+        let used_elem_ptr = unsafe {
+            (self.used_ring as *const u8).add(6 + 8 * used_idx) as *const UsedElem
+        };
+        let elem = unsafe { ptr::read(used_elem_ptr) };
         self.used_idx.store((used_idx + 1) as u16, Ordering::Relaxed);
 
         Some((elem.id as u16, elem.len))
     }
 }
-
-use core::ptr;
 
 // ---------------------------------------------------------------------------
 // Virtio device.
