@@ -46,6 +46,7 @@ pub fn init() {
         match NetDeviceInner::new(&pci) {
             Ok(net_dev) => {
                 let name = alloc::format!("eth{}", index);
+                let (tx_ok, rx_ok) = net_dev.run_selftest();
                 if let Err(e) = register_net_device(&name, Arc::new(net_dev)) {
                     driver_common::kerror!(
                         "netd: failed to register {}: {:?}",
@@ -54,8 +55,10 @@ pub fn init() {
                     );
                 } else {
                     driver_common::kinfo!(
-                        "netd: registered {}",
-                        name
+                        "netd: registered {}; datapath self-test tx={} rx={}",
+                        name,
+                        tx_ok,
+                        rx_ok
                     );
                 }
             }
