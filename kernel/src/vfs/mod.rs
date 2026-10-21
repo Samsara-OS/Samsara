@@ -9,6 +9,7 @@
 
 pub mod devfs;
 pub mod fdtab;
+pub mod nic;
 pub mod procfs;
 pub mod ramfs;
 

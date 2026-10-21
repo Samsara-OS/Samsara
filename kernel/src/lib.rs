@@ -162,6 +162,11 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
     // ---- network devices (virtio-net) ---------------------------------------
     drivers::netd::init();
 
+    // Every registered NIC also becomes a character device (`/dev/eth0`, ...):
+    // the TCP/IP stack is a userland daemon, and raw frames through this node
+    // are its only line to the wire.
+    vfs::nic::publish();
+
     // ---- character devices (PTY) --------------------------------------------
     drivers::pty::init();
 

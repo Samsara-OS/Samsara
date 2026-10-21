@@ -1027,6 +1027,18 @@ pub fn sleep_ticks_interruptible(ticks: u64) -> bool {
     }
 }
 
+/// Whether `id` is Blocked *and parked* in [`block_until`].
+///
+/// Poll-style devices use this as "a wake has any meaning": a reader that
+/// parked in `block_until` after registering for a device wakeup is exactly
+/// who a tick-driven re-probe nudge should wake, and everyone else carrying
+/// that registration — running, ready, or merely asleep on the sleeper list —
+/// would only absorb a wake that was not addressed to them.
+pub fn parked_wait(id: TaskId) -> bool {
+    let g = SCHED.lock();
+    g.tasks.get(&id).map_or(false, |t| t.state == State::Blocked && t.parked)
+}
+
 /// Wake a blocked thread into its level's queue and request a reschedule.
 pub fn wake(id: TaskId) {
     let staged = {
@@ -1122,6 +1134,13 @@ pub fn on_timer_tick() {
             crate::devices::keyboard::poll();
         }
     }
+
+    // Poll-style device readers (the NICs — see vfs::nic): their drivers have
+    // no interrupt source, so a wake from the tick is their only signal to
+    // re-probe. Runs before the scheduler pass so a reader whose frame
+    // arrived this tick competes for the CPU immediately rather than a tick
+    // late.
+    crate::vfs::nic::nudge();
 
     // Slice accounting + preemption decision, per CPU: the tick that runs here
     // belongs to *this* core's LAPIC, so "current" below is already the shared
