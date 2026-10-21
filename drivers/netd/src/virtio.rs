@@ -202,6 +202,11 @@ impl VirtQueue {
         let queue_size = unsafe {
             core::ptr::read_volatile((regs + reg::QUEUE_SIZE as u64) as *const u16)
         };
+        driver_common::kdebug!(
+            "virtio: queue {} size={}",
+            queue_index,
+            queue_size
+        );
         if queue_size == 0 {
             return Err(DriverError::NotFound);
         }
@@ -438,9 +443,31 @@ impl VirtioDevice {
 
     /// Create a new VirtioDevice from a PCI device.
     pub fn new(pci: &crate::pci::PciDevice) -> DriverResult<Self> {
-        let regs = match unsafe { map_device_mmio(pci.bar0(), 0x1000) } {
+        let (bar_addr, bar_size) = match pci.mmio_bar() {
+            Some(b) => b,
+            None => {
+                driver_common::kdebug!(
+                    "virtio: no MMIO bar found for device {:04x}:{:04x}",
+                    pci.vendor_id,
+                    pci.device_id
+                );
+                return Err(DriverError::NotFound);
+            }
+        };
+        driver_common::kdebug!(
+            "virtio: using MMIO bar at {:x}, size {:x}",
+            bar_addr,
+            bar_size
+        );
+        let regs = match unsafe { map_device_mmio(bar_addr, bar_size.min(0x1000)) } {
             Some(v) => v,
-            None => return Err(DriverError::NotFound),
+            None => {
+                driver_common::kerror!(
+                    "virtio: map_device_mmio failed for {:x}",
+                    bar_addr
+                );
+                return Err(DriverError::NotFound);
+            }
         };
 
         let mut pci = pci.clone();
@@ -458,12 +485,15 @@ impl VirtioDevice {
         // Reset the device.
         status.write_status_reg(status::DEVICE_RESET);
         spin_loop();
+        driver_common::kdebug!("virtio: reset done");
 
         // Acknowledge: we've found the device.
         status.write_status_reg(status::ACKNOWLEDGE);
+        driver_common::kdebug!("virtio: acknowledge done");
 
         // Driver: we know how to drive it.
         status.write_status_reg(status::DRIVER);
+        driver_common::kdebug!("virtio: driver done");
 
         // Feature negotiation.
         let device_features_lo = status.device_feature_word(0);
@@ -495,6 +525,7 @@ impl VirtioDevice {
 
         // Set FEATURES_OK: feature negotiation complete.
         status.write_status_reg(status::FEATURES_OK);
+        driver_common::kdebug!("virtio: features ok done");
 
         // Verify the device accepted our features.
         let acked_lo = status.device_feature_word(0);
@@ -502,17 +533,27 @@ impl VirtioDevice {
         let acked = (acked_hi as u64) << 32 | (acked_lo as u64);
 
         if (acked & driver_features) != driver_features {
+            driver_common::kerror!(
+                "virtio: features not acked: driver={:x} acked={:x}",
+                driver_features,
+                acked
+            );
             return Err(DriverError::IoError);
         }
+
+        driver_common::kdebug!("virtio: features acked");
 
         // Get the notify multiplier from the device.
         let notify_mult = unsafe {
             core::ptr::read_volatile((regs + reg::QUEUE_NOTIFY_OFFSET as u64) as *const u16)
         };
+        driver_common::kdebug!("virtio: notify_mult={}", notify_mult);
         let notify_mult = if notify_mult == 0 { 1 } else { notify_mult };
 
-        // Set DRIVER_OK: we're ready to drive the device.
-        status.write_status_reg(status::DRIVER_OK);
+        // NOTE: per the virtio spec, DRIVER_OK must be set AFTER queue
+        // configuration. The device driver (VirtioDevice caller) is
+        // responsible for calling mark_ready() after setting up queues.
+        // Do NOT set DRIVER_OK here.
 
         Ok(Self {
             regs,
@@ -521,6 +562,13 @@ impl VirtioDevice {
             status: AtomicU16::new(status.read_status_reg() as u16),
             notify_mult,
         })
+    }
+
+    /// Set the DRIVER_OK status bit, marking the device as live.
+    /// Must be called after all virtqueues have been configured.
+    pub fn mark_ready(&self) {
+        self.write_status_reg(status::DRIVER_OK);
+        driver_common::kdebug!("virtio: driver ok done");
     }
 
     /// Read the MAC address from device config space (virtio-net offset 0).
@@ -539,6 +587,10 @@ impl VirtioDevice {
 
     /// Set up a virtqueue for the given queue index.
     pub fn setup_queue(&self, queue_index: u16) -> DriverResult<Arc<Mutex<VirtQueue>>> {
+        driver_common::kdebug!(
+            "virtio: setting up queue {}",
+            queue_index
+        );
         VirtQueue::new(self.regs, queue_index, self.notify_mult)
     }
 

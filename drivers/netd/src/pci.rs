@@ -126,15 +126,27 @@ impl PciDevice {
         self.write_config16(0x04, cmd | 0x0002);
     }
 
-    /// Get BAR0 address.
-    pub fn bar0(&self) -> u64 {
-        self.bar[0]
+    /// Get the MMIO BAR address for virtio config space.
+/// For modern virtio devices this is typically BAR 0; for legacy devices
+/// QEMU may expose MMIO on BAR 1 while BAR 0 is IO space.
+pub fn mmio_bar(&self) -> Option<(u64, u64)> {
+    driver_common::kdebug!(
+        "virtio-pci: BAR0={:x} size={:x} BAR1={:x} size={:x}",
+        self.bar[0],
+        self.bar_size[0],
+        self.bar[1],
+        self.bar_size[1]
+    );
+    // Prefer BAR 1 if it looks like MMIO (non-zero, size > 0).
+    if self.bar[1] != 0 && self.bar_size[1] != 0 && self.bar[1] & 1 == 0 {
+        return Some((self.bar[1], self.bar_size[1]));
     }
-
-    /// Get BAR0 size.
-    pub fn bar0_size(&self) -> u64 {
-        self.bar_size[0]
+    // Fall back to BAR 0 if it looks like MMIO.
+    if self.bar[0] != 0 && self.bar_size[0] != 0 && self.bar[0] & 1 == 0 {
+        return Some((self.bar[0], self.bar_size[0]));
     }
+    None
+}
 }
 
 /// Find virtio network devices by PCI class (0x0200 = network controller).

@@ -84,17 +84,40 @@ unsafe impl Sync for NetDeviceInner {}
 impl NetDeviceInner {
     /// Create a new virtio-net device from a PCI device.
     pub fn new(pci: &crate::pci::PciDevice) -> DriverResult<Self> {
+        driver_common::kdebug!("netd: creating device from PCI {:02x}:{:02x}.{:x}", pci.bus, pci.device, pci.function);
         let virtio = VirtioDevice::new(pci)?;
+        driver_common::kdebug!("netd: virtio device created");
+
+        // Find RX and TX queues by scanning for non-zero queue sizes.
+        let mut rx_queue: Option<Arc<Mutex<VirtQueue>>> = None;
+        let mut tx_queue: Option<Arc<Mutex<VirtQueue>>> = None;
+
+        for qi in 0..16u16 {
+            match virtio.setup_queue(qi) {
+                Ok(q) => {
+                    let qsize = q.lock().max_size;
+                    driver_common::kdebug!("netd: queue {} available (size={})", qi, qsize);
+                    if rx_queue.is_none() {
+                        rx_queue = Some(q);
+                    } else if tx_queue.is_none() {
+                        tx_queue = Some(q);
+                        break;
+                    }
+                }
+                Err(_) => {
+                    // Queue not available, try next.
+                    continue;
+                }
+            }
+        }
+
+        let rx_queue = rx_queue.ok_or(DriverError::NotFound)?;
+        let tx_queue = tx_queue.ok_or(DriverError::NotFound)?;
+        driver_common::kdebug!("netd: rx and tx queues found");
 
         // Read MAC and MTU from device config space.
         let mac = virtio.mac_address();
         let mtu = virtio.mtu();
-
-        // Set up RX queue (queue 0).
-        let rx_queue = virtio.setup_queue(0)?;
-
-        // Set up TX queue (queue 1).
-        let tx_queue = virtio.setup_queue(1)?;
 
         // Allocate RX buffers and pre-submit them.
         let mut rx_bufs = Vec::with_capacity(RX_BUF_COUNT);
@@ -112,6 +135,9 @@ impl NetDeviceInner {
         // Initialize free TX descriptor pool.
         let max_tx_desc = tx_queue.lock().max_size;
         let mut free_tx_desc: Vec<u16> = (0..max_tx_desc).collect();
+
+        // Mark the device as ready (DRIVER_OK) now that queues are configured.
+        virtio.mark_ready();
 
         Ok(Self {
             virtio,
