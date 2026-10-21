@@ -701,6 +701,31 @@ static void applets(void) {
 // kernel started init with the console pty slave on 0, 1 and 2 -- are still the
 // ones the getty finds. Inheriting them is the point: a getty on the wrong end of
 // the pair writes its prompt where nobody is looking.
+// Start the network stack, before the login prompt: the whole point of a
+// service is that programs that ask for it later find it already running,
+// and getty/userland makes no promises about who asks first. lwipd listens
+// on /tmp/.netd.sock; init has created /tmp above.
+//
+// Not waited on, by design: the daemon is a service, not a child the boot
+// reports about, and its failure mode (no /dev/eth0 — the machine booted
+// without a NIC — or a load error) is written into its own stderr, visible
+// to whoever reads the console log.
+static void network(void) {
+    char* argv[] = {(char*)"/bin/lwipd", NULL};
+    pid_t pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "init: fork for lwipd: %s\n", strerror(errno));
+        failures++;
+        return;
+    }
+    if (pid > 0) {
+        return;
+    }
+    execve("/bin/lwipd", argv, environ);
+    fprintf(stderr, "init: /bin/lwipd: %s\n", strerror(errno));
+    _exit(1);
+}
+
 static void login(void) {
     char* argv[] = {(char*)"/bin/getty", NULL};
     execve("/bin/getty", argv, environ);
@@ -723,6 +748,10 @@ int main(void) {
     // which names a data package and is in fact a missing shell.
     applets();
     shells();
+
+    // The network stack, before the prompt: a service that programs find
+    // already running rather than one the first program to ask has to race.
+    network();
 
     // The system fonts and the keyboard database, both written before anything
     // else runs and before the login prompt. Both are files that have to be on

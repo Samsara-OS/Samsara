@@ -193,6 +193,11 @@ user-bins: $(PORT_STAMPS)
 	@sh user/build-mousetest.sh
 	@sh user/build-mkpasswd.sh
 	@sh user/build-init.sh
+	@sh user/build-getty.sh
+	@# lwipd, the userspace network stack daemon: linked against mlibc and the
+	@# lwip port's archive. The packer installs it at /bin/lwipd and init
+	@# spawns it as a service before any login shell can ask for a socket.
+	@sh user/build-lwipd.sh
 	@sh user/build-xrootblue.sh
 	@sh user/build-fonttest.sh
 	@sh user/build-fontdraw.sh

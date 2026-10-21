@@ -50,6 +50,7 @@ DISTRIBUTION = [
     ("/bin/init", "user-init.elf"),
     ("/bin/getty", "user-getty.elf"),
     ("/bin/mkpasswd", "user-mkpasswd.elf"),
+    ("/bin/lwipd", "user-lwipd.elf"),
     ("/usr/bin/bash", "user-bash.elf"),
     ("/usr/bin/Xfbdev", "user-xserver.elf"),
     ("/usr/bin/xkbcomp", "user-xkbcomp.elf"),
