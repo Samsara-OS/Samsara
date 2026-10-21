@@ -1370,7 +1370,14 @@ pub fn terminate(pid: usize, status: i32) {
         return; // already gone (raced a concurrent exit or another kill)
     }
     let parent = g.tasks.get(&id).and_then(|t| t.parent);
-    g.tasks.remove(&id);
+    // The target may still be executing on another CPU under this very
+    // kernel stack. Freeing it here would hand recycled (zeroed) memory to
+    // the still-running task, corrupting its saved_rsp and poisoning the
+    // next resume — mirroring the leak-forever policy that exit_current
+    // already uses for the same reason.
+    if let Some(t) = g.tasks.remove(&id) {
+        core::mem::forget(t.kstack);
+    }
     g.sleepers.retain(|(t, _)| *t != id);
     // The victim can no longer be waiting on anyone.
     g.waiters.retain(|(waiter, _)| *waiter != id);
