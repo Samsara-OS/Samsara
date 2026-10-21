@@ -4,6 +4,7 @@
 //! External driver crate re-exports for kernel use.
 
 pub use nvme;
+pub use netd;
 pub use pty;
 pub use storage;
 pub use ext2;

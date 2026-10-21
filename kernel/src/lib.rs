@@ -159,6 +159,9 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
     drivers::nvme::init();
     drivers::storage::init();
 
+    // ---- network devices (virtio-net) ---------------------------------------
+    drivers::netd::init();
+
     // ---- character devices (PTY) --------------------------------------------
     drivers::pty::init();
 

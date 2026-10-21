@@ -20,6 +20,7 @@ bench = false
 
 [dependencies]
 nvme = { path = "../drivers/nvme" }
+netd = { path = "../drivers/netd" }
 pty = { path = "../drivers/pty" }
 storage = { path = "../drivers/storage" }
 ext2 = { path = "../drivers/ext2" }

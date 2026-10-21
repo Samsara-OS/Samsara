@@ -33,6 +33,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "netd"
+version = "0.1.0"
+dependencies = [
+ "driver-common",
+ "spin",
+]
+
+[[package]]
 name = "nvme"
 version = "0.1.0"
 dependencies = [
@@ -54,6 +62,7 @@ version = "0.1.0"
 dependencies = [
  "driver-common",
  "ext2",
+ "netd",
  "nvme",
  "pty",
  "storage",

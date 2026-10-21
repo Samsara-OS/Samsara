@@ -1098,6 +1098,53 @@ pub fn register_block_device(name: &str, dev: Arc<dyn BlockDevice>) -> DriverRes
     }
 }
 
+/// Network device trait for network drivers.
+///
+/// A network device transmits and receives raw Ethernet frames. The driver
+/// owns the frame buffer allocation; callers pass in a buffer that the driver
+/// fills (receive) or consumes (transmit).
+pub trait NetDevice: Send + Sync {
+    /// Transmit an Ethernet frame. Returns the number of bytes consumed on
+    /// success.
+    fn transmit(&self, frame: &[u8]) -> DriverResult<usize>;
+
+    /// Receive an Ethernet frame into `buf`. Returns the number of bytes
+    /// written on success.
+    fn receive(&self, buf: &mut [u8]) -> DriverResult<usize>;
+
+    /// Check if a received frame is available without blocking.
+    fn has_rx(&self) -> bool {
+        false
+    }
+
+    /// The device's MAC address.
+    fn mac_address(&self) -> [u8; 6];
+
+    /// The MTU in bytes.
+    fn mtu(&self) -> u16;
+
+    /// Get device info.
+    fn device_info(&self) -> DeviceInfo;
+}
+
+/// Register a network device instance with the kernel devfs.
+///
+/// The `Arc<dyn NetDevice>` is moved across the kernel boundary; on failure
+/// the reference is reclaimed to avoid leaking it.
+pub fn register_net_device(name: &str, dev: Arc<dyn NetDevice>) -> DriverResult<()> {
+    let raw = Box::into_raw(Box::new(dev)) as *mut ();
+    let res = unsafe { vfs_devfs_register_block(name, raw) };
+    if res.is_err() {
+        // SAFETY: `raw` came from `Box::into_raw` of a `Box<Arc<dyn NetDevice>>`.
+        unsafe {
+            let _ = *Box::from_raw(raw as *mut Arc<dyn NetDevice>);
+        }
+        Err(DriverError::IoError)
+    } else {
+        Ok(())
+    }
+}
+
 /// Time functions - implemented by kernel
 extern "Rust" {
     /// Get current tick count
