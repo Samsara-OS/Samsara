@@ -679,3 +679,9 @@ pub extern "Rust" fn time_timer_hz() -> u64 {
 pub extern "Rust" fn time_millis() -> u64 {
     crate::time::millis()
 }
+
+/// ID of the task currently executing on this CPU, or 0 if in scheduler context.
+#[no_mangle]
+pub extern "Rust" fn time_current_task_id() -> usize {
+    crate::task::sched::current_task_id().map(|t| t.0).unwrap_or(0)
+}
