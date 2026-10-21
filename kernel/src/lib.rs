@@ -673,3 +673,9 @@ pub extern "Rust" fn time_ticks() -> u64 {
 pub extern "Rust" fn time_timer_hz() -> u64 {
     crate::time::TIMER_HZ
 }
+
+/// Current uptime in milliseconds, from the calibrated TSC when available.
+#[no_mangle]
+pub extern "Rust" fn time_millis() -> u64 {
+    crate::time::millis()
+}

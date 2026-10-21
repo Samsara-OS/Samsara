@@ -492,6 +492,13 @@ pub fn timer_hz() -> u64 {
     unsafe { time_timer_hz() }
 }
 
+/// Current uptime in milliseconds, from the calibrated TSC when available.
+/// Unlike [`ticks`], this keeps advancing even if the CPU that owns the
+/// global tick is stalled in an interrupt-masked region.
+pub fn millis() -> u64 {
+    unsafe { time_millis() }
+}
+
 /// File type classification for a vnode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -1097,4 +1104,6 @@ extern "Rust" {
     pub fn time_ticks() -> u64;
     /// Get timer frequency (ticks per second)
     pub fn time_timer_hz() -> u64;
+    /// Get current uptime in milliseconds (TSC-based when calibrated)
+    pub fn time_millis() -> u64;
 }

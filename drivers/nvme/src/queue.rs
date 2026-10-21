@@ -18,7 +18,7 @@ extern crate alloc;
 use core::hint::spin_loop;
 use core::time::Duration;
 
-use driver_common::{DriverError, DriverResult, ticks, timer_hz};
+use driver_common::{DriverError, DriverResult, millis, ticks, timer_hz};
 
 use crate::dma::DmaBuf;
 use crate::spec;
@@ -271,10 +271,13 @@ pub(crate) fn mmio_write64(virt: u64, offset: usize, value: u64) {
     unsafe { core::ptr::write_volatile((virt + offset as u64) as *mut u64, value) }
 }
 
-/// Tick deadline `secs` seconds out, saturating.
+/// Monotonic-ms deadline `secs` seconds out, saturating. Uses `millis()`
+/// (TSC-based when calibrated) rather than `ticks()` so the deadline keeps
+/// advancing even if the CPU that owns the global tick is stalled in an
+/// interrupt-masked region (e.g. spinning inside `next_completion` itself).
 #[inline]
 fn deadline_from(secs: u64) -> u64 {
-    ticks().saturating_add(secs.saturating_mul(timer_hz()))
+    millis().saturating_add(secs.saturating_mul(1000))
 }
 
 /// One submission/completion queue pair, used strictly blocking: never more
@@ -419,7 +422,7 @@ impl Queue {
                 return Ok(completion);
             }
 
-            if ticks() >= deadline {
+            if millis() >= deadline {
                 return Err(DriverError::Timeout);
             }
             spin_loop();
