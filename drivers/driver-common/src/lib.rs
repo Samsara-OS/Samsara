@@ -1033,6 +1033,8 @@ extern "Rust" {
     pub fn vfs_devfs_register(name: &str, dev: *mut ()) -> Result<(), i32>;
     /// Register a block device
     pub fn vfs_devfs_register_block(name: &str, dev: *mut ()) -> Result<(), i32>;
+    /// Register a network interface
+    pub fn vfs_devfs_register_net(name: &str, dev: *mut ()) -> Result<(), i32>;
     /// Register a character device into `/dev/<dir>/<name>`, creating `dir` if
     /// it does not exist. Used for `/dev/pts/<n>`.
     pub fn vfs_devfs_register_in_dir(dir: &str, name: &str, dev: *mut ()) -> Result<(), i32>;
@@ -1133,7 +1135,7 @@ pub trait NetDevice: Send + Sync {
 /// the reference is reclaimed to avoid leaking it.
 pub fn register_net_device(name: &str, dev: Arc<dyn NetDevice>) -> DriverResult<()> {
     let raw = Box::into_raw(Box::new(dev)) as *mut ();
-    let res = unsafe { vfs_devfs_register_block(name, raw) };
+    let res = unsafe { vfs_devfs_register_net(name, raw) };
     if res.is_err() {
         // SAFETY: `raw` came from `Box::into_raw` of a `Box<Arc<dyn NetDevice>>`.
         unsafe {
