@@ -3,9 +3,10 @@
 
 //! PCI device abstraction for virtio devices using the kernel PCI subsystem.
 //!
-//! QEMU's modern virtio-pci (disable-legacy=on) exposes config spaces directly
-//! through BARs without the virtio PCI capability structure. BAR 1 is the MMIO
-//! BAR containing the common config space at offset 0.
+//! The virtio 1.0 PCI transport locates its config spaces (common config,
+//! notify, ISR, device config) through the vendor-specific capability with
+//! cap ID 0x09. Each capability names a BAR, an offset within that BAR, and
+//! a length. This module parses those capabilities.
 
 #![allow(missing_docs)]
 
@@ -18,10 +19,40 @@ pub const VIRTIO_VENDOR_ID: u16 = 0x1AF4;
 
 /// Virtio device IDs.
 pub mod device_id {
-    /// Legacy virtio network device.
+    /// Transitional virtio network device.
     pub const NET_LEGACY: u16 = 0x1000;
     /// Modern virtio network device (virtio 1.0+).
     pub const NET_MODERN: u16 = 0x1041;
+}
+
+/// Virtio PCI capability config types.
+mod cap_type {
+    pub const COMMON_CFG: u8 = 1;
+    pub const NOTIFY_CFG: u8 = 2;
+    pub const ISR_CFG: u8 = 3;
+    pub const DEVICE_CFG: u8 = 4;
+    pub const PCI_CFG: u8 = 5;
+}
+
+/// Vendor-specific capability ID for virtio.
+const PCI_CAP_ID_VNDR: u8 = 0x09;
+
+/// A location within a PCI BAR: (bar index, offset, length).
+type BarLoc = (u8, u32, u32);
+
+/// Parsed virtio PCI capabilities.
+#[derive(Debug, Clone, Copy)]
+pub struct VirtioCaps {
+    /// Common configuration space.
+    pub common: BarLoc,
+    /// Notification space (per-queue notify registers).
+    pub notify: BarLoc,
+    /// Notify offset multiplier from the notify capability.
+    pub notify_off_multiplier: u32,
+    /// ISR status space.
+    pub isr: Option<BarLoc>,
+    /// Device-specific config space (virtio-net MAC/MTU for us).
+    pub device: Option<BarLoc>,
 }
 
 /// PCI device representation for virtio.
@@ -40,9 +71,6 @@ pub struct PciDevice {
     pub bar_size: [u64; 6],
     pub irq_line: u8,
     pub irq_pin: u8,
-    pub msi_cap_offset: Option<u8>,
-    pub msix_cap_offset: Option<u8>,
-    pub pcie_cap_offset: Option<u8>,
 }
 
 impl PciDevice {
@@ -72,9 +100,6 @@ impl PciDevice {
             bar_size,
             irq_line: info.irq_line,
             irq_pin: info.irq_pin,
-            msi_cap_offset: info.msi_cap_offset,
-            msix_cap_offset: info.pcie_cap_offset,
-            pcie_cap_offset: None,
         }
     }
 
@@ -99,35 +124,43 @@ impl PciDevice {
     }
 
     /// Read a 16-bit value from PCI config space.
+    ///
+    /// The kernel config access is 32-bit aligned, so read the containing
+    /// word and shift.
     pub fn read_config16(&self, offset: u8) -> u16 {
-        self.read_config32(offset) as u16
+        (self.read_config32(offset & !3) >> ((offset & 2) as u32 * 8)) as u16
     }
 
-    /// Write a 16-bit value to PCI config space.
+    /// Write a 16-bit value to PCI config space (read-modify-write).
     pub fn write_config16(&self, offset: u8, value: u16) {
-        self.write_config32(offset, value as u32);
+        let aligned = offset & !3;
+        let shift = (offset & 2) as u32 * 8;
+        let word = self.read_config32(aligned);
+        let masked = (word & !(0xFFFFu32 << shift)) | ((value as u32) << shift);
+        self.write_config32(aligned, masked);
     }
 
     /// Read an 8-bit value from PCI config space.
+    ///
+    /// The kernel config access is 32-bit aligned, so read the containing
+    /// word and shift.
     pub fn read_config8(&self, offset: u8) -> u8 {
-        self.read_config32(offset) as u8
+        (self.read_config32(offset & !3) >> ((offset & 3) as u32 * 8)) as u8
     }
 
-    /// Write an 8-bit value to PCI config space.
+    /// Write an 8-bit value to PCI config space (read-modify-write).
     pub fn write_config8(&self, offset: u8, value: u8) {
-        self.write_config32(offset, value as u32);
+        let aligned = offset & !3;
+        let shift = (offset & 3) as u32 * 8;
+        let word = self.read_config32(aligned);
+        let masked = (word & !(0xFFu32 << shift)) | ((value as u32) << shift);
+        self.write_config32(aligned, masked);
     }
 
-    /// Enable bus mastering.
-    pub fn enable_bus_master(&mut self) {
+    /// Enable bus mastering and memory space access.
+    pub fn enable_dma_and_memory(&mut self) {
         let cmd = self.read_config16(0x04);
-        self.write_config16(0x04, cmd | 0x0004);
-    }
-
-    /// Enable memory space access.
-    pub fn enable_memory_space(&mut self) {
-        let cmd = self.read_config16(0x04);
-        self.write_config16(0x04, cmd | 0x0002);
+        self.write_config16(0x04, cmd | 0x0002 | 0x0004);
     }
 
     /// Get BAR address.
@@ -140,33 +173,73 @@ impl PciDevice {
         self.bar_size[index]
     }
 
-    /// Get the MMIO BAR address for the common config space.
-    /// QEMU's modern virtio-pci puts common config on BAR 0.
-    pub fn common_bar(&self) -> Option<(u64, u64)> {
-        let addr = self.bar(0);
-        if addr != 0 && addr & 1 == 0 {
-            // Assume 4 KiB for the common config space.
-            return Some((addr, 0x1000));
+    /// Physical address of `loc` within a BAR, if the BAR is a valid MMIO BAR.
+    pub fn bar_phys(&self, loc: &BarLoc) -> Option<u64> {
+        let idx = loc.0 as usize;
+        if idx >= 6 {
+            return None;
         }
-        // Fall back to BAR 1.
-        let addr = self.bar(1);
-        let size = self.bar_size(1);
-        if addr != 0 && size != 0 && addr & 1 == 0 {
-            return Some((addr, size));
+        let addr = self.bar[idx];
+        // Bit 0 set means an I/O-port BAR, which we cannot MMIO-map.
+        if addr == 0 || addr & 1 != 0 {
+            return None;
         }
-        None
+        Some(addr + loc.1 as u64)
     }
 
-    /// Get the MMIO BAR address for the notification space.
-    /// QEMU's modern virtio-pci puts notify on BAR 1.
-    pub fn notify_bar(&self) -> Option<(u64, u64)> {
-        let addr = self.bar(1);
-        let size = self.bar_size(1);
-        if addr != 0 && size != 0 && addr & 1 == 0 {
-            Some((addr, size.min(0x1000)))
-        } else {
-            None
+    /// Walk the PCI capability list and parse the virtio capabilities.
+    pub fn parse_virtio_caps(&self) -> Option<VirtioCaps> {
+        let mut common: Option<BarLoc> = None;
+        let mut notify: Option<BarLoc> = None;
+        let mut notify_mult: u32 = 0;
+        let mut isr: Option<BarLoc> = None;
+        let mut device: Option<BarLoc> = None;
+
+        // Capability list pointer lives at 0x34 for header type 0.
+        if self.read_config8(0x34) == 0 && self.read_config16(0x06) & 0x0010 == 0 {
+            // No capability list (status register bit 4 clear).
+            return None;
         }
+
+        let mut cap_offset = self.read_config8(0x34);
+        let mut hops = 0;
+        while cap_offset != 0 && hops < 48 {
+            hops += 1;
+            if self.read_config8(cap_offset) != PCI_CAP_ID_VNDR {
+                cap_offset = self.read_config8(cap_offset + 1);
+                continue;
+            }
+
+            // VirtioPciCap layout:
+            // 0: cap_vndr, 1: cap_next, 2: cap_len, 3: cfg_type,
+            // 4: bar, 8: offset (u32), 12: length (u32).
+            let cfg_type = self.read_config8(cap_offset + 3);
+            let bar = self.read_config8(cap_offset + 4);
+            let offset = self.read_config32(cap_offset + 8);
+            let length = self.read_config32(cap_offset + 12);
+
+            match cfg_type {
+                cap_type::COMMON_CFG => common = Some((bar, offset, length)),
+                cap_type::NOTIFY_CFG => {
+                    notify = Some((bar, offset, length));
+                    // notify_off_multiplier follows the 16-byte cap struct.
+                    notify_mult = self.read_config32(cap_offset + 16);
+                }
+                cap_type::ISR_CFG => isr = Some((bar, offset, length)),
+                cap_type::DEVICE_CFG => device = Some((bar, offset, length)),
+                _ => {}
+            }
+
+            cap_offset = self.read_config8(cap_offset + 1);
+        }
+
+        Some(VirtioCaps {
+            common: common?,
+            notify: notify?,
+            notify_off_multiplier: if notify_mult == 0 { 1 } else { notify_mult },
+            isr,
+            device,
+        })
     }
 }
 
