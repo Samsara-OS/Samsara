@@ -12,7 +12,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use driver_common::{BlockDevice, CharDevice};
+use driver_common::{BlockDevice, CharDevice, NetDevice};
 
 struct DevDir {
     devices: Spinlock<BTreeMap<String, VnodeRef>>,
@@ -20,6 +20,9 @@ struct DevDir {
     /// device handles, not vnodes, and filtering vnodes after the fact has no
     /// sound downcast available on trait objects.
     blocks: Spinlock<BTreeMap<String, Arc<dyn BlockDevice>>>,
+    /// Network interfaces, kept out of the block registry so filesystem
+    /// probes never mistake a NIC for a mount target.
+    nics: Spinlock<BTreeMap<String, Arc<dyn NetDevice>>>,
 }
 
 /// A vnode wrapping one registered character device.
@@ -585,6 +588,7 @@ pub fn new_root() -> VnodeRef {
     let dir = Arc::new(DevDir {
         devices: Spinlock::new(BTreeMap::new()),
         blocks: Spinlock::new(BTreeMap::new()),
+        nics: Spinlock::new(BTreeMap::new()),
     });
     *DEV_DIR.lock() = Some(dir.clone());
     dir
@@ -1049,6 +1053,42 @@ pub fn register_block(name: &str, dev: Arc<dyn BlockDevice>) -> Result<(), FsErr
     devs.insert(String::from(name), Arc::new(BlockDeviceNode { dev: Arc::clone(&dev) }));
     dir.blocks.lock().insert(String::from(name), dev);
     Ok(())
+}
+
+/// Register a network interface instance under `name`.
+///
+/// NICs live in their own registry: they are neither character nor block
+/// devices, and putting them in the block registry would let filesystem
+/// probes treat them as mount targets.
+pub fn register_nic(name: &str, dev: Arc<dyn NetDevice>) -> Result<(), FsError> {
+    let guard = DEV_DIR.lock();
+    let dir = guard.as_ref().ok_or(FsError::NotFound)?;
+    let mut nics = dir.nics.lock();
+    if nics.contains_key(name) {
+        return Err(FsError::Exists);
+    }
+    let info = dev.device_info();
+    crate::log::kdebug!(
+        "devfs: registered /dev/{} (net, {})",
+        name,
+        info.name
+    );
+    nics.insert(String::from(name), dev);
+    Ok(())
+}
+
+/// Every registered network interface, with its `/dev` name.
+pub fn net_devices() -> Vec<(String, Arc<dyn NetDevice>)> {
+    let guard = DEV_DIR.lock();
+    let dir = match guard.as_ref() {
+        Some(d) => d,
+        None => return Vec::new(),
+    };
+    let nics = dir.nics.lock();
+    nics
+        .iter()
+        .map(|(name, dev)| (name.clone(), Arc::clone(dev)))
+        .collect()
 }
 
 /// Every registered block device, with its `/dev` name.

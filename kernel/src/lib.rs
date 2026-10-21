@@ -25,7 +25,7 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use driver_common::{BlockDevice, CharDevice, Vnode, VnodeRef};
+use driver_common::{BlockDevice, CharDevice, NetDevice, Vnode, VnodeRef};
 
 pub mod abi;
 pub mod bootfs;
@@ -663,6 +663,18 @@ pub extern "Rust" fn vfs_devfs_register_block(name: &str, dev: *mut ()) -> Resul
     // via `Box::into_raw`. The box is consumed and the `Arc` adopted.
     let boxed = unsafe { Box::from_raw(dev as *mut Arc<dyn BlockDevice>) };
     crate::vfs::devfs::register_block(name, *boxed).map_err(|e| e.into())
+}
+
+/// Register a driver-provided network interface into devfs at `name`.
+///
+/// `dev` must be a `Box::into_raw`'d `Arc<dyn NetDevice>` produced by the
+/// driver.
+#[no_mangle]
+pub extern "Rust" fn vfs_devfs_register_net(name: &str, dev: *mut ()) -> Result<(), i32> {
+    // SAFETY: `dev` must be a `Box<Arc<dyn NetDevice>>` produced by the driver
+    // via `Box::into_raw`. The box is consumed and the `Arc` adopted.
+    let boxed = unsafe { Box::from_raw(dev as *mut Arc<dyn NetDevice>) };
+    crate::vfs::devfs::register_nic(name, *boxed).map_err(|e| e.into())
 }
 
 /// Time functions for drivers
