@@ -28,7 +28,7 @@ use alloc::vec::Vec;
 use spin::Mutex;
 
 use driver_common::{DriverError, DriverResult, map_device_mmio, ticks, timer_hz};
-use core::sync::atomic::{AtomicUsize, Ordering};
+
 
 use crate::dma::DmaBuf;
 use crate::pci::PciDevice;
@@ -78,10 +78,6 @@ pub struct Controller {
     pub(crate) admin_queue: Mutex<Queue>,
     /// I/O commands: one in flight, under the mutex, forever.
     pub(crate) io_queue: Mutex<Queue>,
-    /// Diagnostic: TaskId of the last task observed holding io_queue (0 if none).
-    /// Written under the io_queue lock so it is always consistent with the lock state.
-    io_queue_holder: AtomicUsize,
-
     /// Namespaces the controller reports.
     ns_count: AtomicU32,
     /// `MDTS` as reported: maximum transfer in `mps_min`-byte units, 0 = the
@@ -180,7 +176,6 @@ impl Controller {
                 1,
                 caps.io_depth(),
             )?),
-            io_queue_holder: AtomicUsize::new(0),
             ns_count: AtomicU32::new(0),
             mdts: AtomicU32::new(0),
         });

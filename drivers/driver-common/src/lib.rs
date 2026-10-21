@@ -499,11 +499,6 @@ pub fn millis() -> u64 {
     unsafe { time_millis() }
 }
 
-/// ID of the task currently executing on this CPU, or 0 if in scheduler context.
-pub fn current_task_id() -> usize {
-    unsafe { time_current_task_id() }
-}
-
 /// File type classification for a vnode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -1111,6 +1106,4 @@ extern "Rust" {
     pub fn time_timer_hz() -> u64;
     /// Get current uptime in milliseconds (TSC-based when calibrated)
     pub fn time_millis() -> u64;
-    /// ID of the task currently executing on this CPU, or 0 if scheduler context.
-    pub fn time_current_task_id() -> usize;
 }
