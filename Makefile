@@ -84,7 +84,7 @@ all: iso
 #                        because they are things a desktop offers, and a build
 #                        that wants a terminal and no decorations should not have
 #                        to know what the menu is built from.
-CAPS ?= terminal userland sysinfo x11clock x11eyes
+CAPS ?= terminal userland sysinfo x11clock x11eyes netstack
 
 PORTS_RESOLVE := ./ports-resolve.py
 PORT_CAPS    := $(addprefix --cap ,$(CAPS))
