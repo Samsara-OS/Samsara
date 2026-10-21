@@ -161,10 +161,11 @@ impl Namespace {
             prp2: plan.prp2,
         };
 
-        let mut queue = self.controller.io_queue.lock();
-        queue.submit_cmd(&submission)?;
-        let completion = queue.next_completion()?;
-        drop(queue);
+        let completion = {
+            let mut queue = self.controller.io_queue.lock();
+            queue.submit_cmd(&submission)?;
+            queue.next_completion()
+        }?;
 
         if !completion.is_success() {
             driver_common::kerror!(
@@ -284,10 +285,11 @@ impl BlockDevice for Namespace {
         // A flush command through the I/O queue: the controller commits every
         // write up to its current SQ head. Waiting for the completion makes
         // the call synchronous-correct, not a fire-and-forget hint.
-        let mut queue = self.controller.io_queue.lock();
-        queue.submit_cmd(&FlushCommand { nsid: self.nsid })?;
-        let completion = queue.next_completion()?;
-        drop(queue);
+        let completion = {
+            let mut queue = self.controller.io_queue.lock();
+            queue.submit_cmd(&FlushCommand { nsid: self.nsid })?;
+            queue.next_completion()
+        }?;
         if !completion.is_success() {
             return Err(DriverError::IoError);
         }
