@@ -18,7 +18,7 @@ extern crate alloc;
 use core::hint::spin_loop;
 use core::time::Duration;
 
-use driver_common::{DriverError, DriverResult, millis, ticks, timer_hz};
+use driver_common::{DriverError, DriverResult, millis, timer_hz};
 
 use crate::dma::DmaBuf;
 use crate::spec;
@@ -90,7 +90,7 @@ impl SqEntry {
     /// The packed opcode/CID word (CDW0): opcode in bits 0..7, CID in 16..31.
     #[inline]
     pub fn cdw0(&mut self, opcode: u8, cid: u16) {
-        self.u32_at(0x00, (opcode as u32) | ((cid as u32) << 16));
+        self.u32_at(0, (opcode as u32) | ((cid as u32) << 16));
     }
 }
 
@@ -210,14 +210,7 @@ impl Command for ReadWriteCommand {
         entry.u32_at(0x28, self.start_lba as u32);
         entry.u32_at(0x2c, (self.start_lba >> 32) as u32);
         // CDW12: NLB (blocks - 1) in bits 0..15. FUA/LR/PRINFO all zero.
-        entry.u32_at(0x30, (self.num_lbars_rm1()) as u32);
-    }
-}
-
-impl ReadWriteCommand {
-    #[inline]
-    fn num_lbars_rm1(&self) -> u16 {
-        (self.num_lbas as u16).wrapping_sub(1)
+        entry.u32_at(0x30, (self.num_lbas as u16).wrapping_sub(1) as u32);
     }
 }
 
@@ -271,10 +264,7 @@ pub(crate) fn mmio_write64(virt: u64, offset: usize, value: u64) {
     unsafe { core::ptr::write_volatile((virt + offset as u64) as *mut u64, value) }
 }
 
-/// Monotonic-ms deadline `secs` seconds out, saturating. Uses `millis()`
-/// (TSC-based when calibrated) rather than `ticks()` so the deadline keeps
-/// advancing even if the CPU that owns the global tick is stalled in an
-/// interrupt-masked region (e.g. spinning inside `next_completion` itself).
+/// Tick deadline `secs` seconds out, saturating.
 #[inline]
 fn deadline_from(secs: u64) -> u64 {
     millis().saturating_add(secs.saturating_mul(1000))
@@ -358,10 +348,7 @@ impl Queue {
     /// Copy a packed command into the SQ at the tail, advance the tail modulo
     /// depth, and ring the SQ tail doorbell — in that order; the doorbell is
     /// what tells the controller the entry exists.
-    ///
-    /// Returns the CQ head and phase at submission time, so the caller can
-    /// poll for the completion without holding the queue mutex.
-    pub fn submit_cmd(&mut self, command: &impl Command) -> DriverResult<(usize, u8)> {
+    pub fn submit_cmd(&mut self, command: &impl Command) -> DriverResult<()> {
         let mut entry = SqEntry::new();
         command.fill(&mut entry);
 
@@ -379,86 +366,17 @@ impl Queue {
         self.sq_tail += 1;
         self.sq_tail %= self.depth;
         mmio_write32(self.doorbells, spec::SQ_TAIL_DOORBELL, self.sq_tail as u32);
-        Ok((self.cq_head, self.cq_phase))
-    }
-
-    /// Poll the CQ phase at `cq_head` without holding the queue mutex.
-    /// Returns `Ok(true)` when a new completion is available, `Err(Timeout)`
-    /// if the deadline passes first. The caller is responsible for ensuring
-    /// no other task submits to this queue while polling (the one-in-flight
-    /// invariant).
-    pub fn poll_completion(&self, cq_head: usize, cq_phase: u8) -> DriverResult<()> {
-        let deadline = deadline_from(COMPLETION_TIMEOUT.as_secs());
-
-        loop {
-            // SAFETY: head is in [0, depth) and the CQ DmaBuf holds
-            // `depth * CQ_ENTRY_SIZE` bytes.
-            let dw3_bytes: &[u8; 4] = unsafe {
-                &*(
-                    self.cq.as_slice()
-                        .as_ptr()
-                        .add(cq_head * spec::CQ_ENTRY_SIZE + spec::CQE_DW3_OFF)
-                        as *const [u8; 4]
-                )
-            };
-            let dw3 = u32::from_le_bytes(*dw3_bytes);
-
-            if spec::cqe_phase(dw3) == cq_phase {
-                return Ok(());
-            }
-
-            if millis() >= deadline {
-                return Err(DriverError::Timeout);
-            }
-            spin_loop();
-        }
-    }
-
-    /// Take the completion at `cq_head`, advance the head, and ring the CQ
-    /// head doorbell. Must be called with the queue mutex held. `cq_head`
-    /// must match `self.cq_head` (another task must not have consumed the
-    /// completion in the meantime).
-    pub fn take_completion(&mut self, cq_head: usize) -> DriverResult<Completion> {
-        if self.cq_head != cq_head {
-            return Err(DriverError::IoError);
-        }
-
-        let head_off = cq_head * spec::CQ_ENTRY_SIZE;
-        let slice = self.cq.as_slice();
-        let dw3_bytes: &[u8; 4] = unsafe {
-            &*(
-                slice
-                    .as_ptr()
-                    .add(head_off + spec::CQE_DW3_OFF)
-                    as *const [u8; 4]
-            )
-        };
-        let dw3 = u32::from_le_bytes(*dw3_bytes);
-
-        let completion = Completion {
-            result: le32(slice, head_off + spec::CQE_RESULT_OFF),
-            sq_id: spec::cqe_sqid(le32(slice, head_off + spec::CQE_DW2_OFF)),
-            sq_head: spec::cqe_sqhead(le32(slice, head_off + spec::CQE_DW2_OFF)),
-            cid: spec::cqe_cid(dw3),
-            status: spec::cqe_status(dw3),
-        };
-
-        self.cq_head += 1;
-        if self.cq_head == self.depth {
-            self.cq_head = 0;
-            self.cq_phase ^= 1;
-        }
-
-        mmio_write32(self.doorbells, spec::CQ_HEAD_DOORBELL, self.cq_head as u32);
-        Ok(completion)
+        Ok(())
     }
 
     /// Wait for the next completion in phase order, take it, advance the head,
     /// and ring the CQ head doorbell. Fails with [`DriverError::Timeout`] if
     /// the controller stays silent past [`COMPLETION_TIMEOUT`].
     ///
-    /// The queue mutex must be held for the entire call. Used by the admin
-    /// queue during single-threaded bring-up.
+    /// The queue mutex must be held for the entire call. Uses `millis()` (TSC
+    /// based when calibrated) rather than `ticks()` so the deadline keeps
+    /// advancing even if the CPU that owns the global tick is stalled in an
+    /// interrupt-masked region.
     pub fn next_completion(&mut self) -> DriverResult<Completion> {
         let deadline = deadline_from(COMPLETION_TIMEOUT.as_secs());
 

@@ -161,19 +161,11 @@ impl Namespace {
             prp2: plan.prp2,
         };
 
-        // Submit under the lock, then release it for the completion wait.
-        // This prevents the lock from being held across a context switch,
-        // which would wedge the system if the task is descheduled while
-        // holding it.
-        let mut queue = self.controller.io_queue.lock();
-        let (cq_head, cq_phase) = queue.submit_cmd(&submission)?;
-        drop(queue);
-        let mut queue = self.controller.io_queue.lock();
-        queue.poll_completion(cq_head, cq_phase)?;
-        drop(queue);
-        let mut queue = self.controller.io_queue.lock();
-        let completion = queue.take_completion(cq_head)?;
-        drop(queue);
+        let completion = {
+            let mut queue = self.controller.io_queue.lock();
+            queue.submit_cmd(&submission)?;
+            queue.next_completion()
+        }?;
 
         if !completion.is_success() {
             driver_common::kerror!(
@@ -293,15 +285,11 @@ impl BlockDevice for Namespace {
         // A flush command through the I/O queue: the controller commits every
         // write up to its current SQ head. Waiting for the completion makes
         // the call synchronous-correct, not a fire-and-forget hint.
-        let mut queue = self.controller.io_queue.lock();
-        let (cq_head, cq_phase) = queue.submit_cmd(&FlushCommand { nsid: self.nsid })?;
-        drop(queue);
-        let mut queue = self.controller.io_queue.lock();
-        queue.poll_completion(cq_head, cq_phase)?;
-        drop(queue);
-        let mut queue = self.controller.io_queue.lock();
-        let completion = queue.take_completion(cq_head)?;
-        drop(queue);
+        let completion = {
+            let mut queue = self.controller.io_queue.lock();
+            queue.submit_cmd(&FlushCommand { nsid: self.nsid })?;
+            queue.next_completion()
+        }?;
         if !completion.is_success() {
             return Err(DriverError::IoError);
         }
