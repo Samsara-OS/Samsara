@@ -11,7 +11,6 @@
 
 extern crate alloc;
 
-use core::ptr;
 use core::sync::atomic::Ordering;
 
 use alloc::string::String;
@@ -39,10 +38,6 @@ const RX_BUF_SIZE: usize = 2048 + NET_HDR_SIZE;
 // ---------------------------------------------------------------------------
 
 /// An RX buffer pre-submitted to the device, with its descriptor index.
-///
-/// Raw pointers are used because the buffer's virtual address is derived
-/// from a physical DMA allocation. The buffer is only accessed from the
-/// driver's own context, so `Send`/`Sync` are implemented manually.
 struct RxBuf {
     phys: u64,
     virt: *mut u8,
@@ -95,8 +90,6 @@ impl NetDeviceInner {
         for qi in 0..16u16 {
             match virtio.setup_queue(qi) {
                 Ok(q) => {
-                    let qsize = q.lock().max_size;
-                    driver_common::kdebug!("netd: queue {} available (size={})", qi, qsize);
                     if rx_queue.is_none() {
                         rx_queue = Some(q);
                     } else if tx_queue.is_none() {
@@ -113,7 +106,6 @@ impl NetDeviceInner {
 
         let rx_queue = rx_queue.ok_or(DriverError::NotFound)?;
         let tx_queue = tx_queue.ok_or(DriverError::NotFound)?;
-        driver_common::kdebug!("netd: rx and tx queues found");
 
         // Read MAC and MTU from device config space.
         let mac = virtio.mac_address();
@@ -123,8 +115,9 @@ impl NetDeviceInner {
         let mut rx_bufs = Vec::with_capacity(RX_BUF_COUNT);
         let mut free_rx_desc: Vec<u16> = Vec::with_capacity(RX_BUF_COUNT);
 
+        let rxq = rx_queue.clone();
         for i in 0..RX_BUF_COUNT {
-            let buf = Self::rx_buf_new(RX_BUF_SIZE, i as u16, &virtio, &rx_queue)?;
+            let buf = Self::rx_buf_new(RX_BUF_SIZE, i as u16, &virtio, &rxq)?;
             free_rx_desc.push(buf.desc_index);
             rx_bufs.push(buf);
         }
@@ -189,44 +182,8 @@ impl NetDeviceInner {
     ) -> DriverResult<()> {
         let mut rxq = rx_queue.lock();
         for buf in bufs.iter() {
-            rxq.submit(virtio.regs(), buf.desc_index);
+            rxq.submit(virtio.notify_regs(), buf.desc_index);
         }
-        Ok(())
-    }
-
-    /// Re-submit a single RX buffer after its data has been consumed.
-    fn resubmit_rx_buf(&self, buf: RxBuf) -> DriverResult<()> {
-        // Rewrite the descriptor (device may have modified it).
-        let desc = crate::virtio::Desc {
-            addr: buf.payload_phys(),
-            len: (buf.len - NET_HDR_SIZE) as u32,
-            flags: desc_flags::WRITE,
-            next: 0,
-        };
-        self.rx_queue.lock().write_desc(buf.desc_index, &desc);
-
-        // Put the descriptor back in the free pool.
-        {
-            let mut free = self.free_rx_desc.lock();
-            free.push(buf.desc_index);
-        }
-
-        // Re-allocate with the same descriptor index.
-        let new_buf = RxBuf {
-            phys: buf.phys,
-            virt: buf.virt,
-            len: buf.len,
-            desc_index: buf.desc_index,
-        };
-        // Don't free the old buffer's memory.
-        core::mem::forget(buf);
-
-        // Submit to device.
-        self.rx_queue.lock().submit(self.virtio.regs(), new_buf.desc_index);
-
-        // Add to pool.
-        self.rx_bufs.lock().push(new_buf);
-
         Ok(())
     }
 }
@@ -305,7 +262,10 @@ impl NetDevice for NetDeviceInner {
         });
 
         // Submit to device.
-        self.tx_queue.lock().submit(self.virtio.regs(), desc_index);
+        self.tx_queue.lock().submit(
+            self.virtio.notify_regs(),
+            desc_index,
+        );
 
         Ok(copy_len)
     }
@@ -349,7 +309,10 @@ impl NetDevice for NetDeviceInner {
                     next: 0,
                 };
                 self.rx_queue.lock().write_desc(new_buf.desc_index, &desc);
-                self.rx_queue.lock().submit(self.virtio.regs(), new_buf.desc_index);
+                self.rx_queue.lock().submit(
+                    self.virtio.notify_regs(),
+                    new_buf.desc_index,
+                );
 
                 self.rx_bufs.lock().push(new_buf);
 
