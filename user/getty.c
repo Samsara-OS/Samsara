@@ -374,6 +374,19 @@ int main(int argc, char **argv)
 	signal(SIGINT, SIG_IGN);
 	signal(SIGQUIT, SIG_IGN);
 
+	/* Become a session of our own before touching the terminal. A task the
+	 * kernel spawns starts with no session and no process group, and the tty
+	 * claim below records the claimant's own ids as the terminal's session and
+	 * foreground group: claiming while they are still zero parks the whole
+	 * session in "nothing", after which bash's job-control calls fail (a
+	 * getpgid of a groupless task reads ESRCH, and the tty's session check
+	 * refuses every caller). `ptyprobe` runs the same idiom and documents why:
+	 * setsid() before the tty is made controlling, or TIOCSCTTY fails to mean
+	 * anything. Best effort: if this task already leads a session there is
+	 * nothing to fix and claiming still goes ahead. */
+	if (setsid() < 0)
+		fprintf(stderr, "getty: setsid: %s\n", strerror(errno));
+
 	/* `-n`/`--login` is accepted and ignored: a real getty takes it to mean
 	 * "do not prompt for a username", and this one has no autologin to offer.
 	 * Accepting it is better than refusing to start over it. */

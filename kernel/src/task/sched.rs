@@ -2581,12 +2581,16 @@ pub fn setpgid(target: usize, pgid: u32) -> bool {
         Some(t) => (t.sid, t.pgid),
         None => return false,
     };
-    // Only the process itself or its parent may move it.
+    // Only the process itself or its parent may move it. The check is the
+    // target's parent against the caller, not the other way round: reading
+    // `p.parent == Some(target)` asked whether the caller's own parent were
+    // the target, which permitted a child to move its parent and refused a
+    // parent moving its child -- the exact direction job control needs.
     if target != cur {
         let parent = g
             .tasks
-            .get(&TaskId(cur))
-            .map(|p| p.parent == Some(TaskId(target)))
+            .get(&TaskId(target))
+            .map(|p| p.parent == Some(TaskId(cur)))
             .unwrap_or(false);
         if !parent {
             return false;
