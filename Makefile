@@ -143,6 +143,84 @@ endef
 
 $(foreach p,$(PORT_NAMES),$(eval $(call PORT_FORCE_RULE,$(p))))
 
+# The C programs: init, getty, mkpasswd, lwipd and fontdraw. All five link the
+# same way against the mlibc sysroot -- freestanding, static-PIE, the raw
+# syscall bound with --defsym because mlibc's <unistd.h> does not export the
+# raw entry, and the __dso_handle anchor supplied explicitly because a
+# freestanding link does not get the anchor a hosted toolchain injects -- so
+# the flags live here once. This replaced the per-program build scripts in
+# user/ (user/build-*.sh, now deleted): with one place for the flags, the
+# per-program knowledge that survives is just each program's sources and
+# libraries, and a future package per program carries those two rows.
+SYSROOT_USR := build/sysroot/usr
+MLIBC_LIB   := $(SYSROOT_USR)/lib/x86_64-pc-samsara
+MLIBC_HDRS  := build/mlibc-src/subprojects/freestnd-c-hdrs/x86_64/include
+MLIBC_CC    := clang --target=x86_64-pc-samsara \
+               -ffreestanding -nostdlib -static-pie -fPIE \
+               -fno-builtin -D_GNU_SOURCE -O2 -nostdinc
+MLIBC_LINK  := -Wl,--image-base=0x110000 -Wl,--defsym=syscall=__do_syscall4 -Wl,--build-id=none
+
+# The kernel loader rejects an image that starts at or below the first page,
+# which is why every link below carries the same --image-base.
+
+# Loud failure for the one prerequisite every rule here needs. When the sysroot
+# is there make sees the file and skips this; when it is not, this says what is
+# missing instead of a compiler error hollowly naming libc.a.
+$(MLIBC_LIB)/libc.a:
+	@echo "user: no mlibc sysroot at $(MLIBC_LIB) -- run 'make' (the default CAPS builds the ports) or 'make mlibc' first" >&2
+	@exit 1
+
+build/anchor.c:
+	@mkdir -p build
+	@printf 'void *__dso_handle = 0;\n' > $@
+
+# init, the first program to run, and the one that writes the system's
+# configuration files. It embeds three data blobs as object code: the keyboard
+# database, the fontconfig search and system font, and the xkb keymaps -- all
+# generated into user/ by user/gen-*.py.
+target/user-init.elf: user/init.c user/xkb-data.c user/font-data.c build/anchor.c | $(MLIBC_LIB)/libc.a
+	$(MLIBC_CC) -isystem $(SYSROOT_USR)/include -isystem $(MLIBC_HDRS) -o $@ \
+	    user/init.c user/xkb-data.c user/font-data.c build/anchor.c \
+	    $(MLIBC_LIB)/crt1.o $(MLIBC_LIB)/libc.a $(MLIBC_LINK)
+
+# The login prompt, and the password hasher that goes with it.
+target/user-getty.elf: user/getty.c build/anchor.c | $(MLIBC_LIB)/libc.a
+	$(MLIBC_CC) -isystem $(SYSROOT_USR)/include -isystem $(MLIBC_HDRS) -o $@ \
+	    user/getty.c build/anchor.c \
+	    $(MLIBC_LIB)/crt1.o $(MLIBC_LIB)/libc.a $(MLIBC_LINK)
+
+target/user-mkpasswd.elf: user/mkpasswd.c build/anchor.c | $(MLIBC_LIB)/libc.a
+	$(MLIBC_CC) -isystem $(SYSROOT_USR)/include -isystem $(MLIBC_HDRS) -o $@ \
+	    user/mkpasswd.c build/anchor.c \
+	    $(MLIBC_LIB)/crt1.o $(MLIBC_LIB)/libc.a $(MLIBC_LINK)
+
+# lwipd, the userspace network stack daemon, linked against the lwip port's
+# archive. Its POSIX face is mlibc's socket layer over that archive; the
+# archive is what the netstack capability builds.
+target/user-lwipd.elf: user/lwipd.c build/anchor.c | $(MLIBC_LIB)/libc.a
+	$(MLIBC_CC) -isystem $(SYSROOT_USR)/include -isystem $(MLIBC_HDRS) -o $@ \
+	    user/lwipd.c build/anchor.c \
+	    $(MLIBC_LIB)/crt1.o $(MLIBC_LIB)/liblwip.a $(MLIBC_LIB)/libc.a $(MLIBC_LINK)
+
+# The face of the shipped fonts, drawn for eyeballing font work rather than
+# for any run of the machine. The -D_DEFAULT_SOURCE and freetype2 include come
+# straight from what the program includes; the X stack it links is what the
+# xsession and font ports put in the sysroot.
+target/user-fontdraw.elf: user/fontdraw.c build/anchor.c | $(MLIBC_LIB)/libc.a
+	$(MLIBC_CC) -D_DEFAULT_SOURCE -isystem $(SYSROOT_USR)/include/freetype2 \
+	    -isystem $(SYSROOT_USR)/include -isystem $(MLIBC_HDRS) -o $@ \
+	    user/fontdraw.c build/anchor.c \
+	    -Wl,--start-group \
+	    $(MLIBC_LIB)/libXft.a $(MLIBC_LIB)/libfontconfig.a \
+	    $(MLIBC_LIB)/libfreetype.a $(MLIBC_LIB)/libz.a \
+	    $(MLIBC_LIB)/libexpat.a $(MLIBC_LIB)/libXrender.a \
+	    $(MLIBC_LIB)/libX11.a $(MLIBC_LIB)/libxcb.a \
+	    $(MLIBC_LIB)/libXau.a $(MLIBC_LIB)/libXdmcp.a \
+	    $(MLIBC_LIB)/libxkbfile.a \
+	    $(MLIBC_LIB)/libm.a \
+	    -Wl,--end-group \
+	    $(MLIBC_LIB)/crt1.o $(MLIBC_LIB)/libc.a $(MLIBC_LINK)
+
 # Build fbterm into a standalone ISO without disturbing the default build.
 # Kept for bisecting: a boot that misbehaves with fbterm can be compared
 # against one that only has the kernel console.
@@ -174,7 +252,12 @@ fbterm-run: build/.fbterm.stamp   # bisecting against a kernel-console-only boot
 # ninja and a freestanding clang -- which the mlibc port already required.
 # Every port the manifest selected, as a prerequisite. `$(PORT_STAMPS)` is the
 # resolved set, so a configuration that asks for fewer ports builds fewer.
-user-bins: $(PORT_STAMPS)
+# Each C-program rule above builds its image here rather than in a per-program
+# script, so a source edit rebuilds its image in the same pass.
+C_PROGRAMS := target/user-init.elf target/user-getty.elf \
+              target/user-mkpasswd.elf target/user-lwipd.elf \
+              target/user-fontdraw.elf
+user-bins: $(PORT_STAMPS) $(C_PROGRAMS)
 	cd user && CARGO_TARGET_DIR="$(CURDIR)/target/user" cargo build --release --target x86_64-unknown-none --examples --bins
 	@# The data tables the C programs embed: the fonts, the twm configuration
 	@# and the xkb keymaps. All three are generated by the user/gen-*.py
@@ -190,23 +273,12 @@ user-bins: $(PORT_STAMPS)
 	    target/user/x86_64-unknown-none/release/examples/$$b target/user-$$b.elf; done
 	@for b in $(USER_SERVERS); do cp \
 	    target/user/x86_64-unknown-none/release/$$b target/user-$$b.elf; done
-	@# Programs linked against mlibc rather than built by cargo, because they need
-	@# the C library: the password hasher, init and getty, lwipd and the session
-	@# starter's pair. They are
-	@# not cargo targets and so are not in any of the copy loops above; each build
-	@# script writes target/user-<name>.elf directly. The Rust programs cannot be
-	@# written this way because they do not link mlibc at all.
-	@sh user/build-mkpasswd.sh
-	@sh user/build-init.sh
-	@sh user/build-getty.sh
-	@# lwipd, the userspace network stack daemon: linked against mlibc and the
-	@# lwip port's archive. The packer installs it at /bin/lwipd and init
-	@# spawns it as a service before any login shell can ask for a socket.
-	@sh user/build-lwipd.sh
+	@# The Rust programs cannot be written this way because they do not link
+	@# mlibc at all; the C programs have their rules above, near the port stamps.
+	@# The session starter's pair still comes from the two scripts it used --
+	@# moving them to the ports tree is the next commit.
 	@sh user/build-xrootblue.sh
-	@sh user/build-fontdraw.sh
 	@sh user/build-xinit.sh
-	@sh user/build-getty.sh
 	@# fbterm is a ported C++ program built by ports/fbterm/build.sh against the
 	@# mlibc sysroot, not a cargo target, so it is copied into place here. The
 	@# kernel starts it as the system terminal, and the packer expects it.
