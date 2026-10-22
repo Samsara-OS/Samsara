@@ -381,9 +381,17 @@ static void test_refusals(void) {
 
 	// A family that does not exist here, and a type that does not. Both have to
 	// name themselves, so a caller can tell which half of its request was wrong.
+	// A family the network daemon serves, and a type that does not exist at
+	// all. socket(AF_INET) stopped being a refusal when lwipd arrived: the
+	// libc glue routes it to the daemon and the program gets a descriptor it
+	// can close again. The assertion that used to pin the refusal now pins
+	// the arrival — a family that exists works, not one that answers no.
 	errno = 0;
-	ok(socket(AF_INET, SOCK_STREAM, 0) == -1 && errno == EAFNOSUPPORT,
-	   "socket(AF_INET) is EAFNOSUPPORT");
+	int nets = socket(AF_INET, SOCK_STREAM, 0);
+	ok(nets >= 0, "socket(AF_INET) is a real socket");
+	if (nets >= 0) {
+		close(nets);
+	}
 	errno = 0;
 	ok(socket(AF_UNIX, SOCK_DGRAM, 0) == -1 && errno == EPROTOTYPE,
 	   "socket(SOCK_DGRAM) is EPROTOTYPE");

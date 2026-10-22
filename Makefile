@@ -198,6 +198,11 @@ user-bins: $(PORT_STAMPS)
 	@# lwip port's archive. The packer installs it at /bin/lwipd and init
 	@# spawns it as a service before any login shell can ask for a socket.
 	@sh user/build-lwipd.sh
+	@# The reachability proofs, built exactly as the daemon is: the AF_INET
+	@# face is beyond libc's border, so these two need nothing but libc --
+	@# which is what they exist to demonstrate.
+	@sh user/build-httptest.sh
+	@sh user/build-fetchtest.sh
 	@sh user/build-xrootblue.sh
 	@sh user/build-fonttest.sh
 	@sh user/build-fontdraw.sh

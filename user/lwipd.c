@@ -799,6 +799,22 @@ static void *session_thread(void *arg) {
 		// ---- RECV --------------------------------------------------------
 		if (tag == F_RC) {
 			unsigned maxlen = (unsigned)get_u32be(body);
+			// Frame extension: a second byte carrying bit 0 = "don't wait"
+			// (POSIX MSG_DONTWAIT). Honoured by flipping the netconn into
+			// nonblocking mode for the duration of this one fetch — safe,
+			// because the session thread is the netconn's only user — and
+			// restored before the reply, so the socket's own state is
+			// exactly as the caller left it.
+			unsigned xflags = (plen >= 5) ? body[4] : 0;
+			int was_nonblocking = netconn_is_nonblocking(s.conn);
+			if (xflags & 1) {
+				netconn_set_nonblocking(s.conn, 1);
+			}
+			// recvout: the successful-or-eof result and its length, so the
+			// restore happens once around both protocol paths.
+			err_t recvout = ERR_OK;
+			struct netbuf *recvout_nb = NULL;
+			struct pbuf *recvout_p = NULL;
 			if (maxlen > MAX_PAYLOAD) {
 				maxlen = MAX_PAYLOAD;
 			}
@@ -807,12 +823,10 @@ static void *session_thread(void *arg) {
 			ip_addr_t from;
 			IP_ADDR4(&from, 0, 0, 0, 0);
 			u16_t from_port = 0;
-			struct netbuf *nb = NULL;
-			struct pbuf *p = NULL;
-			err_t e;
 			if (NETCONNTYPE_GROUP(s.conn->type) == NETCONN_TCP) {
 				for (;;) {
-					e = netconn_recv_tcp_pbuf(s.conn, &p);
+					recvout_p = NULL;
+					err_t e = netconn_recv_tcp_pbuf(s.conn, &recvout_p);
 					if (e == ERR_TIMEOUT) {
 						if (!blocked_probe(fd, &q)) {
 							dead = 1;
@@ -820,26 +834,29 @@ static void *session_thread(void *arg) {
 						}
 						continue;
 					}
+					recvout = e;
 					break;
 				}
 				if (dead) {
 					break;
 				}
-				if (e == ERR_CLSD || e == ERR_CONN) {
+				if (recvout == ERR_CLSD || recvout == ERR_CONN) {
 					// FIN: this read returns zero bytes, and every
 					// later one should too; poll(2) says the same.
 					s.peer_gone = 1;
 					err = 0;
-				} else if (e != ERR_OK) {
-					err = lwip_errno(e);
+				} else if (recvout != ERR_OK) {
+					err = lwip_errno(recvout);
 				} else {
+					struct pbuf *p = recvout_p;
 					n = (maxlen < p->tot_len) ? maxlen : p->tot_len;
 					pbuf_copy_partial(p, buf, (u16_t)n, 0);
 					pbuf_free(p);
 				}
 			} else {
 				for (;;) {
-					e = netconn_recv(s.conn, &nb);
+					recvout_nb = NULL;
+					err_t e = netconn_recv(s.conn, &recvout_nb);
 					if (e == ERR_TIMEOUT) {
 						if (!blocked_probe(fd, &q)) {
 							dead = 1;
@@ -847,20 +864,25 @@ static void *session_thread(void *arg) {
 						}
 						continue;
 					}
+					recvout = e;
 					break;
 				}
 				if (dead) {
 					break;
 				}
-				if (e != ERR_OK) {
-					err = lwip_errno(e);
+				if (recvout != ERR_OK) {
+					err = lwip_errno(recvout);
 				} else {
+					struct netbuf *nb = recvout_nb;
 					n = (maxlen < nb->p->tot_len) ? maxlen : nb->p->tot_len;
 					pbuf_copy_partial(nb->p, buf, (u16_t)n, 0);
 					from = nb->addr;
 					from_port = nb->port;
 					netbuf_delete(nb);
 				}
+			}
+			if (xflags & 1) {
+				netconn_set_nonblocking(s.conn, was_nonblocking);
 			}
 			if (send_reply(fd, tag, err, from, 1, from_port, buf, n) != 0) {
 				break;
