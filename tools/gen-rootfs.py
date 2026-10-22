@@ -62,12 +62,17 @@ DISTRIBUTION = [
     ("/usr/bin/xinit", "user-xinit.elf"),
     ("/usr/bin/feh", "user-feh.elf"),
     ("/usr/bin/fbterm", "user-fbterm.elf"),
+    # The fastfetch configuration, shipped by the fastfetch port: its build.sh
+    # copies ports/fastfetch/config.jsonc to target/ next to the fastfetch
+    # binary it belongs to.
+    ("/etc/fastfetch/config.jsonc", "fastfetch-config.jsonc"),
 ]
 
-# Directories that must exist and carry special meaning. The kernel creates
-# these itself today (same four); the archive carries them so the unpacker
-# places the same namespace one way only.
-DIRECTORIES = ["/bin", "/usr", "/usr/bin"]
+# Directories that must exist and carry special meaning. `init` creates its
+# own (and more of them); the archive carries these so the unpacker places the
+# same namespace one way only. /etc and /etc/fastfetch make the shipped
+# fastfetch configuration a complete file in a complete directory.
+DIRECTORIES = ["/bin", "/etc", "/etc/fastfetch", "/usr", "/usr/bin"]
 
 
 def die(msg):

@@ -45,6 +45,8 @@ SCRIPT=$(mktemp)
 trap 'rm -f "$SCRIPT"' EXIT
 {
 	echo "mkdir /bin"
+	echo "mkdir /etc"
+	echo "mkdir /etc/fastfetch"
 	echo "mkdir /usr"
 	echo "mkdir /usr/bin"
 	# DISTRIBUTION rows, already shell-quoted fasta pairs: parse with sed.

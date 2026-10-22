@@ -32,11 +32,6 @@
 // than copying it. It is what the two execve calls below hand on.
 extern char** environ;
 
-// The shipped fastfetch configuration, written to /etc/fastfetch/config.jsonc.
-// Declared here and defined in fastfetch-config.c so this file stays readable.
-extern const char ff_fastfetch_config[];
-extern const unsigned long ff_fastfetch_config_len;
-
 // The X keyboard database, defined in xkb-data.c. See user/gen-xkb-data.py for
 // how that file is produced and ports/xkeyboard-config/ for what the data is.
 #include "font-data.h"
@@ -315,7 +310,6 @@ static void mkdirs(void) {
     mkdir("/usr", 0755);
     mkdir("/usr/bin", 0755);
     mkdir("/usr/lib", 0755);
-    mkdir("/etc/fastfetch", 0755);
     // Where the display server writes its log. It resolves the path at startup
     // and refuses to start if the directory is not there, which is a poor way to
     // learn that a directory is missing: the message names the file, and the
@@ -331,8 +325,6 @@ static void files(void) {
     write_file("/etc/group", group, sizeof(group) - 1, 0644);
     write_file("/etc/os-release", os_release, sizeof(os_release) - 1, 0644);
     write_file("/usr/lib/os-release", os_release, sizeof(os_release) - 1, 0644);
-    write_file("/etc/fastfetch/config.jsonc", ff_fastfetch_config,
-               ff_fastfetch_config_len, 0644);
 }
 
 // `/bin/sh` names bash.
