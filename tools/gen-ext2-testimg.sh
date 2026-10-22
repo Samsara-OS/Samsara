@@ -2,8 +2,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Harsh Nikarsa
 #
-# Build target/ext2.img: an ext2 filesystem carrying the distribution userland
-# plus the fstest verifier, for the NVMe + ext2 boot test.
+# Build target/ext2.img: an ext2 filesystem carrying the distribution userland,
+# for the NVMe + ext2 boot path.
+#
+# This is the disk the machine boots its userland from: ext2 mounts at /, so
+# every exec -- including the kernel's boot spawns -- resolves against this
+# image, not against the rootfs tar. A stale image therefore shadows every
+# fresh build: after the boot-spawn cleanup, a disk built before it kept
+# exec'ing httptest and fetchtest from the detached netproof init it still
+# carried, and the pre-setsid getty it had -- there is nothing in the fresh
+# tar to notice, because the tar was correct and simply not being read.
 #
 # Loop mounts want root; debugfs does not. File placements mirror the
 # gen-rootfs DISTRIBUTION table (parsed from it, so the image and the tar
@@ -23,11 +31,6 @@ for tool in mkfs.ext2 debugfs; do
 		exit 1
 	fi
 done
-
-if [ ! -f "$TARGET/user-fstest.elf" ]; then
-	echo "gen-ext2: target/user-fstest.elf missing -- run sh user/build-fstest.sh" >&2
-	exit 1
-fi
 
 rm -f "$IMG"
 truncate -s 512M "$IMG"
@@ -57,8 +60,6 @@ trap 'rm -f "$SCRIPT"' EXIT
 			echo "# missing $image" >&2
 		fi
 	done
-	printf 'write %s /test/fstest\n' "$TARGET/user-fstest.elf"
-	printf 'sif /test/fstest mode 0100755\n'
 } > "$SCRIPT"
 
 debugfs -w -f "$SCRIPT" "$IMG" >/dev/null

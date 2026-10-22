@@ -67,7 +67,15 @@ USER_EXAMPLES  := hello forkx exectst pipetest credtst signaltst polltest termio
 target/rootfs.tar: user-bins
 	@python3 tools/gen-rootfs.py
 
-all: iso
+# The ext2 boot disk. ext2 mounts at /, so this is what actually runs: the
+# tar shadows behind it for every exec, a boot-spawn included. Leaving it out
+# of the build meant a disk older than the source kept answering execve --
+# the cleaned-up boot disk still ran a pre-cleanup init that respawned
+# fetchtest forever. Rebuilt whenever any program image changes.
+target/ext2.img: user-bins
+	@sh tools/gen-ext2-testimg.sh
+
+all: iso target/ext2.img
 
 # Which ports to build, asked for as capabilities. `make CAPS=terminal` builds
 # the terminal and nothing else; `make CAPS=` builds no ports at all.
