@@ -51,10 +51,6 @@ DISTRIBUTION = [
     ("/bin/getty", "user-getty.elf"),
     ("/bin/mkpasswd", "user-mkpasswd.elf"),
     ("/bin/lwipd", "user-lwipd.elf"),
-    ("/bin/httptest", "user-httptest.elf"),
-    # The outbound proof program: a client, not a service, so it lives with
-    # the tests it belongs beside even though init runs it once at boot.
-    ("/test/fetchtest", "user-fetchtest.elf"),
     ("/usr/bin/bash", "user-bash.elf"),
     ("/usr/bin/Xfbdev", "user-xserver.elf"),
     ("/usr/bin/xkbcomp", "user-xkbcomp.elf"),

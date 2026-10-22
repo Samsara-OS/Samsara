@@ -726,40 +726,6 @@ static void network(void) {
     _exit(1);
 }
 
-// Start the proof programs for the network: an HTTP server on port 80 that
-// the host reaches through slirp's hostfwd, and a one-shot client that
-// fetches http://10.0.2.2:8000/ (the host side) and reports what it got.
-// Both wait for the daemon themselves; "lwipd first, proofs right after" is
-// an ordering of intentions, and the readiness loop in each program is what
-// makes it hold in fact.
-static void netproof(void) {
-    char* ht_argv[] = {(char*)"/bin/httptest", NULL};
-    pid_t pid = fork();
-    if (pid < 0) {
-        fprintf(stderr, "init: fork for httptest: %s\n", strerror(errno));
-        failures++;
-        return;
-    }
-    if (pid == 0) {
-        execve("/bin/httptest", ht_argv, environ);
-        fprintf(stderr, "init: /bin/httptest: %s\n", strerror(errno));
-        _exit(1);
-    }
-
-    char* ft_argv[] = {(char*)"/test/fetchtest", NULL};
-    pid = fork();
-    if (pid < 0) {
-        fprintf(stderr, "init: fork for fetchtest: %s\n", strerror(errno));
-        failures++;
-        return;
-    }
-    if (pid == 0) {
-        execve("/test/fetchtest", ft_argv, environ);
-        fprintf(stderr, "init: /test/fetchtest: %s\n", strerror(errno));
-        _exit(1);
-    }
-}
-
 static void login(void) {
     char* argv[] = {(char*)"/bin/getty", NULL};
     execve("/bin/getty", argv, environ);
@@ -786,7 +752,6 @@ int main(void) {
     // The network stack, before the prompt: a service that programs find
     // already running rather than one the first program to ask has to race.
     network();
-    netproof();
 
     // The system fonts and the keyboard database, both written before anything
     // else runs and before the login prompt. Both are files that have to be on

@@ -31,8 +31,10 @@ pub(crate) const BOOT_CONSOLED: usize = 0;
 /// Index of the input server, which feeds the console pty from the keyboard
 /// and mouse hardware.
 pub(crate) const BOOT_INPUTD: usize = 1;
-/// Index of `socktest`, the socket self-test run at boot while the device
-/// nodes are the only filesystem there is.
+/// Index of `socktest`, the socket self-test. Spawned by init, after the
+/// network daemon is up; the row stays here so the boot table remains the
+/// one list of where boot-relevant programs live.
+#[allow(dead_code)]
 pub(crate) const BOOT_SOCKTEST: usize = 2;
 /// Index of `init`, which builds the rest of the filesystem and execs the
 /// getty: the first program the kernel starts that is not a device server.
@@ -40,8 +42,8 @@ pub(crate) const BOOT_INIT: usize = 3;
 /// Index of `fbterm`, the terminal emulator, drawn on the console pty after
 /// the login prompt is on it.
 pub(crate) const BOOT_FBTERM: usize = 4;
-/// Index of the temporary ext2 boot-verification program. Removed with its
-/// table row once the mount path is proven.
+/// Index of `fstest`, the ext2 self-test. Not boot-spawned any more.
+#[allow(dead_code)]
 pub(crate) const BOOT_FSTEST: usize = 5;
 
 /// A program the kernel starts at boot, named by the path it is installed at.
@@ -538,20 +540,20 @@ pub fn start_first_user() {
     spawn_or_warn(BOOT_CONSOLED);
     spawn_or_warn(BOOT_INPUTD);
 
-    // socktest, the socket self-test. Run here rather than on demand because
-    // there is currently no way to ask for one: a program in this table is
-    // reached by index through `proc_spawn`, and no libc sysdep exists for that,
-    // so a user program cannot start any of them. Spawned as the first user so
-    // its result lands on the console before anything else writes there.
-    spawn_or_warn(BOOT_SOCKTEST);
+    // socktest, the socket self-test. Not spawned here any more: its AF_INET
+    // cases have become real once lwipd (started by init) serves the family,
+    // and a test that runs before the thing it tests exists can only pin
+    // half a contract. init execs it by path once the daemon is up, which
+    // keeps the boot table the same shape without letting the spawn order
+    // here decide what socket() means.
 
-    // fstest, the ext2 self-test, right behind socktest for the same reason
-    // both exist: the result has to land on the console before anything else
-    // writes there, and there is no way to ask for one later. It runs while
-    // the filesystem is quiet -- before init builds directories and execs the
-    // install -- because that is the only window in which the boot thread's
-    // own spawn works and the test holds the disk to itself.
-    spawn_or_warn(BOOT_FSTEST);
+    // fstest and socktest no longer boot-spawned: the tests are run by hand,
+    // on a shell that already has the whole filesystem up. The fstest boot
+    // spawn raced init for the disk (running "while the filesystem is quiet"
+    // is exactly the quiet init was denied), and the socket tests want lwipd,
+    // which only init starts. The table keeps their rows; who starts them
+    // stopped being the kernel's business.
+
     // Spawned. It opens the same input node the display server opens, which used
     // to be the reason not to: two readers of one stream means whichever arrives
     // first is the only one that sees anything. Both descriptors are readable

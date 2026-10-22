@@ -153,7 +153,7 @@ static SCHED: Spinlock<Scheduler> = Spinlock::new(Scheduler::new());
 ///
 /// Lock order is always `[SCHED]` then `[PARKED]`, so a staging push under
 /// the scheduler lock and a staged release can never deadlock.
-static PARKED: Spinlock<Vec<(u8, TaskId)>> = Spinlock::new(Vec::new());
+static PARKED: Spinlock<Vec<(u8, TaskId, u64)>> = Spinlock::new(Vec::new());
 
 /// Stage a thread this cpu is about to stop running, to be released by the
 /// next drain of this cpu's tick. Must be called (or called from code) with
@@ -161,7 +161,11 @@ static PARKED: Spinlock<Vec<(u8, TaskId)>> = Spinlock::new(Vec::new());
 fn park_for_release(g: &mut Scheduler, id: TaskId) {
     let before = g.tasks.get(&id).map(|t| t.state).unwrap_or(State::Blocked);
     record_park(b'S', this_cpu(), id, before);
-    PARKED.lock().push((this_cpu() as u8, id));
+    // The staging tick travels with the entry: a release pass that runs in
+    // the same scheduling window that staged it must not publish the entry,
+    // because `parked` advertises a context the park tail has not finished
+    // writing. One tick of delay is the barrier; see `release_parked`.
+    PARKED.lock().push((this_cpu() as u8, id, crate::time::ticks()));
     let _ = g;
 }
 /// Shared release body: push every id that is now `Ready`, keep the rest.
@@ -179,21 +183,32 @@ fn release_one_locked(g: &mut Scheduler, id: TaskId, now: u64) {
     let _ = state;
 }
 
-/// Release every staged thread owned by `cpu` that is now runnable, pushing
-/// it onto the shared queues as the owner. Call with `[SCHED]` free; takes
-/// both locks in the declared order.
+/// Release every staged thread owned by `cpu` whose staging tick has been
+/// outgrown (i.e., staged in an earlier tick than `now`), pushing it onto the
+/// shared queues as the owner. Call with `[SCHED]` free; takes both locks in
+/// the declared order.
+///
+/// The staged tick is the barrier, not the caller: `parked` is advertised in
+/// the switch preamble *before* `switch_raw` writes the continuation, so an
+/// entry staged and released inside one scheduling window could be resumed
+/// from whatever its `saved_rsp` still held — a previous park's continuation,
+/// with the real park write still in flight on the parking cpu. Two cores
+/// would then run one kstack. Holding an entry until the staging cpu's next
+/// tick costs ten milliseconds and makes the context landing a hardware
+/// fact: the staging tick is over, its interrupts-off window closed, and
+/// every continuation startable inside it is long since written.
 fn release_parked(cpu: usize) {
     let now = crate::time::ticks();
     // Take the ids first, alone, so the SCHED lock afterward nests cleanly.
     let mine: Vec<TaskId> = {
         let mut staged = PARKED.lock();
-        let mut keep: Vec<(u8, TaskId)> = Vec::new();
+        let mut keep: Vec<(u8, TaskId, u64)> = Vec::new();
         let mut mine: Vec<TaskId> = Vec::new();
-        for (owner, id) in staged.drain(..) {
-            if owner as usize == cpu {
+        for (owner, id, at) in staged.drain(..) {
+            if owner as usize == cpu && at < now {
                 mine.push(id);
             } else {
-                keep.push((owner, id));
+                keep.push((owner, id, at));
             }
         }
         *staged = keep;
@@ -211,20 +226,24 @@ fn release_parked(cpu: usize) {
     kick_idle();
 }
 
-/// Shared-queue release of all *this cpu's* staged threads, under a held
-/// scheduler lock. Used by contexts that already hold `[SCHED]`
-/// (the tick, exit).
+/// Shared-queue release of all *this cpu's* staged threads that were staged
+/// in an earlier tick, under a held scheduler lock. Used by contexts that
+/// already hold `[SCHED]` (the tick, exit); the staging-tick barrier on top
+/// of the caller's own holds matters, because the staging itself can happen
+/// inside this very pass — the tick's nudge stages parked readers into this
+/// cpu's list, and the period that releases exact them is the next tick,
+/// not this one.
 fn release_parked_locked(g: &mut Scheduler, now: u64) {
     let cpu = this_cpu() as u8;
-    let mut keep: Vec<(u8, TaskId)> = Vec::new();
+    let mut keep: Vec<(u8, TaskId, u64)> = Vec::new();
     let ids: Vec<TaskId> = {
         let mut staged = PARKED.lock();
         let mut mine: Vec<TaskId> = Vec::new();
-        for (owner, id) in staged.drain(..) {
-            if owner == cpu {
+        for (owner, id, at) in staged.drain(..) {
+            if owner == cpu && at < now {
                 mine.push(id);
             } else {
-                keep.push((owner, id));
+                keep.push((owner, id, at));
             }
         }
         *staged = keep;
