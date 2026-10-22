@@ -2155,6 +2155,8 @@ pub(crate) mod uapi_ioctl {
 fn ioctl_arg_len(cmd: u32) -> Option<usize> {
     use uapi_ioctl::*;
     use framebuffer_ioctl::*;
+
+    use crate::vfs::nic::NIC_GET_INFO;
     let termios = core::mem::size_of::<crate::drivers::pty::Termios>();
     match cmd {
         TCGETS | TCGETA | TCSETS | TCSETSW | TCSETSF | TCSETA | TCSETAW | TCSETAF => {
@@ -2189,6 +2191,13 @@ fn ioctl_arg_len(cmd: u32) -> Option<usize> {
         }
         FBIOGET_FSCREENINFO => Some(core::mem::size_of::<FbFixScreeninfo>()),
         FBIOGET_FBTAKER => Some(8),
+        // lwipd's one device probe, `_IO('N','i')` (see `vfs::nic`): eight
+        // bytes, six of hardware address and two of MTU big-endian. The size
+        // is private to the daemon and the node, so it is spelled out here
+        // like every other one rather than being inferrable: without an
+        // entry this dispatcher refuses the request before the driver is
+        // asked, and the daemon silently kept an all-zero address.
+        NIC_GET_INFO => Some(8),
         // Linux input devices, `_IO*('E', ...)`. Matched on the *type* field
         // rather than listed, because there are a couple of dozen requests and
         // they differ in size, and the size is the one thing the request already
