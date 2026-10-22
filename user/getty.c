@@ -380,10 +380,10 @@ int main(int argc, char **argv)
 	 * foreground group: claiming while they are still zero parks the whole
 	 * session in "nothing", after which bash's job-control calls fail (a
 	 * getpgid of a groupless task reads ESRCH, and the tty's session check
-	 * refuses every caller). `ptyprobe` runs the same idiom and documents why:
-	 * setsid() before the tty is made controlling, or TIOCSCTTY fails to mean
-	 * anything. Best effort: if this task already leads a session there is
-	 * nothing to fix and claiming still goes ahead. */
+	 * refuses every caller). The rule is: setsid() before the tty is made
+	 * controlling, or TIOCSCTTY fails to mean anything. Best effort: if this
+	 * task already leads a session there is nothing to fix and claiming still
+	 * goes ahead. */
 	if (setsid() < 0)
 		fprintf(stderr, "getty: setsid: %s\n", strerror(errno));
 

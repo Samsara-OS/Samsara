@@ -11,10 +11,10 @@
  * inside the kernel, which puts a security-critical computation in the one
  * place it has least privilege and no way to be tested against a reference.
  *
- * So the installer runs this, which is linked against mlibc exactly as
- * `chello` is, and writes the resulting hash into the passwd database. Hashing
- * stays in user space, in a program that can be checked against a reference
- * implementation.
+ * So the installer runs this, which is linked against mlibc exactly as the
+ * rest of the system's C programs are, and writes the resulting hash into the
+ * passwd database. Hashing stays in user space, in a program that can be
+ * checked against a reference implementation.
  *
  * Input: the descriptors to read the password from and to write the hash to, as
  * two arguments. See `main` for why they are passed rather than assumed to be 0

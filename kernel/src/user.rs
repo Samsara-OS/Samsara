@@ -31,20 +31,12 @@ pub(crate) const BOOT_CONSOLED: usize = 0;
 /// Index of the input server, which feeds the console pty from the keyboard
 /// and mouse hardware.
 pub(crate) const BOOT_INPUTD: usize = 1;
-/// Index of `socktest`, the socket self-test. Spawned by init, after the
-/// network daemon is up; the row stays here so the boot table remains the
-/// one list of where boot-relevant programs live.
-#[allow(dead_code)]
-pub(crate) const BOOT_SOCKTEST: usize = 2;
 /// Index of `init`, which builds the rest of the filesystem and supervises
 /// the login prompt: the only program the kernel starts that is not a device
 /// server. Everything after it -- the terminal emulator, the getty, the
 /// services init keeps alive -- is started by init itself, the way a kernel
 /// that hands off to `/sbin/init` hands off and stops.
-pub(crate) const BOOT_INIT: usize = 3;
-/// Index of `fstest`, the ext2 self-test. Not boot-spawned any more.
-#[allow(dead_code)]
-pub(crate) const BOOT_FSTEST: usize = 4;
+pub(crate) const BOOT_INIT: usize = 2;
 
 /// A program the kernel starts at boot, named by the path it is installed at.
 ///
@@ -52,7 +44,7 @@ pub(crate) const BOOT_FSTEST: usize = 4;
 /// program, thirty-four of them -- which made the kernel binary the
 /// distribution medium: a port could not add a program without relinking the
 /// kernel, and every binary in the root filesystem existed twice. The table is
-/// now five rows of bookkeeping. What each row names is a file the rootfs
+/// now three rows of bookkeeping. What each row names is a file the rootfs
 /// module put in the ramfs, and starting one reads the file exactly the way
 /// `execve` always read a program from disk.
 ///
@@ -68,7 +60,7 @@ pub(crate) struct BootProgram {
     root: bool,
 }
 
-pub(crate) const BOOT_PROGRAMS: [BootProgram; 5] = [
+pub(crate) const BOOT_PROGRAMS: [BootProgram; 3] = [
     BootProgram {
         path: "/bin/consoled",
         endpoint: Some(crate::ipc::EP_CONSOLED),
@@ -79,33 +71,11 @@ pub(crate) const BOOT_PROGRAMS: [BootProgram; 5] = [
         endpoint: Some(crate::ipc::EP_INPUTD),
         root: false,
     },
-    // socktest, the socket self-test. Root, because it runs before a session
-    // exists and has to create the directory its filesystem cases bind into:
-    // the root directory is writable only by root, and those cases were
-    // written for the boot-order nothing-else-exists-yet machine.
-    BootProgram {
-        path: "/test/socktest",
-        endpoint: None,
-        root: true,
-    },
     // init, the first program to run. Root, because it creates every
     // directory and writes every configuration file, and because the getty
     // it starts has to be privileged to admit anyone.
     BootProgram {
         path: "/bin/init",
-        endpoint: None,
-        root: true,
-    },
-    // TEMPORARY boot-test row: the ext2 verification program. Spawned too
-    // early to have a console attached; it writes its verdicts to serial
-    // through stdout. Remove before final commit.
-    // TEMPORARY test row: the ext2 verification program. Runs from the ext2
-    // mount itself, so a successful spawn already proves the new filesystem
-    // mounted and its read path serves program images. Root, because it
-    // creates and removes its directory directly on the mounted ext2 root,
-    // whose directories are root-owned.
-    BootProgram {
-        path: "/test/fstest",
         endpoint: None,
         root: true,
     },
@@ -506,32 +476,6 @@ fn errno_name(e: i32) -> &'static str {
 pub fn start_first_user() {
     spawn_or_warn(BOOT_CONSOLED);
     spawn_or_warn(BOOT_INPUTD);
-
-    // socktest, the socket self-test. Not spawned here any more: its AF_INET
-    // cases have become real once lwipd (started by init) serves the family,
-    // and a test that runs before the thing it tests exists can only pin
-    // half a contract. init execs it by path once the daemon is up, which
-    // keeps the boot table the same shape without letting the spawn order
-    // here decide what socket() means.
-
-    // fstest and socktest no longer boot-spawned: the tests are run by hand,
-    // on a shell that already has the whole filesystem up. The fstest boot
-    // spawn raced init for the disk (running "while the filesystem is quiet"
-    // is exactly the quiet init was denied), and the socket tests want lwipd,
-    // which only init starts. The table keeps their rows; who starts them
-    // stopped being the kernel's business.
-
-    // Spawned. It opens the same input node the display server opens, which used
-    // to be the reason not to: two readers of one stream means whichever arrives
-    // first is the only one that sees anything. Both descriptors are readable
-    // here, so neither starves the other and both see every event -- and two
-    // readers of the same node at once is the only way to show that they agree.
-    // Not spawned. It reads the same event queue the display server reads, and
-    // that queue has one consumer: whoever reads first takes the events, and the
-    // display server never sees them. A machine with a mouse and a display
-    // server has exactly one reader of that queue, and this is not it.
-    //
-    // It stays in the program table and runs when asked.
 
     // The console pty's two ends. `consoled` writes keystrokes into the master
     // and the terminal reads the master's output; the getty reads and writes the

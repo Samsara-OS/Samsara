@@ -24,10 +24,9 @@ target/ contents, same bytes -- a rebuild differs only when the images do.
 
 Inputs (target/user-*.elf from `make user-bins`, target/fastfetch.elf from
 ports/fastfetch/build.sh): the DISTRIBUTION table below mirrors the placement
-the kernel used to do by hand -- which names go to /bin, which to /usr/bin, and
-which are test programs under /test. There is one placement decision per
-program and this table is where it lives; nothing else in the tree carries the
-same list.
+the kernel used to do by hand -- which names go to /bin and which to /usr/bin.
+There is one placement decision per program and this table is where it lives;
+nothing else in the tree carries the same list.
 """
 
 import sys
@@ -57,32 +56,18 @@ DISTRIBUTION = [
     ("/usr/bin/xrootblue", "user-xrootblue.elf"),
     ("/usr/bin/twm", "user-twm.elf"),
     ("/usr/bin/st", "user-st.elf"),
-    ("/usr/bin/fonttest", "user-fonttest.elf"),
     ("/usr/bin/fontdraw", "user-fontdraw.elf"),
     ("/usr/bin/xclock", "user-xclock.elf"),
     ("/usr/bin/xeyes", "user-xeyes.elf"),
-    ("/usr/bin/ptyprobe", "user-ptyprobe.elf"),
-    ("/usr/bin/xprobe", "user-xprobe.elf"),
     ("/usr/bin/xinit", "user-xinit.elf"),
     ("/usr/bin/feh", "user-feh.elf"),
     ("/usr/bin/fbterm", "user-fbterm.elf"),
-    # The self-test programs, under /test rather than /bin, where busybox's
-    # applet links live: a test binary next to the applets would read as one.
-    ("/test/chello", "user-chello.elf"),
-    ("/test/forkx", "user-forkx.elf"),
-    ("/test/pipetest", "user-pipetest.elf"),
-    ("/test/credtst", "user-credtst.elf"),
-    ("/test/signaltst", "user-signaltst.elf"),
-    ("/test/termiostst", "user-termiostst.elf"),
-    ("/test/exectst", "user-exectst.elf"),
-    ("/test/socktest", "user-socktest.elf"),
-    ("/test/mousetest", "user-mousetest.elf"),
 ]
 
 # Directories that must exist and carry special meaning. The kernel creates
 # these itself today (same four); the archive carries them so the unpacker
 # places the same namespace one way only.
-DIRECTORIES = ["/bin", "/test", "/usr", "/usr/bin"]
+DIRECTORIES = ["/bin", "/usr", "/usr/bin"]
 
 
 def die(msg):

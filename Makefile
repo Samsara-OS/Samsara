@@ -55,7 +55,7 @@ export PATH := $(HOME)/.cargo/bin:$(PATH)
 # live in user/.cargo/config.toml (built from `user/`); the kernel's
 # code-model=kernel config is scoped to kernel/.cargo/config.toml.
 USER_SERVERS   := consoled inputd
-USER_EXAMPLES  := hello forkx exectst pipetest credtst signaltst polltest termiostst sh
+USER_EXAMPLES  := sh
 
 .PHONY: all kernel iso run run-fbterm debug clean user-bins fbterm-run
 .PHONY: mlibc fbterm busybox
@@ -164,9 +164,8 @@ fbterm-run: build/.fbterm.stamp   # bisecting against a kernel-console-only boot
 	@echo "created samsara-fbterm.iso"
 	@echo "run it with: make run-fbterm"
 
-# Build the Nutcracker user images (example programs and servers) as static-PIE
-# ELFs for the rootfs packer. `chello` is built here too even though it is the
-# one C image rather than a Rust one: every program the packer lists is
+# Build the Nutcracker user images (the session shell and the servers) as
+# static-PIE ELFs for the rootfs packer. Every program the packer lists is
 # expected, so a missing user-*.elf is a build failure, not a skipped step.
 # The libc and the terminal are prerequisites, not optional extras: the packer
 # expects fbterm's image unconditionally, so a `make` that skipped the ports
@@ -192,13 +191,11 @@ user-bins: $(PORT_STAMPS)
 	@for b in $(USER_SERVERS); do cp \
 	    target/user/x86_64-unknown-none/release/$$b target/user-$$b.elf; done
 	@# Programs linked against mlibc rather than built by cargo, because they need
-	@# the C library: the self-tests, the password hasher and the getty. They are
+	@# the C library: the password hasher, init and getty, lwipd and the session
+	@# starter's pair. They are
 	@# not cargo targets and so are not in any of the copy loops above; each build
 	@# script writes target/user-<name>.elf directly. The Rust programs cannot be
 	@# written this way because they do not link mlibc at all.
-	@sh user/build-chhello.sh
-	@sh user/build-socktest.sh
-	@sh user/build-mousetest.sh
 	@sh user/build-mkpasswd.sh
 	@sh user/build-init.sh
 	@sh user/build-getty.sh
@@ -207,10 +204,7 @@ user-bins: $(PORT_STAMPS)
 	@# spawns it as a service before any login shell can ask for a socket.
 	@sh user/build-lwipd.sh
 	@sh user/build-xrootblue.sh
-	@sh user/build-fonttest.sh
 	@sh user/build-fontdraw.sh
-	@sh user/build-ptyprobe.sh
-	@sh user/build-xprobe.sh
 	@sh user/build-xinit.sh
 	@sh user/build-getty.sh
 	@# fbterm is a ported C++ program built by ports/fbterm/build.sh against the
@@ -244,7 +238,7 @@ user-bins: $(PORT_STAMPS)
 	@# "what the manifest declares" but "what is installed and usable", and a port
 	@# that is built but not declared should reach the machine rather than be
 	@# silently dropped.
-	@for prog in twm st xclock xeyes fontdraw bash ptyprobe feh; do \
+	@for prog in twm st xclock xeyes fontdraw bash feh; do \
 	    if [ -x build/sysroot/usr/bin/$$prog ]; then \
 	        cp build/sysroot/usr/bin/$$prog target/user-$$prog.elf; \
 	    else \

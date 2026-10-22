@@ -9,9 +9,9 @@
 # every exec -- including the kernel's boot spawns -- resolves against this
 # image, not against the rootfs tar. A stale image therefore shadows every
 # fresh build: after the boot-spawn cleanup, a disk built before it kept
-# exec'ing httptest and fetchtest from the detached netproof init it still
-# carried, and the pre-setsid getty it had -- there is nothing in the fresh
-# tar to notice, because the tar was correct and simply not being read.
+# exec'ing a netproof test and a pre-setsid getty it still carried -- there is
+# nothing in the fresh tar to notice, because the tar was correct and simply
+# not being read.
 #
 # Loop mounts want root; debugfs does not. File placements mirror the
 # gen-rootfs DISTRIBUTION table (parsed from it, so the image and the tar
@@ -47,7 +47,6 @@ trap 'rm -f "$SCRIPT"' EXIT
 	echo "mkdir /bin"
 	echo "mkdir /usr"
 	echo "mkdir /usr/bin"
-	echo "mkdir /test"
 	# DISTRIBUTION rows, already shell-quoted fasta pairs: parse with sed.
 	grep -oE '\("[^"]+", "[^"]+"\)' "$ROOT/tools/gen-rootfs.py" |
 	while IFS= read -r line; do
