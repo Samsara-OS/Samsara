@@ -1238,6 +1238,107 @@ static void *session_thread(void *arg) {
 }
 
 // ---------------------------------------------------------------------------
+// loopback self-test
+// ---------------------------------------------------------------------------
+
+// The startup check: one TCP round-trip over 127.0.0.1 through lwIP's own
+// loopback netif (LWIP_NETIF_LOOPBACK). No frame reaches the ethernet device
+// and no peer exists -- passing asks whether the protocol machinery answers
+// for an address the stack owns: netconn plumbing, the tcpip thread and the
+// connect/listen/echo path in both directions. Two detached threads, and the
+// result is one line on the console; failing never stops the daemon, which
+// serves whoever is already waiting for it.
+
+#define LWIPD_ECHO_PORT 4188
+
+static void *echo_client_thread(void *arg) {
+	(void)arg;
+	for (int tries = 0;; ++tries) {
+		struct netconn *c = netconn_new(NETCONN_TCP);
+		if (c == NULL) {
+			fprintf(stderr, "lwipd: echo self-test: FAIL no pcb\n");
+			return NULL;
+		}
+		ip_addr_t lo;
+		IP_ADDR4(&lo, 127, 0, 0, 1);
+		err_t e = netconn_connect(c, &lo, LWIPD_ECHO_PORT);
+		if (e == ERR_OK) {
+			static const char msg[] = "lwipd echo";
+			e = netconn_write(c, msg, sizeof(msg) - 1, NETCONN_COPY);
+			if (e == ERR_OK) {
+				struct netbuf *nb = NULL;
+				if (netconn_recv(c, &nb) == ERR_OK && nb != NULL) {
+					u16_t len;
+					void *data;
+					netbuf_data(nb, &data, &len);
+					if (len == sizeof(msg) - 1 && memcmp(data, msg, len) == 0) {
+						fprintf(stderr, "lwipd: echo self-test: ok (%u bytes over 127.0.0.1)\n",
+							(unsigned)len);
+					} else {
+						fprintf(stderr, "lwipd: echo self-test: FAIL wrong reply (%u bytes)\n",
+							(unsigned)len);
+					}
+					netbuf_delete(nb);
+				} else {
+					fprintf(stderr, "lwipd: echo self-test: FAIL recv\n");
+				}
+				netconn_close(c);
+			} else {
+				fprintf(stderr, "lwipd: echo self-test: FAIL write (%d)\n", e);
+			}
+			netconn_delete(c);
+			return NULL;
+		}
+		netconn_delete(c);
+		// The server thread may not be listening yet on the first rounds;
+		// a short retry window is all the synchronisation this needs.
+		if (tries >= 200) {
+			fprintf(stderr, "lwipd: echo self-test: FAIL connect (%d)\n", e);
+			return NULL;
+		}
+		msleep(5);
+	}
+}
+
+static void *echo_server_thread(void *arg) {
+	(void)arg;
+	struct netconn *l = netconn_new(NETCONN_TCP);
+	if (l == NULL) {
+		fprintf(stderr, "lwipd: echo self-test: FAIL no listener pcb\n");
+		return NULL;
+	}
+	if (netconn_bind(l, NULL, LWIPD_ECHO_PORT) != ERR_OK) {
+		fprintf(stderr, "lwipd: echo self-test: FAIL bind\n");
+		netconn_delete(l);
+		return NULL;
+	}
+	if (netconn_listen_with_backlog(l, 1) != ERR_OK) {
+		fprintf(stderr, "lwipd: echo self-test: FAIL listen\n");
+		netconn_delete(l);
+		return NULL;
+	}
+	struct netconn *c = NULL;
+	if (netconn_accept(l, &c) == ERR_OK && c != NULL) {
+		// Echo every segment back unchanged, once per receive, until the
+		// client closes. A local pair delivers exactly the sent bytes.
+		struct netbuf *nb = NULL;
+		while (netconn_recv(c, &nb) == ERR_OK && nb != NULL) {
+			u16_t len;
+			void *data;
+			netbuf_data(nb, &data, &len);
+			netconn_write(c, data, len, NETCONN_COPY);
+			netbuf_delete(nb);
+		}
+		netconn_close(c);
+		netconn_delete(c);
+	}
+	// Held only until its client arrives and leaves; the listener socket
+	// itself is not part of the service.
+	netconn_delete(l);
+	return NULL;
+}
+
+// ---------------------------------------------------------------------------
 // boot
 // ---------------------------------------------------------------------------
 
@@ -1253,8 +1354,14 @@ int main(void) {
 		return 1;
 	}
 	unsigned char info[8] = {0};
-	if (ioctl(eth_fd, NIC_GET_INFO, info) == 0 &&
-	    (info[0] | info[1] | info[2] | info[3] | info[4] | info[5])) {
+	if (ioctl(eth_fd, NIC_GET_INFO, info) != 0) {
+		// Loud, not skipped: a failed probe used to be indistinguishable
+		// from a NIC that answered with zeros, and the connection only
+		// showed that later as a hardware address of 00:00:00:00:00:00
+		// on the wire. The loopback self-check below does not need the
+		// address, so the daemon keeps coming up.
+		fprintf(stderr, "lwipd: NIC_GET_INFO: %s\n", strerror(errno));
+	} else {
 		memcpy(eth_mac, info, 6);
 		eth_mtu = (unsigned short)(((unsigned)info[6] << 8) | info[7]);
 	}
@@ -1315,6 +1422,20 @@ int main(void) {
 		fprintf(stderr, "lwipd: listen: %s\n", strerror(errno));
 		return 1;
 	}
+
+	// Start the loopback self-test: listener first, client second (its
+	// connect retries cover the gap). Both detached, so nothing here can
+	// stall the daemon's own accept loop behind them.
+	pthread_attr_t ea;
+	pthread_attr_init(&ea);
+	pthread_attr_setdetachstate(&ea, PTHREAD_CREATE_DETACHED);
+	pthread_t es, ec;
+	if (pthread_create(&es, &ea, echo_server_thread, NULL) != 0 ||
+	    pthread_create(&ec, &ea, echo_client_thread, NULL) != 0) {
+		fprintf(stderr, "lwipd: echo self-test: FAIL could not start (%s)\n", strerror(errno));
+	}
+	pthread_attr_destroy(&ea);
+
 	fprintf(stderr, "lwipd: up, %02x:%02x:%02x:%02x:%02x:%02x on 10.0.2.15/24\n", eth_mac[0],
 		eth_mac[1], eth_mac[2], eth_mac[3], eth_mac[4], eth_mac[5]);
 
