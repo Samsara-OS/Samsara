@@ -40,7 +40,6 @@ extern const unsigned long ff_fastfetch_config_len;
 // The X keyboard database, defined in xkb-data.c. See user/gen-xkb-data.py for
 // how that file is produced and ports/xkeyboard-config/ for what the data is.
 #include "font-data.h"
-#include "twm-data.h"
 #include "xkb-data.h"
 
 static int failures;
@@ -82,166 +81,6 @@ static void write_file(const char* path, const char* data, size_t len, mode_t mo
 static void mkdir2(const char* path) {
     if (mkdir(path, 0755) != 0 && errno != EEXIST) {
         fprintf(stderr, "init: %s: %s\n", path, strerror(errno));
-        failures++;
-    }
-}
-
-// The X keyboard database, written out file by file from the blob in
-// xkb-data.c.
-//
-// The X server cannot start without it: the `rules/` files name which of the
-// `symbols/`, `types/`, `keycodes/` and `compat/` files compose a keymap, and
-// the server refuses to continue when the rules resolve to nothing:
-//
-//     XKB: Failed to compile keymap
-//     Failed to activate virtual core keyboard: 2
-//
-// which names neither the missing files nor the directory they belong in.
-//
-// One `write_file` per entry rather than a directory tree built some other way,
-// because there is no other way: this is 296 separate files across six
-// directories and the namespace is built by `mkdir` and `open`, so writing them
-// is 296 `mkdir`s' worth of work whichever way it is spelled. A file that fails
-// is reported and counted like any other, and the rest continue -- a keyboard
-// database missing one symbols file is still a working keyboard for every other
-// layout, and stopping at the first refusal would trade a partial keymap for
-// none.
-// Start the display server, now that the keyboard database it needs exists.
-//
-// Started here rather than by the kernel because the order is the whole reason.
-// The server stops with
-//
-//     XKB: Failed to compile keymap
-//     Failed to activate virtual core keyboard: 2
-//
-// if it cannot find the database, and the database is the 3.6 MB of files the
-// function above writes. The kernel starts this program and its siblings and
-// then hands the CPU to the scheduler, so it cannot wait for us without
-// preventing the only thing that would satisfy it.
-//
-// Forked rather than exec'd: this program still has to become the getty, and a
-// process that replaced itself with the server would leave no login prompt.
-//
-// The child is left running. Nothing reaps it, and a zombie that never
-// accumulates memory is the cheaper of the two available arrangements; the
-// alternative -- a parent that waits -- would be this program blocked on a
-// server that runs for as long as the machine is up.
-static void xserver(void) {
-    char* argv[] = {
-        (char*)"/usr/bin/Xfbdev",
-        (char*)":0",
-        (char*)"-fb",
-        (char*)"/dev/fb0",
-        (char*)"-nolisten", (char*)"tcp",
-        (char*)"-noreset",
-        // The input devices, named rather than left to a default that does not
-        // exist here.
-        //
-        // The server is built without the driver-module machinery -- there is no
-        // loader in it to load a driver with -- and the framebuffer driver it
-        // does have creates no input devices of its own. So without these two
-        // options the server comes up with a pointer that nothing moves and a
-        // keyboard that types nothing, and both look like a working display with
-        // an input problem rather than a display server that was never told
-        // there is input hardware.
-        //
-        // The `driver,,device=` spelling rather than a bare path, and the commas
-        // are what make it work.
-        //
-        // A bare `/dev/input/event0` does get a pointer created -- the path is
-        // taken as the driver name -- and then fails at device-init with
-        // "Couldn't find pointer driver /dev/input/event0". The server does have
-        // a rule that picks its evdev driver for any path under
-        // `/dev/input/event`, but that rule lives in the routine which reads the
-        // `key=value` options, and it is only called when the argument has any.
-        // No options, no options parser, no auto-selection: the path is taken at
-        // face value as the name of a driver to look up, and nothing is called
-        // that name.
-        //
-        // So the name is given, and the empty field between the two commas keeps
-        // the option list going long enough for the device to be named in it.
-        // That is the spelling the server's own comment documents.
-        // Three buttons, and no middle-button emulation.
-        //
-        // With emulation on, every movement is held rather than delivered: it is
-        // put aside for a timeout so that the two buttons of a chording mouse can
-        // be read as one middle press, and released later by the server's wait
-        // loop noticing the timeout has passed. On a device that has a middle
-        // button there is nothing to disambiguate, and the hold turns every
-        // movement into an event that is queued and then never released.
-        //
-        // It presents as a mouse that is read, converted, queued and discarded:
-        // the pointer sits exactly where it was put, and nothing says why.
-        (char*)"-3button",
-        (char*)"-mouse", (char*)"evdev,noemulatemiddle,device=/dev/input/event0",
-        (char*)"-keybd", (char*)"evdev,noemulatemiddle,device=/dev/input/event1",
-        NULL,
-    };
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        fprintf(stderr, "init: fork for Xfbdev: %s\n", strerror(errno));
-        failures++;
-        return;
-    }
-    if (pid > 0) {
-        return;
-    }
-    execve("/usr/bin/Xfbdev", argv, environ);
-    fprintf(stderr, "init: /usr/bin/Xfbdev: %s\n", strerror(errno));
-    _exit(1);
-}
-
-// Paint the root window, once the server will accept a connection.
-//
-// Run after the server is started and retried, because the two are started
-// independently and the server needs its keyboard database compiled -- 296 files
-// read and one subprocess run -- before it binds anything. A client that ran
-// once and gave up would report a display that does not exist when what it means
-// is a display that is not ready yet, and the two produce the same message.
-//
-// Retried by *re-running the client*, not by waiting here: the wait belongs to
-// the program that is waiting, and a fork per attempt costs a process that has
-// already exited.
-static void xrootblue(void) {
-    // Forked once. The retry lives in the client, not here.
-    //
-    // The budget for waiting is the server's start-up -- it compiles its
-    // keyboard database before it binds anything, which measures around twenty
-    // seconds here -- so the wait has to be long and the loop has to be cheap.
-    // A loop here would be sixty `execve`s, and `execve` copies the whole image
-    // into the kernel heap before loading it, so sixty attempts cost sixty ten-
-    // megabyte allocations of which fifty-nine are wasted. The client is already
-    // the program that knows how to wait for a display; asking it to do so is the
-    // whole of the arrangement.
-    /* The path the pointer is expected to take, as `dx,dy` pairs.
-     *
-     * Passed rather than worked out inside the client, because the client has
-     * no other way to know what the mouse is being asked to do, and a client
-     * that only reports where the pointer is cannot say whether it went the
-     * right way. The pairs are chosen to use both axes, in both directions, so
-     * that a pointer which tracks one axis and ignores the other, or which runs
-     * one of them backwards, fails rather than passes. */
-    char* argv[] = {(char*)"/usr/bin/xrootblue",
-                    (char*)"/tmp/.X11-unix/X0",
-                    (char*)"200,0", (char*)"0,200", (char*)"-200,0", (char*)"0,-200",
-                    (char*)"37,11", (char*)"-5,-3",
-                    NULL};
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        fprintf(stderr, "init: fork for xrootblue: %s\n", strerror(errno));
-        failures++;
-        return;
-    }
-    if (pid == 0) {
-        execve("/usr/bin/xrootblue", argv, environ);
-        _exit(1);
-    }
-
-    int status = 0;
-    if (waitpid(pid, &status, 0) != pid) {
-        fprintf(stderr, "init: waitpid for xrootblue: %s\n", strerror(errno));
         failures++;
     }
 }
@@ -293,170 +132,26 @@ static void fonts(void) {
             samsara_font_count, total, fontconfig_path, fontconfig_length);
 }
 
-// Write the window manager's defaults, and start it once there is a display.
+// The X keyboard database, written out file by file from the blob in
+// xkb-data.c.
 //
-// Started here rather than by the kernel for the same reason the server is: the
-// order is the whole thing. A window manager that opens a display that is not
-// there yet exits with "Can't open display" and takes the desktop with it, and
-// the display takes around twenty seconds to bind anything -- it compiles its
-// keyboard database first.
+// The X server cannot start without it: the `rules/` files name which of the
+// `symbols/`, `types/`, `keycodes/` and `compat/` files compose a keymap, and
+// the server refuses to continue when the rules resolve to nothing:
 //
-// So this waits for the socket. Not for the socket's *contents*, and not for the
-// server to be ready in any deeper sense: the file existing is the last thing the
-// server does, and a manager that connects one instruction too early is a
-// connection refused rather than a hang.
+//     XKB: Failed to compile keymap
+//     Failed to activate virtual core keyboard: 2
 //
-// The defaults go out first, because the manager reads them on its way in and
-// stops with "can't load font" if it cannot find them. They name `fixed`, one of
-// the two fonts compiled into the server's font engine, so nothing on disk is
-// involved; see user/twmrc.samsara for why they do not name an XLFD.
-static void twm(void) {
-    mkdir2("/usr/share/X11/twm");
-    write_file(twmrc_path, (const char*)twmrc_blob, twmrc_length, 0644);
-
-    const char* sock = "/tmp/.X11-unix/X0";
-    int waited = 0;
-    while (access(sock, F_OK) != 0 && waited < 1200) {
-        struct timespec nap = {0, 100 * 1000 * 1000};
-        nanosleep(&nap, NULL);
-        waited += 100;
-    }
-    if (access(sock, F_OK) != 0) {
-        fprintf(stderr, "init: no display socket after %d ms; not starting twm\n",
-                waited);
-        failures++;
-        return;
-    }
-
-    // The display name is a path, not `unix:0`: the X client library here has no
-    // unix *transport*, so `unix:0` resolves to nothing and fails as ENOENT --
-    // the same answer as a display server that is not running.
-    //
-    // Named with `-display` rather than passed bare. twm's option loop treats
-    // anything that is not an option, and does not start with `-`, as an error:
-    //
-    //     if (argv[i][0] == '-') { ... continue; }
-    //     usage();
-    //
-    // so a bare path prints its usage line and exits 1. The failure names the
-    // program's own name and nothing else, which is a long way from "you spelled
-    // the argument wrongly".
-    char* argv[] = {(char*)"/usr/bin/twm", (char*)"-display",
-                    (char*)"/tmp/.X11-unix/X0", NULL};
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        fprintf(stderr, "init: fork for twm: %s\n", strerror(errno));
-        failures++;
-        return;
-    }
-    if (pid == 0) {
-        execve("/usr/bin/twm", argv, environ);
-        fprintf(stderr, "init: /usr/bin/twm: %s\n", strerror(errno));
-        _exit(1);
-    }
-}
-
-// Start the terminal, once there is a display to draw in.
+// which names neither the missing files nor the directory they belong in.
 //
-// Like the window manager, and for the same reason: it opens a display, and the
-// display is not there yet when init gets here. Rather than waiting a second time
-// -- the window manager has already done that wait, so the display is up by now --
-// this starts it and lets it be started by the shell instead if something goes
-// wrong. A terminal that exits takes the one login prompt with it, so the failure
-// is reported and the session continues without it.
-//
-// `stty` is run by st itself at start-up, on the pseudo-terminal's path, and it
-// needs to be on the filesystem: the terminal is useless in raw mode with no raw
-// mode. busybox supplies it, and an applet link is what makes it that.
-static void terminal(void) {
-    const char* sock = "/tmp/.X11-unix/X0";
+// One `write_file` per entry rather than a directory tree built some other way,
+// because there is no other way: this is 296 separate files across six
+// directories and the namespace is built by `mkdir` and `open`, so writing them
+// is 296 `mkdir`s' worth of work whichever way it is spelled. A file that fails
+// is reported and counted like any other, and the rest continue -- a keyboard
+// database missing one symbols file is still a working keyboard for every other
+// layout, and stopping at the first refusal would trade a partial keymap for
 
-    // Waited for here rather than assumed, because the order is this program's to
-    // get right and not something it should inherit from whichever program started
-    // before it. The server compiles its keyboard database before it binds
-    // anything, which measures around twenty seconds here, so a client that opens
-    // a display which is not there yet prints "Can't open display" and exits --
-    // and for a window manager that takes the desktop with it.
-    //
-    // A tenth of a second for up to two minutes: long enough to outlast the
-    // server's start-up by a wide margin, and short enough that the last failure
-    // is still in this boot's log rather than a minute after it.
-    int waited = 0;
-    while (access(sock, F_OK) != 0 && waited < 1200) {
-        struct timespec pause = {0, 100 * 1000 * 1000};
-        nanosleep(&pause, NULL);
-        waited += 100;
-    }
-    if (access(sock, F_OK) != 0) {
-        fprintf(stderr, "init: no display socket after %d ms; not starting st\n",
-                waited);
-        failures++;
-        return;
-    }
-
-    // The display is not named here. `st` has no option for it: `x.c` calls
-    // `XOpenDisplay(NULL)`, and NULL means "whatever DISPLAY says" -- which is why
-    // `main` sets it once, above, for everything started from here.
-    //
-    // The font, on the command line, because st does take one there. `monospace`
-    // rather than a face name: the search `init` writes maps it onto the one font
-    // this system has, and it says what a terminal wants -- a font whose cell size
-    // is known, because the grid is computed from the font's metrics rather than
-    // measured per glyph.
-    //
-    // Antialiasing on, hinting on, autohint off, sixteen pixels.
-    //
-    // Antialiasing off was a choice with a reason behind it, and the reason was
-    // wrong: a design made of whole squares, so the argument went, is neither
-    // improved nor improved on by turning it off. What turning it off produces is
-    // a face rendered at whatever grid the outline happens to land on, and at
-    // small sizes most of the design is most of the time.
-    //
-    // Hinting on is what keeps the hinted stem a solid two pixels instead of two
-    // rows and a half of grey, and it is free here: measured against the same
-    // faces with it off, the number of glyphs that overflow their cell is
-    // identical at sixteen pixels. It earns its place on appearance alone.
-    //
-    // Autohint off, and this one is not a matter of taste. Autohinting asks
-    // FreeType to re-derive the grid from the outline instead of using the
-    // face's own instructions, and for a CFF face it does it badly: counting the
-    // printable ASCII glyphs whose ink falls outside the cell they were measured
-    // from, autohinting gives 20 for bold at seventeen pixels where leaving it
-    // off gives 13, and 22 where 18 will do. It was never better at any size
-    // measured, and often several times worse. FreeType's autohinter was written
-    // for TrueType outlines and this tree's fonts are CFF, which is the whole
-    // reason the terminal cannot render a TrueType face here at all.
-    //
-    // Sixteen pixels for the same reason, measured the same way. Seventeen is
-    // the worst size available: five regular glyphs and twenty bold ones overflow
-    // their cells, against one and nine at sixteen. It is not a gradual thing
-    // that improves with size either -- nineteen is as bad again -- because the
-    // advance stays at ten pixels across sixteen, seventeen and part of
-    // eighteen while the outlines keep growing.
-    //
-    // What is left is one glyph in regular text and nine in bold, always one
-    // pixel, and it is not a defect: the advance of a monospaced face is the
-    // same in every weight, while the ink is not, so the widest glyphs in any
-    // monospaced font overhang their cell by a fraction of a pixel on each side.
-    // Every terminal has this. Widening the cell to contain it would put a gap
-    // between every pair of characters in every row, in regular text too.
-    char* argv[] = {(char*)"/usr/bin/st", (char*)"-f",
-                    (char*)"monospace:pixelsize=16:antialias=true:hinting=true:autohint=false",
-                    NULL};
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        fprintf(stderr, "init: fork for st: %s\n", strerror(errno));
-        failures++;
-        return;
-    }
-    if (pid == 0) {
-        execve("/usr/bin/st", argv, environ);
-        fprintf(stderr, "init: /usr/bin/st: %s\n", strerror(errno));
-        _exit(1);
-    }
-}
 
 static void xkb(void) {
     const char* root = "/usr/share/X11/xkb";
