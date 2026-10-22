@@ -24,6 +24,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <signal.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -695,12 +696,13 @@ static void applets(void) {
     }
 }
 
-// The login prompt, by replacing this process with it.
+// The getty, as the init child it now is.
 //
-// `execve` rather than a spawn-and-wait, so the terminal's descriptors -- the
-// kernel started init with the console pty slave on 0, 1 and 2 -- are still the
-// ones the getty finds. Inheriting them is the point: a getty on the wrong end of
-// the pair writes its prompt where nobody is looking.
+// The terminal's descriptors -- the kernel started init with the console pty
+// slave on 0, 1 and 2 -- are inherited by every child of this process, so the
+// command below runs on the same end of the pair the prompt has always been
+// on. A getty on the wrong end of the pair writes its prompt where nobody is
+// looking.
 // Start the network stack, before the login prompt: the whole point of a
 // service is that programs that ask for it later find it already running,
 // and getty/userland makes no promises about who asks first. lwipd listens
@@ -730,6 +732,189 @@ static void login(void) {
     char* argv[] = {(char*)"/bin/getty", NULL};
     execve("/bin/getty", argv, environ);
     fprintf(stderr, "init: /bin/getty: %s\n", strerror(errno));
+}
+
+// The console terminal: which task is drawing the console's display.
+//
+// The kernel keeps one pid answering that question (the fb-holder record
+// `FBIOGET_FBTAKER` reports alongside the holder), and naming it used to be
+// the boot spawn's business because the kernel itself started fbterm. The
+// spawn moved here, so the naming moved with it -- one raw syscall with the
+// pid of the child this file just forked. A raw call rather than an mlibc
+// wrapper because the number is a Samsara addition and mlibc does not know
+// it; the spelling is the SysV one the kernel's syscall entry reads.
+#define SYS_SET_CONSOLE_TERMINAL 123
+
+static long raw_syscall6(long nr, long a1, long a2, long a3, long a4, long a5, long a6) {
+    long ret;
+    register long r10 __asm__("r10") = a4;
+    register long r8 __asm__("r8") = a5;
+    register long r9 __asm__("r9") = a6;
+    __asm__ volatile ("syscall"
+                      : "=a"(ret)
+                      : "a"(nr), "D"(a1), "S"(a2), "d"(a3), "r"(r10), "r"(r8), "r"(r9)
+                      : "rcx", "r11", "memory");
+    return ret;
+}
+
+// The terminal emulator, drawing the console pty the getty prompts on.
+//
+// Forked and left running, like the other services: the emulator runs for as
+// long as the display does. Its descriptors are ours to wire now, which is
+// the whole reason the spawn lives here.
+//
+//   fd 0 -- /dev/pts/0 inherited from this process; fbterm decides whether to
+//     run at all by asking isatty(STDIN_FILENO), and a pty slave is a terminal
+//     while a pty master is not.
+//   fd 1, 2 -- /dev/console. The emulator draws through the master and never
+//     writes its screen to a standard descriptor, so nothing it does needs a
+//     standard output; what it needs is somewhere its diagnostics land where
+//     someone can read them. On the slave they would go into a buffer fbterm
+//     is itself the only reader of -- "can't open frame buffer device!"
+//     printed into the void. On the console they reach the serial log.
+//   fd 3 -- /dev/ptmx0, the master of the pair whose slave is 0: the end the
+//     emulator reads the terminal's output from. Opened here rather than
+//     dups of some earlier number because --attach-fd=3 names the descriptor
+//     and the child's table is 0, 1, 2 at fork, so opening the console for
+//     1 and 2 (which takes and releases slot 3) makes the final open land
+//     exactly on 3.
+//
+// The child is root, because init is -- a privilege the old boot spawn
+// deliberately withheld (it seeded the emulator as a plain user). The fds it
+// has to reach are all world-accessible nodes, so running it as root is not
+// load-bearing here; if the privilege ever starts to matter, dropping it in
+// the child with setuid before the exec is the way and the fd wiring above is
+// already done by then.
+static pid_t fbterm_pid;
+static volatile sig_atomic_t fbterm_dead;
+// The wake from the framebuffer release, forwarded.
+//
+// The kernel points the wake at this session's initiator (the task it itself
+// started on the console) -- that is this process now. What the wake is for,
+// as far as the session is concerned, is the prompt redraw it comes attached
+// to, and only this process knows which getty is the session's prompt at the
+// moment: that is exactly the pid supervise() forked. Forward it on.
+static volatile sig_atomic_t sigwinch_pending;
+
+static void on_sigwinch(int sig) {
+    (void)sig;
+    sigwinch_pending = 1;
+}
+
+static void start_fbterm(void) {
+    pid_t pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "init: fork for fbterm: %s\n", strerror(errno));
+        failures++;
+        return;
+    }
+    if (pid == 0) {
+        int c = open("/dev/console", O_WRONLY);
+        if (c < 0) {
+            fprintf(stderr, "init: /dev/console: %s\n", strerror(errno));
+            _exit(1);
+        }
+        dup2(c, 1);
+        dup2(c, 2);
+        close(c);
+        int m = open("/dev/ptmx0", O_RDWR);
+        if (m < 0) {
+            fprintf(stderr, "init: /dev/ptmx0: %s\n", strerror(errno));
+            _exit(1);
+        }
+        if (m != 3) {
+            fprintf(stderr, "init: pty master on fd %d, expected 3\n", m);
+            _exit(1);
+        }
+        char* argv[] = {(char*)"fbterm", (char*)"--attach-fd=3", NULL};
+        execve("/usr/bin/fbterm", argv, environ);
+        fprintf(stderr, "init: /usr/bin/fbterm: %s\n", strerror(errno));
+        _exit(1);
+    }
+    // The fb-holder record can work only if something names the terminal,
+    // and only init knows the pid.
+    if (raw_syscall6(SYS_SET_CONSOLE_TERMINAL, (long)pid, 0, 0, 0, 0, 0) != 0) {
+        // Loud but not fatal: the emulator still runs and draws; what is
+        // lost is the fb hand-off report's "is this the terminal" half.
+        fprintf(stderr, "init: kernel refused to name fbterm as the console terminal\n");
+    }
+    fbterm_pid = pid;
+    fbterm_dead = 0;
+}
+
+// The login prompt, supervised.
+//
+// Forked rather than exec'd -- the inverse of what this used to do. Replacing
+// this process with the getty made the login prompt *be* the first user
+// process: one task carried init, the getty, the login and the shell, and
+// when the machine had nothing left to prompt for, there was no init left to
+// put the prompt back. The kernel carried a record of that task and a
+// respawn path in its exit machinery instead. All of that is this loop:
+//
+//   fork a getty on the inherited console pty slave, wait for anything to
+//   exit, and if the getty did, fork another one. The prompt returns because
+//   prompt-giving is init's oldest job. The emulator, dying under its own
+//   faults or our SIGKILL, is restarted the same way. Other children -- the
+//   applet install, the servers, a session's shell -- are reaped as they
+//   come; the wait is for every child exactly as waitpid(-1) is defined to
+//   be, so nothing accumulates as a zombie behind the loop.
+static void supervise(void) {
+    signal(SIGWINCH, on_sigwinch);
+    if (fbterm_pid == 0) {
+        start_fbterm();
+    }
+    for (;;) {
+        if (fbterm_dead) {
+            start_fbterm();
+        }
+        pid_t pid = fork();
+        if (pid < 0) {
+            fprintf(stderr, "init: fork for getty: %s\n", strerror(errno));
+            // A fork that cannot run is a machine that cannot host a login;
+            // back off rather than spin, and keep the pid honest.
+            sleep(2);
+            continue;
+        }
+        if (pid == 0) {
+            login();
+            // login() does not return unless execve failed, in which case it
+            // has already said so; this child is done either way.
+            _exit(1);
+        }
+        // The display-side wake is named for this process, but its purpose is
+        // the prompt: forward it to the session's getty, which here is an
+        // exec'd shell -- so the signal arrives at the shell's prompt redraw
+        // exactly the way it did when the getty chain was one task.
+        if (sigwinch_pending) {
+            sigwinch_pending = 0;
+            kill(pid, SIGWINCH);
+        }
+        for (;;) {
+            int status = 0;
+            pid_t r = waitpid((pid_t)-1, &status, 0);
+            if (r < 0) {
+                if (errno == EINTR) {
+                    if (sigwinch_pending) {
+                        sigwinch_pending = 0;
+                        kill(pid, SIGWINCH);
+                    }
+                    continue;
+                }
+                fprintf(stderr, "init: wait: %s\n", strerror(errno));
+                break;
+            }
+            if (r == fbterm_pid) {
+                fbterm_dead = 1;
+                continue;
+            }
+            if (r == pid) {
+                // The getty chain ended: logout, a killed shell, EOF. A new
+                // prompt is the whole answer, so the outer loop forks one.
+                break;
+            }
+            // Any other child -- reaped, and that is all it earns.
+        }
+    }
 }
 
 int main(void) {
@@ -782,8 +967,10 @@ int main(void) {
     // name and a client run out of a session shell inherits it.
     setenv("DISPLAY", "/tmp/.X11-unix/X0", 1);
 
-    login();
+    // The supervised session: the terminal emulator, the login prompt, and
+    // whatever replaces them when they end. Does not return; the machine is
+    // init's to keep alive from here on.
+    supervise();
 
-    // Only reached if execve failed, which the message above has already said.
     return 1;
 }
