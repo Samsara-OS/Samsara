@@ -159,16 +159,17 @@ pub struct FbGeometry {
 
 static FRAMEBUFFER: OnceCell<Framebuffer> = OnceCell::new();
 
-/// The task the kernel spawned as the console terminal, or `0` before it has.
+/// The task named as the console terminal, or `0` before any is named.
 ///
 /// The fb holder record is only one pid, and "someone else is drawing" is not
 /// yet a statement about *what* that someone is. But the system has exactly one
-/// program that is the display of the console -- `fbterm`, spawned at boot
-/// after `consoled` and `inputd` -- and the kernel knows its task id because it
-/// chose the task. Set here, at spawn, is what turns "does someone other than
-/// the console's own terminal hold the display" into a question with a
-/// definite answer, which is the one `FBIOGET_FBTAKER` reports two fields for
-/// (holder, and whether the holder is the terminal).
+/// program that is the display of the console -- the terminal emulator init
+/// starts before the login prompt -- and init names that task here through
+/// SYS_SET_CONSOLE_TERMINAL at the spawn it knows about. Nothing in the kernel
+/// decides who the terminal is; the record only answers, for whoever asks,
+/// whether the process holding the display is that terminal, which is the one
+/// `FBIOGET_FBTAKER` reports two fields for (holder, and whether the holder is
+/// the terminal).
 static CONSOLE_TERMINAL: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
@@ -260,7 +261,10 @@ pub fn fb_taker_task() -> usize {
 /// for it redraws its prompt line, and that line's draw is what catches the
 /// terminal up. The same signal arrives at every boot twice already (the
 /// tenant's own birth sets its pty size), so the delivery path and the
-/// handler it lands in are both proven on this exact pipe.
+/// handler it lands in are both proven on this exact pipe. Now that the prompt
+/// is supervised by init instead of born of the kernel's exit path, the tenant
+/// is init, and init forwards this signal to whichever getty it has forked as
+/// the session's prompt.
 pub fn fb_taker_release(pid: usize) {
     {
         let mut g = FB_TAKER.lock();

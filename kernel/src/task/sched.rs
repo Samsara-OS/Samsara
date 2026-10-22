@@ -1390,7 +1390,6 @@ pub fn terminate(pid: usize, status: i32) {
     crate::vfs::fdtab::close_all(pid);
     crate::cred::drop_creds(pid);
     crate::sig::drop_state(pid);
-    crate::user::record_console_tenant_exit(pid);
     // The user address space goes back to the allocator here too. Without it a
     // process killed by another one -- rather than exiting on its own -- leaked
     // exactly as much as one that exited, which is the same bug on a path that is
@@ -1800,7 +1799,6 @@ pub fn exit_current(status: i32) -> ! {
         crate::vfs::fdtab::close_all(cur);
         crate::cred::drop_creds(cur);
         crate::sig::drop_state(cur);
-        crate::user::record_console_tenant_exit(cur);
     }
 
     // Free the user address space, while this process is still running in it.
@@ -1907,53 +1905,6 @@ pub fn exit_current(status: i32) -> ! {
     };
     drop(g);
 
-    // A console tenant that just ended asked for the login prompt back. The
-    // ask is answered HERE, in the window where the CPU belongs to no one:
-    // the dying task is off the scheduler's tables, its stack is kept alive
-    // until the switch below, and every lookup a spawn makes for its caller
-    // (credentials, directory, process group) reads "nothing" exactly the way
-    // it did on the boot path the first getty was started from. The idle loop
-    // cannot host this spawn -- it is a live kernel task, and a newborn
-    // spawned from it inherits the idle thread's group and session, which is
-    // not the boot-spawn shape. The check costs one unlocked load on every
-    // other exit, and consuming it here means it never waits on a later exit
-    // that a quiet, session-less system may not have for a long time.
-    if crate::user::console_tenant_exit_pending.load(Ordering::Acquire) {
-        // The reload of `%gs`/scheduler identity the boot spawn relies on:
-        // present the CPU as the scheduler itself, then let the steps below
-        // re-arm it for whichever thread actually runs next.
-        CPUS[this_cpu()].current.store(SCHEDULER_ID, Ordering::Release);
-        crate::user::respawn_console_tenant();
-    }
-
-    // The respawn above may have queued a newborn login prompt after the
-    // first dequeue found nothing. Retry once: a tenant exiting an
-    // otherwise-silent system brings its replacement to the front rather than
-    // sitting one hlt loop behind it.
-    let staged_next = match staged_next {
-        Some(t) => Some(t),
-        None => {
-            let mut g = SCHED.lock();
-            let staged = match g.dequeue_best() {
-                Some(n) => {
-                    let (rsp, top) = {
-                        let nt = g.tasks.get_mut(&n).unwrap();
-                        (nt.saved_rsp, nt.kstack_top())
-                    };
-                    let (as_root, fs) = {
-                        let nt = g.tasks.get(&n).unwrap();
-                        (nt.as_root, nt.fs_base)
-                    };
-                    let io = g.tasks.get(&n).map(|t| t.io_allow).unwrap_or([0xFF; 128]);
-                    let nt = g.tasks.get_mut(&n).unwrap();
-                    nt.state = State::Running;
-                    Some((rsp, top, as_root, io, n.0, fs))
-                }
-                None => None,
-            };
-            staged
-        }
-    };
     let Some((next_rsp, next_kstack_top, next_as, next_io, next_id, next_fs)) =
         staged_next
     else {

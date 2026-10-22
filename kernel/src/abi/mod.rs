@@ -230,6 +230,17 @@ pub mod nr {
     pub const PWRITE: u64 = 121;
     /// `pread(2)`: `(fd, buf, len, offset)` -> bytes read, cursor untouched.
     pub const PREAD: u64 = 122;
+    /// Name the console terminal: `(pid) -> 0`.
+    ///
+    /// Mechanism only. The fb-holder record answers "is whoever is drawing the
+    /// console's display the terminal itself", and the answer needs a pid only
+    /// init can know -- init is what spawns the emulator, after the kernel has
+    /// handed off. So the naming moved with it: init calls this with the child
+    /// it just started, and the kernel stores an unsigned number it never
+    /// interprets. Guarded to uid 0, because the record routes the display
+    /// hand-off and a caller that could forge it could take the terminal away
+    /// from the session that owns it.
+    pub const SET_CONSOLE_TERMINAL: u64 = 123;
     /// Linux's `futex(2)`: `(uaddr, op, val, timeout, uaddr2, val3) -> ...`.
     pub const FUTEX: u64 = 202;
     /// Retired: exec-by-index into the kernel's program table.
@@ -1088,6 +1099,7 @@ pub fn register_defaults() {
     register(nr::LSTAT, sys_lstat);
     register(nr::EXECVE, sys_execve);
     register(nr::DUPFD, sys_dupfd);
+    register(nr::SET_CONSOLE_TERMINAL, sys_set_console_terminal);
 
     unsafe {
         arm_syscall_cpu(0);
@@ -5405,8 +5417,27 @@ fn sys_link(
     }
 }
 
-fn sys_pwrite(fd: u64, buf: u64, len: u64, offset: u64, _a5: u64, _a6: u64) -> i64 {
+/// Name the console terminal, for the fb-holder record.
+///
+/// `pid` is stored verbatim; the kernel reads it back only to answer
+/// "is the display's holder the console terminal" over `FBIOGET_FBTAKER`.
+/// Root-only, because the record decides the display hand-off and a caller
+/// that could rewrite it could steal the console's terminal from the session
+/// that owns it. `0` clears the record (no terminal named).
+fn sys_set_console_terminal(pid: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     let task = match current_task() {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let euid = crate::cred::get(task).euid;
+    if euid != 0 {
+        return errno::EPERM as i64;
+    }
+    crate::framebuffer::set_console_terminal(pid as usize);
+    0
+}
+
+fn sys_pwrite(fd: u64, buf: u64, len: u64, offset: u64, _a5: u64, _a6: u64) -> i64 {    let task = match current_task() {
         Ok(t) => t,
         Err(e) => return e,
     };

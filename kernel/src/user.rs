@@ -36,15 +36,15 @@ pub(crate) const BOOT_INPUTD: usize = 1;
 /// one list of where boot-relevant programs live.
 #[allow(dead_code)]
 pub(crate) const BOOT_SOCKTEST: usize = 2;
-/// Index of `init`, which builds the rest of the filesystem and execs the
-/// getty: the first program the kernel starts that is not a device server.
+/// Index of `init`, which builds the rest of the filesystem and supervises
+/// the login prompt: the only program the kernel starts that is not a device
+/// server. Everything after it -- the terminal emulator, the getty, the
+/// services init keeps alive -- is started by init itself, the way a kernel
+/// that hands off to `/sbin/init` hands off and stops.
 pub(crate) const BOOT_INIT: usize = 3;
-/// Index of `fbterm`, the terminal emulator, drawn on the console pty after
-/// the login prompt is on it.
-pub(crate) const BOOT_FBTERM: usize = 4;
 /// Index of `fstest`, the ext2 self-test. Not boot-spawned any more.
 #[allow(dead_code)]
-pub(crate) const BOOT_FSTEST: usize = 5;
+pub(crate) const BOOT_FSTEST: usize = 4;
 
 /// A program the kernel starts at boot, named by the path it is installed at.
 ///
@@ -68,7 +68,7 @@ pub(crate) struct BootProgram {
     root: bool,
 }
 
-pub(crate) const BOOT_PROGRAMS: [BootProgram; 6] = [
+pub(crate) const BOOT_PROGRAMS: [BootProgram; 5] = [
     BootProgram {
         path: "/bin/consoled",
         endpoint: Some(crate::ipc::EP_CONSOLED),
@@ -89,19 +89,12 @@ pub(crate) const BOOT_PROGRAMS: [BootProgram; 6] = [
         root: true,
     },
     // init, the first program to run. Root, because it creates every
-    // directory and writes every configuration file, and because the getty it
-    // execs has to be privileged to admit anyone.
+    // directory and writes every configuration file, and because the getty
+    // it starts has to be privileged to admit anyone.
     BootProgram {
         path: "/bin/init",
         endpoint: None,
         root: true,
-    },
-    // fbterm, the terminal emulator. Not privileged: it draws to the
-    // framebuffer the console hands it and reads the pty pair.
-    BootProgram {
-        path: "/usr/bin/fbterm",
-        endpoint: None,
-        root: false,
     },
     // TEMPORARY boot-test row: the ext2 verification program. Spawned too
     // early to have a console attached; it writes its verdicts to serial
@@ -117,6 +110,24 @@ pub(crate) const BOOT_PROGRAMS: [BootProgram; 6] = [
         root: true,
     },
 ];
+
+// fbterm, the terminal emulator, is no longer in this table, and neither is
+// anything else started after init.
+//
+// The kernel used to spawn fbterm itself, with the option string, the
+// descriptor wiring and which end of which pty goes where all decided here --
+// and kept a record of the task so the login prompt could be put back when
+// it ended. That is policy: which emulator runs, what arguments it takes,
+// which descriptors it reads, and who gets restarted on logout are decisions
+// about the shape of a session, and a kernel carrying them had to be
+// rebuilt to change the shell. init knows them instead. The kernel starts
+// init on the console pty and stops; init starts the terminal, wires its
+// descriptors -- the master end it draws from included -- and supervises
+// the prompt, the way init has always supervised the rest of the system.
+// The emulator names itself to the kernel through SYS_SET_CONSOLE_TERMINAL
+// (init does, on its behalf), which is all the fb-holder record ever
+// actually needed: a pid, from whoever knows which program is the console's
+// display.
 
 
 /// Default search path for spawned programs. The userland and the shell both
@@ -284,32 +295,6 @@ pub fn spawn_program_args(
     args: Vec<String>,
     stdio: Option<crate::vfs::VnodeRef>,
 ) -> Result<crate::task::TaskId, i32> {
-    spawn_program_args_split(index, args, stdio.clone(), stdio)
-}
-
-/// As [`spawn_program_args`], but with descriptor 0 and descriptors 1 and 2 on
-/// different devices.
-///
-/// The split exists for the terminal. A terminal emulator reads the terminal it
-/// draws and writes its screen straight to the framebuffer, so nothing it does
-/// needs a standard *output* at all -- and its diagnostics have to go somewhere
-/// a person can read them. Putting all three on the pty slave sends them into a
-/// buffer the emulator is itself responsible for draining, so "can't open
-/// frame buffer device!" is printed into the void, which is a fault with no
-/// symptom anywhere. Putting all three on `/dev/console` sends them to the
-/// serial line, where they are visible -- and costs the emulator its standard
-/// input, which then is not a terminal at all.
-///
-/// Neither node is optional on the boot path, so this takes them by value; a
-/// caller with nothing to say passes the same one twice. Parented spawns are
-/// untouched either way: a child inherits its spawner's whole table and never
-/// reaches the descriptor code below.
-pub fn spawn_program_args_split(
-    index: usize,
-    args: Vec<String>,
-    stdin: Option<crate::vfs::VnodeRef>,
-    stdio: Option<crate::vfs::VnodeRef>,
-) -> Result<crate::task::TaskId, i32> {
     // The env has to exist before the image is built, because it goes onto the
     // newborn's initial stack. A parent's env is inherited verbatim; `PWD` is
     // refreshed to match the inherited cwd so the two never disagree.
@@ -378,39 +363,27 @@ pub fn spawn_program_args_split(
         // `/dev/console` takes away the very thing every diagnostic is printed
         // through, so the failure is one that cannot be reported.
         None => {
-            let out = match stdio {
-                Some(n) => n,
+            let (input, out) = match stdio {
+                Some(n) => (n.clone(), n),
+                // No caller asks for anything else on the boot path any more
+                // (the terminal emulator and its descriptor wiring are init's
+                // business), so the console is the fallback on both sides.
                 None => match crate::vfs::devfs::console_node() {
-                    Ok(n) => n,
-                    Err(_) => return Err(-9),
-                },
-            };
-            // Descriptor 0 only diverges from 1 and 2 where the caller asked for
-            // that split; see `spawn_program_args_split`. Resolving the fallback
-            // separately rather than reusing `out` keeps "no node named" meaning
-            // "the console" on both sides instead of inheriting one from the
-            // other.
-            let input = match stdin {
-                Some(n) => n,
-                None => match crate::vfs::devfs::console_node() {
-                    Ok(n) => n,
+                    Ok(n) => (n.clone(), n),
                     Err(_) => return Err(-9),
                 },
             };
             crate::vfs::fdtab::install(tid.0, input);
-            // Only two more, not three: `install_standard_fds` installs the same
-            // node on 0, 1 and 2, and descriptor 0 already belongs to `input`.
-            // Calling it anyway would put `out` on 1, 2 *and* 3, and shift every
-            // descriptor a caller installs afterwards -- which for fbterm is the
-            // pty master its `--attach-fd=3` names, silently moved to 4.
+            // Only two more, not three: three installs on a fresh table yield
+            // descriptors 0, 1 and 2 in order.
             crate::vfs::fdtab::install(tid.0, out.clone());
             crate::vfs::fdtab::install(tid.0, out);
         }
     }
     // A process spawned from user space (via `PROC_SPAWN`) becomes a child of
-    // its spawner so the caller can reap it with `waitpid` — the installer
-    // relies on this to supervise the boot tests it launches. During kernel
-    // boot there is no current user task, so no parent is recorded.
+    // its spawner so the caller can reap it with `waitpid` -- init relies on
+    // this to supervise the services and the login prompt it starts. During
+    // kernel boot there is no current user task, so no parent is recorded.
     if let Some(parent) = parent {
         crate::task::sched::set_parent(tid, parent);
     }
@@ -431,44 +404,30 @@ pub fn spawn_program_args_split(
     Ok(tid)
 }
 
-/// Give a freshly spawned process its three standard descriptors.
+/// The task the kernel itself started on the console pty: init.
 ///
-/// POSIX gives an inherited process whatever its parent had, but a process the
-/// kernel starts has no parent to inherit from, so descriptors 0, 1 and 2 would
-/// otherwise be invalid. A libc-based program's very first act is usually to
-/// write to stdout, and `write(2)` on a bad descriptor fails with `EBADF` --
-/// output is lost with no error anywhere the program can see.
+/// Kept as one fact about the kernel's own spawn, not as policy. There was a
+/// time this record named the login prompt the kernel kept putting back --
+/// a respawn path in the exit machinery, deciding which programs a session is
+/// made of and who answers when one ends, which was the kernel doing init's
+/// work. That work is init's again: it supervises the prompt, the terminal,
+/// and everything else a session keeps alive.
 ///
-/// All three point at `/dev/console`. A fresh descriptor table hands out the
-/// lowest free slot, so installing three times yields 0, 1, 2 in order.
-///
-/// Only called for a process with no parent. A process spawned by another
-/// inherits that process's descriptor table wholesale, because a caller that
-/// has gone to the trouble of arranging a child's descriptors -- a terminal on
-/// stdin, an output file on stdout -- means it. Overwriting them here is what
-/// used to make that impossible.
-fn install_standard_fds(task: usize, node: crate::vfs::VnodeRef) {
-    for _ in 0..3 {
-        crate::vfs::fdtab::install(task, node.clone());
-    }
+/// What stays is the one thing only the kernel can answer, and only because it
+/// made the spawn: which task arrived on the console pty first. The framebuffer
+/// release asks it -- when the display's holder goes away, the wake that comes
+/// with a redraw already attached is pointed at that task (see
+/// `fb_taker_release`), and init forwards it to whoever in the session is
+/// drawing a prompt at the time. An unnamed session makes the answer "none",
+/// and nobody is signalled.
+pub static CONSOLE_TENANT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Record the task the kernel started on the console pty, at that spawn.
+fn note_console_tenant(tid: crate::task::TaskId) {
+    CONSOLE_TENANT.store(tid.0, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// Spawn the boot-time user environment: the console server, the keyboard
-/// driver, then a login prompt and the terminal that draws it.
-///
-/// There is no installer between the keyboard and the login prompt. It was a
-/// wizard for setting a machine up, and on a system that boots into ramfs there
-/// is nothing to set up: no disk was found, so there is no filesystem to write,
-/// no account to create, and no configuration to collect. The only thing a
-/// person at the keyboard wants is to be let in.
-///
-/// The order matters and is not interchangeable. `consoled` owns the master of
-/// pair 0 and copies keystrokes into it, so it has to be running before
-/// anything reads that end. `inputd` is what feeds it, and has to be running
-/// before anything types. The getty is started before the terminal because it
-/// must be privileged -- it becomes whoever logs in, and nothing unprivileged
-/// can start one -- while the terminal is an unprivileged drawing program that
-/// has no business holding that privilege even briefly.
 /// Start `index`, reporting a refusal rather than discarding it.
 ///
 /// A spawn that fails is otherwise silent: `start_first_user` is the only
@@ -494,6 +453,8 @@ fn spawn_on_terminal_or_warn(index: usize, slave: crate::vfs::VnodeRef) -> bool 
     };
     match spawn_program_on_terminal(index, slave) {
         Ok(tid) => {
+            // The kernel keeps one fact about its own spawn: which task arrived
+            // on the console pty. The framebuffer release wake points there.
             note_console_tenant(tid);
             true
         }
@@ -534,8 +495,14 @@ fn errno_name(e: i32) -> &'static str {
     }
 }
 
-/// Start the programs that make up the first user session, in the order they
-/// depend on each other.
+/// Start the boot-time device servers, and init.
+///
+/// The console and input servers are the kernel's to start because what they
+/// serve -- input hardware, the console pty -- is the plumbing everything
+/// after runs on. init, the one program here that is not a device server,
+/// takes it from there: the terminal, the login prompt, and whoever replaces
+/// them when they end are all started and kept running by init, not by a boot
+/// table in the kernel.
 pub fn start_first_user() {
     spawn_or_warn(BOOT_CONSOLED);
     spawn_or_warn(BOOT_INPUTD);
@@ -588,6 +555,11 @@ pub fn start_first_user() {
             return;
         }
     };
+    // The master is not held, only checked: init opens `/dev/ptmx0` itself to
+    // hand the terminal emulator the end it draws from. What the kernel owes
+    // here is the refusal a missing device deserves, before init has to
+    // discover it from a fork that cannot be reported to.
+    drop(master);
 
     // Stop the kernel console painting over the display.
     //
@@ -604,195 +576,18 @@ pub fn start_first_user() {
     crate::console::detach();
     crate::log::kdebug!("user: boot: console detached, spawning init");
 
-    // init, on the console pty slave, and the only program the kernel starts that
-    // is not a device server.
+    // init, on the console pty slave, and the only program the kernel starts
+    // that is not a device server.
     //
-    // It builds the filesystem and then execs the getty, so it has to start on the
-    // slave: the getty inherits these descriptors, and a getty on the wrong end of
-    // the pair writes its prompt where nobody is looking. That is also why it is
-    // root -- it writes system state, and the getty it becomes has to be
-    // privileged to admit anyone.
-    //
-    // On the *slave*, and this is what `spawn_on_terminal_or_warn` is for.
-    // `spawn_or_warn` gives the program descriptors that are still pointed at the
-    // kernel console, and after the detach above that is the serial line and
-    // nothing else -- so init ran, and the getty it became prompted, on the
-    // serial line. fbterm was spawned on the pty, drew it, and found nothing
-    // on it: there was a login prompt at a serial port and a terminal emulator
-    // painting an empty screen, which is exactly a system with no visible
-    // terminal and no fault anywhere to explain it.
-    // The first public login prompt line and the terminal, already painted,
-    // are what a person at the keyboard sees from here on. The spawn also
-    // records which task is the console tenant (`note_console_tenant`), so
-    // its ending is knowable and the scheduler can put a fresh prompt back
-    // when the person logs out.
+    // It starts the terminal emulator and supervises the login prompt itself
+    // now: the fbterm spawn that used to follow this call, with its
+    // `--attach-fd` argument, descriptor wiring and tenant bookkeeping, moved
+    // to init, where every other program the session is made of is already
+    // decided. What is left here is exactly what a kernel that hands off to
+    // init owns: the first process, on the terminal, with its own
+    // descriptors.
     spawn_on_terminal_or_warn(BOOT_INIT, slave.clone());
-
-    // The terminal, drawing the master.
-    //
-    // `argv[0]` is the program's own name and the option parser starts after it,
-    // so a vector of just the option would make that string the program name and
-    // leave the parser with no arguments at all -- and the terminal then quietly
-    // falls back to making its own pty, which is the arrangement that cannot
-    // work.
-    // Built after the spawn, because the descriptor it names is a fact about the
-    // spawn: three standard descriptors are already taken, so the master lands
-    // on 3. Hardcoding the number before the spawn means guessing at where the
-    // allocator puts it, and a wrong guess is the same silent failure as no
-    // terminal at all.
-    let attach = alloc::string::String::from("--attach-fd=3");
-    let args = alloc::vec![alloc::string::String::from("fbterm"), attach];
-    // The *slave* on descriptor 0, the master on the descriptor --attach-fd
-    // names, and `/dev/console` on 1 and 2.
-    //
-    // Not the master on 0, which is what this did first. fbterm decides whether
-    // to run at all by asking `isatty(STDIN_FILENO)`, and a pty master is not a
-    // terminal -- it has no line discipline and no termios -- so with the master
-    // on stdin the check fails, `TtyInput` comes back null, and the terminal
-    // exits with status 0 before printing anything. That is why it "started and
-    // did nothing": it did not start.
-    //
-    // Not `/dev/console` on 0 either, which is what this did next. A console is
-    // a terminal as far as `isatty` is concerned, so the check passes -- and
-    // then the emulator describes itself as "terminal: /dev/console" while
-    // driving a completely different pty, takes its termios settings from a
-    // device the console server also owns, and has no end of its own that the
-    // keyboard writes to. Everything it does to configure "the terminal it was
-    // given" lands on the console instead. Descriptor 0 has to be the end the
-    // keyboard writes to.
-    //
-    // Descriptors 1 and 2 are `/dev/console` rather than the slave, and this is
-    // the part that looks like a contradiction of the line above. It is not:
-    // fbterm draws through the master and never writes its screen to a standard
-    // descriptor, so nothing it does needs a standard output. What it does need
-    // is somewhere its diagnostics land where someone can read them. On the
-    // slave they go into a buffer fbterm is itself the only reader of, so a
-    // terminal that cannot open the framebuffer says "can't open frame buffer
-    // device!" into the void -- a fault with no symptom anywhere, which is
-    // precisely what made the bug above take as long as it did to find.
-    //
-    // On the console they reach the serial line, which is where a fault in
-    // something that paints the screen has to be reported.
-    let console = crate::vfs::devfs::console_node().ok();
-    let spawned = spawn_program_args_split(
-        BOOT_FBTERM,
-        args,
-        Some(slave.clone()),
-        console,
-    );
-    if let Ok(tid) = spawned {
-        // The master, on the descriptor the option names. This is the end the
-        // program on the far side of the pair writes to and the end the terminal
-        // reads, so it is what has to be drawn from.
-        //
-        // Installed after the spawn, and before the newborn can run: this is all
-        // still boot context, so no user instruction has been executed yet and
-        // there is no window for the terminal to find descriptor 3 closed. That
-        // is why the option is built here and not left to a wait loop in fbterm.
-        let m = crate::vfs::fdtab::install(tid.0, master);
-        if m != 3 {
-            crate::log::kwarn!("user: fbterm's terminal is on fd {}, not 3", m);
-        }
-        // The console terminal now has a name. See `CONSOLE_TERMINAL` in
-        // `framebuffer` for why the kernel keeps the task id: the fb-holder
-        // record answers "is this the console terminal" off this number, and
-        // the console server asks that question for every keystroke.
-        crate::framebuffer::set_console_terminal(tid.0);
-    }
-
 }
 
-/// The console tenant: the task running the getty chain.
-///
-/// The chain is one task, not several: `init` *execs* the getty, the getty
-/// execs the login, the login execs the shell. One TaskId carries all of
-/// them, and when it ends -- the person typed `exit`, the shell hit EOF, a
-/// signal took the image -- the console pty's slave closes and there is
-/// nothing on the terminal the person is looking at. Nothing re-asks them to
-/// log in, and no keystroke has a process to reach again.
-///
-/// Without a record of that task id there was nothing that COULD know the
-/// terminal had empties: a dead shell indistinguishable from a shell doing
-/// nothing -- an absence with no error anywhere, which is what made "the
-/// console stops taking input" so hard to chase down. With the id recorded,
-/// the ending of the tenant is a fact the exit paths can see and report.
-/// The console tenant: the task running the getty chain.
-///
-/// The chain is one task, not several: `init` *execs* the getty, the getty
-/// execs the login, the login execs the shell. One TaskId carries all of
-/// them, and when it ends -- the person typed `exit`, the shell hit EOF, a
-/// signal took the image -- the console pty's slave closes and there is
-/// nothing on the terminal the person is looking at. Nothing re-asked them to
-/// log in, and no keystroke had a process to reach again.
-///
-/// Without a record of that task id there was nothing that COULD know the
-/// terminal had gone quiet: a dead shell is indistinguishable from a shell
-/// doing nothing -- an absence with no error anywhere, which is what made
-/// "the console stops taking input" so hard to chase down. With the id
-/// recorded, the ending of the tenant is a fact the exit paths can see, and
-/// the scheduler picks up the respawn ([`console_tenant_exit_pending`]) from
-/// its own context, which is the only context that can spawn a boot-spawn
-/// with no parent.
-pub static CONSOLE_TENANT: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-
-/// A tenant task has ended and a respawn has not been handled yet. Set at
-/// exit only for a task whose id *is* the recorded tenant, so an unrelated
-/// process ending cannot make the console respawn gettys on its behalf.
-/// Cleared by the respawn, which runs in the one window a spawn has the
-/// boot-spawn shape: inside `exit_current`, after the dying task has left
-/// the scheduler tables and before the CPU is handed on. The scheduler's own
-/// loop is boot context only and is never re-entered, so that window is the
-/// last place that can spawn with no caller, no parent and its own
-/// descriptors.
-pub static console_tenant_exit_pending: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-
-/// Record who the console tenant is, at its spawn.
-fn note_console_tenant(tid: crate::task::TaskId) {
-    CONSOLE_TENANT.store(tid.0, core::sync::atomic::Ordering::Relaxed);
-}
-
-/// A task has ended: if it was the console tenant, ask for a respawn.
-///
-/// Called from both exit paths (a clean `exit` and a `kill`) while the
-/// scheduler state already says the task has gone. It does nothing but two
-/// atomic reads on the common path, so every other process's demise pays
-/// nothing for it.
-pub fn record_console_tenant_exit(pid: usize) {
-    if CONSOLE_TENANT.load(core::sync::atomic::Ordering::Relaxed) == pid {
-        console_tenant_exit_pending.store(true, core::sync::atomic::Ordering::Release);
-    }
-}
-
-/// Bring the login prompt back onto the console pty.
-///
-/// Run from `exit_current`'s "no one owns the CPU" window: the dying task is
-/// already off the scheduler's tables, so every lookup a spawn makes for its
-/// caller -- credentials, directory, process group, parent -- reads "nothing"
-/// exactly the way it did on the boot path the first getty took. Spawning it
-/// anywhere else would make the newborn a child of some live process,
-/// inheriting that caller's descriptors and dying with it -- a login prompt
-/// that lives and dies with the bookkeeping of a process that had nothing to
-/// do with it.
-pub fn respawn_console_tenant() {
-    console_tenant_exit_pending.store(false, core::sync::atomic::Ordering::Release);
-    let slave = match crate::vfs::resolve(PTS_SLAVE_NODE) {
-        Ok(n) => n,
-        Err(e) => {
-            crate::log::kwarn!("user: console tenant ended; no pty slave: {:?}", e);
-            return;
-        }
-    };
-    let Ok(tid) = spawn_program_on_terminal(BOOT_INIT, slave) else {
-        crate::log::kwarn!("user: console tenant ended; respawn failed");
-        return;
-    };
-    note_console_tenant(tid);
-    crate::log::kdebug!("user: console tenant respawned as pid {}", tid.0);
-}
-
-/// Which node the console pty's slave is published at.
-pub const PTS_SLAVE_NODE: &str = "/dev/pts/0";
 
 
