@@ -2,28 +2,17 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! Kernel heap: a first-fit linked-list allocator implementing
-//! [`GlobalAlloc`] over a VMM-mapped region, enabling `Box`, `Vec`, etc.
-//!
-//! Chunk model: every chunk starts with a header whose `total` counts the
-//! whole chunk including the header. Free chunks are chained in an
-//! address-ordered list and coalesced eagerly on free. Allocated chunks
-//! additionally record the offset of the returned pointer so `dealloc` can
-//! recover the chunk start even when alignment padding was inserted.
 
 use super::vmm;
 use crate::sync::{OnceCell, Spinlock};
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::null_mut;
 
-/// Header size; also the minimum alignment and allocation granularity.
 const HDR: usize = 32;
-/// Bytes reserved right before the user pointer for the back-offset.
 const OFF_SLOT: usize = 8;
-/// Smallest body a split-off free chunk may keep.
 const MIN_SPLIT: usize = 64;
 
 struct HeapAllocator {
-    /// Address-ordered list of free chunks.
     free_head: usize,
     total_bytes: usize,
     used_bytes: usize,
@@ -62,7 +51,6 @@ impl HeapAllocator {
         }
     }
 
-    /// Adopt a freshly mapped region as one large free chunk.
     unsafe fn grow(&mut self, base: usize, size: usize) {
         debug_assert_eq!(base % HDR, 0);
         debug_assert!(size >= HDR * 4);
@@ -164,7 +152,6 @@ impl HeapAllocator {
     }
 }
 
-/// Global heap handle handed to Rust's allocator machinery.
 pub struct KernelHeap {
     inner: OnceCell<Spinlock<HeapAllocator>>,
 }
@@ -197,7 +184,6 @@ unsafe impl GlobalAlloc for KernelHeap {
 #[global_allocator]
 static KERNEL_HEAP: KernelHeap = KernelHeap::new();
 
-/// Map `[virt, virt+size)` through the VMM and seed the allocator with it.
 pub fn init(virt: usize, size: usize) {
     vmm::map_range(virt, size, vmm::WRITABLE | vmm::NO_EXECUTE);
     if KERNEL_HEAP

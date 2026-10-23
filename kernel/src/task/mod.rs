@@ -2,11 +2,6 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! Threads: control blocks, scheduling states and per-thread stacks.
-//!
-//! Samsara's threads are *preemptive*: each owns a dedicated kernel stack,
-//! and the scheduler switches between them with a raw stack swap (see
-//! [`context`]). When a user thread is later introduced, its user-mode
-//! registers, address space and stack live alongside the kernel state here.
 
 pub mod context;
 pub mod sched;
@@ -43,19 +38,8 @@ pub struct Task {
     /// Current lifecycle state.
     pub state: State,
     /// Set when [`crate::task::sched::wake`] runs before the target has parked
-    /// itself in [`crate::task::sched::block_current`]. [`block_current`] then
-    /// skips the sleep and returns so the caller re-checks its condition,
-    /// closing the lost-wakeup window between registering as a waiter and
-    /// actually blocking.
     pub wake_pending: bool,
     /// Whether the thread's parked context summary sits in `saved_rsp`:
-    /// `true` only after a full switch-out (its park write has landed under
-    /// interrupts-off), reset on resume. A `Blocked`-but-unparked thread is
-    /// still the running current idling in `block_until`/`block_current`'s
-    /// empty-queue `hlt` loop, so wake/deadline events for it may only set
-    /// `wake_pending` -- never a Ready promotion that another core would
-    /// dispatch against whatever stale pointer sits in `saved_rsp` (the
-    /// syscall-frame-poison double-run).
     pub parked: bool,
     /// MLFQ priority level this thread queues at (0 = highest).
     pub level: usize,
@@ -78,33 +62,12 @@ pub struct Task {
     /// Physical page-table root (CR3) for a user thread's address space.
     pub as_root: Option<usize>,
     /// The thread's `IA32_FS_BASE`, saved and restored across every context
-    /// switch alongside `as_root`.
-    ///
-    /// This is per-*thread* state that lives in a per-*CPU* register, which is
-    /// the whole reason it has to be saved explicitly. The x86-64 ABI puts the
-    /// thread pointer at `%fs:0`, and a libc reads it constantly (every
-    /// `errno` store, every thread-local access, every mutex). Leaving the MSR
-    /// as one global value means the most recent process to install a TCB owns
-    /// it: with a single process nothing is ever wrong, and with two or more
-    /// each one resumes holding somebody else's thread pointer and faults on
-    /// the first `%fs:` dereference.
     pub fs_base: usize,
 
     /// Where a `clone(2)` child begins, when it was given somewhere other than a
-    /// copy of this task's stack.
-    ///
-    /// `None` for a task that resumes on the stack it inherited, which is every
-    /// task that was not created by `clone`. The distinction is the whole of what
-    /// separates a thread from a second copy of the program: same address space
-    /// shape, same descriptors, same everything -- except that this one starts
-    /// on a stack the caller allocated and will therefore be reclaimed with it.
     pub user_stack: Option<usize>,
 
     /// Created by `clone(2)` rather than `fork`.
-    ///
-    /// Carried rather than inferred so the two can be told apart later. A thread
-    /// exits when its entry function returns and the kernel is then responsible
-    /// for the stack it was given, which is a different teardown from a process's.
     pub is_thread: bool,
     /// Ring-3 entry point and stack top (user threads only).
     pub user: Option<UserState>,
@@ -119,27 +82,15 @@ pub struct Task {
     /// through the `GET_ARGS` syscall. `fork` copies it; `exec` replaces it.
     pub args: Vec<String>,
     /// Process environment (envp), staged on the initial stack and read back
-    /// through the `GET_ENV` syscall. `fork` copies it; `exec` keeps it, since
-    /// `EXEC` names a program but carries no new environment.
     pub env: Vec<String>,
     /// Working directory as a normalized absolute path, used to resolve
     /// relative paths in `open`/`stat`/`chdir` and friends.
     pub cwd: String,
-    /// Process group id. Job control groups every process that should
-    /// receive the same terminal-generated signals; a terminal delivers
-    /// `SIGINT`/`SIGQUIT`/`SIGTSTP` to its *foreground* group, so `^C` only
-    /// interrupts the foreground job.
-    ///
-    /// A process begins in its parent's group, which is what makes a shell's
-    /// children interruptible by the terminal before it calls `setpgid`.
+    /// Process group id.
     pub pgid: u32,
-    /// Session id. A session is created by `setsid` and owns at most one
-    /// controlling terminal; the shell uses it to keep job control from
-    /// leaking across terminals.
+    /// Session id.
     pub sid: u32,
     /// Whether this task is a session leader (its `sid` equals its own pid).
-    /// A session leader may not call `setsid` again, and its terminal signals
-    /// go to the group rather than to itself directly.
     pub session_leader: bool,
 }
 
@@ -235,8 +186,6 @@ impl Task {
     }
 
     /// Create a forked user thread: the scheduler copies the parent's ring-3
-    /// syscall frame to `kstack_top - 160` before the child is first switched
-    /// to, so its first resume returns to user land as if `fork` returned 0.
     pub fn new_forked(id: TaskId, name: &str, as_root: usize) -> Self {
         let kstack = vec![0u8; KSTACK_SIZE].into_boxed_slice();
         let stack_end = kstack.as_ptr().addr() + KSTACK_SIZE;
@@ -254,17 +203,6 @@ impl Task {
             saved_rsp,
             entry: None,
             // Already true, and this is load-bearing rather than a detail.
-            //
-            // A forked child does not start at a program entry: it resumes by
-            // replaying its own copy of the parent's syscall frame, and
-            // `initial_fork_saved_rsp` above has already staged that context.
-            // Leaving this false made the scheduler treat the child as a thread
-            // that had never run and stage an entry for it instead, overwriting
-            // the staged frame with a null user stack -- so every child faulted
-            // on its first return to user land, before it could run a single
-            // instruction. The parent saw a successful `fork`, the child died
-            // silently, and a shell that forks to run a command got nothing at
-            // all: no output, no error, and a prompt straight back.
             started: true,
             as_root: Some(as_root),
             fs_base: 0,

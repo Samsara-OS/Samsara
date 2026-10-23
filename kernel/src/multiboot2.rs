@@ -2,80 +2,41 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! Minimal, dependency-free Multiboot2 information structure parser.
-//!
-//! During early boot the kernel keeps an identity map of the first GiB, so
-//! the physical-addressed MBI handed over by GRUB is read through the
-//! higher-half physical map (`phys_to_virt`).
 
 use crate::memory::{MemRegion, RegionKind};
 
-/// A graphics mode handed over by the bootloader's framebuffer tag.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FramebufferInfo {
-    /// Physical address of the linear framebuffer.
     pub phys_addr: u64,
-    /// Distance in bytes between two vertically adjacent scanlines.
     pub pitch: u32,
-    /// Visible width in pixels.
     pub width: u32,
-    /// Visible height in pixels.
     pub height: u32,
-    /// Bits per pixel.
     pub bpp: u8,
     /// Pixel layout: 0 = indexed, 1 = direct RGB, 2 = EGA text.
     pub fb_type: u8,
-    /// Bit offset of the red channel (direct color only).
     pub red_pos: u8,
-    /// Width in bits of the red channel mask.
     pub red_size: u8,
-    /// Bit offset of the green channel (direct color only).
     pub green_pos: u8,
-    /// Width in bits of the green channel mask.
     pub green_size: u8,
-    /// Bit offset of the blue channel (direct color only).
     pub blue_pos: u8,
-    /// Width in bits of the blue channel mask.
     pub blue_size: u8,
 }
 
-/// Boot-time information extracted from the Multiboot2 structure.
 #[derive(Debug, Default)]
 pub struct BootInfo {
-    /// Name reported by the bootloader, if the tag was present.
     pub bootloader_name: Option<&'static str>,
-    /// Kernel command line, if the tag was present.
     pub command_line: Option<&'static str>,
-    /// Usable and reserved memory regions from the firmware memory map.
     pub regions: [MemRegion; MAX_REGIONS],
-    /// Number of valid entries in `regions`.
     pub region_count: usize,
-    /// Bootloader-provided graphics mode, if any.
     pub framebuffer: Option<FramebufferInfo>,
-    /// Boot modules, in the order the bootloader listed them.
-    ///
-    /// One of these is the root filesystem image (`grub.cfg` calls it
-    /// `/boot/rootfs.tar` with the label `rootfs`); the boot uses it to plant
-    /// the program images the old PROGRAMS table carried in the kernel.
     pub modules: [Option<BootModule>; MAX_MODULES],
-    /// Physical address of the ACPI root system description pointer (RSDP),
-    /// from the RSDP tags; 0 when the bootloader gave none. The SMP CPU
-    /// enumeration walks RSDP → XSDT/RSDT → MADT from here.
     pub rsdp: u64,
 }
 
-/// A Multiboot2 `module` tag: one blob of boot data and the command line that
-/// names it. The whole point of carrying the command line is that it is the
-/// only ridge the module can be picked out by -- a kernel with several modules
-/// cannot assume order, and `grub.cfg` labels ours.
 #[derive(Debug, Copy, Clone)]
 pub struct BootModule {
-    /// Physical start address of the module image.
     pub start: u64,
-    /// Length of the module image in bytes.
     pub length: u64,
-    /// The `module2 <file> <string>` string GRUB carried. `'static'` through
-    /// the higher-half identity map; anything read from the module has to go
-    /// through `phys_to_virt` first.
     pub name: Option<&'static str>,
 }
 
@@ -105,7 +66,6 @@ const TAG_RSDP_NEW: u32 = 15;
 // Memory map entry types.
 const MMAP_AVAILABLE: u32 = 1;
 
-/// Parse the MBI at `mbi_phys` into a [`BootInfo`].
 pub fn parse(mbi_phys: u64) -> BootInfo {
     let mut info = BootInfo::default();
     let base = mbi_phys as usize;
@@ -128,13 +88,6 @@ pub fn parse(mbi_phys: u64) -> BootInfo {
             }
             TAG_MODULE => {
                 // The spec layout is header(8) | start(8) | end(8) | cmdline,
-                // `size` counting the header; module-scoped minimum is 25 bytes
-                // for an empty command line. GRUB 2.14 instead writes 32-bit
-                // `mod_start`/`mod_end` and *excludes* the header from `size`
-                // (a "rootfs"-labeled module arrives as size 23), which puts
-                // the command line at +16 rather than +24. Both are accepted:
-                // the tag's own size is the discriminator, 32 and up means the
-                // spec is being honoured.
                 let (start, end, str_off) = if tag_size >= 32 {
                     (
                         unsafe { read_u64(base + offset + 8) },
@@ -198,13 +151,6 @@ pub fn parse(mbi_phys: u64) -> BootInfo {
             }
             TAG_RSDP_OLD | TAG_RSDP_NEW => {
                 // Layout per the MB2 spec: header(8) | RSDP physical
-                // address(8). GRUB 2.14 instead embeds the RSDP structure
-                // itself at tag+8 — the same "spec says pointer, GRUB shoves
-                // the data" non-conformance its module tags have (and which
-                // the module handler already tolerates). Discriminate by
-                // content: if the qword at +8 *is* the RSDP signature, the
-                // structure is embedded and the RSDP's physical address is
-                // the tag's position; otherwise trust the address.
                 let word = unsafe { read_u64(base + offset + 8) };
                 const RSDP_SIG: u64 = 0x2052_5450_2044_5352; // b"RSD PTR "
                 let addr = if word == RSDP_SIG {
@@ -265,27 +211,20 @@ fn align_up(value: usize, align: usize) -> usize {
 }
 
 /// # Safety
-/// `addr` must point at readable low memory during early boot.
 unsafe fn read_u8(addr: usize) -> u8 {
     core::ptr::read_volatile(crate::memory::phys_to_virt(addr) as *const u8)
 }
 
 /// # Safety
-/// `addr` must point at readable low memory during early boot.
 unsafe fn read_u32(addr: usize) -> u32 {
     core::ptr::read_volatile(crate::memory::phys_to_virt(addr) as *const u32)
 }
 
 /// # Safety
-/// `addr` must point at readable low memory during early boot.
 unsafe fn read_u64(addr: usize) -> u64 {
     core::ptr::read_volatile(crate::memory::phys_to_virt(addr) as *const u64)
 }
 
-/// Read a NUL-terminated ASCII string from early-boot memory.
-///
-/// # Safety
-/// `addr` must point at a NUL-terminated string in readable low memory.
 unsafe fn read_cstr(addr: usize) -> Option<&'static str> {
     let virt = crate::memory::phys_to_virt(addr) as *const u8;
     let mut len = 0usize;

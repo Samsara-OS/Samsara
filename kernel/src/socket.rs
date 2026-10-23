@@ -2,43 +2,6 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! Sockets: named endpoints that peers connect to.
-//!
-//! One address family and one socket type are implemented: `AF_UNIX` with
-//! `SOCK_STREAM`. A request for anything else is refused with the error naming
-//! the part that was not understood -- `EAFNOSUPPORT` for the family,
-//! `EPROTOTYPE` for the type -- rather than served with whatever is available.
-//!
-//! # Structure
-//!
-//! Two connected endpoints share one [`Stream`], which holds two
-//! [`Direction`]s because a stream socket carries bytes both ways: what A writes
-//! arrives at B, and the reverse, through the same object.
-//!
-//! An endpoint is a [`SocketCore`] reachable through a [`SocketVnode`]. The
-//! split is what lets `accept` hand a caller a descriptor for a socket the
-//! listener only holds a reference to, and what makes two descriptors on one
-//! socket share a single lifecycle.
-//!
-//! # Names are filesystem entries
-//!
-//! `bind` creates a [`NodeKind::Socket`] in the filesystem and `connect` finds
-//! the peer by resolving a path, so `stat` on a bound path describes the socket
-//! and `unlink` retires a name.
-//!
-//! # Lock order
-//!
-//! The endpoint lock, then the stream lock, never the reverse. `send` and `recv`
-//! take both, and a peer closing its descriptor takes both, so the reverse
-//! order would be a deadlock.
-//!
-//! # Blocking
-//!
-//! `recv`, `send` and `accept` park through [`crate::task::sched::block_current`]
-//! and resume with [`crate::task::sched::wake`]. The state decision and the
-//! waiter registration happen under the lock; the wake is issued after it is
-//! released. No lock is held across a park, so a blocked endpoint cannot jam its
-//! peer. A task that finds a deliverable signal removes its own waiter slot
-//! before returning `EINTR`.
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -67,26 +30,16 @@ const RING_MASK: usize = RING_ALLOC - 1;
 const BACKLOG_MAX: i32 = 4096;
 
 /// Longest address accepted, equal to the space `sun_path` occupies in
-/// `struct sockaddr_un`. Bounding the copy here means a caller cannot make the
-/// kernel allocate on a claimed length.
 pub const MAX_NAME: usize = 108;
 
-// ---------------------------------------------------------------------------
 // Addresses and flags
-// ---------------------------------------------------------------------------
 
 /// An address as the socket layer represents it.
-///
-/// The syscall layer parses a `struct sockaddr` into this and renders it back
-/// out; nothing below the syscall layer handles a raw address buffer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SockAddr {
     /// `AF_UNIX` in the filesystem.
     UnixPath(String),
     /// `AF_UNIX` in the abstract namespace: a leading NUL, then a name.
-    ///
-    /// Present in no filesystem, so it needs no cleanup when the process that
-    /// bound it exits and cannot be reached by `stat`.
     UnixAbstract(Vec<u8>),
 }
 
@@ -115,20 +68,13 @@ impl SockAddr {
 }
 
 /// Flag values for `recv`/`send`, as `struct msghdr` defines them.
-///
-/// Linux's values, because a program computes them from its own
-/// `<sys/socket.h>` and has to land on the number the kernel tests.
 pub mod msg {
     /// `MSG_PEEK`: read without consuming, so the bytes are still there next
-    /// time. What a parser uses to inspect a message header before deciding
-    /// whether to take it.
     pub const PEEK: u32 = 0x0002;
     /// `MSG_DONTWAIT`: do not block for this call, even on a descriptor opened
     /// blocking. The per-call form of `O_NONBLOCK`.
     pub const DONTWAIT: u32 = 0x0040;
     /// `MSG_NOSIGNAL`: report a dead peer as `EPIPE` instead of raising
-    /// `SIGPIPE`. This is the difference between a program that handles a
-    /// disconnect and one that dies of it.
     pub const NOSIGNAL: u32 = 0x4000;
 }
 
@@ -142,9 +88,7 @@ pub mod shut {
     pub const RDWR: u32 = 2;
 }
 
-// ---------------------------------------------------------------------------
 // Stream
-// ---------------------------------------------------------------------------
 
 /// Bytes travelling one way between two connected endpoints.
 struct Direction {
@@ -244,9 +188,6 @@ impl Stream {
 }
 
 /// Which half of a connection an endpoint occupies.
-///
-/// The variant picks both directions at once, so the mapping from endpoint to
-/// buffer lives in one place rather than in each of the four call sites.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Side {
     /// Writes `ab`, reads `ba`.
@@ -256,14 +197,6 @@ enum Side {
 }
 
 /// Wake the tasks one state transition must wake: one blocked task for the I/O
-/// path, every poller for the readiness path.
-///
-/// One-and-all rather than one-and-one, because the two answer different
-/// questions. A blocked `recv` takes the data and stops waiting; a poller
-/// re-probes every descriptor it was given, not just this one, so missing one
-/// turns a poll loop into a hang.
-///
-/// The batch is issued after the lock is released.
 fn wake_batch(one: &mut VecDeque<TaskId>, all: &mut VecDeque<TaskId>) -> Vec<TaskId> {
     let mut batch = Vec::new();
     if let Some(w) = one.pop_front() {
@@ -289,9 +222,7 @@ enum Step {
     Parked,
 }
 
-// ---------------------------------------------------------------------------
 // Endpoint
-// ---------------------------------------------------------------------------
 
 /// What an endpoint is doing. Operations are legal in only some of these states;
 /// the rest are reported rather than approximated.
@@ -307,9 +238,7 @@ enum Phase {
     Connected {
         stream: Arc<Stream>,
         side: Side,
-        /// The name this endpoint is reachable by. Kept after `accept` so
-        /// `getsockname` on an accepted socket reports the name its peer
-        /// connected to.
+        /// The name this endpoint is reachable by.
         bound: Option<SockAddr>,
         /// The peer's name, unnamed where the peer bound nothing.
         peer: SockAddr,
@@ -321,9 +250,7 @@ enum Phase {
 /// The options this layer carries.
 #[derive(Clone, Copy)]
 struct Options {
-    /// `SO_REUSEADDR`. Read at `bind`, and not consulted afterwards, which is
-    /// what makes it permission to take a name rather than a mode the socket
-    /// then runs in.
+    /// `SO_REUSEADDR`.
     reuse: bool,
     /// `SO_SNDBUF`: the level at which `send` blocks.
     sndbuf: usize,
@@ -348,11 +275,6 @@ struct Inner {
     phase: Phase,
     options: Options,
     /// Connections taken by neither side yet.
-    ///
-    /// Handles, not vnodes: a queued connection has no descriptor yet, and the
-    /// vnode is built once `accept` hands it over. Holding a node here would
-    /// leave an indexed node with nothing referring to it the moment it was
-    /// popped.
     pending: VecDeque<SocketHandle>,
     /// Tasks blocked in `accept`.
     accept_waiters: VecDeque<TaskId>,
@@ -378,29 +300,12 @@ struct SocketVnode {
 /// A shareable reference to one endpoint, as the descriptor table stores it.
 pub type SocketHandle = Arc<SocketCore>;
 
-// ---------------------------------------------------------------------------
 // Node index
-// ---------------------------------------------------------------------------
 
 /// Every socket endpoint, keyed by node identity.
-///
-/// `recv` and `send` start from a descriptor and reach their endpoint through
-/// the handle the descriptor table holds, so they do not come here. `connect`
-/// is the exception: it starts from a *path*, and a resolved vnode is all it
-/// has.
-///
-/// Entries hold a weak reference to the vnode, so an entry stops keeping the
-/// node alive and is swept on the next lookup. Holding a strong reference
-/// instead would be a leak with no way to observe it: the node would outlive
-/// every descriptor forever.
 static NODES: Spinlock<Vec<(Weak<dyn Vnode>, SocketHandle)>> = Spinlock::new(Vec::new());
 
 /// Abstract-namespace names, and the endpoint each is bound to.
-///
-/// The filesystem has a table for filesystem addresses and this is the one for
-/// the rest. A holder keeps its endpoint alive, so a name cannot outlive its
-/// socket -- which is the point of the namespace: nothing has to be cleaned up
-/// when the process that bound the name exits.
 static ABSTRACT: Spinlock<Vec<(Vec<u8>, SocketHandle)>> = Spinlock::new(Vec::new());
 
 fn register(node: &VnodeRef, core: &SocketHandle) {
@@ -408,10 +313,6 @@ fn register(node: &VnodeRef, core: &SocketHandle) {
 }
 
 /// The endpoint behind `node`, or [`FsError::NotASocket`].
-///
-/// Compared by `Arc::ptr_eq` on the vnode, never by any address a node reports
-/// about itself: the filesystem entry and the endpoint behind it are the same
-/// object, and two sockets are distinct because their vnodes are.
 pub fn handle_of(node: &VnodeRef) -> Result<SocketHandle, FsError> {
     let mut nodes = NODES.lock();
     let mut swept = false;
@@ -425,9 +326,7 @@ pub fn handle_of(node: &VnodeRef) -> Result<SocketHandle, FsError> {
                 }
             }
             None => {
-                // The node is gone, so its entry describes nothing. Swept after
-                // the walk rather than during it, since the cursor is a borrow
-                // of the vector being modified.
+                // The node is gone, so its entry describes nothing.
                 swept = true;
             }
         }
@@ -438,9 +337,7 @@ pub fn handle_of(node: &VnodeRef) -> Result<SocketHandle, FsError> {
     found.ok_or(FsError::NotASocket)
 }
 
-// ---------------------------------------------------------------------------
 // Construction
-// ---------------------------------------------------------------------------
 
 impl SocketCore {
     fn new() -> SocketHandle {
@@ -458,12 +355,6 @@ impl SocketCore {
     }
 
     /// Wrap `core` in a vnode and index the pair, so a node and its endpoint
-    /// can be found from each other. Every socket is built through here, which
-    /// is what makes the index complete.
-    ///
-    /// The handle is returned alongside the node because the descriptor table
-    /// stores both, and having the caller look one up afterwards would be a way
-    /// to get a socket installed with no handle on it.
     fn vnode(core: &SocketHandle) -> (VnodeRef, SocketHandle) {
         let node: VnodeRef = Arc::new(SocketVnode { core: core.clone() });
         register(&node, core);
@@ -503,9 +394,7 @@ pub fn create_pair() -> ((VnodeRef, SocketHandle), (VnodeRef, SocketHandle)) {
     }
     (SocketCore::vnode(&listener), SocketCore::vnode(&caller))
 }
-// ---------------------------------------------------------------------------
 // Naming
-// ---------------------------------------------------------------------------
 
 /// The name an endpoint is reachable by, if any.
 fn bound_addr(phase: &Phase) -> Option<SockAddr> {
@@ -517,12 +406,6 @@ fn bound_addr(phase: &Phase) -> Option<SockAddr> {
 }
 
 /// Whether another socket may take this endpoint's name, as `SO_REUSEADDR`
-/// allows.
-///
-/// True for a socket that is named but has no connection it could lose: bound
-/// and not listening, or listening with nothing queued. False once a peer is
-/// connected, so a live connection can never be taken over, and false for an
-/// unbound socket, which has no name to take.
 pub fn claimable(core: &SocketHandle) -> bool {
     let g = core.inner.lock();
     match &g.phase {
@@ -533,8 +416,6 @@ pub fn claimable(core: &SocketHandle) -> bool {
 }
 
 /// Whether `SO_REUSEADDR` is currently set on the endpoint.
-///
-/// Read by `bind`, which is the only point at which it means anything.
 pub fn reuse_requested(core: &SocketHandle) -> bool {
     core.inner.lock().options.reuse
 }
@@ -555,9 +436,6 @@ pub fn bind_path(core: &SocketHandle, addr: SockAddr) -> Result<(), FsError> {
 }
 
 /// `bind(2)` into the abstract namespace, where no filesystem entry exists.
-///
-/// The name table is the whole of the name here, so this owns both the
-/// collision check and the insertion.
 pub fn bind_abstract(core: &SocketHandle, addr: SockAddr) -> Result<(), FsError> {
     let SockAddr::UnixAbstract(name) = addr.clone() else {
         return Err(FsError::Invalid);
@@ -579,8 +457,6 @@ pub fn bind_abstract(core: &SocketHandle, addr: SockAddr) -> Result<(), FsError>
     };
 
     // The name is claimed before the endpoint is renamed, so a failure below
-    // leaves no entry pointing at an unbound socket. A holder keeps its handle
-    // alive, so the table cannot dangle.
     {
         let mut names = ABSTRACT.lock();
         if let Some(i) = names.iter().position(|(n, _)| n == name) {
@@ -605,18 +481,6 @@ pub fn bind_abstract(core: &SocketHandle, addr: SockAddr) -> Result<(), FsError>
 }
 
 /// Put the endpoint back to `Unbound`, for a `bind` whose filesystem half
-/// failed after this recorded the name.
-///
-/// The two halves of a filesystem `bind` cannot be one atomic step: the VFS
-/// creates the directory entry and the socket records what it is called, and
-/// only the first can fail after the second has run. Leaving the endpoint
-/// `Bound` when the entry was not created makes the failure permanent -- `bind`
-/// refuses a second name on a socket that already has one, so a socket in that
-/// state can never bind again, and the retry that matters is exactly the one
-/// `SO_REUSEADDR` exists for.
-///
-/// Only the filesystem case needs this. The abstract namespace keeps its own
-/// table and has no second half to fail.
 pub fn unbind(core: &SocketHandle) {
     let mut g = core.inner.lock();
     if matches!(g.phase, Phase::Bound { .. }) {
@@ -676,10 +540,7 @@ pub fn listen(core: &SocketHandle, backlog: i32) -> Result<(), FsError> {
             Phase::Closed => return Err(FsError::BadDescriptor),
         };
         g.phase = Phase::Listening { addr, backlog };
-        // Everyone parked on this socket can now proceed. Both queues, and the
-        // second is not optional: a `connect` that arrived before this call
-        // parks waiting for the socket to start listening, so leaving its waiters
-        // out here deadlocks the two halves of one connection against each other.
+        // Everyone parked on this socket can now proceed.
         let mut ready: Vec<TaskId> = g.accept_waiters.drain(..).collect();
         ready.extend(g.connect_waiters.drain(..));
         ready.extend(g.accept_pollers.drain(..));
@@ -691,24 +552,15 @@ pub fn listen(core: &SocketHandle, backlog: i32) -> Result<(), FsError> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
 // Connecting and accepting
-// ---------------------------------------------------------------------------
 
-/// `connect(2)`. `listener` is the vnode a path resolved to.
-///
-/// A socket that is bound but not yet listening is a legal target, so this
-/// parks until it starts listening rather than refusing. The peer has published
-/// a name it has not begun serving, and the alternative leaves the caller to
-/// poll to discover when that changes.
+/// `connect(2)`.
 pub fn connect(caller: &SocketHandle, server: &SocketHandle) -> Result<(), FsError> {
     let server_addr = {
         let g = server.inner.lock();
         match &g.phase {
             Phase::Listening { addr, backlog } => {
-                // Refuse the new connection rather than dropping an older one. A
-                // server that silently lost its first client because a second
-                // arrived would be a fault with no way to diagnose.
+                // Refuse the new connection rather than dropping an older one.
                 if g.pending.len() >= (*backlog as usize).max(1) {
                     return Err(FsError::ConnectionRefused);
                 }
@@ -772,9 +624,6 @@ fn wait_for_listen(server: &SocketHandle) -> bool {
 }
 
 /// Pair `caller` with a new endpoint queued on `server`, both over one stream.
-///
-/// The two endpoint locks are taken one after the other and never at the same
-/// time, so two connections in opposite directions cannot deadlock.
 fn link(
     server: &SocketHandle,
     server_addr: &SockAddr,
@@ -832,12 +681,8 @@ pub fn accept(listener: &SocketHandle) -> Result<(VnodeRef, SocketHandle), FsErr
             } else {
                 match &g.phase {
                     // A listener that has closed has no more connections coming,
-                    // and a task parked in `accept` has to be told so rather than
-                    // left waiting for one that cannot arrive.
                     Phase::Closed => return Err(FsError::BadDescriptor),
-                    // Anything else means there is nothing queued. A socket that
-                    // is merely bound is still a listener in waiting, so this is
-                    // a park rather than an error.
+                    // Anything else means there is nothing queued.
                     _ => {
                         if let Some(cur) = crate::task::sched::current_task_id() {
                             g.accept_waiters.push_back(cur);
@@ -866,9 +711,7 @@ pub fn accept(listener: &SocketHandle) -> Result<(VnodeRef, SocketHandle), FsErr
     }
 }
 
-// ---------------------------------------------------------------------------
 // Transfer
-// ---------------------------------------------------------------------------
 
 /// `recv(2)`.
 pub fn recv(core: &SocketHandle, buf: &mut [u8], flags: u32, nonblock: bool) -> Result<usize, FsError> {
@@ -987,10 +830,7 @@ fn send_inner(core: &SocketHandle, buf: &[u8], flags: u32, nonblock: bool) -> Re
             crate::task::sched::wake(t);
         }
         if dead_peer {
-            // The peer is gone and will never read these bytes. Dropping the
-            // call here would be a silent data loss, so the default is the
-            // signal a write to a broken pipe has always raised, and
-            // `MSG_NOSIGNAL` is how a caller asks for the error instead.
+            // The peer is gone and will never read these bytes.
             if flags & msg::NOSIGNAL == 0 {
                 raise_sigpipe();
             }
@@ -1010,16 +850,6 @@ fn send_inner(core: &SocketHandle, buf: &[u8], flags: u32, nonblock: bool) -> Re
 }
 
 /// Raise `SIGPIPE` in the calling process, for a send to a peer that is gone.
-///
-/// Called with no socket lock held, which is why it is a function rather than an
-/// inline `sig::kill` inside `send`'s critical section.
-///
-/// `kill` decides whether the signal is delivered now, and with the default
-/// disposition the answer is *terminate*. Terminating a task while it holds a
-/// spinlock leaves that lock held for the rest of the machine's life, so
-/// anything that might terminate a task has to have dropped its locks first.
-/// Holding the endpoint and stream locks here would also mean holding them
-/// across `kill`'s scheduler and credential work.
 fn raise_sigpipe() {
     if let Some(pid) = crate::task::sched::current_task_id() {
         crate::sig::kill(pid.0 as u64, crate::sig::SIGPIPE);
@@ -1027,9 +857,6 @@ fn raise_sigpipe() {
 }
 
 /// The half an endpoint occupies, for the `EINTR` path which has to find its own
-/// waiter slot again. `None` if the endpoint stopped being connected while
-/// parked, in which case the connection has already been torn down and there is
-/// no slot left to remove.
 fn side_of(core: &SocketHandle) -> Option<Side> {
     let g = core.inner.lock();
     match &g.phase {
@@ -1084,9 +911,7 @@ fn side_stream(core: &SocketHandle, side: Option<Side>) -> Option<(Arc<Stream>, 
     }
 }
 
-// ---------------------------------------------------------------------------
 // Shutdown
-// ---------------------------------------------------------------------------
 
 /// `shutdown(2)`.
 pub fn shutdown(core: &SocketHandle, how: u32) -> Result<(), FsError> {
@@ -1129,14 +954,9 @@ pub fn shutdown(core: &SocketHandle, how: u32) -> Result<(), FsError> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
 // Names and options
-// ---------------------------------------------------------------------------
 
 /// `getsockname(2)`.
-///
-/// A socket with no name reports an empty address rather than an error: the
-/// answer is "none", and it is a successful answer.
 pub fn sockname(core: &SocketHandle) -> Result<SockAddr, FsError> {
     let g = core.inner.lock();
     match &g.phase {
@@ -1157,39 +977,15 @@ pub fn peername(core: &SocketHandle) -> Result<SockAddr, FsError> {
 }
 
 /// The peer's name, or an unnamed address when there is no peer to name.
-///
-/// For `accept`, which installs the new descriptor before it reports the
-/// connection's two ends and must not fail on the reporting half.
 pub fn peername_of(core: &SocketHandle) -> SockAddr {
     peername(core).unwrap_or_else(|_| SockAddr::unnamed())
 }
 
 /// `FIONREAD`: how many bytes `recv` could return right now without blocking.
-///
-/// Reports the buffered byte count and nothing else. In particular it does
-/// **not** report 1 for end-of-file, which is the mistake this is easy to make:
-///
-///   * A caller using this to decide whether to read sees 0 and waits again, which
-///     on a hung-up peer means waiting forever. The X11 transport layer is
-///     exactly that caller -- `TRANS(SocketBytesReadable)` decides whether to block
-///     on a reply -- so reporting 0 at EOF turns a clean disconnect into a hang.
-///
-///   * Reporting 1 for EOF is what Linux does for a *terminal*, where a read at
-///     EOF really does return one byte (the terminal's EOF convention, read(2)
-///     returning 0 once the queue is drained). A socket is not a terminal: a read
-///     on a socket whose peer closed returns 0, once. So the two are deliberately
-///     different, and the terminal's behaviour is not the socket's to inherit.
-///
-/// A caller that needs to distinguish "nothing yet" from "peer is gone" should use
-/// `poll(2)`, which this layer reports `POLLHUP` alongside `POLLIN` for exactly
-/// that reason. That is the interface POSIX offers for it, and mixing the two
-/// answers into one number would leave no way to ask.
 pub fn bytes_readable(core: &SocketHandle) -> usize {
     let g = core.inner.lock();
     let Phase::Connected { stream, side, .. } = &g.phase else {
-        // A socket that is not connected has nothing buffered for a reader. Not a
-        // listening socket's accept queue: that is a count of connections, not of
-        // bytes, and `poll` already reports its readiness.
+        // A socket that is not connected has nothing buffered for a reader.
         return 0;
     };
     let s = stream.state.lock();
@@ -1284,16 +1080,9 @@ pub fn getopt(core: &SocketHandle, level: u32, name: u32, out: &mut [u8]) -> Res
     Ok(4)
 }
 
-// ---------------------------------------------------------------------------
 // Readiness
-// ---------------------------------------------------------------------------
 
 /// Readiness snapshot for `poll`.
-///
-/// A socket is ready in a direction only when the operation would complete
-/// without blocking, which is the same test the blocking loop makes. Reporting
-/// more than that makes a poll loop cancel and re-probe and get the same
-/// answer, forever.
 fn readiness(core: &SocketHandle, interest: u16) -> u16 {
     let want_read = interest & driver_common::POLLIN != 0;
     let want_write = interest & driver_common::POLLOUT != 0;
@@ -1344,10 +1133,6 @@ fn readiness(core: &SocketHandle, interest: u16) -> u16 {
 }
 
 /// Register `task` for a readiness wakeup, atomically with the readiness test.
-///
-/// The test and the registration happen under the same locks, so a send, a
-/// connection or a close between them cannot be missed. Returns `true` when
-/// already ready.
 fn park(core: &SocketHandle, task: usize, interest: u16) -> bool {
     let cur = TaskId(task);
     let want_read = interest & driver_common::POLLIN != 0;
@@ -1370,10 +1155,6 @@ fn park(core: &SocketHandle, task: usize, interest: u16) -> bool {
                 return true;
             }
             // Registered only for the direction asked about, for the same
-            // reason the test above is gated: waiting to be told about data on a
-            // descriptor nobody is reading parks a task that is waiting to
-            // write, and the write event never arrives because it is not the
-            // event being watched for.
             if want_read && !rd.read_pollers.contains(&cur) {
                 rd.read_pollers.push_back(cur);
             }
@@ -1390,8 +1171,6 @@ fn park(core: &SocketHandle, task: usize, interest: u16) -> bool {
             }
         }
         // Nothing can become ready, so nothing is registered: a task waiting on
-        // this would sleep until a timeout rather than being told it will never
-        // be ready.
         Phase::Unbound => return true,
         Phase::Closed => return true,
     }
@@ -1412,16 +1191,9 @@ fn cancel(core: &SocketHandle, task: usize) {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Teardown
-// ---------------------------------------------------------------------------
 
 /// The last descriptor on an endpoint is gone.
-///
-/// Marks the endpoint closed and reports the disconnection to the peer: the
-/// direction this end was writing ends, so the peer reads end-of-file, and the
-/// direction this end was reading ends, so the peer gets `EPIPE`. Connections
-/// queued for `accept` are closed too, since no caller will ever take them.
 fn teardown(core: &SocketHandle) -> Vec<TaskId> {
     let mut wake;
     let queued: Vec<SocketHandle>;
@@ -1462,9 +1234,7 @@ fn teardown(core: &SocketHandle) -> Vec<TaskId> {
         wake.extend(drain_pair(&mut into.write_waiters, &mut into.write_pollers));
     }
 
-    // Each queued connection. Nobody will ever accept it, so the only thing left
-    // to do is report the disconnection to its peer -- the connecting side,
-    // which is watching for exactly this.
+    // Each queued connection.
     for peer in queued {
         wake.extend(report_disconnected(&peer));
     }
@@ -1472,11 +1242,6 @@ fn teardown(core: &SocketHandle) -> Vec<TaskId> {
 }
 
 /// Tell a peer that this endpoint is finished, and wake everyone waiting on
-/// either end of the connection.
-///
-/// Touches only the stream, not the endpoint's own lifecycle: the caller has
-/// already settled that, and a queued connection is discarded rather than
-/// closed by a descriptor going away.
 fn report_disconnected(core: &SocketHandle) -> Vec<TaskId> {
     let (stream, side) = {
         let g = core.inner.lock();
@@ -1498,9 +1263,7 @@ fn report_disconnected(core: &SocketHandle) -> Vec<TaskId> {
     wake
 }
 
-// ---------------------------------------------------------------------------
 // Vnode
-// ---------------------------------------------------------------------------
 
 impl Vnode for SocketVnode {
     fn kind(&self) -> NodeKind {
@@ -1508,10 +1271,6 @@ impl Vnode for SocketVnode {
     }
 
     /// `read(2)` on a socket.
-    ///
-    /// Reaches `recv` with no flags, which is all `read` can express. A caller
-    /// that needs `MSG_PEEK` or `MSG_DONTWAIT` has to use `recv`, and one that
-    /// needs `MSG_NOSIGNAL` has to use `send`.
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         recv(&self.core, buf, 0, false)
     }
@@ -1526,31 +1285,10 @@ impl Vnode for SocketVnode {
     }
 
     /// `FIONREAD`, and nothing else.
-    ///
-    /// The one request a socket answers, and the one X11 needs. The transport
-    /// layer's `TRANS(SocketBytesReadable)` is a bare
-    ///
-    ///     ioctl(ciptr->fd, FIONREAD, (char *)pend)
-    ///
-    /// which is how an X client decides whether a reply has arrived without
-    /// blocking on it.
-    ///
-    /// The request number is not repeated here. `sys_ioctl` looks it up in one
-    /// table to size the argument copy and rejects anything absent from it with
-    /// ENOTTY before any vnode is reached, so a number spelled out in a second
-    /// place would be a second thing to keep in step with no way for the first to
-    /// notice a disagreement -- the same reasoning that keeps the request numbers
-    /// out of the drivers.
-    ///
-    /// `ENOTTY` for everything else, from the `Vnode` default. That is right for a
-    /// socket: the interface queries a program may reference have no meaning on
-    /// one, and answering them would mean pretending this is a network interface.
     fn ioctl(&self, cmd: u32, data: &mut [u8]) -> Result<(), FsError> {
         match cmd {
             FIONREAD => {
-                // The caller passes an `int *`. The kernel has already copied the
-                // argument into `data` and copies the result back out, so this
-                // only has to write the value.
+                // The caller passes an `int *`.
                 let n = bytes_readable(&self.core);
                 let n = n.min(i32::MAX as usize) as i32;
                 data[..4].copy_from_slice(&n.to_ne_bytes());

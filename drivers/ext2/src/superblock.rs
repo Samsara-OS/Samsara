@@ -2,22 +2,6 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! The in-memory ext2 superblock and every metadata operation: inode
-//! read/write, fs-block I/O, indirect resolution, the block/inode allocators,
-//! directory entry editing and truncate.
-//!
-//! Two layers of addressing live here and must never be confused:
-//!
-//!  * an **fs block** is the filesystem's allocation unit (`1024 << log`);
-//!  * an **LBA** is the device's addressing unit (`device.block_size()`).
-//!
-//! Every device handoff converts explicitly; nothing assumes the two sizes
-//! are equal.
-//!
-//! Serialization: one `Mutex` (`meta`) guards every read-modify-write of
-//! allocator state — bitmaps, group descriptors, superblock counters and the
-//! inode table — so two concurrent writers can never interleave an allocation
-//! of the same block. Plain reads (file data through `resolve_block`) skip
-//! the lock. Functions suffixed `_locked` require the caller to hold it.
 
 #![allow(missing_docs)]
 
@@ -34,7 +18,6 @@ use driver_common::{
 
 use crate::structs::*;
 
-/// Map a driver error onto the closest VFS answer.
 fn to_fs_error(e: DriverError) -> FsError {
     match e {
         DriverError::NotSupported => FsError::NotSupported,
@@ -45,50 +28,25 @@ fn to_fs_error(e: DriverError) -> FsError {
     }
 }
 
-/// Raw contents of one indirect pointer block, cached by fs block number.
-/// Sized for sequential walks: a sequential file touches one L2 block plus
-/// the L1 block under the current L2 slot, so a handful of slots absorb
-/// entire megabytes of otherwise disk-bound resolution.
 const PTR_CACHE_SLOTS: usize = 16;
 type PtrCache = Vec<Option<(u64, Vec<u8>)>>;
 
-/// The live filesystem: a validated device plus parsed superblock state.
 pub struct Ext2Super {
     device: Arc<dyn BlockDevice>,
-    /// Authoritative superblock copy (free counts mutate here).
     raw: Mutex<Ext2SuperBlock>,
-    /// Block group descriptor table.
     bgdt: Mutex<Vec<Ext2BlockGroupDesc>>,
-    /// Filesystem block size, bytes.
     pub block_size: usize,
-    /// Inode size as declared.
     pub inode_size: usize,
-    /// Per-group constants, from the superblock.
     pub inodes_per_group: u32,
     pub blocks_per_group: u32,
     pub group_count: u32,
-    /// Guards all allocator mutation and inode-table writes.
     meta: Mutex<()>,
     device_block_size: u64,
-    /// Indirect pointer block cache. Every cache line lives here; entries
-    /// are evicted round-robin and updated in place by pointer writes.
     ptr_cache: Mutex<(PtrCache, u64)>,
-    /// Entries this filesystem holds only in memory, keyed by parent inode.
-    ///
-    /// `bind(2)` of a UNIX socket attaches an in-memory endpoint vnode to a
-    /// directory. The entry cannot go on disk -- it does not name an ext2
-    /// inode -- and cannot live on the directory vnode either, because a
-    /// lookup constructs a fresh vnode object each time and the name would
-    /// evaporate between the bind and the peer's connect. This list is the
-    /// one object that lives as long as the mount, so the entry lives as
-    /// long as the socket does: POSIX says the name lasts until the socket
-    /// is closed or unlinked, and the mount being unmounted is the socket's
-    /// lifetime ending anyway.
     linked: Mutex<Vec<(u32, String, VnodeRef)>>,
 }
 
 impl Ext2Super {
-    /// Probe `device` for an ext2 filesystem and parse it.
     pub fn read(device: Arc<dyn BlockDevice>) -> Result<Arc<Self>, FsError> {
         let device_block_size = device.block_size() as u64;
         if device_block_size == 0 {
@@ -173,8 +131,6 @@ impl Ext2Super {
         }
 
         // Every group descriptor must name blocks that exist; a truncated
-        // or hostile descriptor table would otherwise hand out block numbers
-        // outside the media and the writes would land wherever.
         let fs_blocks = total_blocks;
         for g in &groups {
             let lim = g.bg_block_bitmap.max(g.bg_inode_bitmap.max(g.bg_inode_table)) as u64;
@@ -213,7 +169,6 @@ impl Ext2Super {
 
     // ---- entries held only in memory ---------------------------------------
 
-    /// The vnode attached to `parent` under `name`, if one is.
     pub fn linked_lookup(&self, parent: u32, name: &str) -> Option<VnodeRef> {
         self.linked
             .lock()
@@ -222,15 +177,10 @@ impl Ext2Super {
             .map(|(_, _, node)| Arc::clone(node))
     }
 
-    /// Whether any attached entry survives under `parent`.
     pub fn linked_any(&self, parent: u32) -> bool {
         self.linked.lock().iter().any(|(p, _, _)| *p == parent)
     }
 
-    /// Attach `node` under `parent` as `name`, refusing a name the disk or
-    /// the list already holds: a socket appears at a path once, and a caller
-    /// re-taking a stale name goes through unlink or `SO_REUSEADDR`, not
-    /// through a silent overwrite.
     pub fn linked_attach(
         &self,
         parent: u32,
@@ -254,10 +204,6 @@ impl Ext2Super {
         Ok(())
     }
 
-    /// Drop the attached entry under `parent` at `name`, if one is there.
-    /// Unlinking a socket vnode unbinds it: the VFS reports the name gone and
-    /// the endpoint loses its last address, which is the POSIX behaviour for
-    /// unlinking a bound socket.
     pub fn linked_remove(&self, parent: u32, name: &str) -> bool {
         let mut linked = self.linked.lock();
         match linked.iter().position(|(p, n, _)| *p == parent && n == name) {
@@ -269,10 +215,6 @@ impl Ext2Super {
         }
     }
 
-    /// The entries attached under `parent`, in attach order. `add_dir_entry`
-    /// already wrote its names before this was consulted for the same
-    /// directory, so no de-duplication with the disk list is needed: an
-    /// attach over an occupied name was refused before it got here.
     pub fn linked_list(&self, parent: u32) -> Vec<(String, VnodeRef)> {
         self.linked
             .lock()
@@ -282,14 +224,12 @@ impl Ext2Super {
             .collect()
     }
 
-    /// The backing device.
     pub fn device(&self) -> &Arc<dyn BlockDevice> {
         &self.device
     }
 
     // ---- fs block level ----------------------------------------------------
 
-    /// Read one fs block into `buf` (at least `block_size` bytes).
     pub fn read_block(&self, block: u64, buf: &mut [u8]) -> Result<(), FsError> {
         if buf.len() < self.block_size {
             return Err(FsError::Invalid);
@@ -302,10 +242,6 @@ impl Ext2Super {
         Ok(())
     }
 
-    /// Read `count` consecutively-numbered fs blocks into `buf`. Callers
-    /// establish physical consecutiveness first: this is for runs a resolve
-    /// walk proved contiguous, and turns N sequential block reads into one
-    /// large transfer. Requires `count * block_size <= buf.len()`.
     pub fn read_block_run(&self, start_block: u64, count: usize, buf: &mut [u8]) -> Result<(), FsError> {
         if count == 0 || buf.len() < count * self.block_size {
             return Err(FsError::Invalid);
@@ -318,8 +254,6 @@ impl Ext2Super {
         Ok(())
     }
 
-    /// Write one fs block from `buf` (`buf` may be longer; only the block is
-    /// written).
     pub fn write_fs_block(&self, block: u64, buf: &[u8]) -> Result<(), FsError> {
         if buf.len() < self.block_size {
             return Err(FsError::Invalid);
@@ -332,14 +266,12 @@ impl Ext2Super {
         Ok(())
     }
 
-    /// Zero one freshly allocated fs block.
     fn zero_block(&self, block: u64) -> Result<(), FsError> {
         self.write_fs_block(block, &alloc::vec![0u8; self.block_size])
     }
 
     // ---- inode table -------------------------------------------------------
 
-    /// Locate an inode: (LBA, offset within that LBA).
     fn inode_location(&self, ino: u32) -> Result<(u64, usize), FsError> {
         if ino == 0 {
             return Err(FsError::Invalid);
@@ -357,7 +289,6 @@ impl Ext2Super {
         Ok((lba, off))
     }
 
-    /// Read one raw inode off the media.
     pub fn read_inode(&self, ino: u32) -> Result<Ext2Inode, FsError> {
         let (lba, off) = self.inode_location(ino)?;
         let dbsz = self.device_block_size as usize;
@@ -373,7 +304,6 @@ impl Ext2Super {
         Ok(raw)
     }
 
-    /// Read-modify-write the LBAs containing one inode. Assumes `meta` held.
     fn write_inode_locked(&self, ino: u32, inode: &Ext2Inode) -> Result<(), FsError> {
         let (lba, off) = self.inode_location(ino)?;
         let dbsz = self.device_block_size as usize;
@@ -394,8 +324,6 @@ impl Ext2Super {
         Ok(())
     }
 
-    /// Update permission/ownership/timestamps of one inode on behalf of the
-    /// VFS. Takes `meta` itself.
     pub fn write_inode_metadata(
         &self,
         ino: u32,
@@ -419,11 +347,6 @@ impl Ext2Super {
 
     // ---- indirect trees ----------------------------------------------------
 
-    /// Read a single u32 pointer out of an indirect block.
-    /// Read one u32 pointer out of an indirect block. Pointer blocks are
-    /// cached whole: a sequential walk re-reads the same L1 (and, for doubly
-    /// indirect spans, L2) block once per data block if it always went to
-    /// disk, which at transfer speeds turns megabyte reads into minutes.
     fn read_block_ptr(&self, block: u64, index: usize) -> Result<u64, FsError> {
         let off = index * 4;
         if off + 4 > self.block_size {
@@ -449,9 +372,6 @@ impl Ext2Super {
         Ok(v)
     }
 
-    /// Write a single u32 pointer into an indirect block. The cached copy of
-    /// the pointer block, if resident, is rewritten too: a cache that a
-    /// writer forgets hands out stale disk mappings to every later read.
     fn write_block_ptr(&self, block: u64, index: usize, value: u64) -> Result<(), FsError> {
         let mut buf = alloc::vec![0u8; self.block_size];
         self.read_block(block, &mut buf)?;
@@ -471,7 +391,6 @@ impl Ext2Super {
         Ok(())
     }
 
-    /// Resolve a logical file block to its physical fs block; 0 = sparse.
     pub fn resolve_block(&self, inode: &Ext2Inode, logical: u64) -> Result<u64, FsError> {
         let ptrs = (self.block_size / 4) as u64;
         let lb = logical;
@@ -524,7 +443,6 @@ impl Ext2Super {
 
     // ---- allocator (all functions below assume `meta` is held) -------------
 
-    /// Allocate one fs block, scanning at and after `preferred_group`.
     fn alloc_block_locked(&self, preferred_group: u32) -> Result<u64, FsError> {
         let mut bgdt = self.bgdt.lock();
         let group_count = bgdt.len();
@@ -545,9 +463,6 @@ impl Ext2Super {
                 for bit in 0..8u32 {
                     if bitmap[byte_idx] & (1 << bit) == 0 {
                         // Found a free block: mark it, write the bitmap back,
-                        // then drop the group and superblock counters — in
-                        // that order, so an interrupted sequence over-reserves
-                        // rather than over-frees.
                         bitmap[byte_idx] |= 1 << bit;
                         self.write_fs_block(bitmap_block, &bitmap)?;
 
@@ -567,7 +482,6 @@ impl Ext2Super {
         Err(FsError::OutOfSpace)
     }
 
-    /// Free one fs block in its bitmap and counters.
     fn free_block_locked(&self, block: u64) -> Result<(), FsError> {
         let first = self.raw.lock().s_first_data_block as u64;
         let relative = block - first;
@@ -598,7 +512,6 @@ impl Ext2Super {
         Ok(())
     }
 
-    /// Allocate one inode, scanning at and after `preferred_group`.
     fn alloc_inode_locked(&self, preferred_group: u32) -> Result<u32, FsError> {
         let mut bgdt = self.bgdt.lock();
         let group_count = bgdt.len();
@@ -636,7 +549,6 @@ impl Ext2Super {
         Err(FsError::OutOfSpace)
     }
 
-    /// Free one inode in its bitmap and counters.
     fn free_inode_locked(&self, ino: u32) -> Result<(), FsError> {
         let group = ((ino - 1) / self.inodes_per_group) as usize;
         let index = ((ino - 1) % self.inodes_per_group) as usize;
@@ -659,8 +571,6 @@ impl Ext2Super {
         Ok(())
     }
 
-    /// Free a subtree of indirect blocks at `level` (0 = data block). Returns
-    /// the number of parents consumed, for `i_blocks` bookkeeping.
     fn free_subtree_locked(&self, block: u64, level: u32) -> Result<usize, FsError> {
         if block == 0 {
             return Ok(0);
@@ -685,10 +595,6 @@ impl Ext2Super {
         Ok(freed + 1)
     }
 
-    /// Free every data block of one inode plus the indirect trees, zero the
-    /// tree slots, but keep the inode itself allocated (links intact): the
-    /// entry-clearing caller decides its final disposition. Assumes `meta`
-    /// held.
     fn free_inode_data_locked(&self, ino: u32, inode: &mut Ext2Inode) -> Result<(), FsError> {
         let was_dir = inode.is_dir();
         let sectors_per_block = (self.block_size / 512) as u32;
@@ -725,8 +631,6 @@ impl Ext2Super {
         Ok(())
     }
 
-    /// Truncate a file to zero: free its trees, zero its fields, keep the
-    /// inode and link count. Public wrapper that takes `meta`.
     pub fn truncate_to_zero(&self, ino: u32) -> Result<(), FsError> {
         let _guard = self.meta.lock();
         let mut inode = self.read_inode(ino)?;
@@ -736,19 +640,12 @@ impl Ext2Super {
         self.free_inode_data_locked(ino, &mut inode)
     }
 
-    /// Allocate a data fs block for inode `ino` at logical index `logical`,
-    /// growing the indirect tree as needed and writing everything back.
-    /// On failure the allocation of this call is rolled back exactly (the
-    /// `fresh` list), leaving pre-existing data untouched.
     pub fn alloc_block_for_inode(&self, ino: u32, logical: u64) -> Result<(Ext2Inode, u64), FsError> {
         let mut inode = self.read_inode(ino)?;
         let block = self.grow_inode_locked(ino, &mut inode, logical)?;
         Ok((inode, block))
     }
 
-    /// The executor behind [`Self::grow_inode`]; takes `meta` itself and
-    /// accepts a caller-provided inode so directory growth (which must also
-    /// update the size) can run under one lock.
     pub fn grow_inode_locked(
         &self,
         ino: u32,
@@ -759,8 +656,6 @@ impl Ext2Super {
         self.grow_inode_nolock(ino, inode, logical)
     }
 
-    /// Grow `inode` by mapping `logical` to a fresh, zeroed fs block. The
-    /// caller holds `meta`.
     fn grow_inode_nolock(
         &self,
         ino: u32,
@@ -784,8 +679,6 @@ impl Ext2Super {
             Ok(added) => added,
             Err(e) => {
                 // Roll back every block this allocation created: the tree
-                // grew into fresh blocks only, so freeing exactly the ones
-                // recorded here cannot touch pre-existing data.
                 for b in fresh_blocks.iter().rev() {
                     let _ = self.free_subtree_locked(*b, 0);
                 }
@@ -799,10 +692,7 @@ impl Ext2Super {
         Ok(new_block)
     }
 
-    /// Wire `new_block` into `inode`'s tree at `logical`. The top indirect
-    /// block is allocated here if missing; deeper levels recurse. Returns the
-    /// `i_blocks` increment (data block plus any new indirect blocks) and
-    /// records every newly allocated block in `fresh` for rollback.
+    /// Wire `new_block` into `inode`'s tree at `logical`.
     fn map_in_locked(
         &self,
         inode: &mut Ext2Inode,
@@ -850,9 +740,6 @@ impl Ext2Super {
         Ok(added)
     }
 
-    /// Descend one indirect level, allocating child trees as needed, until
-    /// level 1 writes the direct pointer. Newly allocated blocks go into
-    /// `fresh` so a failure anywhere below can unwind them exactly.
     fn map_into_ptr_locked(
         &self,
         slot: &mut u32,
@@ -893,7 +780,6 @@ impl Ext2Super {
         Ok(allocated)
     }
 
-    /// Write inode updates of every field through, under `meta`.
     pub fn write_inode_full(&self, ino: u32, inode: &Ext2Inode) -> Result<(), FsError> {
         let _guard = self.meta.lock();
         self.write_inode_locked(ino, inode)
@@ -911,10 +797,6 @@ impl Ext2Super {
 
     // ---- inode lifecycle (public wrappers over the locked internals) -------
 
-    /// Allocate an inode of type `mode_type` (`S_IF*` bits) with permission
-    /// bits `perm`, owner `uid`/`gid`, and `links` links. Zeroed data tree;
-    /// nothing else. Time fields stay zero: the driver has no wall clock, and
-    /// a fabricated one would lie worse than an honest zero.
     pub fn create_inode(
         &self,
         mode_type: u16,
@@ -928,7 +810,6 @@ impl Ext2Super {
     }
 
     /// The body of `create_inode` without its own lock acquisition, for
-    /// callers already inside `meta`.
     fn create_inode_no_lock(
         &self,
         mode_type: u16,
@@ -965,8 +846,6 @@ impl Ext2Super {
         Ok((ino, inode))
     }
 
-    /// Drop one link of `ino`, freeing the inode and its data only when the
-    /// count reaches zero. Called after the directory entry is gone.
     pub fn unlink_inode(&self, ino: u32) -> Result<(), FsError> {
         let _guard = self.meta.lock();
         let mut inode = self.read_inode(ino)?;
@@ -981,9 +860,6 @@ impl Ext2Super {
         self.write_inode_locked(ino, &inode)
     }
 
-    /// Raise the link count of `ino` by one: the `link(2)` step that runs
-    /// before the new directory entry is written, so an entry that names an
-    /// inode with one link can never dangle.
     pub fn link_inode(&self, ino: u32) -> Result<(), FsError> {
         let _guard = self.meta.lock();
         let mut inode = self.read_inode(ino)?;
@@ -994,8 +870,6 @@ impl Ext2Super {
         self.write_inode_locked(ino, &inode)
     }
 
-    /// Reduce the parent's link count when a child directory disappears (its
-    /// `..` pointed back here).
     pub fn drop_dir_link(&self, parent_ino: u32) -> Result<(), FsError> {
         let _guard = self.meta.lock();
         let mut inode = self.read_inode(parent_ino)?;
@@ -1006,8 +880,6 @@ impl Ext2Super {
         Ok(())
     }
 
-    /// Raise the parent's link count when a child directory appears (its
-    /// `..` will point back here): the mirror of [`drop_dir_link`].
     pub fn bump_dir_link(&self, parent_ino: u32) -> Result<(), FsError> {
         let _guard = self.meta.lock();
         let mut inode = self.read_inode(parent_ino)?;
@@ -1018,8 +890,6 @@ impl Ext2Super {
         Ok(())
     }
 
-    /// Serialize one fast symlink: target bytes stored inline in `i_block`,
-    /// no data blocks.
     pub fn create_fast_symlink_inode(
         &self,
         target: &[u8],
@@ -1047,9 +917,6 @@ impl Ext2Super {
 
     // ---- directory entries -------------------------------------------------
 
-    /// Read every (inode, file_type, name) triple of one directory, skipping
-    /// dead entries (`inode == 0` holes) instead of stopping on them — a
-    /// deleted entry in place is legal media state, not end of data.
     pub fn read_dir_entries(&self, dir_ino: u32) -> Result<Vec<(u32, u8, Vec<u8>)>, FsError> {
         let inode = self.read_inode(dir_ino)?;
         if !inode.is_dir() {
@@ -1098,8 +965,6 @@ impl Ext2Super {
         Ok(entries)
     }
 
-    /// Append `(child_ino, file_type, name)` to directory `dir_ino`, reusing
-    /// slack space in existing entries or growing the directory by one block.
     pub fn add_dir_entry(
         &self,
         dir_ino: u32,
@@ -1203,9 +1068,6 @@ impl Ext2Super {
         Ok(())
     }
 
-    /// Directory-entry remove: merge the victim's rec_len into the previous
-    /// entry, or (block-first entry) clear its inode, leaving it as a hole.
-    /// Returns the removed inode number.
     pub fn remove_dir_entry(&self, dir_ino: u32, name: &[u8]) -> Result<u32, FsError> {
         let _guard = self.meta.lock();
         let inode = self.read_inode(dir_ino)?;
@@ -1261,7 +1123,6 @@ impl Ext2Super {
     }
 
     /// A directory's emptiness as the rmdir caller needs it: the `.` and
-    /// `..` names are structural and never counted.
     pub fn dir_is_empty(&self, dir_ino: u32) -> Result<bool, FsError> {
         for (ino, _, name) in self.read_dir_entries(dir_ino)? {
             if name.as_slice() == b"." || name.as_slice() == b".." {
@@ -1275,8 +1136,6 @@ impl Ext2Super {
 }
 
 /// Serialize a directory entry's header to bytes portable with the layout
-/// the `#[repr(C)]` struct read_unaligned loads produce: u32 inode, u16
-/// rec_len, u8 name_len, u8 file_type.
 fn entry_as_bytes(entry: &Ext2DirEntry) -> [u8; 8] {
     let mut out = [0u8; 8];
     out[0..4].copy_from_slice(&entry.inode.to_le_bytes());

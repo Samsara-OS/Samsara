@@ -2,13 +2,6 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! VFS vnodes over ext2.
-//!
-//! Three node types cover the filesystem: directories (lookup, list,
-//! create/remove children, symlinks), regular files (byte-exact read/write,
-//! truncate-to-zero, metadata changes), and symlinks (targets live in the
-//! fast area or in one data block). Every on-disk manipulation goes through
-//! `Ext2Super`; these types hold identities and translate vfs questions into
-//! metadata operations.
 
 #![allow(missing_docs)]
 
@@ -23,7 +16,6 @@ use driver_common::{FsError, NodeKind, Vnode, VnodeRef};
 use crate::superblock::Ext2Super;
 use crate::structs::*;
 
-/// Build the right vnode flavour for one on-disk inode.
 pub fn node_for(sb: &Arc<Ext2Super>, ino: u32) -> Result<VnodeRef, FsError> {
     let inode = sb.read_inode(ino)?;
     match inode.i_mode & S_IFMT {
@@ -34,19 +26,8 @@ pub fn node_for(sb: &Arc<Ext2Super>, ino: u32) -> Result<VnodeRef, FsError> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // directory
-// ---------------------------------------------------------------------------
 
-/// A directory on disk.
-///
-/// A directory entry written to disk has to name an inode *of this
-/// filesystem*, which is why `attach_child` refuses foreign vnodes that carry
-/// a foreign identity: a link count or an inode number pointing into ramfs
-/// would be corruption waiting for the next fsck. But a `bind(2)` of a UNIX
-/// socket is a legitimate child of any directory, and its vnode -- an
-/// in-memory endpoint, not a stored file -- has no identity to write down.
-/// See `Ext2Super::linked` for the list those entries live in.
 pub struct DirVnode {
     sb: Arc<Ext2Super>,
     ino: u32,
@@ -72,8 +53,6 @@ impl DirVnode {
         }
     }
 
-    /// A regular file child, from allocation to directory entry, rolled back
-    /// on any failure.
     fn create_file_child(
         &self,
         name: &str,
@@ -94,8 +73,6 @@ impl DirVnode {
         }
     }
 
-    /// A directory child: inode, first block carrying `.`/`..`, back link
-    /// bookkeeping on the parent, entry, and own vnode.
     fn create_dir_child(
         &self,
         name: &str,
@@ -151,10 +128,7 @@ fn entry_as_bytes(entry: &Ext2DirEntry) -> [u8; 8] {
     out
 }
 
-// Every `disk_identity` calls this for the filesystem half of the tuple. The
-// superblock's address is stable for as long as any vnode of the filesystem
-// exists (each holds the [`Arc`]), which is exactly how long the identity can
-// be asked about.
+// Every `disk_identity` calls this for the filesystem half of the tuple.
 fn fs_tag(sb: &Arc<Ext2Super>) -> u64 {
     core::ptr::from_ref(sb.as_ref()) as u64
 }
@@ -191,8 +165,6 @@ impl Vnode for DirVnode {
         }
         for (name, node) in self.sb.linked_list(self.ino) {
             // `attach_child` refused a name the disk already holds, so an
-            // attached entry cannot have a disk shadow; nothing needs
-            // de-duplicating here.
             out.push((name, node.kind()));
         }
         Ok(out)
@@ -226,8 +198,6 @@ impl Vnode for DirVnode {
 
     fn remove_child(&self, name: &str) -> Result<(), FsError> {
         // An attached child has no inode to release: removing the name is
-        // the whole removal. Its link model is the socket's own, and the
-        // socket finds out through the VFS that the name is gone.
         if self.sb.linked_remove(self.ino, name) {
             return Ok(());
         }
@@ -251,11 +221,6 @@ impl Vnode for DirVnode {
 
         if child_kind == NodeKind::Dir {
             // Linux-compatible ENOTEMPTY: the name was fine and the
-            // object exists, so neither EINVAL nor EEXIST can explain
-            // why a directory that looks removable will not go. An attached
-            // entry makes the directory as non-empty as a disk file would:
-            // POSIX counts a bound socket's name, and the socket holding it
-            // is exactly what would be stranded.
             if self.sb.linked_any(child_ino)
                 || !self.sb.dir_is_empty(child_ino)?
             {
@@ -336,10 +301,6 @@ impl Vnode for DirVnode {
     }
 
     // Directory metadata rides on the trait: the resolver's search-permission
-    // check and every mkdir/unlink grant read these off the vnode, and a
-    // directory falling back to the trait's "no metadata" zeros would fail
-    // both for root, whose search still needs some x-bit set, and for anyone
-    // else, whose class bits are all zero.
     fn mode(&self) -> u32 {
         self.sb
             .read_inode(self.ino)
@@ -355,22 +316,11 @@ impl Vnode for DirVnode {
         self.sb.read_inode(self.ino).map(|i| i.gid()).unwrap_or(0)
     }
 
-    /// A hard link: bump the child's link count, then add the entry. Only a
-    /// node that identifies itself as belonging to *this* filesystem may be
-    /// written down on disk -- the identity carries the superblock's address,
-    /// so an `attach_child` of a foreign vnode from another ext2 would be
-    /// stored as a number that names some other filesystem's file. A vnode
-    /// with no identity at all is not refused, though: those are the in-memory
-    /// kinds (a bound socket, principally), and the entry they need lives in
-    /// [`DirVnode::linked`], where its author and the parent filesystem agree
-    /// the name is as temporary as the socket behind it.
     fn attach_child(&self, name: &str, node: VnodeRef) -> Result<(), FsError> {
         let (tag, ino, ft) = match node.disk_identity() {
             Some(id) => id,
             None => {
                 // Same refusal a second `bind` meets for a name the disk
-                // holds: the name is taken, and this filesystem does not
-                // overwrite entries behind their owners' backs.
                 return self.sb.linked_attach(self.ino, name, node);
             }
         };
@@ -386,9 +336,6 @@ impl Vnode for DirVnode {
             Ok(()) => Ok(()),
             Err(e) => {
                 // The count was raised but the entry did not land; put the
-                // count back so the inode is not pinned by a link that does
-                // not exist. `unlink_inode` only decrements above one link,
-                // which is exactly the band this rollback lives in.
                 let _ = self.sb.unlink_inode(ino);
                 Err(e)
             }
@@ -400,9 +347,7 @@ impl Vnode for DirVnode {
     }
 }
 
-// ---------------------------------------------------------------------------
 // regular file
-// ---------------------------------------------------------------------------
 
 pub struct FileVnode {
     sb: Arc<Ext2Super>,
@@ -436,9 +381,6 @@ impl Vnode for FileVnode {
         self.raw().map(|i| i.size()).unwrap_or(0)
     }
 
-    /// A regular file relocates freely: stdio asks this to choose its
-    /// buffering, and a file that answers unseekable quietly turns every
-    /// `fseek` into `ESPIPE`.
     fn is_seekable(&self) -> bool {
         true
     }
@@ -460,9 +402,6 @@ impl Vnode for FileVnode {
         let want = (file_size - offset).min(buf.len() as u64) as usize;
 
         // Fetching one fs block per transfer made megabyte reads I/O-latency
-        // bound: resolve_block already knows which on-disk blocks are
-        // consecutive, so accumulate that proof and read the whole run in a
-        // single transfer.
         const RUN_BLOCKS: usize = 128;
         let bs = self.sb.block_size;
         let mut done = 0;
@@ -542,9 +481,7 @@ impl Vnode for FileVnode {
             if chunk == bs && within == 0 {
                 self.sb.write_fs_block(disk, &buf[done..done + chunk])?;
             } else {
-                // Write straddling a block edge: read-modify-write. A single
-                // short write through to the media would slash whatever the
-                // rest of that block holds.
+                // Write straddling a block edge: read-modify-write.
                 let mut scratch = alloc::vec![0u8; bs];
                 self.sb.read_block(disk, &mut scratch)?;
                 scratch[within..within + chunk].copy_from_slice(&buf[done..done + chunk]);
@@ -581,9 +518,7 @@ impl Vnode for FileVnode {
     }
 }
 
-// ---------------------------------------------------------------------------
 // symlink
-// ---------------------------------------------------------------------------
 
 pub struct SymlinkVnode {
     sb: Arc<Ext2Super>,

@@ -9,7 +9,6 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
-/// PCI device representation
 #[derive(Debug, Clone)]
 pub struct PciDevice {
     pub bus: u8,
@@ -31,7 +30,6 @@ pub struct PciDevice {
 }
 
 impl PciDevice {
-    /// Create a new PCI device from kernel PCI device info
     pub fn from_kernel_device(info: &driver_common::PciDeviceInfo) -> Self {
         let mut bar = [0u64; 6];
         let mut bar_size = [0u64; 6];
@@ -63,58 +61,48 @@ impl PciDevice {
         }
     }
 
-    /// Read a 32-bit value from PCI config space
     pub fn read_config32(&self, offset: u8) -> u32 {
         unsafe { driver_common::pci_read_config32(self.bus, self.device, self.function, offset) }
     }
 
-    /// Write a 32-bit value to PCI config space
     fn write_config32(&self, offset: u8, value: u32) {
         unsafe { driver_common::pci_write_config32(self.bus, self.device, self.function, offset, value) };
     }
 
-    /// Read a 16-bit value from PCI config space
     fn read_config16(&self, offset: u8) -> u16 {
         self.read_config32(offset) as u16
     }
 
-    /// Write a 16-bit value to PCI config space
     fn write_config16(&self, offset: u8, value: u16) {
         self.write_config32(offset, value as u32);
     }
 
-    /// Read an 8-bit value from PCI config space
     #[allow(dead_code)]
     fn read_config8(&self, offset: u8) -> u8 {
         self.read_config32(offset) as u8
     }
 
-    /// Write an 8-bit value to PCI config space
     #[allow(dead_code)]
     fn write_config8(&self, offset: u8, value: u8) {
         self.write_config32(offset, value as u32);
     }
 
-    /// Enable bus mastering
     pub fn enable_bus_master(&mut self) {
         let cmd = self.read_config16(0x04);
         self.write_config16(0x04, cmd | 0x0004);
     }
 
-    /// Disable bus mastering
     #[allow(dead_code)]
     fn disable_bus_master(&mut self) {
         let cmd = self.read_config16(0x04);
         self.write_config16(0x04, cmd & !0x0004);
     }
 
-    /// Enable memory space access
     pub fn enable_memory_space(&mut self) {
         let cmd = self.read_config16(0x04);
         self.write_config16(0x04, cmd | 0x0002);
     }
 
-    /// Enable MSI
     pub fn enable_msi(&mut self, vector: u8) -> Result<(), ()> {
         if let Some(cap_ptr) = self.msi_cap_offset {
             // Set message address (use APIC for now, simplified)
@@ -135,18 +123,15 @@ impl PciDevice {
         }
     }
 
-    /// Get BAR0 address (64-bit)
     pub fn bar0_64(&self) -> u64 {
         self.bar[0]
     }
 
-    /// Get BAR0 size
     pub fn bar0_size(&self) -> u64 {
         self.bar_size[0]
     }
 }
 
-/// PCI device info from kernel
 #[derive(Debug, Clone)]
 pub struct PciDeviceInfo {
     pub addr: PciAddress,
@@ -172,7 +157,6 @@ pub struct PciAddress {
     pub function: u8,
 }
 
-/// Find NVMe devices
 pub fn find_nvme_devices() -> Vec<PciDevice> {
     unsafe { driver_common::pci_find_class(0x0108) }
         .into_iter()

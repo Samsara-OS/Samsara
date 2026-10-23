@@ -9,7 +9,6 @@ const CHANNEL0_DATA: u16 = 0x40;
 const MODE_COMMAND: u16 = 0x43;
 const BASE_FREQUENCY_HZ: u32 = 1_193_182;
 
-/// Program channel 0 to interrupt at `frequency` Hz.
 pub fn init(frequency: u64) {
     let divisor = ((BASE_FREQUENCY_HZ as u64 / frequency.max(19)) as u16).max(1);
     outb(MODE_COMMAND, 0x36); // channel 0, lobyte/hibyte, rate generator

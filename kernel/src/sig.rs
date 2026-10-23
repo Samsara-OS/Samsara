@@ -2,168 +2,78 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! Signal numbers, per-process signal state and the delivery machinery.
-//!
-//! Samsara's signals are delivered synchronously at **syscall boundaries**:
-//! the assembly `syscall` stub calls [`samsara_post_syscall`] after the
-//! dispatcher returns, and that hook decides whether to run a handler,
-//! ignore a pending signal, or terminate the process. A blocked process (in a
-//! pipe, `waitpid`, IPC or a sleep) is woken the moment its signals become
-//! *deliverable* (`pending & !blocked & !deferred`), so its blocking syscall
-//! can observe `EINTR` and let the handler run. A process spinning in user
-//! land without issuing syscalls will not see signals until its next syscall
-//! — a deliberate, documented simplification for this microkernel.
-//!
-//! ## Delivery
-//!
-//! To deliver a handler, `post_syscall` copies the interrupted trap frame into
-//! a [`SigFrame`] on the target's stack (or its alternate stack when the
-//! action requests `SA_ONSTACK`), places the restorer trampoline above it, and
-//! rewrites the frame so the stub `sysretq`s straight into the handler with
-//! the signal number in `rdi`. The handler returns through `sa_restorer`,
-//! which issues `SIGRETURN`; the kernel then restores the saved frame and
-//! blocked-signal mask from the `SigFrame`. Only one delivery is in flight per
-//! process at a time (further catchable signals wait for the next `sigreturn`).
-//!
-//! ## Interrupted syscalls and `SA_RESTART`
-//!
-//! Blocking operations (pipes, `waitpid`, IPC, sleeps) check
-//! [`deliverable_now`] before parking and after each wake. On a deliverable
-//! signal a blocking syscall may be restarted ([`defer_pending`] marks the
-//! deliverable set as deferred, so the syscall retries without popping
-//! another `EINTR`) or it returns `-EINTR`, per the handler's `SA_RESTART`
-//! flag. `nanosleep` and `sigsuspend` never restart.
 
 use alloc::collections::BTreeMap;
 
 use crate::sync::Spinlock;
 use crate::task::TaskId;
 
-// ---------------------------------------------------------------------------
 // Signal numbers
-// ---------------------------------------------------------------------------
 
-/// Hangup.
 pub const SIGHUP: u32 = 1;
-/// Interrupt.
 pub const SIGINT: u32 = 2;
-/// Quit.
 pub const SIGQUIT: u32 = 3;
-/// Illegal instruction.
 pub const SIGILL: u32 = 4;
-/// Trace/breakpoint trap.
 pub const SIGTRAP: u32 = 5;
-/// Abort.
 pub const SIGABRT: u32 = 6;
-/// Bus error.
 pub const SIGBUS: u32 = 7;
-/// Floating point exception.
 pub const SIGFPE: u32 = 8;
-/// Kill (uncatchable: always terminates).
 pub const SIGKILL: u32 = 9;
-/// User-defined signal 1.
 pub const SIGUSR1: u32 = 10;
-/// Segmentation fault.
 pub const SIGSEGV: u32 = 11;
-/// User-defined signal 2.
 pub const SIGUSR2: u32 = 12;
-/// Write to a pipe with no reader.
 pub const SIGPIPE: u32 = 13;
-/// Alarm clock.
 pub const SIGALRM: u32 = 14;
-/// Termination.
 pub const SIGTERM: u32 = 15;
-/// Stack fault.
 pub const SIGSTKFLT: u32 = 16;
-/// Child stopped or terminated.
 pub const SIGCHLD: u32 = 17;
-/// Continue if stopped.
 pub const SIGCONT: u32 = 18;
-/// Stop (uncatchable).
 pub const SIGSTOP: u32 = 19;
-/// Keyboard stop.
 pub const SIGTSTP: u32 = 20;
-/// Terminal I/O for background job.
 pub const SIGTTIN: u32 = 21;
-/// Terminal output for background job.
 pub const SIGTTOU: u32 = 22;
-/// Urgent condition on a socket.
 pub const SIGURG: u32 = 23;
-/// CPU time limit exceeded.
 pub const SIGXCPU: u32 = 24;
-/// File size limit exceeded.
 pub const SIGXFSZ: u32 = 25;
-/// Virtual alarm clock.
 pub const SIGVTALRM: u32 = 26;
-/// Profiling timer expired.
 pub const SIGPROF: u32 = 27;
-/// Window size change.
 pub const SIGWINCH: u32 = 28;
-/// Asynchronous I/O available.
 pub const SIGIO: u32 = 29;
-/// Power failure.
 pub const SIGPWR: u32 = 30;
-/// Bad system call.
 pub const SIGSYS: u32 = 31;
 
-/// Largest accepted signal number.
 pub const SIG_MAX: u32 = 31;
 
-/// Bits for signals `1..=31` only (signal 0 is just an existence check).
 const VALID_MASK: u64 = (1u64 << 32) - 2;
 
-/// Bits for the uncatchable stop-class signals (no job control in Samsara:
-/// they are accepted and dropped).
 const STOP_PENDINGS: u64 =
     (1u64 << SIGSTOP) | (1u64 << SIGTSTP) | (1u64 << SIGTTIN) | (1u64 << SIGTTOU);
 
-// ---------------------------------------------------------------------------
 // ABI structs and constants shared with user space (see `kernel/src/abi/mod.rs`)
-// ---------------------------------------------------------------------------
 
-/// Default disposition: reset to the kernel's default (mostly terminate).
 pub const SIG_DFL: usize = 0;
-/// Ignore the signal.
 pub const SIG_IGN: usize = 1;
 
-/// `sigaction` flags.
 pub const SA_ONSTACK: u32 = 1 << 0;
-/// Restart an interrupted blocking syscall instead of returning `EINTR`.
 pub const SA_RESTART: u32 = 1 << 1;
-/// Do not block the signal while its own handler runs.
 pub const SA_NODEFER: u32 = 1 << 2;
 
-/// `sigaltstack` `ss_flags` values.
 pub const SS_ONSTACK: u32 = 1 << 0;
-/// The alternate stack is disabled.
 pub const SS_DISABLE: u32 = 1 << 1;
-/// Minimum acceptable alternate stack size.
 pub const SIGSTKSZ_MIN: usize = 512;
-/// Minimum stack region a single delivery needs (guard + frame + restorer).
-/// Whole stack consumption of one delivery: the 192-byte frame itself, the
-/// restorer word below it, and a word of headroom. `deliver` places the
-/// frame base this far below the interrupted rsp (plus one extra word so the
-/// restorer and the handler's stack start below the frame, never on it).
 pub const SIGFRAME_TOTAL: usize = 200 + 8;
 
-/// `sigprocmask` `how` values.
 pub const SIG_BLOCK: u64 = 0;
-/// Unblock the listed signals.
 pub const SIG_UNBLOCK: u64 = 1;
-/// Replace the blocked mask outright (`set` may be `None` to query only).
 pub const SIG_SETMASK: u64 = 2;
 
 /// A signal action installed by `sigaction`. Layout must match the `SigAction`
-/// in `user/rt/src/syscall.rs`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SigAction {
-    /// Handler address, or [`SIG_DFL`]/[`SIG_IGN`].
     pub sa_handler: usize,
-    /// `SA_*` bitfield.
     pub sa_flags: u32,
-    /// Restorer trampoline address invoked when the handler returns.
     pub sa_restorer: usize,
-    /// Signals additionally blocked while the handler runs.
     pub sa_mask: u64,
 }
 
@@ -175,7 +85,6 @@ const DEFAULT_ACTION: SigAction = SigAction {
 };
 
 /// Alternate signal stack descriptor (mirrors `StackBuf` in `rt`). Offsets are
-/// fixed by the `sigaltstack` ABI.
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(missing_docs)]
@@ -186,7 +95,6 @@ pub struct AltStack {
 }
 
 /// The trap frame the `syscall` stub builds on the kernel stack. Offsets are
-/// fixed by the assembly in `abi/mod.rs` and must never change.
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(missing_docs)]
@@ -215,25 +123,17 @@ pub struct TrapFrame {
 
 const TRAP_FRAME_SIZE: usize = core::mem::size_of::<TrapFrame>();
 
-/// Magic identifying a [`SigFrame`] on a process stack.
 const SIGFRAME_MAGIC: u64 = u64::from_le_bytes(*b"SAMS_SIG");
 
 /// One delivered signal's saved state, written to the recipient's stack.
-/// Layout is internal to the kernel (not exposed in the ABI doc).
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SigFrame {
-    /// [`SIGFRAME_MAGIC`].
     magic: u64,
-    /// `SS_ONSTACK` when delivered on the alternate stack.
     flags: u64,
-    /// Blocked mask to restore on `sigreturn`.
     mask: u64,
-    /// The delivered signal number.
     sig: u32,
-    /// Reserved.
     pad: u32,
-    /// The pre-handler trap frame (`TRAP_FRAME_SIZE` bytes).
     ucontext: [u8; TRAP_FRAME_SIZE],
 }
 
@@ -242,16 +142,11 @@ const _: () = assert!(
     "SigFrame layout changed; delivery offsets depend on it"
 );
 
-/// Disposition of a signal.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Disposition {
-    /// Default action applies (for the fatal class: terminate with 128+sig).
     Default,
-    /// No action: accept and discard.
     Ignore,
-    /// Run a user handler at the stored address.
     Handler(usize),
-    /// Uncatchable stop (Samsara has no job control: dropped).
     Stop,
 }
 
@@ -282,30 +177,17 @@ fn disposition(st: &SigState, sig: u32) -> Disposition {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Per-process signal state
-// ---------------------------------------------------------------------------
 
-/// One task's complete signal state.
 #[derive(Clone)]
 struct SigState {
-    /// Handler table indexed by signal: `[SigAction; 32]` (index 0 unused).
     actions: [SigAction; 32],
-    /// Signals pending delivery (one bit per signal).
     pending: u64,
-    /// Mask of blocked signals.
     blocked: u64,
-    /// Signals currently "restarted" inside a blocking syscall; they stay
-    /// pending but do not pop a second `EINTR` while the syscall retries.
     deferred: u64,
-    /// Configured alternate signal stack.
     alt_stack: Option<AltStack>,
-    /// User address of the `SigFrame` awaiting a `SIGRETURN`, if a handler is
-    /// currently in flight. Suppresses nested delivery.
     frame_base: Option<usize>,
-    /// True while a `sigsuspend` call has replaced the blocked mask.
     suspended: bool,
-    /// Blocked mask before the active `sigsuspend`, restored on resume.
     suspend_prev: u64,
 }
 
@@ -322,10 +204,8 @@ fn default_state() -> SigState {
     }
 }
 
-/// Global per-task signal state registry (mirrors `cred`).
 static STATES: Spinlock<BTreeMap<usize, SigState>> = Spinlock::new(BTreeMap::new());
 
-/// Signals that currently require action (handled or fatal), for `st`.
 fn actionable(st: &SigState) -> u64 {
     let candidates = st.pending & !st.blocked & !st.deferred;
     let mut out = 0u64;
@@ -344,7 +224,6 @@ fn actionable(st: &SigState) -> u64 {
     out
 }
 
-/// Bitmask of signals the *current* process would act on right now.
 #[allow(clippy::needless_returns)]
 pub fn deliverable_set() -> u64 {
     let id = match crate::task::sched::current_task_id() {
@@ -358,14 +237,10 @@ pub fn deliverable_set() -> u64 {
         .unwrap_or_default()
 }
 
-/// True when the current process has a deliverable catchable/fatal signal.
 pub fn deliverable_now() -> bool {
     deliverable_set() != 0
 }
 
-/// True when every currently-deliverable signal is handled with `SA_RESTART`
-/// (so an interrupted blocking syscall should retry instead of returning
-/// `EINTR`).
 pub fn should_restart() -> bool {
     let id = match crate::task::sched::current_task_id() {
         Some(t) => t.0,
@@ -392,10 +267,6 @@ pub fn should_restart() -> bool {
     true
 }
 
-/// Defer the currently-deliverable signals: a blocking syscall is about to be
-/// restarted, so those signals must not produce another `EINTR` while it
-/// retries. They stay pending and are delivered via
-/// [`samsara_post_syscall`] once the syscall completes.
 pub fn defer_pending() {
     let id = match crate::task::sched::current_task_id() {
         Some(t) => t.0,
@@ -409,18 +280,12 @@ pub fn defer_pending() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Lifecycle
-// ---------------------------------------------------------------------------
 
-/// Install the default signal state for a newborn process.
 pub fn seed(task: usize) {
     STATES.lock().insert(task, default_state());
 }
 
-/// Copy `src`'s signal state to `dst` (mirrors `fork`'s credential copy).
-/// Handlers, the blocked mask and the alternate stack are inherited; pending
-/// and in-flight deliveries are not.
 pub fn fork_state(src: usize, dst: usize) {
     let mut s = STATES.lock();
     let mut st = s.get(&src).cloned().unwrap_or_else(default_state);
@@ -432,9 +297,6 @@ pub fn fork_state(src: usize, dst: usize) {
     s.insert(dst, st);
 }
 
-/// Reset the signal state after an `exec`: every action, mask and the
-/// alternate stack are cleared (ignored dispositions are *not* preserved,
-/// keeping the model deliberately small).
 pub fn exec_reset(task: usize) {
     if let Some(st) = STATES.lock().get_mut(&task) {
         st.actions = [DEFAULT_ACTION; 32];
@@ -447,26 +309,12 @@ pub fn exec_reset(task: usize) {
     }
 }
 
-/// Drop a task's signal state (process teardown).
 pub fn drop_state(task: usize) {
     STATES.lock().remove(&task);
 }
 
-// ---------------------------------------------------------------------------
 // `kill`, `sigaction`, `sigprocmask`, `sigsuspend`, `sigaltstack`, `sigreturn`
-// ---------------------------------------------------------------------------
 
-/// Implement `kill(pid, sig)` from the calling process's context.
-///
-/// * `sig == 0` performs the existence + permission check only.
-/// * A zombie target is a silent no-op.
-/// * A signal whose default disposition terminates the target (i.e. no
-///   handler covers it) kills it immediately — even one parked mid-syscall —
-///   via the scheduler's teardown, exiting with `128 + sig`.
-/// * A catchable signal is made *pending*; a blocked target is woken when the
-///   signal becomes deliverable so its blocking syscall can `EINTR` and the
-///   handler run at the next syscall return. `SIGKILL` and the stop-class
-///   signals are uncatchable.
 pub fn kill(pid: u64, sig: u32) -> i64 {
     if sig > SIG_MAX {
         return crate::abi::errno::EINVAL;
@@ -532,7 +380,6 @@ pub fn kill(pid: u64, sig: u32) -> i64 {
     0
 }
 
-/// Install or query a signal action. Sigs 9 and 19 are uncatchable.
 pub fn sigaction(
     task: usize,
     sig: u32,
@@ -559,13 +406,6 @@ pub fn sigaction(
     0
 }
 
-/// Change the blocked-signal mask.
-///
-/// `how` is ignored when no new set is supplied: Linux accepts
-/// `sigprocmask(SIG_BLOCK, NULL, &old)` purely as a query, and so does mlibc's
-/// thread init, which asks for the current mask as a plain
-/// `SIG_BLOCK, NULL, old` call. Refusing that would make every threaded
-/// program believe it starts with a confused mask.
 pub fn sigprocmask(task: usize, how: u64, set: Option<u64>, old: Option<&mut u64>) -> i64 {
     if how > SIG_SETMASK {
         return crate::abi::errno::EINVAL;
@@ -586,7 +426,6 @@ pub fn sigprocmask(task: usize, how: u64, set: Option<u64>, old: Option<&mut u64
     0
 }
 
-/// The currently pending signal set.
 pub fn sigpending(task: usize) -> u64 {
     STATES
         .lock()
@@ -595,10 +434,6 @@ pub fn sigpending(task: usize) -> u64 {
         .unwrap_or(0)
 }
 
-/// Pause the process until a catchable or terminating, currently-unblocked
-/// signal arrives. Atomically adopts `mask` as the blocked set for the
-/// duration; on resume the previous mask is restored and the call reports
-/// `EINTR` (delivery happens after it returns through `post_syscall`).
 pub fn sigsuspend(mask: u64) -> i64 {
     let cur = match crate::task::sched::current_task_id() {
         Some(t) => t.0,
@@ -629,7 +464,6 @@ pub fn sigsuspend(mask: u64) -> i64 {
     crate::abi::errno::EINTR
 }
 
-/// Install or query the alternate signal stack.
 pub fn sigaltstack(task: usize, ss: Option<&AltStack>, old: Option<&mut AltStack>) -> i64 {
     if let Some(o) = old {
         let cur = STATES.lock().get(&task).cloned().unwrap_or_else(default_state);
@@ -657,11 +491,6 @@ pub fn sigaltstack(task: usize, ss: Option<&AltStack>, old: Option<&mut AltStack
     0
 }
 
-/// Return from a signal handler: copy the saved `SigFrame.ucontext` back into
-/// the current kernel trap frame and restore the pre-delivery blocked mask.
-///
-/// Always invoked from the restorer trampoline, whose own `SIGRETURN` syscall
-/// has the current frame at `kstack_top - SYSCALL_FRAME_SIZE`.
 pub fn sigreturn() -> i64 {
     let cur = match crate::task::sched::current_task_id() {
         Some(t) => t.0,
@@ -679,18 +508,12 @@ pub fn sigreturn() -> i64 {
         return crate::abi::errno::EINVAL;
     }
     // Overwrite the current (trampoline) trap frame with the saved context;
-    // the stub then pops the registers and returns the process to its
-    // pre-signal point. The frame lives at the very top of the kernel stack,
-    // above this function's own frames, so the copy is safe.
     let kframe =
         crate::task::sched::current_kstack_top() - crate::task::context::SYSCALL_FRAME_SIZE;
     unsafe {
         core::ptr::copy_nonoverlapping(sf.ucontext.as_ptr(), kframe as *mut u8, TRAP_FRAME_SIZE);
     }
     // Hand the restored `rax` back to the syscall stub: it stashes the syscall
-    // return value into the frame's rax slot *after* we have restored it, so
-    // returning the saved value here preserves exactly what the user context
-    // held (e.g. `-EINTR`), instead of clobbering it with `0`.
     let saved_rax = u64::from_le_bytes(sf.ucontext[..8].try_into().unwrap());
     {
         let mut s = STATES.lock();
@@ -705,12 +528,8 @@ pub fn sigreturn() -> i64 {
     saved_rax as i64
 }
 
-// ---------------------------------------------------------------------------
 // Delivery
-// ---------------------------------------------------------------------------
 
-/// True when the whole `[addr, addr + len)` range is mapped in the *current*
-/// (i.e. the calling process's) address space.
 fn region_mapped(addr: usize, len: usize) -> bool {
     if len == 0 {
         return true;
@@ -727,10 +546,6 @@ fn region_mapped(addr: usize, len: usize) -> bool {
     true
 }
 
-/// Choose the handler stack for a delivery. Returns the *frame base*: the
-/// address the [`SigFrame`] itself will be written at, and whether delivery
-/// happened on the alternate stack. The handler never runs at the frame base
-/// -- it runs 8 below it, see `deliver`.
 fn stack_slot(st: &SigState, frame: &TrapFrame, want_alt: bool) -> Option<(usize, bool)> {
     let try_alt = |st: &SigState| -> Option<usize> {
         let alt = st.alt_stack?;
@@ -759,9 +574,6 @@ fn stack_slot(st: &SigState, frame: &TrapFrame, want_alt: bool) -> Option<(usize
     None
 }
 
-/// Build a [`SigFrame`] under the handler stack and rewrite `frame` so the
-/// stub returns into the handler. Returns false (leaving the signal pending
-/// caller-side) when no usable stack exists.
 fn deliver(st: &mut SigState, frame: &mut TrapFrame, sig: u32, handler: usize) -> bool {
     let action = st.actions[sig as usize];
     let (fbase, on_alt) = match stack_slot(st, frame, (action.sa_flags & SA_ONSTACK) != 0) {
@@ -785,19 +597,6 @@ fn deliver(st: &mut SigState, frame: &mut TrapFrame, sig: u32, handler: usize) -
     st.frame_base = Some(fbase);
 
     // Layout is the Linux rt_sigframe shape, and the shape is not cosmetic:
-    // it decides whether a handler can destroy its own saved context. The
-    // frame occupies [fbase, fbase+192) and the handler enters with rsp at
-    // `fbase - 8`, where the restorer word sits -- so the handler's stack
-    // grows *downward, away from* the frame, and its opening pushes can
-    // never reach the saved ucontext. The shape this replaces had the frame
-    // in [fbase-200, fbase-8) with the handler's rsp *above* the frame
-    // pointing at a restorer word inside it: every handler that pushed more
-    // than one register (any real one -- its prologue saves rbx/rbp/r12-r15)
-    // wrote its own saves over ss, then rsp, then rflags, then cs, then the
-    // saved rip, and `sigreturn` then faithfully copied that wreckage back
-    // into the return frame and sysretted into it -- a deterministic wild
-    // fetch on every process whose handler ran deep (bash reaping SIGCHLD
-    // mid-pselect was the reliable one).
     let saved: &[u8] = unsafe { core::slice::from_raw_parts(frame as *const TrapFrame as *const u8, TRAP_FRAME_SIZE) };
     unsafe {
         let f = fbase as *mut SigFrame;
@@ -811,9 +610,6 @@ fn deliver(st: &mut SigState, frame: &mut TrapFrame, sig: u32, handler: usize) -
         *((fbase - 8) as *mut u64) = action.sa_restorer as u64;
     }
     // Land in the handler: rdi = signal number, rsp = 8 below the frame with
-    // the restorer on top of *that* stack, so the handler's exit `ret` pops
-    // the restorer and the restorer's SIGRETURN finds the frame via
-    // `st.frame_base`.
     frame.rax = 0;
     frame.rdi = sig as u64;
     frame.rip = handler as u64;
@@ -834,14 +630,6 @@ fn current_id_msg() -> usize {
         .unwrap_or(0)
 }
 
-/// Post-syscall hook called by the `syscall` assembly stub after a handler has
-/// produced a result. Delivers pending catchable signals, drops ignored ones
-/// and terminates the process for fatal defaults. Returns the value the stub
-/// should pop into `rax` (normally the syscall result).
-///
-/// # Safety
-/// Called only from `syscall_entry` with `frame` pointing at the live trap
-/// frame on the current thread's kernel stack; interrupts are masked.
 #[no_mangle]
 pub unsafe extern "C" fn samsara_post_syscall(frame: *mut TrapFrame) -> i64 {
     let cur = match crate::task::sched::current_task_id() {

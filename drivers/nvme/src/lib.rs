@@ -2,16 +2,6 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! NVMe (Non-Volatile Memory Express) driver for Samsara.
-//!
-//! Discovers PCIe class 0108 (NVM Express) controllers, brings each one up —
-//! reset, admin queue, one poll-mode I/O queue, identify — and registers its
-//! namespaces as block devices under `/dev` (`nvme0n1`, `nvme0n2`, ...).
-//!
-//! The completion path is polling with hard deadlines at every level: queue
-//! bring-up and identify use the controller's own `CAP.TO` timeout, data
-//! commands use a fixed thirty-second ceiling. Nothing here can hang past its
-//! deadline; a controller that stops answering surfaces as a failed command
-//! with the status word in the log, not as a wedged CPU.
 
 #![no_std]
 #![allow(missing_docs)]
@@ -35,10 +25,8 @@ pub mod pci;
 pub mod queue;
 pub mod spec;
 
-/// Controllers brought up so far, for stable `/dev` numbering.
 static CONTROLLER_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-/// Discover, bring up and register every NVMe controller.
 pub fn init() {
     let devices = crate::pci::find_nvme_devices();
     if devices.is_empty() {

@@ -1,23 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
-//
-// The PTY shell. It runs on the slave side (`/dev/pts/0`) and re-arms a
-// sane termios at startup: the installer left the PTY raw, and this shell
-// wants the kernel's line discipline (drivers/pty, modelled on zinnia's
-// device/tty) to do echo, VERASE/VKILL editing and line completion, so it
-// reads whole lines and runs them. Incoming escape sequences (arrow keys) are
-// dropped so they never end up in a command line.
-//
-// Commands live OUTSIDE the shell: the fork/exec/waitpid trio runs the
-// `/bin/<command>` -- the busybox multi-call binary -- with an argv whose argv[0]
-// names the command and whose remaining entries are its arguments. Only `cd`
-// (which must change the shell's own working directory) and `exit` are
-// builtins. The prompt is bash/zsh-flavoured: a green `user@host`-style label
-// and a blue working directory.
-//
-// Everything it displays is written *back to the slave*; from there it travels
-// through the discipline (OPOST) to the master, where fbterm reads it
-// emulator renders it. Nothing here talks to the console directly.
+// The PTY shell.
 
 #![no_std]
 #![no_main]
@@ -33,11 +16,6 @@ use nutcracker_rt::syscall::{self, poll_events, PollFd};
 
 const MAX_LINE: usize = 512;
 /// Index of `busybox`, the multi-call binary this shell runs its commands
-///
-/// busybox and not the old hand-written utility binary: this is the system's
-/// userland, it is what `/bin/sh` itself is a link to, and a second set of
-/// commands beside it meant two answers to "what does `ls` do here".
-/// Write the whole slice to `fd`, tolerating short writes.
 fn write_all(fd: usize, bytes: &[u8]) {
     let mut off = 0;
     while off < bytes.len() {
@@ -88,9 +66,6 @@ fn prompt(fd: usize) {
 }
 
 /// Restore a normal interactive tty on the slave: canonical editing with echo
-/// and signal keys (ISIG | ICANON | ECHO | ECHOE | ECHOK), CR->NL input
-/// translation (ICRNL) and NL->CRNL output translation (OPOST | ONLCR), so the
-/// kernel discipline does the echoing/editing and lines arrive whole.
 fn set_tty(fd: usize) {
     let mut t = core::mem::MaybeUninit::<syscall::Termios>::uninit();
     let mut t = unsafe { t.assume_init() };
@@ -214,8 +189,6 @@ pub extern "C" fn _start() -> ! {
     }];
 
     // Line state persists across reads: canonical mode may deliver a line in
-    // several chunks (long lines) and raw escape sequences can straddle reads,
-    // so `line`/`len`/`esc` live outside the poll loop.
     let mut line = [0u8; MAX_LINE];
     let mut len = 0usize;
     let mut esc = 0u8;

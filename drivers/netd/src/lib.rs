@@ -2,10 +2,6 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! Virtio-net network driver for Samsara.
-//!
-//! Discovers virtio-net PCI devices (vendor 0x1AF4, device 0x1000/0x1041),
-//! negotiates virtio features, sets up transmit/receive virtqueues, and
-//! registers each device as a network interface under `/dev`.
 
 #![no_std]
 #![allow(missing_docs)]
@@ -24,11 +20,9 @@ pub mod net;
 pub mod pci;
 pub mod virtio;
 
-/// Devices brought up so far, for stable `/dev` numbering.
 static DEVICE_COUNTER: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
-/// Discover, bring up and register every virtio-net device.
 pub fn init() {
     let devices = find_virtio_net_devices();
     if devices.is_empty() {

@@ -2,17 +2,6 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! PS/2 keyboard driver: scancode set 1 decoding.
-//!
-//! Handles make/break pairs, the `E0` escape prefix for extended keys,
-//! Shift/Ctrl/Alt/CapsLock state tracking (with host-controlled LED
-//! feedback), and delivers framed character events to `/dev/kbd0`.
-//!
-//! Event framing on the device node:
-//! ```text
-//! [0] = modifiers bitfield at press time
-//! [1] = payload length n
-//! [2..2+n] = payload bytes (ASCII or an escape sequence)
-//! ```
 
 use super::ps2::{self, DATA_PORT};
 use super::queue::ByteQueue;
@@ -20,38 +9,15 @@ use alloc::vec::Vec;
 use crate::io::{inb, outb};
 use crate::sync::Spinlock;
 
-/// Modifier bits stored in event headers.
 pub mod mods {
-    /// Either Shift key held.
     pub const SHIFT: u8 = 1 << 0;
-    /// CapsLock latched on.
     pub const CAPS: u8 = 1 << 1;
-    /// Either Ctrl key held.
     pub const CTRL: u8 = 1 << 2;
-    /// Either Alt key held.
     pub const ALT: u8 = 1 << 3;
 }
 
 struct KbdState {
-    /// Events for `/dev/kbd0`, the driver's own framing.
     queue: ByteQueue,
-    /// The same events again, for `/dev/input/eventN`.
-    ///
-    /// A second copy, for the same reason the pointing device keeps one. The
-    /// two nodes are two readers of one device, and a single queue makes them
-    /// compete: whichever reads first takes every event and the other is left
-    /// with a node that opens, blocks correctly, and never returns anything --
-    /// which looks exactly like a device that is not working.
-    ///
-    /// That is not hypothetical here. The terminal's keyboard driver and a
-    /// display server's are two such readers, and they are both wanted: the
-    /// first puts the console's keyboard somewhere to type, the second is what
-    /// makes a window manager's shortcuts work at all.
-    ///
-    /// Linux has the same shape for the same reason. A device is read through an
-    /// input handler chain, so `/dev/input/eventN` and anything else are two
-    /// handlers each getting every event. One queue here would be a single
-    /// handler with two file descriptors on it.
     inbox: ByteQueue,
     modifiers: u8,
     extended_pending: bool,
@@ -66,7 +32,6 @@ static STATE: Spinlock<KbdState> = Spinlock::new(KbdState {
     caps_led_on: false,
 });
 
-/// Set-1 make code → `(plain byte, shifted byte)`; linear over 0x02..=0x35.
 const KEYMAP: &[(u8, u8)] = &[
     (b'1', b'!'), // 0x02
     (b'2', b'@'),
@@ -247,7 +212,6 @@ fn handle_scancode(code: u8) {
     s.inbox.push(&event);
 }
 
-/// IRQ1 handler invoked by the common interrupt router.
 pub(crate) fn irq_handler() {
     // Only consume bytes that came from the first port.
     if ps2::status_has_output() && !ps2::status_is_aux() {
@@ -258,9 +222,6 @@ pub(crate) fn irq_handler() {
     }
 }
 
-/// Polling fallback: drain any pending scancodes without an IRQ.
-/// Called from the scheduler idle path so input works even if the
-/// interrupt line is not connected (e.g., some VM configurations).
 pub fn poll() {
     while ps2::status_has_output() && !ps2::status_is_aux() {
         let code = inb(DATA_PORT);
@@ -269,7 +230,6 @@ pub fn poll() {
     }
 }
 
-/// Hook IRQ1 and synchronize the CapsLock LED with initial state.
 pub fn init(available: bool) {
     if !available {
         crate::log::kwarn!("kbd: no keyboard detected; driver idle");
@@ -278,42 +238,21 @@ pub fn init(available: bool) {
     crate::interrupts::idt::route_irq(1, irq_handler);
 }
 
-/// Remove up to `buf.len()` bytes of queued events, returning how many were
-/// taken.
-///
-/// Used by `/dev/input/event0`, which converts the framed events into evdev
-/// form. Draining under the queue's own lock is what makes the conversion
-/// lossless: an event removed here has been accounted for, so there is no window
-/// in which two readers could both claim it or neither could.
 pub fn take_events(buf: &mut [u8]) -> usize {
-    // One keystroke at a time, and only whole ones. See
-    // [`super::queue::ByteQueue::try_read_variable`]: a keystroke split across
-    // two reads is not a short read, it is a keystroke that never arrives.
+    // One keystroke at a time, and only whole ones.
     STATE.lock().inbox.try_read_variable(buf, 2)
 }
 
-/// Whether any input is waiting to be converted.
 pub fn has_pending() -> bool {
     let s = STATE.lock();
-    // Either copy. The input device asks this before it reads, and the answer
-    // it needs is whether *its* copy has something in it; `/dev/kbd0`'s reader
-    // asks whether *theirs* does. Answering for one queue would make the other
-    // node report itself unreadable while it is full.
+    // Either copy.
     s.queue.has_data() || s.inbox.has_data()
 }
 
-/// Device node implementation backing `/dev/kbd0`.
 pub struct KbdDevice;
 
 impl driver_common::CharDevice for KbdDevice {
     /// Whole keystrokes, never part of one.
-    ///
-    /// The queue holds framed records -- a modifiers byte, a length, then that
-    /// many characters -- and a plain byte read will split one across two calls
-    /// whenever the buffer is smaller than the record. The tail of one record
-    /// and the head of the next then arrive together and every field is read
-    /// from the wrong offset, with the right number of bytes and none of them
-    /// meaning anything. Same argument as [`take_events`], and the same call.
     fn read(&self, buf: &mut [u8]) -> usize {
         STATE.lock().queue.try_read_variable(buf, 2)
     }

@@ -2,11 +2,6 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! Generic virtio transport layer over PCI (virtio 1.0 modern).
-//!
-//! Mirrors the reference virtio implementation: config spaces are located
-//! through the parsed virtio PCI capabilities, common-config register offsets
-//! follow the virtio 1.0 specification, and virtqueues are managed with a
-//! free-descriptor list plus explicit available/used ring handling.
 
 #![allow(missing_docs)]
 
@@ -23,48 +18,28 @@ use driver_common::{DriverError, DriverResult, map_device_mmio};
 
 use crate::pci::PciDevice;
 
-// ---------------------------------------------------------------------------
 // Common config register offsets (virtio 1.0 specification).
-// ---------------------------------------------------------------------------
 
 pub mod reg {
-    /// Device feature select (write, u32).
     pub const DEVICE_FEATURE_SELECT: u64 = 0x00;
-    /// Device feature (read, u32).
     pub const DEVICE_FEATURE: u64 = 0x04;
-    /// Driver feature select (write, u32).
     pub const DRIVER_FEATURE_SELECT: u64 = 0x08;
-    /// Driver feature (write, u32).
     pub const DRIVER_FEATURE: u64 = 0x0C;
-    /// MSI-X config vector (read/write, u16).
     pub const MSIX_CONFIG: u64 = 0x10;
-    /// Number of queues (read, u16).
     pub const NUM_QUEUES: u64 = 0x12;
-    /// Device status (read/write, u8).
     pub const DEVICE_STATUS: u64 = 0x14;
-    /// Config generation (read, u8).
     pub const CONFIG_GENERATION: u64 = 0x15;
-    /// Queue select (write, u16).
     pub const QUEUE_SELECT: u64 = 0x16;
-    /// Queue size (read/write, u16).
     pub const QUEUE_SIZE: u64 = 0x18;
-    /// Queue MSI-X vector (read/write, u16).
     pub const QUEUE_MSIX_VECTOR: u64 = 0x1A;
-    /// Queue enable (read/write, u16).
     pub const QUEUE_ENABLE: u64 = 0x1C;
-    /// Queue notify offset (read, u16).
     pub const QUEUE_NOTIFY_OFF: u64 = 0x1E;
-    /// Queue descriptor table address (write, u64).
     pub const QUEUE_DESC: u64 = 0x20;
-    /// Queue available ring address (write, u64).
     pub const QUEUE_AVAIL: u64 = 0x28;
-    /// Queue used ring address (write, u64).
     pub const QUEUE_USED: u64 = 0x30;
 }
 
-// ---------------------------------------------------------------------------
 // Device status values.
-// ---------------------------------------------------------------------------
 
 pub mod status {
     pub const ACKNOWLEDGE: u8 = 1;
@@ -74,35 +49,23 @@ pub mod status {
     pub const DRIVER_FAILED: u8 = 128;
 }
 
-// ---------------------------------------------------------------------------
 // Feature bits.
-// ---------------------------------------------------------------------------
 
 pub mod feature {
-    /// Virtio 1.0: device is modern (bit 32 of the 64-bit feature space).
     pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;
-    /// Virtio-net: device provides the MAC address.
     pub const VIRTIO_NET_F_MAC: u64 = 1 << 5;
-    /// Virtio-net: device provides the MTU.
     pub const VIRTIO_NET_F_MTU: u64 = 1 << 3;
 }
 
-// ---------------------------------------------------------------------------
 // Descriptor flags.
-// ---------------------------------------------------------------------------
 
 pub mod desc_flags {
-    /// Buffer continues via the next field.
     pub const NEXT: u16 = 0x1;
-    /// Device writes to the buffer (device-to-driver).
     pub const WRITE: u16 = 0x2;
 }
 
-// ---------------------------------------------------------------------------
 // Virtqueue.
-// ---------------------------------------------------------------------------
 
-/// An identifier for a submitted descriptor chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DescChain(pub u16);
 
@@ -112,14 +75,12 @@ impl DescChain {
     }
 }
 
-/// A completed chain reported by the device.
 #[derive(Debug, Clone, Copy)]
 pub struct Used {
     pub chain: DescChain,
     pub len: u32,
 }
 
-/// One entry in the virtqueue descriptor table (16 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct Desc {
@@ -129,7 +90,6 @@ struct Desc {
     next: u16,
 }
 
-/// A virtqueue: descriptor table + available ring + used ring.
 pub struct VirtQueue {
     index: u16,
     queue_size: u16,
@@ -142,7 +102,6 @@ pub struct VirtQueue {
 }
 
 impl VirtQueue {
-    /// Read a descriptor entry through the identity-mapped DMA window.
     fn desc_ptr(&self, index: u16) -> *mut Desc {
         let off = index as u64 * core::mem::size_of::<Desc>() as u64;
         unsafe { (driver_common::phys_to_virt(self.desc_phys + off)) as *mut Desc }
@@ -185,7 +144,6 @@ impl VirtQueue {
         unsafe { core::ptr::write_volatile(ptr, head) };
     }
 
-    /// The device-side used ring index.
     fn device_used_idx(&self) -> u16 {
         unsafe {
             core::ptr::read_volatile(
@@ -205,8 +163,6 @@ impl VirtQueue {
         }
     }
 
-    /// Adds a buffer chain to the virtqueue.
-    /// Each buffer is a tuple of (physical address, length, is_device_writable).
     pub fn add_buffer(&mut self, buffers: &[(u64, usize, bool)]) -> DriverResult<DescChain> {
         if buffers.is_empty() {
             return Err(DriverError::InvalidArgument);
@@ -246,7 +202,6 @@ impl VirtQueue {
         Ok(DescChain(head))
     }
 
-    /// Returns a descriptor chain to the free list after the device used it.
     pub fn release_used_chain(&mut self, chain: DescChain) {
         let mut desc_idx = chain.0;
         loop {
@@ -260,12 +215,10 @@ impl VirtQueue {
         }
     }
 
-    /// Checks if there are any used buffers available.
     pub fn has_used(&self) -> bool {
         self.device_used_idx() != self.last_used_idx
     }
 
-    /// Gets the next used buffer chain and the bytes written to it.
     pub fn get_used(&mut self) -> Option<Used> {
         if !self.has_used() {
             return None;
@@ -284,32 +237,22 @@ impl VirtQueue {
         })
     }
 
-    /// Queue index (used for notifications).
     pub fn index(&self) -> u16 {
         self.index
     }
 
-    /// Queue size.
     pub fn queue_size(&self) -> u16 {
         self.queue_size
     }
 }
 
-// ---------------------------------------------------------------------------
 // Virtio device.
-// ---------------------------------------------------------------------------
 
-/// A virtio device instance over the modern PCI transport.
 pub struct VirtioDevice {
-    /// Virtual address of the common config space.
     common_regs: u64,
-    /// Virtual address of the notify space.
     notify_regs: u64,
-    /// Notify offset multiplier (bytes between per-queue notify registers).
     notify_off_multiplier: u32,
-    /// Virtual address of the device-specific config space, if present.
     device_regs: Option<u64>,
-    /// Negotiated feature set.
     features: u64,
 }
 
@@ -354,10 +297,6 @@ impl VirtioDevice {
         }
     }
 
-    /// Create a new VirtioDevice from a PCI device.
-    ///
-    /// Locates the config spaces through the parsed virtio PCI capabilities,
-    /// resets the device, and acknowledges it.
     pub fn new(pci: &PciDevice) -> DriverResult<Self> {
         let caps = pci.parse_virtio_caps().ok_or(DriverError::NotFound)?;
 
@@ -408,8 +347,6 @@ impl VirtioDevice {
         Ok(dev)
     }
 
-    /// Negotiate features: keep VERSION_1 plus the virtio-net features the
-    /// device offers, then set FEATURES_OK and verify acceptance.
     pub fn negotiate_features(&mut self) -> DriverResult<()> {
         let dev_lo = self.device_feature_word(0);
         let dev_hi = self.device_feature_word(1);
@@ -441,17 +378,14 @@ impl VirtioDevice {
         Ok(())
     }
 
-    /// Whether the MAC feature was negotiated.
     pub fn has_mac_feature(&self) -> bool {
         self.features & feature::VIRTIO_NET_F_MAC != 0
     }
 
-    /// Whether the MTU feature was negotiated.
     pub fn has_mtu_feature(&self) -> bool {
         self.features & feature::VIRTIO_NET_F_MTU != 0
     }
 
-    /// Read the MAC address from device config space (offset 0).
     pub fn mac_address(&self) -> [u8; 6] {
         let mut mac = [0u8; 6];
         if let Some(regs) = self.device_regs {
@@ -462,7 +396,6 @@ impl VirtioDevice {
         mac
     }
 
-    /// Read the MTU from device config space (offset 6).
     pub fn mtu(&self) -> u16 {
         if let Some(regs) = self.device_regs {
             unsafe { core::ptr::read_volatile((regs + 6) as *const u16) }
@@ -471,14 +404,10 @@ impl VirtioDevice {
         }
     }
 
-    /// Number of queues the device offers.
     pub fn num_queues(&self) -> u16 {
         unsafe { core::ptr::read_volatile((self.common_regs + reg::NUM_QUEUES) as *const u16) }
     }
 
-    /// Set up a virtqueue: select it, allocate the rings, hand them to the
-    /// device, and enable it. The returned queue records its per-queue notify
-    /// offset.
     pub fn setup_queue(&mut self, queue_idx: u16) -> DriverResult<Arc<Mutex<VirtQueue>>> {
         unsafe {
             core::ptr::write_volatile(
@@ -554,7 +483,6 @@ impl VirtioDevice {
         })))
     }
 
-    /// Notify the device that this queue has new entries.
     pub fn notify_queue(&self, queue: &VirtQueue) {
         let offset = queue.notify_off as u64 * self.notify_off_multiplier as u64;
         unsafe {
@@ -566,12 +494,10 @@ impl VirtioDevice {
     }
 
     /// Mark the device as ready (DRIVER_OK). Must be called after all
-    /// virtqueues have been configured and their buffers submitted.
     pub fn mark_ready(&self) {
         self.add_status(status::DRIVER_OK);
     }
 
-    /// Mark the device as failed (used on teardown).
     pub fn fail(&self) {
         self.set_status(status::DRIVER_FAILED);
     }

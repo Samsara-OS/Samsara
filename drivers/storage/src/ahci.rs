@@ -18,8 +18,6 @@ use spin::Mutex;
 use driver_common::{DriverError, DriverResult, alloc_dma_pages, free_dma_pages, phys_to_virt, virt_to_phys, PciDeviceInfo};
 
 // The controller/port structs hold MMIO pointers (`NonNull`) and are shared
-// across threads via `Arc`/`Mutex`; accessing them is always done through
-// volatile atomic register accesses, so marking them `Send`/`Sync` is sound.
 unsafe impl Send for AhciController {}
 unsafe impl Sync for AhciController {}
 unsafe impl Send for AhciPort {}
@@ -28,7 +26,6 @@ unsafe impl Send for SataPort {}
 unsafe impl Sync for SataPort {}
 use crate::port::SataPort;
 
-/// AHCI Generic Host Control registers
 #[repr(C)]
 pub struct AhciRegisters {
     pub cap: AtomicU32,        // 0x00: Host Capabilities
@@ -46,7 +43,6 @@ pub struct AhciRegisters {
     pub ports: [AhciPortRegisters; 32], // 0x100 - 0x10FF
 }
 
-/// AHCI Port Registers
 #[repr(C)]
 pub struct AhciPortRegisters {
     pub clb: AtomicU32,        // 0x00: Command List Base Address
@@ -71,7 +67,6 @@ pub struct AhciPortRegisters {
     pub vs: [AtomicU32; 4],    // 0x74 - 0x80: Vendor Specific
 }
 
-/// AHCI Controller
 pub struct AhciController {
     registers: NonNull<AhciRegisters>,
     ports: Vec<Option<Arc<AhciPort>>>,
@@ -81,7 +76,6 @@ pub struct AhciController {
 }
 
 impl AhciController {
-    /// Create a new AHCI controller from PCI device
     pub fn new(pci_dev: PciDeviceInfo) -> DriverResult<Self> {
         let bar5 = pci_dev.bar.get(5).copied().unwrap_or(0);
         if bar5 == 0 {
@@ -109,7 +103,6 @@ impl AhciController {
         Ok(controller)
     }
     
-    /// Initialize the controller
     fn init(&mut self) -> DriverResult<()> {
         let regs = unsafe { self.registers.as_mut() };
         
@@ -141,13 +134,11 @@ impl AhciController {
         Ok(())
     }
     
-    /// Get ports
     pub fn ports(&self) -> &[Option<Arc<AhciPort>>] {
         &self.ports
     }
 }
 
-/// AHCI Port
 pub struct AhciPort {
     controller: NonNull<AhciRegisters>,
     port_num: u8,
@@ -158,7 +149,6 @@ pub struct AhciPort {
 }
 
 impl AhciPort {
-    /// Create a new AHCI port
     fn new(controller: NonNull<AhciRegisters>, port_num: u8) -> DriverResult<Self> {
         let regs = unsafe { controller.as_ref() };
         let port_regs = &regs.ports[port_num as usize];
@@ -246,7 +236,6 @@ impl AhciPort {
         })
     }
     
-    /// Check if device is present
     pub fn is_present(&self) -> bool {
         let regs = unsafe { self.controller.as_ref() };
         let port_regs = &regs.ports[self.port_num as usize];
@@ -256,7 +245,6 @@ impl AhciPort {
         det == 3 && ipm == 1
     }
     
-    /// Get SATA port
     pub fn sata_port(&self) -> Arc<Mutex<SataPort>> {
         self.sata_port.clone()
     }
@@ -279,7 +267,6 @@ impl Drop for AhciPort {
     }
 }
 
-/// AHCI Command Header
 #[repr(C)]
 pub struct AhciCommandHeader {
     pub cfl: u8,        // Command FIS Length
@@ -299,7 +286,6 @@ pub struct AhciCommandHeader {
     rsv2: [u32; 4],
 }
 
-/// FIS Types
 #[repr(u8)]
 enum FisType {
     RegH2D = 0x27,

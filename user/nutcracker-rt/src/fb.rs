@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
-//
 // Framebuffer rasterization shared by the display-owning user-space
-// programs (the setup wizard, and anything drawing before fbterm starts). All
-// renderable text is ASCII: the 8x8 console font has no non-ASCII glyphs.
 
 use alloc::string::String;
 
@@ -269,8 +266,6 @@ impl Display {
     }
 
     /// Blit a 32bpp toolkit-format (`0x00RRGGBB`) image rectangle into the
-    /// framebuffer at `(dx, dy)`, converting channel-wise to the native pixel
-    /// format. This is the compositor's damage-flush path.
     pub fn put_image(
         &self,
         dx: usize,
@@ -335,8 +330,6 @@ impl Display {
         let fgc = self.packed(fg);
         let bgc = self.packed(bg);
         // The kernel font stores bit 0 as the leftmost pixel (see
-        // `kernel/src/console.rs`); use the same bit order so glyphs are not
-        // mirror-flipped on the display.
         for gy in 0..8 {
             let rowbits = glyph[gy];
             for gx in 0..8 {
@@ -410,10 +403,7 @@ impl Display {
         }
     }
 
-    /// Menu inside a panel; the selected row is inverted. Items are laid out
-    /// every two cell rows so the text does not press against the neighbour
-    /// (each glyph is an 8px-tall cell). A zero hotkey renders without a
-    /// number.
+    /// Menu inside a panel; the selected row is inverted.
     pub fn menu(
         &self,
         col0: usize,

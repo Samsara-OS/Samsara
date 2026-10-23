@@ -19,7 +19,6 @@ const LINE_STATUS_TX_EMPTY: u8 = 0x20;
 static INITIALIZED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-/// Initialize COM1 at 115200 baud, 8N1.
 pub fn init() {
     outb(COM1 + INT_ENABLE, 0x00); // disable interrupts
     outb(COM1 + LINE_CTRL, 0x80); // DLAB on
@@ -32,7 +31,6 @@ pub fn init() {
     INITIALIZED.store(true, core::sync::atomic::Ordering::Release);
 }
 
-/// Transmit a single byte, blocking until the UART can accept it.
 pub fn send(byte: u8) {
     if !INITIALIZED.load(core::sync::atomic::Ordering::Acquire) {
         return;
@@ -43,7 +41,6 @@ pub fn send(byte: u8) {
     outb(COM1 + DATA, byte);
 }
 
-/// Transmit a byte slice, translating `\n` into `\r\n`.
 pub fn write(bytes: &[u8]) {
     for &b in bytes {
         if b == b'\n' {

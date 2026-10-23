@@ -2,8 +2,6 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! ramfs: a fully in-memory filesystem with mutable files and directories.
-//!
-//! Used as the Samsara root filesystem; contents vanish on reboot.
 
 use super::{FsError, NodeKind, Vnode, VnodeRef};
 use crate::sync::Spinlock;
@@ -15,42 +13,6 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Per-file size cap, so one bad writer cannot exhaust the heap.
-///
-/// Sized against the largest thing this system actually stores, which is a
-/// user program image. busybox -- 106 applets, statically linked -- is about
-/// 1.1 MiB stripped, and an unstripped build of the same binary carrying a symbol
-/// table is about 9 MiB. The old 4 MiB cap sat awkwardly between the two: it
-/// fitted the shipped image with room to spare and silently truncated the
-/// unstripped one.
-///
-/// Truncation is the failure mode worth naming, because it does not look like
-/// truncation. A file written past the cap has its tail dropped and no error is
-/// reported to the writer, so the file exists, has a plausible size, and is
-/// quietly wrong. The next thing that reads it -- `execve` -- gets a truncated
-/// ELF and fails with `EBADF`, which points at the descriptor table and not at
-/// the file. Debugging that costs an afternoon, and it is exactly the sort of
-/// thing that gets mistaken for a kernel bug in the loader.
-///
-/// 32 MiB, and the reason it was raised from 16 is a file the system has to be
-/// able to hold.
-///
-/// `init` is the largest thing here, and it is large because it carries the
-/// machine's data: the keyboard database, the window manager's defaults, and the
-/// fonts. With three faces installed it is 17.4 MB, which is over 16, and the
-/// symptom is not that `init` is missing -- it is
-///
-///     WARN: userland: /bin/init write failed: OutOfSpace
-///
-/// at boot, and then a machine that comes up and has no `/bin`, so the display
-/// server is never started and the screen is black. Nothing in that report names
-/// the cap, and nothing in the report says the file is *nearly* small enough.
-///
-/// The whole program set on the ramfs is about 100 MB against a 384 MiB kernel
-/// heap, so a 32 MiB cap costs at most 32 MiB in the worst case where a single
-/// file is that large, and the cap is a bound rather than a budget. It is above
-/// the largest file by a factor of nearly two, which is the margin that matters:
-/// a cap just above today's largest file is a cap that reports OutOfSpace again
-/// the next time anything is added to the image.
 const MAX_FILE: usize = 32 * 1024 * 1024;
 
 struct RamFile {
@@ -64,9 +26,7 @@ struct RamDir {
 enum Inner {
     File(RamFile),
     Dir(RamDir),
-    /// A symbolic link. The target is a path, not content, and is kept behind
-    /// its own lock rather than in [`Meta`] so that the ordinary file write path
-    /// cannot reach it -- see [`Vnode::symlink_target`].
+    /// A symbolic link.
     Symlink(Spinlock<String>),
 }
 
@@ -82,10 +42,6 @@ struct Meta {
 }
 
 /// Source of inode numbers.
-///
-/// `st_ino` has to distinguish nodes or user space cannot tell two files
-/// apart, so this is a plain monotonic counter rather than a pointer. A pointer
-/// would work and would also leak a heap address into every `ls -l`.
 static NEXT_INODE: AtomicU64 = AtomicU64::new(1);
 
 /// The device number reported for the whole ramfs. One filesystem, one number.
@@ -114,10 +70,6 @@ impl RamNode {
 }
 
 /// Wall-clock `(secs, nanos)` for stamping nodes.
-///
-/// Falls back to `(0, 0)` when there is no RTC, which is the same "obviously
-/// wrong" answer the rest of the system gives: a node with no timestamp is
-/// better than a node with a fabricated plausible one.
 fn now() -> (i64, u32) {
     (crate::rtc::epoch_secs(), 0)
 }
@@ -167,10 +119,7 @@ impl Vnode for RamNode {
                 Ok(())
             }
             Inner::Dir(_) => Err(FsError::IsADirectory),
-            // Truncating a symlink has nothing to truncate. EACCES rather than
-            // EISDIR: the node is not a directory, and the error a caller can
-            // act on here is "you may not write through this", not "wrong node
-            // type" -- the type is already visible from `lstat`.
+            // Truncating a symlink has nothing to truncate.
             Inner::Symlink(_) => Err(FsError::AccessDenied),
         }
     }
@@ -186,11 +135,7 @@ impl Vnode for RamNode {
                 Ok(n)
             }
             Inner::Dir(_) => Err(FsError::IsADirectory),
-            // A symlink's target is deliberately not readable. `readlink(2)` is
-            // how a program asks, and it goes through `symlink_target()`. Serving
-            // the target here too would mean `cat` on a symlink printed its
-            // target, which is not what any system does and is a way to exfiltrate
-            // a path a program was not meant to learn.
+            // A symlink's target is deliberately not readable.
             Inner::Symlink(_) => Err(FsError::AccessDenied),
         }
     }
@@ -198,10 +143,6 @@ impl Vnode for RamNode {
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, FsError> {
         match &self.inner {
             // A symlink is immutable through the normal file path, for the same
-            // reason it is not readable: the target is not content, and a
-            // `write` that landed here would be silently changing a path rather
-            // than writing bytes. Repointing a symlink is `rename`, and creating
-            // one is `symlink`.
             Inner::Symlink(_) => Err(FsError::AccessDenied),
             Inner::File(f) => {
                 let mut data = f.data.lock();
@@ -216,9 +157,6 @@ impl Vnode for RamNode {
                 }
                 data[off..end].copy_from_slice(buf);
                 // A write changes the contents, so the modification time has
-                // to move. Leaving it at creation time makes `ls -l` report a
-                // file as older than it is, and a build system that compares
-                // timestamps will then decide a stale object is up to date.
                 drop(data);
                 self.touch();
                 Ok(buf.len())
@@ -270,10 +208,6 @@ impl Vnode for RamNode {
                 Ok(node)
             }
             // A symlink is not a directory, whatever its target happens to be.
-            // Making this depend on the target would mean a symlink to a
-            // directory could be created inside one and then not traversed,
-            // which is the kind of rule that is only true until someone adds
-            // the case that needs it.
             Inner::File(_) | Inner::Symlink(_) => Err(FsError::NotADirectory),
         }
     }
@@ -348,11 +282,7 @@ impl Vnode for RamNode {
         match &self.inner {
             Inner::Dir(d) => {
                 let mut kids = d.children.lock();
-                // Refuse to clobber. `rename` and `link` check for this first and
-                // report `EEXIST`; a filesystem that silently replaced the entry
-                // would turn "the name is taken" into "something you had open is
-                // now a different file", which is the one outcome neither caller
-                // can detect.
+                // Refuse to clobber.
                 if kids.contains_key(name) {
                     return Err(FsError::Exists);
                 }
@@ -367,8 +297,6 @@ impl Vnode for RamNode {
         match &self.inner {
             Inner::File(f) => f.data.lock().len() as u64,
             // A symlink's size is its target's length, as on every other system.
-            // `ls -l` prints it, and a program checking whether a link is
-            // suspiciously long reads it.
             Inner::Symlink(t) => t.lock().len() as u64,
             Inner::Dir(_) => 0,
         }
@@ -376,11 +304,6 @@ impl Vnode for RamNode {
 
     fn is_seekable(&self) -> bool {
         // A directory's "offset" is a cookie into a listing, not a byte count,
-        // and this filesystem hands out no cookie. Reporting it as unseekable
-        // keeps stdio from treating a directory as a repositionable file.
-        //
-        // A symlink is unseekable for the same underlying reason: there is no
-        // content to position within. Its target is not bytes.
         matches!(self.inner, Inner::File(_))
     }
 

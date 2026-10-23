@@ -2,18 +2,6 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! Raw machine context switch for preemptive threads.
-//!
-//! Every thread owns a dedicated kernel stack. Whenever the scheduler hands
-//! the CPU to another thread it calls [`switch_raw`], which saves the
-//! currently active thread's callee-saved registers onto its own stack,
-//! reloads the target thread's saved stack pointer, and resumes there. This
-//! is the only place the stack pointer is swapped; all higher-level
-//! scheduler state (run queues, blocking) lives above this primitive.
-//!
-//! Because the switch happens inside interrupt/scheduler context, a thread
-//! that is preempted mid-interrupt simply resumes after the very same
-//! `switch_raw` call when it is later switched back — the interrupt frame
-//! stays on its kernel stack and unwinds naturally.
 
 use core::arch::global_asm;
 
@@ -22,8 +10,6 @@ use core::arch::global_asm;
 const CTX_WORDS: usize = 7;
 
 /// The entry point a brand-new thread resumes at (via `ret`) after its first
-/// [`switch_raw`]. It reads the pending `(entry, arg)` from globals that the
-/// scheduler sets immediately before the thread's first switch.
 extern "C" {
     fn kernel_thread_trampoline();
     fn user_entry_trampoline();
@@ -34,9 +20,6 @@ extern "C" {
 pub const MSR_FS_BASE: u32 = 0xc000_0100;
 
 /// Read the thread pointer the CPU is currently using.
-///
-/// Only meaningful at CPL 0, and only with interrupts off if the value is going
-/// to be stored somewhere a context switch will later restore it from.
 #[inline]
 pub fn read_fs_base() -> usize {
     let lo: u32;
@@ -50,12 +33,6 @@ pub fn read_fs_base() -> usize {
 }
 
 /// Install `base` as the CPU's thread pointer.
-///
-/// # Safety
-/// CPL 0 only. With a single CPU this is process-global state, which is why the
-/// scheduler brackets it with the same save/restore discipline it uses for CR3:
-/// a libc that installs a TCB would otherwise leave every other process
-/// pointing at it.
 #[inline]
 pub unsafe fn write_fs_base(base: usize) {
     // SAFETY: caller guarantees CPL 0.
@@ -74,8 +51,6 @@ global_asm!(
     ".globl switch_raw",
     ".type switch_raw, @function",
     // void switch_raw(usize *prev_rsp_out, usize next_rsp);
-    //   rdi = store location for the current rsp
-    //   rsi = target thread's saved_rsp
     "switch_raw:",
     "push rbp",
     "push rbx",
@@ -116,9 +91,6 @@ global_asm!(
     ".globl switch_to_thread",
     ".type switch_to_thread, @function",
     // # Safety
-    // The outgoing thread is being destroyed; nothing is saved back.
-    // void switch_to_thread(usize next_rsp);
-    //   rsi = target thread's saved_rsp
     "switch_to_thread:",
     "mov rsp, rsi",
     "pop r15",
@@ -132,10 +104,6 @@ global_asm!(
 );
 
 /// Jump to `next_rsp` without saving the current context (used when the
-/// running thread is destroyed by `EXIT`).
-///
-/// # Safety
-/// The current thread's kernel stack must be abandoned deliberately.
 #[inline]
 pub unsafe fn switch_to_thread(next_rsp: SavedRsp) {
     // SAFETY: caller guarantees the outgoing thread never resumes.
@@ -154,8 +122,6 @@ global_asm!(
     ".globl kernel_thread_trampoline",
     ".type kernel_thread_trampoline, @function",
     // Entered by `switch_to_thread`'s `ret` with rdi = arg, rax = entry fn,
-    // both popped off this thread's own kernel stack (see
-    // [`initial_saved_rsp`]).
     "kernel_thread_trampoline:",
     "pop rdi",
     "pop rax",
@@ -169,16 +135,6 @@ global_asm!(
 );
 
 /// Build an initial saved-rsp for a brand-new thread whose kernel stack ends
-/// at `stack_end` (exclusive). Returns the stack pointer the thread's first
-/// [`switch_raw`] will resume from.
-///
-/// Layout on the (empty) kernel stack, from low to high address:
-/// `rbp, rbx, r12, r13, r14, r15, trampoline, arg, entry`.
-///
-/// The entry point and argument ride *on the thread's own stack* rather than
-/// in scheduler globals: with SMP, two CPUs can first-run two never-run
-/// threads concurrently, and a shared staging slot would hand one of them the
-/// other's entry point.
 pub fn initial_saved_rsp(stack_end: usize, entry: fn(usize), arg: usize) -> usize {
     let words = CTX_WORDS + 2;
     let sp = stack_end - words * 8;
@@ -191,9 +147,7 @@ pub fn initial_saved_rsp(stack_end: usize, entry: fn(usize), arg: usize) -> usiz
     sp
 }
 
-// ---------------------------------------------------------------------------
 // User threads
-// ---------------------------------------------------------------------------
 
 
 global_asm!(
@@ -205,10 +159,6 @@ global_asm!(
     // ring 3 via an iretq frame built on this thread's kernel stack.
     "user_entry_trampoline:",
     // On arrival here rsp points at this thread's staged first-run frame:
-    // rip, user rsp, cs, ss, fs base (see `initial_user_saved_rsp`). All five
-    // values ride on the thread's own kernel stack -- the same reason as the
-    // kernel trampoline: two CPUs can first-run two threads at once, and a
-    // global staging slot would hand one the other's user state.
     "mov rax, [rsp]",                // user rip
     "mov rbx, [rsp + 8]",            // user rsp
     "mov rdx, [rsp + 16]",           // cs
@@ -219,35 +169,13 @@ global_asm!(
     "mov es, rcx",
     "mov fs, rcx",
     "mov gs, rcx",
-    // Build the whole iretq frame first. iretq pops rip, cs, rflags, rsp, ss,
-    // so the pushes happen in reverse; doing them here leaves every register
-    // free for the FS-base load below, which would otherwise clobber the cs
-    // value held in rdx.
+    // Build the whole iretq frame first.
     "push rcx",                      // ss
     "push rbx",                      // user rsp
     "push qword ptr 0x202",          // rflags: IF | reserved bit 1
     "push rdx",                      // cs
     "push rax",                      // rip
-    // Load IA32_FS_BASE while still at CPL 0. A ring-3 `wrfsbase` needs
-    // CR4.FSGSBASE (which this kernel does not set) and a ring-3 `wrmsr` is not
-    // privileged, so a libc that wants a thread pointer has no way to install
-    // one for itself. The value is the thread-control block the ELF loader laid
-    // out for this image; 0 for an image with no thread-local storage, which is
-    // a defined "no thread pointer" rather than a wild one.
-    //
-    // `mov fs, rcx` above set the *selector* only. In long mode the segment base
-    // comes from the MSR, so without these instructions a user thread would
-    // inherit whatever thread pointer the previously-run task left behind --
-    // another process's.
-    //
-    // `wrmsr` takes its value in EDX:EAX, *not* in RAX, so the high half has to
-    // be moved across explicitly. Leaving EDX alone looks like it works: EDX
-    // still holds the ring-3 code selector from the load above, so the thread
-    // pointer comes out as `0x23_40710450` -- a wild address that faults on the
-    // first `%fs` access, several instructions into the program and with a
-    // number that points at nothing recognisable. The value is only correct if
-    // the low half happens to look like a plausible address, which is why this
-    // is worth spelling out rather than leaving to the obvious-looking `wrmsr`.
+    // Load IA32_FS_BASE while still at CPL 0.
     "mov ecx, 0xc0000100",           // IA32_FS_BASE
     "mov rax, r11",
     "mov rdx, rax",
@@ -304,9 +232,6 @@ pub fn initial_user_saved_rsp(
     fs_base: usize,
 ) -> usize {
     // Frame above the context, low to high: rip, user rsp, cs, ss, fs base.
-    // The cs/ss values are the same for every task, but they are written into
-    // the frame rather than read by the trampoline as constants so one
-    // trampoline shape serves both variants.
     let words = CTX_WORDS + 5;
     let sp = stack_end - words * 8;
     unsafe {
@@ -321,50 +246,15 @@ pub fn initial_user_saved_rsp(
     sp
 }
 
-// ---------------------------------------------------------------------------
 // Forked processes
-// ---------------------------------------------------------------------------
 
 /// Size in bytes of the ring-0 syscall trap frame built by `syscall_entry`
-/// (21 quadwords, see `abi/mod.rs`). Fork copies the parent's frame verbatim
-/// into the child's kernel stack so the child resumes user land right after
-/// the `syscall` instruction, exactly as the parent would have.
-///
-/// 21, not 20. `syscall_entry` pushes twenty-one quadwords: the fourteen saved
-/// general registers, the syscall number, user rip, a cs placeholder, user
-/// rflags, user rsp, and an ss placeholder. The frame was sized at twenty, so
-/// the copy silently dropped the last quadword and the child's replayed
-/// `sysretq` returned to a rip that was one slot off the real one.
-///
-/// Nothing crashed. The child's `fork` returned zero correctly, because `rax`
-/// sits at the base of the frame and was copied. Every register after it was
-/// shifted by a word, so the child resumed at the wrong instruction and never
-/// reached the `execve` its parent had forked it for. It did not fault either:
-/// the address it returned to was inside the parent's own image, mapped and
-/// executable. So a fork looked like it worked, the parent waited for a child
-/// that would never report anything, and every command a shell ran produced no
-/// output and no error.
 pub const SYSCALL_FRAME_SIZE: usize = 20 * 8;
 
 /// Where the ring-3 stack pointer sits inside a syscall frame, in words from the
-/// frame base.
-///
-/// [`fork_return_trampoline`] restores it with its `pop rsp`, so the frame's
-/// layout is fixed by the order of the pops above it: `rax rcx rdx rsi rdi r8
-/// r9 r10 r12 r13 r14 r15 rbx rbp`, then the discarded syscall number, rip and
-/// code segment, then `r11` (the flags `sysretq` consumes). Counting down that
-/// list puts `rsp` last, at word 18.
-///
-/// A thread is the one caller that has to write here: the frame it inherits
-/// carries the stack pointer of the thread that cloned it, and a child starting
-/// its own execution on the creator's stack is two threads sharing one -- so the
-/// first push lands on top of the parent's frame and unwinds into the middle of
-/// whatever the parent was doing.
 pub const USER_RSP_SLOT: usize = 18;
 
-/// The child resumes by replaying `syscall_entry`'s frame-restore tail. The
-/// staged frame base pointer is carried in [`USER_ENTRY`]; [`USER_STACK`] is
-/// unused by this trampoline (kept for the shared [`stage_user_entry`] path).
+/// The child resumes by replaying `syscall_entry`'s frame-restore tail.
 global_asm!(
     ".section .text",
     ".align 16",
@@ -372,19 +262,6 @@ global_asm!(
     ".type fork_return_trampoline, @function",
     "fork_return_trampoline:",
     // rsp already points at this child's own copy of the parent's syscall
-    // frame. switch_raw pops the six context words and then `ret`s, and `ret`
-    // consumes the trampoline address that sits immediately below the frame --
-    // so on arrival here rsp is the frame base, per child, by construction.
-    //
-    // The frame base used to be loaded from a global instead, and that was the
-    // whole bug: two forks routinely complete before either child is first
-    // switched to (the parent does not yield at `fork`), so the second staging
-    // overwrote the first and the earlier child replayed the later child's
-    // frame. It then returned that child's `rax` -- a pid rather than zero --
-    // so a program branching on `fork() == 0` took the parent's path, forking
-    // again on every iteration of a loop, while the real parent waited in
-    // waitpid for a pid that was never coming. Nothing was ever refused, which
-    // is why it presents as fork becoming unavailable rather than as a crash.
     "pop rax",       // result: 0 in the child
     "pop rcx",
     "pop rdx",
@@ -402,22 +279,6 @@ global_asm!(
     "add rsp, 8",    // discard syscall nr
     "pop rcx",       // user rip: the syscall's own return address
     // Used to subtract 2 here, to resume *at* the `syscall` instruction itself.
-    //
-    // Nothing does that on any real system, and doing it here was not harmless:
-    // the child re-entered the kernel through syscall number zero -- the debug
-    // console write -- with whatever two registers the trap frame happened to
-    // hold as its buffer and length, and came back with whatever that returned.
-    // It happens to come back as zero, because the buffer is almost never mapped
-    // and the write refuses it. So `fork` returned zero in the child by accident,
-    // through a call nobody made.
-    //
-    // For a thread it is worse than accidental, because the child then resumes at
-    // the instruction after the syscall -- inside `Clone`, in the middle of the
-    // bookkeeping that publishes its tid -- rather than anywhere the thread could
-    // be started from.
-    //
-    // Resuming after the syscall is what the child wants anyway: the result is
-    // already zero, and no further kernel entry is needed to get it.
     "add rsp, 8",    // discard user cs placeholder
     "pop r11",       // user rflags
     "pop rsp",       // back to the user stack (word 18; see USER_RSP_SLOT)
@@ -425,65 +286,13 @@ global_asm!(
     ".size fork_return_trampoline, . - fork_return_trampoline",
 );
 
-/// Build an initial saved-rsp for a freshly forked child thread. Above the
-/// switch context the caller copies this child's 160-byte copy of the parent's
-/// syscall frame at `stack_end - 160`; the child's first resume returns to ring
-/// 3 through that frame with `rax = 0`, which is what makes `fork()` observe
-/// zero in the child. The frame base needs no separate record: `switch_raw`
-/// pops the context words and then `ret`s, so the trampoline is entered with
-/// `rsp` already on that frame.
-///
-/// `CTX_WORDS` is 7 but only six words are popped: `switch_raw` pushes and
-/// pops rbp, rbx, r12, r13, r14 and r15, and the seventh word is the return
-/// address that `ret` consumes. So the frame copy has to begin `CTX_WORDS - 1`
-/// words above `sp`, not `CTX_WORDS` words, and the old arithmetic put it one
-/// word too low.
+/// Build an initial saved-rsp for a freshly forked child thread.
 pub fn initial_fork_saved_rsp(stack_end: usize) -> usize {
     // One word less than `initial_saved_rsp` reserves, because the space above
-    // `sp` is the six saved registers plus the return address *into the frame
-    // copy*, and the frame copy itself starts at the top of that space.
     const SAVED_REGS: usize = 6;
     // (sp - frame) layout, low to high:
-    //   [sp .. sp+48)  the six registers `switch_raw` pops
-    //   [sp+48]        the return address into fork_return_trampoline
-    //   [sp+56 ..]     the child's copy of the parent's syscall frame
-    //
-    // `sp` therefore has to sit `SAVED_REGS * 8 + 8` below the frame, not
-    // `CTX_WORDS * 8` below it. `CTX_WORDS` is 7 -- six registers plus a return
-    // address -- and the return address here is *not* stacked of its own: it
-    // shares the word the frame copy's first register would otherwise occupy.
-    // Reserving all seven left a gap of one word between where `rsp` lands and
-    // where the frame begins, so the trampoline replayed the frame from eight
-    // bytes below its base.
-    // `sp` is the address `switch_raw` resumes from. It pops `SAVED_REGS`
-    // registers off it and then `ret`s, so the word it returns *to* is the one
-    // at `sp + SAVED_REGS * 8`. That word must hold the trampoline address, and
-    // the frame copy must begin immediately above it -- otherwise `ret` reads
-    // the frame's own first slot and jumps into the middle of it.
-    //
-    // The spacing below is therefore SAVED_REGS * 8 for the popped registers
-    // plus 8 for the return address, and the frame starts at
-    // `sp + STACKED`. Reserving `CTX_WORDS * 8` instead made the gap one word
-    // wider than the frame, so `ret` picked up the trampoline from a word that
-    // was not it while the frame sat one word further along.
     const STACKED: usize = SAVED_REGS * 8 + 8;
     // The trampoline needs `CTX_WORDS * 8` of space above `sp` for the six
-    // registers `switch_raw` pops and then the `ret` that enters the frame
-    // copy. So `sp` sits that far *below* the frame, not `CTX_WORDS * 8` below
-    // it.
-    //
-    // The arithmetic used to place the frame copy at exactly `sp + 6 * 8` --
-    // one word short of where `rsp` lands after the six pops. The child
-    // therefore entered `fork_return_trampoline` with `rsp` pointing at the last
-    // saved register rather than at the frame, and its first `pop rax` read
-    // that register instead of `rax = 0`.
-    //
-    // It produced no fault and no output. `fork` returned a pid, so the parent
-    // carried on, and the child -- now running the parent's code with the
-    // parent's register state -- did whatever the shell's next instruction told
-    // it to do. Since every command forks before exec'ing, the child never
-    // reached `execve` at all: no second image, no output, and no exit, because
-    // nothing had told it to. The shell appeared to swallow each command.
     let sp = stack_end - SYSCALL_FRAME_SIZE - STACKED;
     unsafe {
         // The return address sits at the top of the popped-register area.

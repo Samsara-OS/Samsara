@@ -2,10 +2,6 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! Samsara virtual filesystem.
-//!
-//! A small vnode-style core: every filesystem exposes [`Vnode`] objects and
-//! the core handles absolute path resolution across registered mounts plus
-//! per-task file descriptor tables.
 
 pub mod devfs;
 pub mod fdtab;
@@ -22,8 +18,6 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::sync::Spinlock;
 
 // Node type, error space, and the vnode abstraction live in `driver_common`
-// so that drivers can implement filesystems and device nodes against the exact
-// same trait the kernel uses. Re-exported here for in-kernel convenience.
 pub use driver_common::{FsError, NodeKind, Vnode, VnodeRef};
 use driver_common::S_ISVTX;
 
@@ -42,18 +36,8 @@ pub const O_EXCL: u32 = 0o200;
 /// Truncate an existing regular file to zero length.
 pub const O_TRUNC: u32 = 0o1000;
 /// Do not block: a `read` with no data available returns `EAGAIN` instead of
-/// waiting, and a `write` that cannot proceed does the same.
-///
-/// The value matches Linux so a ported program passing the numeric flag lands
-/// on the right behavior. This is the only status flag Samsara tracks after
-/// `open`; everything else in `flags` is consumed during the open itself.
 pub const O_NONBLOCK: u32 = 0o4000;
 /// `O_CLOEXEC`: close this descriptor at the next `execve`.
-///
-/// Linux's value, and deliberately *not* in [`F_SETFL_MASK`]. The status flags
-/// (`F_SETFL`) and the descriptor flags (`F_SETFD`) are different words, and
-/// folding the two together is how `fcntl(F_SETFL, 0)` ends up clearing
-/// close-on-exec on every descriptor a program opened.
 pub const O_CLOEXEC: u32 = 0o2000000;
 /// Mask over the status flags `fcntl(F_SETFL)` is allowed to change.
 pub const F_SETFL_MASK: u32 = O_NONBLOCK;
@@ -107,55 +91,27 @@ fn normalize(path: &str) -> String {
 }
 
 /// Public wrapper around [`normalize`]: collapse `.`/`..` and duplicate
-/// slashes in an absolute path, returning the canonical form. Used when
-/// recording a process's working directory.
 pub fn normalize_abs(path: &str) -> String {
     normalize(path)
 }
 
 /// How many symbolic links a single path resolution may follow.
-///
-/// POSIX's answer is 8 (`SYMLOOP_MAX`), and the value matters: a symlink that
-/// points at itself must fail rather than loop forever, and the failure has to be
-/// `ELOOP`. A limit that is too small breaks a legitimate chain -- a system whose
-/// `/lib` is a link, whose `/lib/foo` is a link, and whose `foo` is a link to
-/// somewhere else is not pathological -- and one that is too large turns a bug
-/// into a hang that looks like a slow machine.
 pub const SYMLOOP_MAX: usize = 8;
 
 /// How many components a single path resolution may examine, counting
-/// components consumed *and* components introduced by symlink expansion.
-///
-/// A second limit for the same reason, and it bounds a different attack: a chain
-/// where each link points at a path containing two links, so the link count stays
-/// under `SYMLOOP_MAX` while the path length grows exponentially. Without this,
-/// `a -> b/b`, `b -> a/a/a` and so on is a symlink loop that never trips the link
-/// counter. The bound is on work done, not on links seen.
 const MAX_RESOLVE_STEPS: usize = 256;
 
 /// Resolve an absolute path to a vnode, crossing mount points and following
-/// symbolic links.
-///
-/// The last component is followed too, which is what makes `open` work: a
-/// program that opens `/bin/ls` wants the executable, not the link. Callers that
-/// want the link itself use [`resolve_nofollow`] -- `lstat(2)`, and `readlink`.
 pub fn resolve(path: &str) -> Result<VnodeRef, FsError> {
     resolve_inner(path, true, None)
 }
 
 /// Resolve an absolute path to a vnode *without* following a final symbolic
-/// link. Intermediate components are still followed: a link to a directory
-/// cannot be entered without being followed, or `/link/etc/passwd` would break.
 pub fn resolve_nofollow(path: &str) -> Result<VnodeRef, FsError> {
     resolve_inner(path, false, None)
 }
 
 /// Resolve a path, optionally checking search permission on every directory
-/// component against `cred`.
-///
-/// `follow_final` selects [`resolve_nofollow`] behaviour, and `cred` turns on the
-/// permission check. `None` means the check is skipped, which is what the
-/// kernel-internal callers want and what `resolve` has always done.
 pub fn resolve_with(
     path: &str,
     follow_final: bool,
@@ -172,19 +128,6 @@ fn resolve_inner(
     let start = normalize(path);
 
     // `queue` holds the components still to be examined, in order.
-    //
-    // A queue of names rather than an index into one path string, because
-    // following a link splices a *new* path in front of whatever is left of the
-    // old one, and the leftovers have to survive that splice. A string with an
-    // index cannot express "these components, then those, then more".
-    //
-    // `dir` is the absolute path of the directory the next component lives in,
-    // maintained alongside the queue so that a *relative* link target can be
-    // resolved. Resolving a relative target needs the link's own directory, and
-    // the queue alone does not carry it: by the time the walker is one component
-    // into `/a/b/c`, `cur` is the `b` node and `/a` is no longer recoverable from
-    // the queue's tail. Keeping the prefix as text is what makes `b -> ../x` mean
-    // `/a/x` and not `/x`.
     let mut queue: Vec<String> = Vec::new();
     let mut dir = String::from("/");
     let (mut cur, rest) = resolve_mount_root(&start)?;
@@ -205,14 +148,6 @@ fn resolve_inner(
         match comp.as_str() {
             "." => continue,
             // A parent walk pops the directory prefix, which is what makes `..`
-            // mean the right thing after a link has moved the walk into a
-            // different subtree. At the root there is nowhere to go, so it stays.
-            //
-            // `..` also discards whatever is left in `queue`. That is required,
-            // not incidental: a component that is about to be dropped can never
-            // be reached, and leaving it would make `/a/link/../b` resolve
-            // `/a/b/target/b` -- the parent walk would be applied to the
-            // *target's* directory and then walk on past it.
             ".." => {
                 dir = parent_of(&dir);
                 queue.clear();
@@ -231,15 +166,6 @@ fn resolve_inner(
         }
 
         // `dir` is the directory this component is looked up *in*, and that is
-        // what a relative symlink target has to be joined against. The prefix is
-        // therefore extended only once the component has been accepted as a real
-        // step into the tree -- not before the lookup, and not at all when the
-        // component turns out to be a link.
-        //
-        // Extending first is the mistake that makes relative links resolve as if
-        // they were absolute: with `dir` already advanced to `/tmp/ln`, a target
-        // of `target` joins to `/tmp/ln/target` instead of `/tmp/target`, and the
-        // link silently stops working the moment it is not sitting in `/`.
         let next = cur.lookup(&comp)?;
         let is_last = queue.is_empty();
         if next.kind() == NodeKind::Symlink && !(is_last && !follow_final) {
@@ -248,9 +174,7 @@ fn resolve_inner(
                 return Err(FsError::TooManyLinks);
             }
             let target = next.symlink_target().ok_or(FsError::Invalid)?;
-            // An absolute target replaces the path outright. A relative one is
-            // joined to `dir` -- the directory the link was found in, which is
-            // exactly the directory POSIX says a relative link is relative to.
+            // An absolute target replaces the path outright.
             let resolved = if target.starts_with('/') {
                 normalize(&target)
             } else {
@@ -264,8 +188,6 @@ fn resolve_inner(
             let (root, rest) = resolve_mount_root(&resolved)?;
             cur = root;
             // The directory the target's own first component lives in: everything
-            // up to the last component, which is the mount prefix plus whatever
-            // directory components the target path had.
             let consumed = resolved.len() - rest.len();
             dir = if consumed == 0 {
                 String::from("/")
@@ -276,9 +198,6 @@ fn resolve_inner(
                 dir = String::from("/");
             }
             // The target's components go in *front* of what is left of the old
-            // path, so `link/x` where link names `/y` resolves `/y/x` and not
-            // `/x`. Appending would silently drop the link's own trailing
-            // components, which is the bug this ordering is here to prevent.
             splice_front(&mut queue, pending_components(rest));
             continue;
         }
@@ -338,9 +257,6 @@ fn resolve_mount_root(norm: &str) -> Result<(VnodeRef, &str), FsError> {
     let mut best_len = 0usize;
     for (mp, mvnode) in m.mounts.iter() {
         // A mount at "/" replaces the base filesystem itself, so its match
-        // rule is "every absolute path": the older scheme keyed prefixes off
-        // `format!("{}/", mp)`, which for the root mount spelled `//` and
-        // never matched anything, silently leaving every lookup on the seed.
         let matches = if mp == "/" {
             true
         } else {
@@ -352,10 +268,7 @@ fn resolve_mount_root(norm: &str) -> Result<(VnodeRef, &str), FsError> {
         }
     }
     let rest = if best_len > 0 {
-        // The part of the path inside the winning mount. For the root mount
-        // (`best_len == 1`) the slice is the path minus its leading slash,
-        // and must stay as-is: collapsing it to "" resolved every lookup on
-        // the mount to the mount's root directory.
+        // The part of the path inside the winning mount.
         match norm[best_len..].strip_prefix('/') {
             Some(stripped) => stripped,
             None => &norm[best_len..],
@@ -367,21 +280,11 @@ fn resolve_mount_root(norm: &str) -> Result<(VnodeRef, &str), FsError> {
 }
 
 /// Resolve an absolute path to a vnode, like [`resolve`], checking search
-/// (execute) permission on every directory component against `cred`.
-///
-/// The final component is *not* access-checked here: callers decide whether
-/// they need read/write on the leaf (open), ownership (chmod/chown) or
-/// nothing at all (stat).
 pub fn resolve_checked(path: &str, cred: &crate::cred::Credentials) -> Result<VnodeRef, FsError> {
     resolve_with(path, true, Some(cred))
 }
 
 /// As [`resolve_checked`], but a final symbolic link is not followed.
-///
-/// This is `lstat(2)`: the answer describes the link rather than what it names.
-/// [`resolve_checked`] is right for `stat`, `open`, `chmod` and `unlink`; a
-/// program asking what a directory entry *is* -- `ls -l` drawing the `@` marker,
-/// a shell testing `-L`, an installer refusing to clobber a link -- needs this.
 pub fn resolve_checked_nofollow(
     path: &str,
     cred: &crate::cred::Credentials,
@@ -390,19 +293,6 @@ pub fn resolve_checked_nofollow(
 }
 
 /// Create a symbolic link at `path` pointing at `target`.
-///
-/// `target` is stored verbatim. Resolving it is the path walker's job, and doing
-/// it here would make the link wrong the moment it moved: a relative target is
-/// meaningless without knowing the directory the link sits in, and this function
-/// is handed a path rather than the directory node.
-///
-/// A default mode of `0o777` is used. That is not a grant: on every system a
-/// symlink's own permission bits are ignored, because following one is a
-/// directory-traversal decision made about the *target* and the directories
-/// leading to it. `ls -l` still shows it, so the number is not invisible, and
-/// `0o777` is the value users expect to see. The alternative, `0o666`, implies
-/// write access that is equally meaningless and reads as though the link were a
-/// file.
 pub fn symlink_as(
     path: &str,
     target: &str,
@@ -413,8 +303,6 @@ pub fn symlink_as(
 ) -> Result<(), FsError> {
     if target.is_empty() {
         // A link to nowhere is a mistake, and a silent one: every later
-        // operation on it fails with ENOENT pointing at a path the user never
-        // wrote. Rejecting it here names the actual problem.
         return Err(FsError::Invalid);
     }
     let norm = normalize(path);
@@ -440,10 +328,6 @@ pub fn symlink_as(
         return Err(FsError::AccessDenied);
     }
     // A symlink whose own name already exists is EEXIST even if it points
-    // nowhere. The alternative -- succeeding because the target is missing, or
-    // failing because it is missing -- makes `symlink` depend on a path it is
-    // explicitly not responsible for, and the two cases are indistinguishable to
-    // a caller that has just fixed the target and is retrying.
     if dir.lookup(name).is_ok() {
         return Err(FsError::Exists);
     }
@@ -456,51 +340,14 @@ pub struct FileHandle {
     /// Backing vnode.
     pub node: VnodeRef,
     /// Read/write cursor.
-    ///
-    /// Shared, not per-descriptor, and that is the whole point of `dup(2)`:
-    /// a duplicated descriptor refers to the *same* open file description, so
-    /// the two must advance together. Two descriptors over a plain `u64` would
-    /// each keep their own cursor, and a program writing through one while
-    /// reading through the other -- which is what a shell's `cmd > f` does with
-    /// a shared output -- would silently overwrite itself.
-    ///
-    /// It is an atomic rather than a plain cell for the same reason: the
-    /// descriptors are not mutually exclusive, and two tasks sharing a pipe
-    /// through a duplicated descriptor can be inside `read` at the same time.
     pub offset: Arc<AtomicU64>,
     /// Access mode granted by `open` (`O_RDONLY`/`O_WRONLY`/`O_RDWR`).
     pub access: u32,
     /// Status flags currently in effect, as set by `open` and changed by
-    /// `fcntl(F_SETFL)` (see `F_SETFL`/`O_*`). Only the flags that alter
-    /// blocking behavior are tracked; the rest of `O_*` is consumed at open
-    /// time and never needs to be remembered.
     pub status: u32,
     /// Socket state, when this descriptor is a socket.
-    ///
-    /// Present so a socket syscall can reach its endpoint from a descriptor
-    /// without consulting the node index in `crate::socket`. The alternative is
-    /// a global table keyed by vnode, and `send` is the one call in this file
-    /// that must not serialise every sender in the system behind one lock.
-    ///
-    /// Cloned along with the rest of the handle, so `dup` and `fork` propagate
-    /// it the way they propagate the cursor: both descriptors name one socket,
-    /// not two.
     pub socket: Option<crate::socket::SocketHandle>,
     /// `FD_CLOEXEC`: close this descriptor when the task execs.
-    ///
-    /// Per-descriptor, not per open file description, and that is what POSIX
-    /// says it is: `dup` clears it on the new descriptor while the original
-    /// keeps it, so a program can duplicate a descriptor it still wants to
-    /// survive an exec past one that must not.
-    ///
-    /// It exists because most library code asks for every socket and file it
-    /// opens to die at the next exec rather than trusting itself to close them.
-    /// Without the bit and without the exec-time sweep, the only honest answers
-    /// were to refuse the request or to leak, and the refusal is the one that
-    /// cannot be worked around by the caller -- libxcb opens its connection with
-    /// `SOCK_CLOEXEC` and falls back to a plain socket only when the kernel
-    /// answers `EINVAL`, so answering anything else made every X client on the
-    /// system unable to open a connection at all.
     pub cloexec: bool,
 }
 
@@ -537,9 +384,7 @@ pub struct FdTable {
 }
 
 impl FdTable {
-    /// Install `node` in the lowest free slot; returns its fd number. The
-    /// descriptor grants both read and write (used by pipes and the legacy
-    /// open path).
+    /// Install `node` in the lowest free slot; returns its fd number.
     pub fn install(&mut self, node: VnodeRef) -> usize {
         self.install_with(node, O_RDWR)
     }
@@ -575,10 +420,6 @@ impl FdTable {
     }
 
     /// Install `node` with an access mode, status flags, and `FD_CLOEXEC` set.
-    ///
-    /// For the `O_CLOEXEC` and `SOCK_CLOEXEC` arguments, which are requests to
-    /// set the bit on the descriptor that is being created -- so they are folded
-    /// in here rather than set afterwards, and a caller cannot forget to.
     pub fn install_full_cloexec(
         &mut self,
         node: VnodeRef,
@@ -606,10 +447,6 @@ impl FdTable {
     }
 
     /// Fetch a clone of the whole open-file description behind `fd`.
-    ///
-    /// Cloning shares the offset rather than copying it, which is what makes
-    /// the clone usable as a `dup(2)`. A caller wanting only the node should use
-    /// [`FdTable::get`].
     pub fn description(&self, fd: usize) -> Result<FileHandle, FsError> {
         self.fds
             .get(fd)
@@ -619,11 +456,6 @@ impl FdTable {
     }
 
     /// Install an existing open-file description, keeping its shared offset.
-    ///
-    /// The counterpart to [`FdTable::install_full`], which starts a *new*
-    /// description at offset zero. Confusing the two is the bug `dup` exists to
-    /// avoid, so the distinction is in the name and the doc rather than left to
-    /// the caller.
     pub fn install_description(&mut self, handle: FileHandle) -> usize {
         self.insert(handle)
     }
@@ -640,20 +472,11 @@ impl FdTable {
     }
 
     /// Whether `fd` currently holds an open description.
-    ///
-    /// A slot past the end of the table counts as free, which is what makes
-    /// "lowest free descriptor at or above N" a bounded walk rather than a
-    /// resizing one.
     pub fn is_open(&self, fd: usize) -> bool {
         self.fds.get(fd).and_then(|s| s.as_ref()).is_some()
     }
 
     /// Place `handle` at exactly `fd`, which must be free, and return it.
-    ///
-    /// For `fcntl(F_DUPFD)`, where the caller has already established that `fd`
-    /// is unused. Unlike [`FdTable::replace_at`] this refuses to displace: a
-    /// `F_DUPFD` that silently closed something would defeat the entire point of
-    /// the call, which is to move a descriptor somewhere harmless.
     pub fn install_at(&mut self, fd: usize, handle: FileHandle) -> Result<usize, FsError> {
         while self.fds.len() <= fd {
             self.fds.push(None);
@@ -689,8 +512,6 @@ impl FdTable {
     }
 
     /// Fetch the vnode and the access mode granted when the descriptor was
-    /// opened. `poll` needs both: readiness is masked by whether the open
-    /// description can actually read and/or write.
     pub fn get_with_access(&self, fd: usize) -> Result<(VnodeRef, u32), FsError> {
         self.fds
             .get(fd)
@@ -724,9 +545,7 @@ pub fn new_fd_table() -> Box<FdTable> {
     Box::new(FdTable::default())
 }
 
-/// Create a file (or directory) at `path`, creating missing parents. Uses the
-/// default ownership (root:root) and mode (dir `0o755`, file `0o666`); the
-/// kernel-internal bootstrap path.
+/// Create a file (or directory) at `path`, creating missing parents.
 pub fn create(path: &str, kind: NodeKind) -> Result<VnodeRef, FsError> {
     let (uid, gid, mode) = match kind {
         NodeKind::Dir => (0, 0, 0o755),
@@ -765,8 +584,6 @@ pub fn create_as(
 }
 
 /// Create a leaf under `path` after checking search permission on the parent
-/// directory and write permission on it against `cred`. Used by `open` with
-/// `O_CREAT`; missing parents stay an error.
 pub fn create_checked(
     path: &str,
     kind: NodeKind,
@@ -801,21 +618,6 @@ pub fn create_checked(
 }
 
 /// Publish `node` at `path` as a socket, after permission checks.
-///
-/// The socket counterpart to [`create_checked`], and deliberately not the same
-/// function: `create_child` builds the node it publishes, while here the caller
-/// has already built it and needs it back to hold state.
-///
-/// `reuse` is `SO_REUSEADDR`. When it is set and the name is already held by a
-/// socket, the existing entry is removed and replaced -- which is how a server
-/// re-binds a name left behind by a previous run. The decision that the previous
-/// holder can be replaced is the caller's, because it is the one that knows what
-/// `reuse` means for the socket it built; this function only does the
-/// bookkeeping.
-///
-/// Without `reuse`, an occupied name is [`FsError::AddressInUse`] rather than
-/// `EEXIST`: a socket name is not a file name, and a caller that binds one needs
-/// to be able to tell "something is listening there" from "a file is in the way".
 pub fn bind_checked(
     path: &str,
     node: VnodeRef,
@@ -854,20 +656,6 @@ pub fn bind_checked(
 }
 
 /// Remove the entry `path` from its parent directory, after permission checks.
-///
-/// Two rules make this more than a map delete, and both are POSIX:
-///
-///   * the caller needs **write** permission on the *parent directory*, not on
-///     the file being removed. Removal is a change to the directory, so a
-///     read-only directory is a wall regardless of who owns the file -- this is
-///     what makes an immutable `/usr` work, and what stops a user from deleting
-///     root's files out of a directory they can only read;
-///   * in a directory with the **sticky bit** set (`/tmp`), the caller must
-///     additionally own the file, or be privileged. Without that, any user
-///     could delete any other user's files in a shared directory.
-///
-/// Returns the removed node's owner and kind so the caller can report `EPERM`
-/// vs `EISDIR` correctly if it needs to.
 pub fn remove_checked(
     path: &str,
     cred: &crate::cred::Credentials,
@@ -901,8 +689,6 @@ pub fn remove_checked(
         return Err(FsError::AccessDenied);
     }
     // Sticky bit: only the file's owner (or a privileged caller) may take it
-    // out of a shared directory. The entry has to be resolved before removal,
-    // both to learn its owner and to distinguish "not there" from "not yours".
     if dir.mode() & S_ISVTX != 0 && !cred.is_privileged() {
         let victim = dir.lookup(name)?;
         if victim.uid() != cred.fsuid {
@@ -914,14 +700,6 @@ pub fn remove_checked(
 }
 
 /// Move the entry at `old` to `new`, keeping the node it names.
-///
-/// This is `rename(2)`. The node is not touched: only the directory entry moves,
-/// which is what makes a rename safe to use for "write a temporary file, then
-/// put it in place" -- a reader either sees the old name or the new one, never
-/// a half-written file under either.
-///
-/// The source is removed only once the new name is in place, so a failure part
-/// way through leaves the original where it was rather than losing it.
 pub fn rename_checked(
     old: &str,
     new: &str,
@@ -936,8 +714,6 @@ pub fn rename_checked(
     }
     let node = from.lookup(&old_name)?;
     // A caller that replaces a file must be able to, and must have said so with
-    // its own flags; this ABI has none, so an occupied destination is refused
-    // rather than silently overwritten.
     if to.lookup(&new_name).is_ok() {
         return Err(FsError::Exists);
     }
@@ -954,10 +730,6 @@ pub fn rename_checked(
 }
 
 /// Give the node at `old` a second name at `new`.
-///
-/// This is `link(2)`. Both names resolve to the same node, so a file written
-/// through one is visible through the other -- which is the point, and why this
-/// is not a copy.
 pub fn link_checked(
     old: &str,
     new: &str,
@@ -969,8 +741,6 @@ pub fn link_checked(
         return Err(FsError::NotADirectory);
     }
     // `resolve` follows a final symlink, which is right for "the file this name
-    // refers to". Resolving the source is what makes a link to a link point at
-    // the file rather than at the link.
     let node = resolve_checked(old, cred)?;
     if node.kind() == NodeKind::Dir {
         return Err(FsError::AccessDenied);
@@ -983,9 +753,6 @@ pub fn link_checked(
 }
 
 /// Split an absolute path into the parent directory and the entry name.
-///
-/// `.` and `..` are not entries in this filesystem's tables, and a name that is
-/// empty addresses nothing, so both are reported as absent rather than resolved.
 fn split_entry(path: &str) -> Result<(String, String), FsError> {
     let norm = normalize_abs(path);
     let (parent, name) = match norm.rfind('/') {

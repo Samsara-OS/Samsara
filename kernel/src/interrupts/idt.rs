@@ -34,7 +34,6 @@ impl Entry {
 #[repr(C)]
 struct Idt([Entry; ENTRY_COUNT]);
 
-/// The 64-bit IDT descriptor register image (`lidt` operand).
 #[repr(C, packed(2))]
 struct Pointer {
     limit: u16,
@@ -44,20 +43,6 @@ struct Pointer {
 static mut IDT: Idt = Idt([Entry::MISSING; ENTRY_COUNT]);
 static LOADED: OnceCell<()> = OnceCell::new();
 
-/// One thunk per vector, 0..=255, all pointing at [`unexpected_vector`].
-///
-/// The reason this exists: a gate whose present bit is clear is not a gate. If
-/// the CPU is asked to deliver a vector the table does not define, it does not
-/// jump to a handler and return -- it raises `#GP` as a *pseudo-fault*, without
-/// pushing a frame. The `#GP` handler then reads whatever happened to be on the
-/// stack, so the reported faulting `rip` is a stale value from unrelated code
-/// and the error code is garbage. That is close to undiagnosable: it looks like
-/// a jump to a wild address, and indeed the "faulting instruction" turns out to
-/// be a `testb` in `kmain` that cannot possibly fault.
-///
-/// So every vector gets a real gate. The ones the kernel drives land in their
-/// proper handlers; anything else arrives at [`unexpected_vector`], which says
-/// which vector it was. A defined answer beats a garbage one.
 extern "x86-interrupt" fn unexpected_vector(frame: InterruptFrame) {
     // The vector number is not in the frame, so identify it the way the
     // hardware does: ask the local APIC what it had pending and in service.
@@ -72,41 +57,13 @@ extern "x86-interrupt" fn unexpected_vector(frame: InterruptFrame) {
     die("unexpected interrupt vector", 0);
 }
 
-/// Give every vector a defined gate before the specific ones are installed.
-///
-/// A gate whose present bit is clear is not a gate. If the CPU is asked to
-/// deliver a vector the table does not define, it does not jump to a handler and
-/// return -- it raises `#GP` as a *pseudo-fault*, without pushing a frame. The
-/// `#GP` handler then reads whatever happened to be on the stack, so the
-/// reported faulting `rip` is a stale value from unrelated code and the error
-/// code is garbage. That is close to undiagnosable: it presents as a jump to a
-/// wild address, and the "faulting instruction" turns out to be a `testb` in
-/// `kmain` that cannot possibly fault.
-///
-/// This is what that intermittent boot-time `#GP` turned out to be. Filling the
-/// table means a stray vector lands in [`unexpected_vector`], which says so
-/// and dumps the APIC state, instead of corrupting the picture.
 fn install_default_gates() {
     // The loop bound is `ENTRY_COUNT`, not `ENTRY_COUNT as u8`.
-    //
-    // `ENTRY_COUNT` is 256 and `as u8` wraps that to 0, so `0..0` is an empty
-    // range and this function installed nothing at all: the table stayed
-    // `Entry::MISSING`, whose `selector` and `type_attr` are both 0, which is
-    // not a gate at all. Only the vectors named individually in `init` had one.
-    //
-    // Everything the doc comment above predicts then follows, and the
-    // `#GP` panic it was written to fix is the same one this loop was supposed
-    // to prevent: an interrupt on an undefined vector is a pseudo-fault, so no
-    // frame is pushed, the handler reads unrelated stack, and the faulting
-    // `rip` is reported as whatever instruction happened to be in flight --
-    // a `testb` in `kmain` that cannot fault, right after the `sti` that let
-    // the interrupt in. That is the whole of the intermittent boot death.
     for v in 0..ENTRY_COUNT {
         set_entry_ist(v as u8, unexpected_vector as usize, 0);
     }
 }
 
-/// Install a gate on the emergency stack (IST 1) for a CPU exception.
 fn set_entry(vector: u8, handler: usize) {
     set_entry_ist(vector, handler, 1);
 }
@@ -127,7 +84,6 @@ fn set_entry_ist(vector: u8, handler: usize, ist: u8) {
 }
 
 /// # Safety
-/// Must only run once, after the GDT is installed.
 unsafe fn load() {
     let p = Pointer {
         limit: (core::mem::size_of::<Idt>() - 1) as u16,
@@ -136,13 +92,6 @@ unsafe fn load() {
     asm!("lidt [{}]", in(reg) &p, options(nostack));
 }
 
-/// Load the shared IDT on a CPU that is not the boot processor.
-///
-/// The table itself is one global: gates are static behavior, and a gate's
-/// only per-CPU ingredient — the IST stack of an entry — resolves against
-/// *that CPU's* own TSS, so each CPU loads this same table and never shares
-/// a stack by accident. Called from `smp`'s `ap_entry` after its GDT/TSS are
-/// live.
 pub fn ap_load() {
     // SAFETY: the GDT is installed by the time an AP runs its own code.
     unsafe { load() };
@@ -202,10 +151,7 @@ extern "x86-interrupt" fn general_protection(frame: InterruptFrame, error: u64) 
         frame.rsp,
         frame.rsp % 16,
     );
-    // Which stack are we on? An IST stack means this fault happened *inside*
-    // an interrupt handler, which points at the handler; the boot or task
-    // stack means it happened in ordinary kernel code. Cheap to print, and it
-    // splits those two possibilities immediately.
+    // Which stack are we on?
     crate::log::kerror!(
         "    rsp={:#x} cs={:#x} on_ist0={} ist0={:#x}",
         frame.rsp,
@@ -214,8 +160,6 @@ extern "x86-interrupt" fn general_protection(frame: InterruptFrame, error: u64) 
         super::gdt::current_ist0(),
     );
     // Panic-state: a sign-extended vector in the error code means an
-    // interrupt with no IDT gate was delivered. Dump what the LAPIC and
-    // IO-APIC believe is pending/in-service before we die.
     super::apic::diag_dump_vectors();
     super::ioapic::diag_dump_redirs();
     die("general protection fault (#GP)", error);
@@ -240,13 +184,7 @@ extern "x86-interrupt" fn page_fault(frame: InterruptFrame, error: u64) {
     let cr2: usize;
     unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack)) };
     raw_diag(b"PF", cr2, error as usize, frame.rip);
-    // Full register dump, written straight into the static. Written directly
-    // rather than through a local: a stack local gives the optimizer a
-    // slot it believes the asm never touches (the options(nomem) there), and
-    // a slot it believes is dead is a slot it may hand to something else
-    // before the copy below reads it -- an artifact that has shown up here
-    // as a perfectly zeroed register dump next to a fault whose register
-    // file could not plausibly have held one.
+    // Full register dump, written straight into the static.
     let dst = (&raw mut REG_DUMP) as *mut [usize; 15] as usize;
     unsafe {
         asm!(
@@ -274,11 +212,7 @@ extern "x86-interrupt" fn page_fault(frame: InterruptFrame, error: u64) {
         frame.rip, cr2, error, frame.rsp,
         unsafe{REG_DUMP[0]}, unsafe{REG_DUMP[1]}, unsafe{REG_DUMP[2]}, unsafe{REG_DUMP[3]},
     );
-    // Context dump. A faulting register dump is much easier to read when it
-    // says *which* task was running and whether the MMU held the address
-    // space that task is supposed to have: a frame pointer holding a
-    // user-space value, for instance, is either a corrupted context or the
-    // wrong CR3, and the two need very different fixes.
+    // Context dump.
     crate::log::kerror!(
         "    name={} cr3={:#x} want={:#x} rbp={:#x} r15={:#x} r14={:#x}",
         crate::task::sched::current_name(),
@@ -289,18 +223,7 @@ extern "x86-interrupt" fn page_fault(frame: InterruptFrame, error: u64) {
         },
         unsafe{REG_DUMP[6]}, unsafe{REG_DUMP[13]}, unsafe{REG_DUMP[12]},
     );
-    // Trap-frame forensics. When the fault interrupted a task that was inside
-    // a syscall, the entry stub still holds that syscall's frame at the top of
-    // this task's kernel stack: +112 is the syscall number, +120 the user rip
-    // the frame intends to return to, +144 the user rsp. Reading those slots
-    // is the one test that splits "the kernel saved a bad frame" from "the
-    // kernel saved a good frame and restored a bad one": restoring runs
-    // through RCX/RDX/R11 on the sysret path, and if the frame's rip agrees
-    // with the faulting rip the frame itself already carried the corruption,
-    // while a frame running a *correct* faulting rip gets its corruption from
-    // between entry and exit. If the rip slot matches frame.rip the trap frame
-    // itself was already the bad copy; if the fault occurred ON returning from
-    // the frame, the value the stub popped differed from the fault address.
+    // Trap-frame forensics.
     let ktop = crate::task::sched::current_kstack_top();
     let kframe = ktop - crate::task::context::SYSCALL_FRAME_SIZE;
     unsafe {
@@ -314,9 +237,6 @@ extern "x86-interrupt" fn page_fault(frame: InterruptFrame, error: u64) {
             nr, frip, frsp, fcs, frflags, ktop, crate::task::sched::current_kstack_top()
         );
         // Named register slots of the frame the stub will pop, so a frame
-        // that was corrupted before the fault (stale, smashed, or written
-        // with a shifted layout) reads differently from a frame that was
-        // healthy at entry and the fault is a plain in-syscall page fault.
         let slots = [
             ("rax", 0u64), ("rbx", 96), ("nr", 112), ("rip", 120),
             ("cs", 128), ("rflags", 136), ("rsp", 144), ("ss", 152),
@@ -326,10 +246,7 @@ extern "x86-interrupt" fn page_fault(frame: InterruptFrame, error: u64) {
             crate::log::kerror!("#PF frame[{}] = {:#x}", name, v);
         }
     }
-    // Kernel stack walk-down: 24 quadwords below the faulting rsp. The first
-    // frames usually say enough (saved rsp, IRQ frame words, return
-    // addresses), and 0x3a-shaped values identify a resumption that popped
-    // into a syscall frame's nr slot.
+    // Kernel stack walk-down: 24 quadwords below the faulting rsp.
     unsafe {
         let mut base = frame.rsp & !7;
         for i in 0..24 {
@@ -341,42 +258,13 @@ extern "x86-interrupt" fn page_fault(frame: InterruptFrame, error: u64) {
     die("unhandled page fault", error);
 }
 
-/// The page-fault error-code bit that says the access came from ring 3.
 const PF_USER: u64 = 1 << 2;
 
-/// End the process that faulted, rather than the machine.
-///
-/// A fault from user mode is the *program's* bug -- a null dereference, a
-/// wild pointer, a stack that ran out -- and the machine's job is to make the
-/// program deal with it, not to stop. Halting on a user fault means one bad
-/// pointer anywhere takes down every other process, which on a system whose whole
-/// point is a userland is the wrong trade in every direction.
-///
-/// It is also the reason an intermittent fault here was so hard to chase: a user
-/// program's null dereference presented identically to a genuine kernel fault,
-/// because both ended in the same panic, so the log said "unhandled page fault"
-///// and the register dump was all zeroes whether the cause was fbterm's child or
-/// something structural.
-///
-/// SIGSEGV goes through the normal signal path, so a process that *catches* it
-/// sees a catchable signal and one that blocks it has the signal pended. If that
-/// left the process running, though, returning here would re-execute the faulting
-/// instruction and fault again -- an unkillable infinite loop rather than a
-/// crash. So a non-fatal disposition still ends the process; a process that
-/// installs a SIGSEGV handler here gets it delivered and must not return to the
-/// faulting instruction, which is the same rule every system with a signal
-/// stack has.
-///
-/// Kernel-mode faults are untouched: `die` is still what happens, because a
-/// kernel fault means the kernel is wrong and continuing would be worse.
 fn handle_user_fault(frame: InterruptFrame, cr2: usize, error: u64) {
     if error & PF_USER == 0 {
         return;
     }
     // The scheduler's own context has no user address space, and neither does a
-    // process that was killed between the fault and here. A fault from one of
-    // those is a kernel fault wearing a user-mode error code -- a corrupt CR3 --
-    // and must not be attributed to a process that no longer exists.
     let task = match crate::task::sched::current_task_id() {
         Some(t) => t,
         None => return,
@@ -409,9 +297,6 @@ fn handle_user_fault(frame: InterruptFrame, cr2: usize, error: u64) {
     crate::task::sched::exit_current(128 + crate::sig::SIGSEGV as i32);
 }
 
-/// The CR3 currently loaded in the MMU. Read directly rather than trusting
-/// the scheduler's shadow copy: the point of the dump is to catch the two
-/// disagreeing.
 fn read_cr3() -> usize {
     let v: usize;
     unsafe { asm!("mov {}, cr3", out(reg) v, options(nomem, nostack)) };
@@ -422,14 +307,6 @@ static mut REG_DUMP: [usize; 15] = [0; 15];
 
 extern "x86-interrupt" fn timer(_frame: InterruptFrame) {
     // EOI first: the scheduler may switch away mid-handler and the
-    // interrupted context will not run its tail until far in the future.
-    //
-    // The Rust `x86-interrupt` ABI restores IF before the body runs, but this
-    // handler context-switches tasks (`do_switch` requires interrupts off).
-    // With IF live, a second timer IRQ lands on the same kernel stack while
-    // the first handler is mid-switch and clobbers the interrupted task's
-    // frame, so its eventual `iretq` faults. Pin IF down for the whole body;
-    // the frame's saved RFLAGS restores it on return.
     unsafe {
         core::arch::asm!("cli", options(nostack));
     }
@@ -437,12 +314,10 @@ extern "x86-interrupt" fn timer(_frame: InterruptFrame) {
     super::on_timer_irq();
 }
 
-/// LAPIC spurious-interrupt vector (`SVR`): no source, nothing to EOI.
 extern "x86-interrupt" fn spurious(_: InterruptFrame) {
     crate::log::kdebug!("apic: spurious interrupt");
 }
 
-/// Local APIC error interrupt: clear + re-arm the error status.
 extern "x86-interrupt" fn lapic_error(_: InterruptFrame) {
     crate::log::kdebug!("apic: error interrupt");
     super::apic::clear_error();
@@ -450,16 +325,11 @@ extern "x86-interrupt" fn lapic_error(_: InterruptFrame) {
 
 // --- generic driver IRQ routing -----------------------------------------
 
-/// Signature of driver-level IRQ bottom halves (interrupts still off).
 pub type IrqFn = fn();
 
 static IRQ_ROUTES: [core::sync::atomic::AtomicUsize; 16] =
     [const { core::sync::atomic::AtomicUsize::new(0) }; 16];
 
-/// Point an ISA IRQ line at a handler function. Multiple registrations
-/// overwrite the previous one; passing `None`-equivalent is not supported
-/// in this minimal router. Unmasks the IO-APIC line so the edge is
-/// delivered.
 pub fn route_irq(irq: u8, f: IrqFn) {
     use core::sync::atomic::Ordering;
     if (irq as usize) < IRQ_ROUTES.len() {
@@ -473,8 +343,6 @@ fn dispatch_irq(irq: usize) {
     // EOI before the bottom half: handlers may block/switch.
     super::eoi(irq as u8);
     // On the microkernel IRQ-as-IPC path, a bound line belongs to the
-    // owning user-space driver; skip any legacy kernel handler so the
-    // device byte is never double-consumed.
     if IRQ_BINDINGS[irq].load(Ordering::Acquire) != 0 {
         deliver_bound_irq(irq);
         return;
@@ -489,12 +357,9 @@ fn dispatch_irq(irq: usize) {
 
 // --- IRQ-as-IPC ----------------------------------------------------------
 
-/// Per-IRQ endpoints that receive interrupt messages (`0` = kernel-owned).
 static IRQ_BINDINGS: [core::sync::atomic::AtomicU64; 16] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 16];
 
-/// Route future IRQ `irq` lines as IPC messages to the process owning
-/// `ep`. Fails if the line is already bound or is the timer.
 pub fn bind_irq(irq: u8, ep: crate::ipc::EndpointId) -> Result<(), ()> {
     use core::sync::atomic::Ordering;
     if irq == 0 || irq as usize >= IRQ_BINDINGS.len() || !crate::ipc::endpoint_alive(ep) {
@@ -507,9 +372,6 @@ pub fn bind_irq(irq: u8, ep: crate::ipc::EndpointId) -> Result<(), ()> {
         return Err(());
     }
     // The PS/2 probe can leave a stray byte in the i8042 output buffer whose
-    // IRQ edge was dropped while the line was still masked; with the line now
-    // edge-triggered that byte would hold the line asserted and swallow every
-    // later key edge. Drain the controller before unmasking.
     if irq == 1 {
         crate::devices::ps2::flush_input();
     }
@@ -518,15 +380,12 @@ pub fn bind_irq(irq: u8, ep: crate::ipc::EndpointId) -> Result<(), ()> {
     Ok(())
 }
 
-/// Whether `irq` is currently routed to a user-space endpoint. The idle
-/// polling fallback uses this to stay out of a driver-owned device's way.
 pub fn irq_is_bound(irq: u8) -> bool {
     use core::sync::atomic::Ordering;
     (irq as usize) < IRQ_BINDINGS.len()
         && IRQ_BINDINGS[irq as usize].load(Ordering::Acquire) != 0
 }
 
-/// Release an IRQ line back to kernel ownership.
 pub fn unbind_irq(irq: u8) {
     use core::sync::atomic::Ordering;
     if (irq as usize) < IRQ_BINDINGS.len() {
@@ -535,9 +394,6 @@ pub fn unbind_irq(irq: u8) {
     }
 }
 
-/// Delivery path called from interrupt context. Uses non-blocking locks so a
-/// contended endpoint table or scheduler never deadlocks an IRQ; a dropped
-/// interrupt is simply re-polled by the driver.
 fn deliver_bound_irq(irq: usize) {
     use core::sync::atomic::Ordering;
     let ep = IRQ_BINDINGS[irq].load(Ordering::Acquire);
@@ -573,8 +429,6 @@ fn log_fault(name: &str) {
     crate::log::kdebug!("trap: {}", name);
 }
 
-/// Raw single-port diagnostic that works even when the logging/serial stack is
-/// broken. Dumps three values in hex straight to COM1.
 fn raw_diag(tag: &[u8], a: usize, b: usize, c: usize) {
     fn hex(v: usize) {
         let mut d = [0u8; 18];
@@ -602,12 +456,10 @@ fn raw_diag(tag: &[u8], a: usize, b: usize, c: usize) {
     crate::io::uart::send(b'\n');
 }
 
-/// Report a fatal fault and halt the machine.
 fn die(name: &str, error: u64) -> ! {
     panic!("{} (error={:#x})", name, error)
 }
 
-/// Populate and activate the IDT.
 pub fn init() {
     assert!(LOADED.get().is_none(), "IDT initialized twice");
 
@@ -640,9 +492,6 @@ pub fn init() {
     set_entry_ist(0xFF, spurious as usize, 0);
 
     // Inter-processor vectors (0xF0..0xFF local-APIC reserved range).
-    // Registered here rather than lazily by `smp`, because the APs bring up
-    // against this table and a late registration would be a silent window in
-    // which an AP's first IPI falls into `unexpected_vector`.
     set_entry_ist(crate::smp::ipi::RESCHED_VECTOR, crate::smp::ipi::resched_ipi as usize, 0);
     set_entry_ist(
         crate::smp::ipi::SHOOTDOWN_VECTOR,

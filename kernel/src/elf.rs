@@ -2,24 +2,6 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! In-kernel ELF loader and dynamic linker.
-//!
-//! Ring-3 servers are built as static-position-independent ELF64 binaries
-//! (`-pie`, `ET_DYN`): the kernel maps their `PT_LOAD` segments with
-//! per-segment permissions and then plays the role of ld.so — reading the
-//! dynamic table, walking `.rela.dyn`/`.rela.plt` and resolving every
-//! relocation before the process is permitted to run (an eager, `BIND_NOW`
-//! style load). PIE images are mapped at their link-time virtual addresses
-//! (load bias zero), exactly as the Linux kernel handles static-PIE.
-//!
-//! The image itself is embedded kernel memory, so table reads come straight
-//! from those bytes via "vaddr -> file offset" lowering through the segments.
-//! Relocation *targets* are written through the freshly built page tables via
-//! physical aliases, which keeps the loader independent of whatever address
-//! space the CPU currently has active.
-//!
-//! A SysV initial stack (`argc`/`argv`/`envp` + auxv) is staged at the top of
-//! the user stack so a future userspace bootstrap can read `AT_PHDR`,
-//! `AT_PAGESZ` and `AT_ENTRY`, matching a real process image.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -28,10 +10,8 @@ use crate::memory::pmm;
 use crate::memory::phys_to_virt;
 use crate::memory::vmm;
 
-/// Frame / page size assumed by the loader (matches `pmm::FRAME_SIZE`).
 pub const PAGE: usize = 4096;
 /// Upper bound for user image addresses: segments must stay below the
-/// anonymous grant cursor (see `user_map::NEXT_ANON_VA`, 4 GiB).
 const MAX_IMAGE_END: usize = 0x0000_0040_0000_0000;
 
 // e_ident offsets.
@@ -70,19 +50,7 @@ const R_X86_64_64: u64 = 1;
 const R_X86_64_GLOB_DAT: u64 = 6;
 const R_X86_64_JUMP_SLOT: u64 = 7;
 const R_X86_64_RELATIVE: u64 = 8;
-/// `R_X86_64_IRELATIVE`: an indirect function.
-///
-/// The slot holds a *resolver*; the loader calls it once and stores what it
-/// returns through the same slot, so later calls reach the chosen implementation
-/// directly and the resolver never runs again.
 const R_X86_64_IRELATIVE: u64 = 37;
-/// `R_X86_64_TPOFF64`: the offset of a thread-local symbol *from the thread
-/// pointer*, which is what `lea sym@tpoff(%rip)` expects to find in a GOT slot.
-///
-/// An image only grows one of these for a thread-local it *exports*, so it
-/// appears only once a program is linked with `--export-dynamic` -- which is
-/// exactly when a dynamically loaded object needs it to be able to reach the
-/// program's thread-local storage.
 const R_X86_64_TPOFF64: u64 = 18;
 
 // auxv tags written to the initial stack.
@@ -93,58 +61,15 @@ const AT_PHNUM: u64 = 5;
 const AT_PAGESZ: u64 = 6;
 const AT_BASE: u64 = 7;
 const AT_ENTRY: u64 = 9;
-/// Address of the thread-control block the loader built for this image, or 0 for
-/// an image with no `PT_TLS`.
-///
-/// A Samsara extension, and deliberately above Linux's own auxv range (which tops
-/// out in the low tens) so it cannot collide with a tag added upstream later.
-///
-/// It exists because of a bootstrap cycle. A libc's thread-control block is
-/// normally found by reading the thread pointer and treating it as the block's
-/// address -- but the first field *in* that block is a self-pointer, which has to
-/// already hold the block's address for the read to return anything useful. mlibc
-/// breaks the cycle inside its dynamic loader, which allocates the block and
-/// therefore knows its address. There is no dynamic loader here: the kernel
-/// replaced it, so the kernel is the one that knows, and it has to say so
-/// somewhere. The initial stack's auxv is where a loader says things like this,
-/// and the port reads it before it touches any thread-local variable.
-///
-/// The kernel does *not* also write the self-pointer itself. Filling in a field
-/// of somebody else's C++ object is the port's job, and the offset of that field
-/// is mlibc's business, not the loader's.
 const AT_TCB: u64 = 0x100;
 
-/// Upper bounds on the pointer arrays built for the initial stack. These cap
-/// how much of a pathological argv/env the loader will stage; a program that
-/// passes more is truncated rather than allowed to run the stack down.
 const MAX_ARG: usize = 64;
 const MAX_ENV: usize = 64;
 
-/// Bytes reserved for the thread-control block that the libc constructs in
-/// place, on top of the image's own thread-local storage.
-///
-/// The block is mlibc's `Tcb`, which is a C++ type in a library the kernel does
-/// not link, so the kernel cannot measure it and only reserves room. The
-/// reservation is not a guess, though: the port static-asserts at compile time
-/// that `sizeof(Tcb)` fits inside it, so an mlibc whose `Tcb` outgrew the
-/// reservation would fail to build the port rather than have the kernel
-/// scribble past the end of a thread block. 152 bytes is `sizeof(Tcb)` for this
-/// build; 256 leaves headroom without costing a page.
 const TCB_RESERVE: usize = 256;
 
-/// The alignment `Tcb` itself requires. Part of the thread block's layout for
-/// the same reason as [`TCB_RESERVE`]: the type belongs to the libc, and this is
-/// the architecture's own requirement for an eight-byte-aligned object.
 const TCB_ALIGN: usize = 8;
 
-/// One parsed `PT_TLS`: the image's thread-local storage template.
-///
-/// `file_sz` bytes of initialized data live in the image at `vaddr`; the block
-/// is `mem_sz` bytes in total, so the tail (`mem_sz - file_sz`) is zero
-/// `.tbss`. The image's copy is a *template* -- the loader relocates it into the
-/// thread block rather than running the program against it, because the
-/// thread-control block has to sit immediately above the thread-local data and
-/// the image's `.tbss` is followed by the program's own `.bss`.
 #[derive(Clone, Copy)]
 struct Tls {
     vaddr: usize,
@@ -153,7 +78,6 @@ struct Tls {
     align: usize,
 }
 
-/// One parsed `PT_LOAD` (or the synthetic lead-in that maps the ELF headers).
 #[derive(Clone, Copy)]
 struct Seg {
     file_off: usize,
@@ -176,11 +100,8 @@ impl Seg {
     }
 }
 
-/// `STT_TLS`: the symbol is thread-local storage, and its `st_value` is an
-/// offset into the image's thread-local block rather than an address.
 const STT_TLS: u8 = 6;
 
-/// Little-endian field readers over an image slice.
 #[inline]
 fn u8_at(b: &[u8], o: usize) -> Option<u8> {
     b.get(o).copied()
@@ -200,7 +121,6 @@ fn u64_at(b: &[u8], o: usize) -> Option<u64> {
     })
 }
 
-/// Parsed ELF64 header.
 struct Header {
     entry: usize,
     phoff: usize,
@@ -209,7 +129,6 @@ struct Header {
 }
 
 /// Validate the ELF64 header: magic, class, endianness, machine, structure
-/// sizes — and accept the kinds of files we can load.
 fn parse_header(img: &[u8]) -> Option<Header> {
     if img.len() < 64 || &img[0..4] != b"\x7fELF" {
         return None;
@@ -237,8 +156,6 @@ fn parse_header(img: &[u8]) -> Option<Header> {
     Some(Header { entry: u64_at(img, 24)? as usize, phoff, phentsize, phnum })
 }
 
-/// Program headers, split into loadable segments plus the file offset of the
-/// `PT_DYNAMIC` table (when the linker emitted one).
 struct Phdrs {
     segs: Vec<Seg>,
     dynamic_file: Option<usize>,
@@ -266,10 +183,6 @@ fn parse_phdrs(img: &[u8], h: &Header) -> Option<Phdrs> {
             }
             PT_TLS => {
                 // `p_align` is a promise about `p_vaddr`, and an image is free to
-                // make it 0 or 1 to say "unaligned". Nothing downstream needs
-                // more than 8 for the block itself, and the tail is zero-filled
-                // either way, so a smaller claim is simply raised to the
-                // architecture's floor rather than rejected.
                 let a = (align as usize).max(TCB_ALIGN);
                 tls = Some(Tls {
                     vaddr: vaddr as usize,
@@ -295,11 +208,6 @@ fn parse_phdrs(img: &[u8], h: &Header) -> Option<Phdrs> {
                     return None;
                 }
                 // A load starting at or below the first page is rejected: the
-                // null page must never be mapped, and a segment that reaches
-                // into it would put executable text at an address that
-                // dereferencing NULL silently lands in. This is why images must
-                // be linked above PAGE -- the same rule the kernel's own linker
-                // script imposes.
                 if vaddr < PAGE {
                     crate::log::kdebug!(
                         "elf: PT_LOAD {i} vaddr {vaddr:#x} is below the first page"
@@ -321,9 +229,6 @@ fn parse_phdrs(img: &[u8], h: &Header) -> Option<Phdrs> {
     })
 }
 
-/// Map one loaded segment (with its `mem_sz - file_sz` zero fill) into
-/// `aspace`. Content is copied from `img` through kernel-half aliases so no
-/// particular CR3 has to be active.
 fn map_segment(aspace: &mut vmm::AddressSpace, img: &[u8], s: &Seg) -> Result<(), i64> {
     let page_start = s.vaddr & !(PAGE - 1);
     let page_end = (s.vaddr + s.mem_sz + PAGE - 1) & !(PAGE - 1);
@@ -333,12 +238,6 @@ fn map_segment(aspace: &mut vmm::AddressSpace, img: &[u8], s: &Seg) -> Result<()
             Some(p) => p,
             None => {
                 // Named rather than a bare `ok_or(ENOMEM)`, because "out of memory"
-                // with no indication of what was being mapped is the least useful
-                // line in a boot log. The segment address and the page count
-                // within it are what tell the two possible causes apart: an
-                // allocator that was already nearly empty fails on the first
-                // page of the first segment, and one that ran out part-way fails
-                // deep into a segment that had been succeeding.
                 let (used, total) = pmm::stats();
                 crate::log::kwarn!(
                     "elf: no frame at vaddr {:#x} (segment {:#x}+{:#x}, {}/{} pages in), pmm {used}/{total}",
@@ -377,17 +276,12 @@ fn map_segment(aspace: &mut vmm::AddressSpace, img: &[u8], s: &Seg) -> Result<()
     Ok(())
 }
 
-/// Map `vaddr` to the file offset holding that byte, or `None` if the address
-/// is outside every segment's file-covered range.
 fn file_off(segs: &[Seg], vaddr: usize) -> Option<usize> {
     segs.iter().find_map(|s| {
         (s.vaddr <= vaddr && vaddr < s.vaddr + s.file_sz).then(|| s.file_off + (vaddr - s.vaddr))
     })
 }
 
-/// Walk a dynamic table's `d_tag`/`d_val` pairs from `dyn_file` until `DT_NULL`,
-/// returning `(rela_off, rela_sz, rela_ent, symtab_off, strtab_off, syment)`
-/// with the table addresses already lowered to *file* offsets via `lower`.
 fn parse_dynamic(
     img: &[u8],
     dyn_file: usize,
@@ -422,10 +316,6 @@ fn parse_dynamic(
         off += 16;
     }
     // A fully linked image needs no relocations at all: every absolute address
-    // is already in place, so an absent or empty DT_RELA/DT_RELASZ is normal and
-    // not a malformed file. Rejecting it here made a correctly linked
-    // static-PIE unloadable, which is exactly the shape a C program linked
-    // against a sysroot takes.
     if rela_sz == 0 || rela == 0 {
         return Ok((0, 0, 24, 0, 0, 24));
     }
@@ -440,19 +330,12 @@ fn parse_dynamic(
     Ok((rela, rela_sz, rela_ent, symtab, strtab, syment))
 }
 
-/// Read a relocated pointer back through the freshly built page tables.
-///
-/// The counterpart to [`write_addr`], and needed for `R_X86_64_IRELATIVE`: the
-/// slot's contents are an address the loader has to *call*, not merely store.
 fn read_addr(aspace: &vmm::AddressSpace, va: usize) -> Result<u64, i64> {
     let (phys, _) = aspace.translate(va).ok_or(ENOEXEC)?;
     // SAFETY: `phys` is a live frame of a page already mapped for this process,
-    // and the caller asks for an eight-byte load from an address it has already
-    // established is mapped -- a relocation slot is in the writable data.
     Ok(unsafe { (phys_to_virt(phys) as *const u64).read_unaligned() })
 }
 
-/// Write a relocated pointer through the freshly built page tables.
 fn write_addr(aspace: &vmm::AddressSpace, va: usize, val: u64) -> Result<(), i64> {
     let (phys, _) = aspace.translate(va).ok_or(ENOEXEC)?;
     // SAFETY: `phys` is a live frame of a page already mapped for this process.
@@ -462,10 +345,6 @@ fn write_addr(aspace: &vmm::AddressSpace, va: usize, val: u64) -> Result<(), i64
     Ok(())
 }
 
-/// Apply every dynamic relocation in the RELA table. Images are loaded at
-/// their link-time addresses (bias zero), so `R_X86_64_RELATIVE` stores
-/// `base + A` and symbol-relative types store `base + S + A`. Returns the
-/// number of relocations applied.
 fn relocate(
     aspace: &vmm::AddressSpace,
     img: &[u8],
@@ -485,17 +364,6 @@ fn relocate(
     let mut done = 0usize;
 
     // The address of symbol `sym`, found by name.
-    //
-    // Scans the dynamic symbol table rather than indexing it: the table is
-    // small next to the image and this runs once per program, and a scan cannot
-    // be defeated by an index that points somewhere unexpected. A match must be
-    // a *definition*, so an undefined entry of the same name -- which a table
-    // can hold alongside the definition when the image also imports something --
-    // is skipped rather than returned as an address of zero.
-    //
-    // Also requires the name to be NUL-terminated where it should be. Without
-    // that check a lookup of `memcpy` happily matches `memcpy_chk` and returns
-    // its address, which is a wrong answer that looks like a right one.
     let symbol_entry = |sym: usize| -> Option<(u64, u8)> {
         let s = symtab.checked_add(sym.checked_mul(syment)?)?;
         if s + syment > img.len() {
@@ -538,14 +406,6 @@ fn relocate(
     let symbol_value = |sym: usize| symbol_entry(sym).map(|(value, _)| value);
 
     // Indirect-function slots, resolved after every other relocation.
-    //
-    // The order is not a preference. Under one convention the slot holds the
-    // resolver's address only once an `R_X86_64_RELATIVE` entry has filled it
-    // in, so calling the resolver before the main loop has finished would call
-    // whatever the slot happened to contain -- which, for a fresh image, is
-    // zero. The ABI requires this ordering independently: the resolver runs
-    // once, at load time, and never again.
-    // (slot address, resolver address; zero when the slot holds it instead)
     let mut ifuncs: Vec<(usize, u64)> = Vec::new();
     for i in 0..n {
         let r = rela + i * rela_ent;
@@ -571,16 +431,6 @@ fn relocate(
             R_X86_64_RELATIVE => (base as u64).wrapping_add(addend as u64),
             R_X86_64_IRELATIVE => {
                 // The slot is always `r_offset`, and the resolver comes from the
-                // symbol this relocation names -- which is how lld emits it, with
-                // a zero addend and no companion `R_X86_64_RELATIVE` to put the
-                // resolver's address in the slot.
-                //
-                // Both conventions are accepted. A linker that fills the slot
-                // with an `R_X86_64_RELATIVE` instead names no symbol, and the
-                // slot then holds the resolver directly; reading it is one
-                // instruction and costs nothing when it is unused. A linker that
-                // names the symbol wins, because the slot is zero in that case and
-                // reading it would produce a call to address zero.
                 let resolver = if sym != 0 {
                     symbol_value(sym).map(|v| (base as u64).wrapping_add(v)) 
                 } else {
@@ -595,12 +445,6 @@ fn relocate(
                     return Err(ENOEXEC);
                 }
                 // The value is relative to the *thread pointer*, and the thread
-                // block this image gets has its thread-local data at the bottom
-                // with the thread pointer `tls_mem_sz` bytes above it -- see
-                // `map_thread_block`, which is what lays it out. So the distance
-                // from the thread pointer down to a symbol at offset `sval` is
-                // `sval - tls_mem_sz`, negative for every symbol in the block,
-                // which is what `lea sym@tpoff(%rip)` adds to `%fs`.
                 let from_thread_pointer = sval as i64 - tls_mem_sz as i64;
                 (base as u64).wrapping_add(from_thread_pointer as u64)
                     .wrapping_add(addend as u64)
@@ -625,10 +469,6 @@ fn relocate(
             return Err(ENOEXEC);
         }
         // The resolver takes no arguments and returns the address of the
-        // implementation it selected -- usually by asking the CPU which one it
-        // has. Its signature is fixed by the platform rather than by us, so the
-        // transmute is the honest description of the call rather than a shortcut
-        // around a check.
         let chosen: extern "C" fn() -> usize = unsafe { core::mem::transmute(resolver) };
         write_addr(aspace, slot, chosen() as u64)?;
         done += 1;
@@ -636,23 +476,6 @@ fn relocate(
     Ok(done)
 }
 
-/// Stage the SysV initial stack at the top of the user stack, writing downward
-/// so the initial `%rsp` points at `argc`:
-///
-/// ```text
-///   [ string bytes for env then argv ]   <- highest addresses
-///   [ 16-byte alignment padding ]
-///   [ auxv pairs, terminated by AT_NULL ]
-///   [ envp: p_env[0..n], NULL ]
-///   [ argv: p_arg[0..n], NULL ]
-///   [ argc ]
-///   ^ rsp
-/// ```
-///
-/// This is the layout a C runtime expects, so a program linked against a
-/// libc finds its environment by walking the stack rather than by asking the
-/// kernel. `args` and `env` are already `Vec<String>`; `env` may be empty, in
-/// which case `envp` is just its NULL terminator.
 fn write_entry_stack(
     aspace: &vmm::AddressSpace,
     stack_base: usize,
@@ -692,27 +515,13 @@ fn write_entry_stack(
         *cur -= 8;
     };
 
-    // Strings first, at the very top. Each is written as terminator-then-body
-    // so that a forward scan of the bytes finds the NUL (see below). `env` is
-    // pushed before `args`, so the block reads env-then-arg in the same
-    // descending order the pointer arrays are written in.
+    // Strings first, at the very top.
     let mut env_ptrs = [0u64; MAX_ENV];
     let mut arg_ptrs = [0u64; MAX_ARG];
     let mut n_env = 0usize;
     let mut n_arg = 0usize;
 
     // NUL terminator first, then the body.
-    //
-    // Order matters: `put_bytes` walks downward, so writing the terminator
-    // first leaves it at the *higher* address, immediately after the string.
-    // That is the only arrangement in which a left-to-right scan of the bytes
-    // terminates. Writing the body first puts the NUL below the string, where
-    // nothing ever reads it -- a `getenv`-style walk then runs off the end of
-    // the string and, eventually, off the top of the stack.
-    //
-    // The first terminator lands at `stack_end - 1`, the last mapped byte,
-    // which is why the cursor is left at `stack_end` rather than advanced past
-    // it: `stack_end` itself is not part of the stack mapping.
     for e in env.iter().take(MAX_ENV) {
         put_bytes(&mut cur, &[0], aspace);
         put_bytes(&mut cur, e.as_bytes(), aspace);
@@ -727,12 +536,6 @@ fn write_entry_stack(
     }
 
     // Everything below the strings is 8-byte words: the auxv pairs, both
-    // pointer arrays with their terminators, and `argc`. The SysV ABI wants
-    // `%rsp` 16-byte aligned at process entry, and `argc` is the *last* word
-    // written, so the alignment has to be arranged backwards from it: an odd
-    // number of words walked down from a 16-aligned cursor lands 8 mod 16.
-    // Pre-positioning the cursor by that one extra word is what keeps `%rsp`
-    // aligned for every argv length, not just the even-word ones.
     let words = 2 * (auxv.len() + 1) + (1 + n_env) + (1 + n_arg) + 1;
     cur = (cur - words * 8) & !15;
     if words % 2 == 1 {
@@ -740,30 +543,12 @@ fn write_entry_stack(
     }
 
     // AT_NULL goes highest; auxv pairs follow in reverse so the first pair a
-    // reader sees (after envp) is AT_PHDR. Each pair is laid out as tag at
-    // the lower address, value above it.
     for (t, v) in core::iter::once((AT_NULL, 0u64)).chain(auxv.iter().rev().copied()) {
         for word in [v, t] {
             put_word(&mut cur, word, aspace);
         }
     }
     // envp: the NULL terminator sits at the *high* end of the block, above the
-    // entries, which is the only place it can go -- a reader walks up from the
-    // entries and expects the terminator when it runs off the end.
-    //
-    // `put_word` writes at `cur - 8` and then decrements, so each successive call
-    // lands one word *lower*. That means the call order is the reverse of the
-    // memory order: to get entries ascending above a terminator, the terminator
-    // is pushed first and the entries are then pushed back to front.
-    //
-    // Iterating forward instead lays the array out reversed, which is a very quiet
-    // failure. mlibc's `parse_exec_stack` does `sp += argc` and then expects the
-    // NULL there; with a reversed array that word is argv[argc-1]'s pointer
-    // rather than a terminator, so a program receives its arguments back to front
-    // and walks off the end of its own argv. busybox handed `[/bin/busybox
-    // --install -s /bin]` that way, took argv[0] as "/bin", and exited 127
-    // reporting "bin: applet not found" -- a symptom pointing at the applet table
-    // when the cause was the stack layout.
     put_word(&mut cur, 0, aspace);
     for p in env_ptrs.iter().take(n_env).rev() {
         put_word(&mut cur, *p, aspace);
@@ -786,13 +571,6 @@ fn write_entry_stack(
         cur % 16,
     );
     // The arguments themselves, not just how many there are.
-    //
-    // A count and a base address are enough to say "something was staged" and not
-    // enough to say what, and a program that receives the wrong argv produces a
-    // symptom several steps downstream: busybox given the wrong one treats
-    // "--install" as an applet name and exits 127, which reads as a spawn failure
-    // rather than as bad data. Truncated, because a program with a long argument
-    // vector should not be able to flood the console from a debug line.
     if !args.is_empty() {
         let shown: usize = args.len().min(8);
         crate::log::kdebug!(
@@ -803,8 +581,6 @@ fn write_entry_stack(
     }
 
     // The libc entry path reads the entry stack and then calls into C, where a
-    // misaligned `%rsp` faults on the first aligned SSE move. Cheap to assert,
-    // and the alternative is a crash a long way from its cause.
     debug_assert_eq!(
         cur % 16,
         0,
@@ -819,27 +595,13 @@ fn write_entry_stack(
     cur
 }
 
-/// What the loader produced for one process image.
-///
-/// A struct rather than a tuple because these four values travel together
-/// through `load` -> `user::build_image` -> the scheduler, and a tuple that
-/// grows a fourth element is exactly the kind of thing that gets destructured in
-/// the wrong order at a call site nobody re-reads.
 pub struct Loaded {
-    /// The new address space's page-table root.
     pub cr3: usize,
-    /// `e_entry`, the first instruction to run.
     pub entry: usize,
-    /// The initial `%rsp`: the word holding `argc`.
     pub rsp: usize,
-    /// The address the thread pointer (`%fs`) starts at, or 0 for an image with
-    /// no `PT_TLS`.
     pub fs_base: usize,
 }
 
-/// Round `v` up to a multiple of `a`. Not a bitmask, because `PT_TLS`'s
-/// `p_align` is only *promised* to be a power of two and a malformed image
-/// should not turn an alignment into a wild pointer.
 fn align_up(v: usize, a: usize) -> usize {
     if a == 0 {
         return v;
@@ -847,37 +609,12 @@ fn align_up(v: usize, a: usize) -> usize {
     v.div_ceil(a) * a
 }
 
-/// Lay out a thread block for `tls` and return the address of its thread-control
-/// block, which is also the value `%fs` takes.
-///
-/// The shape is fixed by the toolchain, not chosen here. A statically linked
-/// image addresses its `__thread` variables as *local-exec*: `mov %fs:offset`,
-/// with a negative offset measured from the thread pointer, which the linker
-/// computed assuming the thread pointer sits at the top of the thread-local
-/// block. So the block must be laid out with its data at the bottom and the
-/// thread-control block immediately above, and `%fs` must point at the top --
-/// `tls_base + mem_sz == fs_base` exactly. mlibc's own dynamic loader builds
-/// the same shape in `allocateTcb`, and mlibc's `get_current_tcb` is a bare
-/// `mov %fs:0`, so there is no second opinion available at run time.
-///
-/// That is also why the image's own `.tbss` is not used in place. It is the
-/// right size, but it sits at the bottom of the image's writable segment with
-/// the program's own `.bss` directly above it, so a thread-control block placed
-/// there would overwrite the program's data. The block is therefore relocated
-/// into fresh pages, with the image's initialized `.tdata` copied in.
-///
-/// Returns 0 when the image has no `PT_TLS` at all. That is not a failure: an
-/// image with no thread-local variables has no thread pointer, and leaving `%fs`
-/// at zero says so. mlibc's `this_tid` copes with it by refusing to read a
-/// thread-control block it knows is not there.
 fn map_thread_block(
     aspace: &mut vmm::AddressSpace,
     tls: &Tls,
     image_name: &str,
 ) -> Result<usize, i64> {
     // One alignment to satisfy both, so the block's data starts aligned *and* the
-    // thread-control block above it is aligned. mlibc's `allocateTcb` does the
-    // same thing and calls it `alignOverhead`.
     let overhead = TCB_ALIGN.max(tls.align);
     let total = tls
         .mem_sz
@@ -898,8 +635,6 @@ fn map_thread_block(
             }
         };
         // SAFETY: the region is reserved for this image alone and was never
-        // reachable, so zeroing the frame before it is mapped is what makes the
-        // `.tbss` tail and the thread-control block read as zero.
         unsafe {
             core::ptr::write_bytes(phys_to_virt(phys) as *mut u8, 0, PAGE);
             aspace.map_page(
@@ -915,13 +650,7 @@ fn map_thread_block(
     let fs_base = align_up(va + tls.mem_sz, overhead);
     let tls_base = fs_base - tls.mem_sz;
 
-    // Copy the image's initialized thread-local data into place. Read through
-    // the address space rather than the file buffer: the loader has already
-    // mapped and relocated the image, and a `PT_TLS` segment's `p_offset` is not
-    // tracked here. The copy is byte-at-a-time, which is not the shape one would
-    // choose for a hot path but is the shape that cannot be wrong about page
-    // boundaries -- and it runs once per process spawn over a block that is
-    // usually well under a kilobyte.
+    // Copy the image's initialized thread-local data into place.
     for i in 0..tls.file_sz {
         let src = tls.vaddr + i;
         let Some((phys, _)) = aspace.translate(src) else {
@@ -948,12 +677,6 @@ fn map_thread_block(
     Ok(fs_base)
 }
 
-/// Load embedded ELF `img` into a fresh address space, ready to jump to
-/// `e_entry` with `%rsp` pointing at the staged `argc`. Returns
-/// `(cr3, entry, rsp)`.
-///
-/// `args`/`env` become the process's `argv`/`envp` on the initial stack, so a
-/// libc-based program discovers them the usual way.
 pub fn load(
     img: &[u8],
     stack_base: usize,
@@ -966,8 +689,6 @@ pub fn load(
     let mut phdrs = parse_phdrs(img, &h).ok_or(ENOEXEC)?;
 
     // The ELF identity and program headers may live in a file page before the
-    // first PT_LOAD (our linker script starts it at file offset PAGE). Map
-    // that lead-in so AT_PHDR points at real memory, like the Linux loader.
     let first = phdrs.segs[0];
     if first.file_off > 0 && first.file_off <= PAGE {
         phdrs.segs.insert(
@@ -1014,24 +735,6 @@ pub fn load(
     }
 
     // Every segment's contents are checked against the image after mapping.
-    //
-    // A copy that reports having run and left the wrong bytes behind is the
-    // worst kind of failure, and it is invisible to everything else: the image
-    // links, every symbol resolves, the program runs, and the wrong bytes turn
-    // up as a program reading numbers that mean nothing -- which is how the X
-    // keyboard database came to report a file count of 229966 where the file
-    // said 296, and the X server then reported a missing data package it had.
-    //
-    // The comparison runs three whole pages per segment -- the first, one in the
-    // middle, and the last -- rather than sampling individual bytes, because the
-    // offset into the file has to be computed from the segment's base and a
-    // page-aligned address is what `translate` takes.
-    //
-    // It runs once the whole image is mapped and *before* any relocation, which
-    // is the only point at which "what is in memory" and "what is in the file"
-    // are the same question. A `.got` slot legitimately differs after
-    // `R_X86_64_RELATIVE` has filled it in, so a check placed after relocation
-    // reports every one of them as a mismatch and says nothing.
     for s in segs.iter() {
         if s.file_sz < PAGE {
             continue;
@@ -1048,10 +751,6 @@ pub fn load(
             };
             let dst = phys_to_virt(pp) as *const u8;
             // `off` is measured from the start of the segment; `dst` is the frame
-            // for the page at `v`, which is the page containing `s.vaddr + off`.
-            // The offset within that page is `s.vaddr + off - v`, and getting
-            // that conversion wrong makes the read land in a neighbouring frame
-            // -- which reports a correct loader as corrupting every segment.
             let within = s.vaddr + lo - v;
             for off in lo..hi {
                 let got = unsafe { core::ptr::read_volatile(dst.add(off - lo + within)) };
@@ -1071,19 +770,6 @@ pub fn load(
     }
 
     // Dynamic linking, when there is any to do.
-    //
-    // A `PT_DYNAMIC` table is a description of a dynamic section, so an image
-    // with no dynamic section has none, and requiring one rejected every
-    // `ET_EXEC` program linked statically. That is not a hypothetical: a
-    // fully linked non-PIE image has its addresses already final and has
-    // nothing left to say about them, so the absence is the correct encoding
-    // rather than a truncated one. The loader's own `parse_dynamic` already
-    // treats "no relocations" as a valid answer and returns zero of them; it
-    // was only the caller's refusal to look that made this fatal, and the
-    // refusal reported a file that could not execute rather than a file with
-    // nothing to relocate.
-    //
-    // So the table is optional and its absence is simply zero relocations.
     let nrel = match phdrs.dynamic_file {
         Some(off) if off + 16 <= img.len() => {
             relocate(&aspace, img, &segs, off, tls.map_or(0, |t| t.mem_sz))?
@@ -1093,8 +779,6 @@ pub fn load(
     };
 
     // Thread block, before the stack: an image with thread-local variables needs
-    // `%fs` pointing at a real block from its very first instruction, and the
-    // libc's entry code reads it before it has allocated anything for itself.
     let fs_base = match tls {
         Some(t) => map_thread_block(&mut aspace, &t, image_name)?,
         None => 0,
@@ -1106,11 +790,7 @@ pub fn load(
         let phys = match pmm::alloc_frame() {
             Some(p) => p,
             None => {
-                // The image mapped, then the stack did not. That ordering is
-                // informative: the stack is allocated last, so this is what a
-                // nearly-full allocator looks like rather than an image that is
-                // too big. Both are "out of memory" and neither is fixable by
-                // making the program smaller.
+                // The image mapped, then the stack did not.
                 let (used, total) = pmm::stats();
                 crate::log::kwarn!(
                     "elf: no frame for the user stack (page {}/{}), pmm {used}/{total}",
@@ -1132,8 +812,6 @@ pub fn load(
     }
 
     // AT_PHDR: the phdr table sits at file offset `h.phoff`, which the lead-in
-    // (or the first load, for ET_EXEC-style gaps of zero) maps to a vaddr we
-    // can hand the process.
     let ph_vaddr = {
         let lead = segs[0];
         lead.vaddr + (h.phoff.saturating_sub(lead.file_off))

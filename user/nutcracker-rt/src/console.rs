@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
-//
-// Serial console logging for ring-3 programs. Everything funnels through the
-// kernel's `DEBUG_WRITE` syscall so it shows up on the same serial line.
+// Serial console logging for ring-3 programs.
 
 use core::fmt::{self, Write};
 
@@ -25,9 +23,6 @@ pub fn write_fmt(args: fmt::Arguments) {
 }
 
 /// Line buffer for `println!`: accumulates one whole line so it reaches the
-/// console in a single `DEBUG_WRITE`. Without this, `fmt::Write` fragment
-/// calls issue one syscall each and another process's output can be scheduled
-/// in the middle of our line.
 pub struct LineFmt<'a> {
     buf: &'a mut [u8],
     len: usize,

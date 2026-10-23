@@ -1,49 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 Harsh Nikarsa */
 
-/*
- * getty -- prompt for a login on a terminal, authenticate, run a shell, repeat.
- *
- * Why this is a program rather than a line in the installer, and why it is C:
- *
- * The installer is Rust, and the Rust programs in this tree do not link mlibc --
- * they use rust-embedded's freestanding `std` and reach the kernel through
- * `nutcracker-rt`. So a Rust getty would have to parse `/etc/passwd` itself and
- * reimplement `crypt(3)`, which is exactly the code this tree now gets from
- * mlibc and verifies against a reference implementation. Writing it in C means
- * the login path uses the same passwd parsing and the same password hashing as
- * everything else on the system, and there is one implementation of each rather
- * than two that can disagree.
- *
- * Why it exists at all, since a shell works without it:
- *
- * A terminal that goes straight to a shell has no session. Nothing records who
- * is using it, nothing sets a uid, nothing gives the shell a home directory or a
- * login shell, and when the shell exits the terminal is simply dead. A getty
- * gives each use of a terminal an identified user: it authenticates against the
- * passwd database, drops privileges to that user, establishes the session, and
- * on logout returns to a prompt instead of to nothing.
- *
- * It does not make the system safe against someone at the keyboard. It makes the
- * *identity* real: every session has a uid, and the credential checks in the
- * kernel are enforced against it.
- *
- * The flow, once per session:
- *
- *   prompt -> read user -> prompt for password with echo off -> crypt and
- *   compare -> on success setgid/setuid to that user, set HOME/USER/SHELL/TERM,
- *   chdir to their home, and exec their login shell -> when it exits, prompt
- *   again.
- *
- * The password is compared by re-deriving the hash with `crypt(3)` and comparing
- * the whole string. A partial comparison, or a length-then-content one, leaks
- * how much of a guess was right; this is the reason to use `crypt` rather than
- * anything hand-rolled.
- *
- * The one thing this cannot do is authenticate root safely. There is one user on
- * this system and its password is set during setup, so admitting root here means
- * admitting whoever types that password.
- */
+/* getty -- prompt for a login on a terminal, authenticate, run a shell, repeat. */
 
 #define _GNU_SOURCE
 
@@ -71,12 +29,7 @@
 
 static const char *motd_path = "/etc/motd";
 
-/* Read one line from the terminal, without the newline, into `buf`.
- *
- * Stops at a newline, at end of file, or when the buffer is full. A trailing
- * newline is consumed either way, so the next call does not start on the
- * remainder of an over-long line. Returns the length, or -1 on end of file with
- * nothing read. */
+/* Read one line from the terminal, without the newline, into `buf`. */
 static ssize_t read_line(char *buf, size_t size)
 {
 	size_t len = 0;
@@ -99,23 +52,13 @@ static ssize_t read_line(char *buf, size_t size)
 		len++;
 	}
 	buf[len] = '\0';
-	/* Discard the rest of an over-long line, so it is not read as the next
-	 * answer. Without this, typing one character too many makes the following
-	 * prompt read the tail of the previous line. */
+	/* Discard the rest of an over-long line, so it is not read as the next */
 	while ((n = read(0, &buf[0], 1)) > 0 && buf[0] != '\n')
 		;
 	return (ssize_t)len;
 }
 
-/* Overwrite a buffer, in a way the compiler is not allowed to skip.
- *
- * `memset` on a buffer that is dead afterwards is exactly the case C says may be
- * elided, and a password buffer is precisely such a buffer -- the one place on
- * this system where being clever about it would leave a credential in memory.
- * The volatile pointer forces the store to happen.
- *
- * mlibc has no `explicit_bzero`, which is the usual way to say this, so it is
- * spelled out rather than called. */
+/* Overwrite a buffer, in a way the compiler is not allowed to skip. */
 static void scrub(void *p, size_t n)
 {
 	volatile unsigned char *q = (volatile unsigned char *)p;
@@ -129,11 +72,7 @@ static void put(const char *s)
 	(void)ignored;
 }
 
-/* Prompt for a line with the terminal in a given echo mode.
- *
- * The terminal is put into raw-ish mode by the caller for the password and
- * restored afterwards, so a password is not stored in the scrollback of a
- * terminal that has one. */
+/* Prompt for a line with the terminal in a given echo mode. */
 static ssize_t prompt(const char *text, int echo, char *buf, size_t size)
 {
 	struct termios saved, raw;
@@ -174,15 +113,7 @@ static void show_motd(void)
 	fclose(f);
 }
 
-/* Become `pw`, then hand the terminal to its login shell.
- *
- * The order matters and is not negotiable: the group is set before the user,
- * because once the uid is dropped there is no privilege left to change the
- * group. The terminal's ownership changes with `chown` for the same reason.
- *
- * Every step that can fail is checked. A getty that ignored a failed `setuid`
- * would hand an unauthenticated caller a root shell, which is the single worst
- * thing this program could do. */
+/* Become `pw`, then hand the terminal to its login shell. */
 static int become_user(const struct passwd *pw)
 {
 	/* Supplementary groups first: this needs privilege, and it is the last
@@ -204,9 +135,7 @@ static int become_user(const struct passwd *pw)
 		return -1;
 	}
 
-	/* Confirm the drop actually took. This looks redundant and is not: it is
-	 * the difference between "setuid failed and we noticed" and "setuid failed
-	 * and we did not". */
+	/* Confirm the drop actually took. */
 	if (pw->pw_uid != 0 && (setuid(0) == 0)) {
 		fprintf(stderr, "getty: privileges were not dropped\n");
 		return -1;
@@ -223,9 +152,7 @@ static int become_user(const struct passwd *pw)
 
 static void export_env(const struct passwd *pw)
 {
-	/* An unset HOME is worse than an empty one: a program testing it for
-	 * emptiness then writes relative paths and has no way to tell. So it is set
-	 * from the passwd entry, and only skipped if that field is empty too. */
+	/* An unset HOME is worse than an empty one: a program testing it for */
 	if (pw->pw_dir && *pw->pw_dir)
 		setenv("HOME", pw->pw_dir, 1);
 	if (pw->pw_name && *pw->pw_name) {
@@ -245,35 +172,11 @@ static int login_once(void)
 	struct passwd *pw;
 	char *hash;
 
-	/* Prompt with the account field named, not the machine.
-	 *
-	 * "root login: " is what `login(1)` prints on a host whose name happens to
-	 * be `root`, and it is the form people are looking for: they want to know
-	 * *which account* they are being asked for. A prompt that only ever says
-	 * "Samsara login: " answers a question nobody asked, and tells them nothing
-	 * they can act on when they mistype the name they meant -- which is the one
-	 * moment the prompt is worth reading.
-	 *
-	 * The field is named from the passwd database, so it says what the machine
-	 * will actually accept. It is built once and reused: the name is bounded by
-	 * the line buffer, so it cannot overrun, and an account whose name does not
-	 * fit is truncated rather than refused.
-	 */
+	/* Prompt with the account field named, not the machine. */
 	{
 		static char label[MAX_LINE];
 
-		/* `getpwent` is a *cursor*, not a lookup. Each call returns the next
-		 * entry and advances an internal position, so the first call here
-		 * succeeds and every call after it returns NULL once the pass runs off
-		 * the end. That is why the prompt named the account exactly once and
-		 * then said `samsara` for the rest of the session: the fallback was not
-		 * a fallback at all, it was the cursor returning empty.
-		 *
-		 * `setpwent` rewinds that cursor, so each attempt starts at the top of
-		 * the file again. Called before every attempt rather than once, because
-		 * one call would be rewound once and then be exhausted again on the
-		 * second attempt.
-		 */
+		/* `getpwent` is a *cursor*, not a lookup. */
 		setpwent();
 		struct passwd *any = getpwent();
 		const char *acct = (any && any->pw_name) ? any->pw_name : "samsara";
@@ -288,38 +191,20 @@ static int login_once(void)
 
 	pw = getpwnam(user);
 
-	/* Name the account in the password prompt.
-	 *
-	 * The password prompt is the point at which somebody is about to type a
-	 * secret, and "Password: " on its own does not say *whose*. By then they have
-	 * typed a name and may well have mistyped it, or been interrupted, or have
-	 * come from a different machine they have just used. Saying it back is what
-	 * lets them notice before they have typed the password rather than after.
-	 *
-	 * The name cannot appear in the first prompt instead, because nobody has said
-	 * who they are yet. That one names the machine, which is what a login prompt
-	 * is for; the account appears as soon as there is one to show.
-	 */
+	/* Name the account in the password prompt. */
 	if (pw) {
 		char line[128];
 		snprintf(line, sizeof line, "Password (%s): ", pw->pw_name);
 		if (prompt(line, 0, password, sizeof password) < 0)
 			return -1;
 	} else {
-		/* The same message for "no such user" and "wrong password".
-		 * Distinguishing them would let someone enumerate the accounts on the
-		 * system, and there is nothing to learn from the difference that matters
-		 * here. */
+		/* The same message for "no such user" and "wrong password". */
 		prompt("Password: ", 0, password, sizeof password);
 		put("Login incorrect\n\n");
 		return -1;
 	}
 
-	/* An account with no password field is refused rather than admitted. An
-	 * empty field means "no password required" to `login(1)`, and that is the
-	 * right default there -- a machine nobody has set up yet. Here it would mean
-	 * anyone at the keyboard becomes that user, including root, so it is an
-	 * error to fix rather than a convenience. */
+	/* An account with no password field is refused rather than admitted. */
 	if (!pw->pw_passwd || !*pw->pw_passwd) {
 		put("This account has no password set.\n\n");
 		return -1;
@@ -343,10 +228,7 @@ static int login_once(void)
 
 	put("\n");
 
-	/* Claim the controlling terminal, so job control works: without it, ^C
-	 * cannot reach the foreground process group. Best effort -- a getty that
-	 * already owns the tty does not need to, and failing here would be no
-	 * reason to refuse an otherwise good login. */
+	/* Claim the controlling terminal, so job control works: without it, ^C */
 	ioctl(0, TIOCSCTTY, 0);
 
 	if (become_user(pw) != 0) {
@@ -357,9 +239,7 @@ static int login_once(void)
 	show_motd();
 
 	const char *shell = (pw->pw_shell && *pw->pw_shell) ? pw->pw_shell : "/bin/sh";
-	/* `exec` rather than fork: the shell inherits the terminal and the session,
-	 * and when it exits the getty's parent is told -- so a supervising getty
-	 * sees the logout instead of having to infer it. */
+	/* `exec` rather than fork: the shell inherits the terminal and the session, */
 	execl(shell, shell, (char *)NULL);
 	fprintf(stderr, "getty: cannot run %s: %s\n", shell, strerror(errno));
 	return 127;
@@ -367,29 +247,16 @@ static int login_once(void)
 
 int main(int argc, char **argv)
 {
-	/* A getty that dies on a signal leaves a terminal nobody owns. SIGHUP and
-	 * SIGINT are ignored so ^C at a login prompt does not kill it, and the
-	 * terminal is put back into a sane mode on the way out. */
+	/* A getty that dies on a signal leaves a terminal nobody owns. */
 	signal(SIGHUP, SIG_IGN);
 	signal(SIGINT, SIG_IGN);
 	signal(SIGQUIT, SIG_IGN);
 
-	/* Become a session of our own before touching the terminal. A task the
-	 * kernel spawns starts with no session and no process group, and the tty
-	 * claim below records the claimant's own ids as the terminal's session and
-	 * foreground group: claiming while they are still zero parks the whole
-	 * session in "nothing", after which bash's job-control calls fail (a
-	 * getpgid of a groupless task reads ESRCH, and the tty's session check
-	 * refuses every caller). The rule is: setsid() before the tty is made
-	 * controlling, or TIOCSCTTY fails to mean anything. Best effort: if this
-	 * task already leads a session there is nothing to fix and claiming still
-	 * goes ahead. */
+	/* Become a session of our own before touching the terminal. */
 	if (setsid() < 0)
 		fprintf(stderr, "getty: setsid: %s\n", strerror(errno));
 
-	/* `-n`/`--login` is accepted and ignored: a real getty takes it to mean
-	 * "do not prompt for a username", and this one has no autologin to offer.
-	 * Accepting it is better than refusing to start over it. */
+	/* `-n`/`--login` is accepted and ignored: a real getty takes it to mean */
 	for (int i = 1; i < argc; i++) {
 		const char *a = argv[i];
 		if (strcmp(a, "-n") == 0 || strcmp(a, "--login") == 0)

@@ -1,16 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
-//
-// Keyboard driver (endpoint 3), a boot-time server in `user/servers/`. Reads
-// keystrokes from the keyboard device node and forwards them to the console
-// server as `Notify` frames. The kernel owns the interrupt and the controller
-// port; this program is a consumer of the node, like every other reader of it -
-// which is the point, see where the node is opened.
-//
-// Its job is the layout: a keymap is configuration that changes, it lives in a
-// file this program reads, and translating against it is the reason it exists.
-// The kernel decodes *which* key was pressed; what that key means in a given
-// layout is this program's business.
+// Keyboard driver (endpoint 3), a boot-time server in `user/servers/`.
 
 #![no_std]
 #![no_main]
@@ -22,23 +12,12 @@ use nutcracker_rt::println;
 use nutcracker_rt::syscall::{self, EP_CONSOLED};
 
 /// The keyboard device, in the driver's own framing: a modifiers byte, a
-/// length, then that many characters for one keystroke. The framing is stripped
-/// before anything is forwarded -- see the unframing in the read loop below.
 const DEV_KBD: &str = "/dev/kbd0";
 
-/// "No such file or directory", as the kernel reports it. Spelled out because
-/// this is a `no_std` binary with no libc to borrow the name from, and the
-/// distinction matters: this one error means "not configured yet" and is
-/// expected, while any other means the configuration is present and being
-/// ignored.
+/// "No such file or directory", as the kernel reports it.
 const ENOENT: i64 = -2;
 
 /// One selectable layout: a 47-entry `(plain, shifted)` table in a fixed
-/// scancode order (0x02..=0x0D, 0x10..=0x1B, 0x1E..=0x29, 0x2B, 0x2C..=0x35).
-///
-/// Only ASCII is expressible here — the framebuffer console font has no
-/// Latin-1 glyphs — so the non-US variants remap letters and the punctuation
-/// that stays in ASCII.
 struct Layout {
     name: &'static str,
     map: &'static [(u8, u8)],
@@ -96,8 +75,6 @@ const US_MAP: &[(u8, u8)] = &[
 ];
 
 /// German QWERTZ (ASCII subset): Y and Z trade places; every other key is
-/// US-identical (the real German row punctuation is non-ASCII and the console
-/// font cannot render it).
 const DE_MAP: &[(u8, u8)] = &[
     (b'1', b'!'), (b'2', b'@'), (b'3', b'#'), (b'4', b'$'), (b'5', b'%'),
     (b'6', b'^'), (b'7', b'&'), (b'8', b'*'), (b'9', b'('), (b'0', b')'),
@@ -168,10 +145,6 @@ fn map_key(make: u8, layout: usize) -> Option<(u8, u8)> {
 }
 
 /// Raw key state for every decoded key: the make code (0xE0 prefix is folded
-/// into `extended`), the make/break flag and a snapshot of the modifier mask
-/// at the moment the byte was processed. These fields are the `ipc::inp::KEY`
-/// wire layout, kept as the decoded form for any future consumer; characters
-/// still reach the console through `payload`.
 #[allow(dead_code)]
 struct RawKey {
     make: u8,
@@ -346,13 +319,6 @@ fn reload_keymap() {
         Ok(0) => return,
         Ok(n) => n.min(raw.len()),
         // A missing file is the normal state of a system that has not been
-        // configured yet, and the default layout is already active, so saying
-        // so on every boot would make an ordinary first boot look broken.
-        // Silent: there is nothing for the user to do about it.
-        //
-        // Any *other* failure is not normal and is worth reporting -- a file
-        // that exists but cannot be read means the configuration is present
-        // and not being honoured, which silently ignores the user's choice.
         Err(e) if e == -ENOENT => return,
         Err(e) => {
             println!("[inputd] keymap: cannot read {}: {}", KEYMAP_CONF, e);
@@ -381,22 +347,6 @@ pub extern "C" fn _start() -> ! {
     println!("[inputd] keyboard driver online (endpoint {})", epid);
 
     // Open the keyboard, rather than claiming its interrupt.
-    //
-    // Owning the line and reading the controller port from user space is what
-    // this driver used to do, and it has exactly one property going for it: the
-    // controller is read once. Everything else about it is a cost.
-    //
-    // It makes the kernel's own keyboard driver unable to run, because a
-    // delivered line is handed to its owner and the kernel's handler is skipped
-    // so the byte cannot be read twice. So the kernel's driver is dead while
-    // this program runs, and everything published from the keyboard -- the
-    // device node a display server opens for its own keyboard -- is silent. The
-    // console types and nothing else knows a keyboard exists.
-    //
-    // Both readers are wanted, and the way to have both is for neither of them
-    // to own the hardware. The kernel reads the port once, decodes which key it
-    // was, and hands it to every reader. This program is now just another one of
-    // them, and the only thing it still owns is the layout.
     let fd = match syscall::open(DEV_KBD, syscall::O_RDONLY, 0) {
         Ok(fd) => fd,
         Err(e) => {
@@ -421,12 +371,6 @@ pub extern "C" fn _start() -> ! {
 
     loop {
         // Wait for a keystroke.
-        //
-        // A timeout rather than an unbounded wait, because this program also
-        // takes instructions over its endpoint, and the two cannot be waited
-        // on at once: blocking for a message forever means a keyboard that is
-        // quietly full is never read, and a keystroke arrives with nothing to
-        // say so. The message is the side that can afford to wait.
         match syscall::poll(&mut fds, 50) {
             Ok(n) if n > 0 => {}
             Ok(_) => {}
@@ -439,40 +383,12 @@ pub extern "C" fn _start() -> ! {
             match syscall::read(fd, &mut buf) {
                 Ok(n) if n >= 2 => {
                     // Unframe, then forward only what a terminal can read.
-                    //
-                    // `/dev/kbd0` hands out whole records, not a byte stream:
-                    //
-                    //     [0]     modifiers bitfield at press time
-                    //     [1]     payload length n
-                    //     [2..2+n] the characters for one keystroke
-                    //
-                    // The header is the driver's framing for *its* consumers and
-                    // means nothing to a terminal. Forwarding the record whole put
-                    // two bytes of framing in front of every character, so a
-                    // keystroke arrived as NUL, SOH, 'r' and the program on the
-                    // other end of the pty read that instead of 'r'.
-                    //
-                    // It fails in the most convincing way available. The pty's
-                    // line discipline echoes the input regardless of who reads it,
-                    // so the character still *appears* on screen exactly where it was
-                    // typed -- the terminal looks perfect -- while the bytes the
-                    // program actually receives carry two bytes of garbage ahead of
-                    // every one. A login prompt then took "root" to be seven
-                    // characters, none of them letters, and every attempt was
-                    // rejected and re-prompted forever. The screen showed a
-                    // perfectly working keyboard the whole time.
-                    //
-                    // A read can return several records at once, so this walks the
-                    // whole buffer rather than assuming one record per read.
                     let mut chars = [0u8; 32];
                     let mut clen = 0usize;
                     let mut off = 0usize;
                     while off + 2 <= n as usize {
                         let len = buf[off + 1] as usize;
                         // A record that claims more than was read is truncated by
-                        // the driver's own guarantee that reads return whole
-                        // records; stopping here leaves the rest for the next read
-                        // rather than walking off the end of the buffer.
                         if off + 2 + len > n as usize {
                             break;
                         }

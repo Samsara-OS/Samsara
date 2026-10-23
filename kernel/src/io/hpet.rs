@@ -2,55 +2,25 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! High Precision Event Timer (HPET) driver.
-//!
-//! The HPET is probed at its architecturally fixed address, `0xFED0_0000`
-//! (chipsets may relocate it via the ACPI HPET table; the fixed address is
-//! universal in practice and is what QEMU and every post-2006 chipset ship).
-//! Only the main counter is used here: it is a free-running monotonic clock
-//! fed at a fixed firmware-programmed frequency that Samsara reads to
-//! calibrate the TSC and (indirectly) the LAPIC timer.
-//!
-//! The register block is mapped uncached through the device MMIO window so
-//! the counter reads are never absorbed by a data cache.
 
 use crate::memory;
 use crate::sync::OnceCell;
 use core::ptr;
 
-/// Physical base of the HPET register block.
 pub const HPET_PHYS_BASE: usize = 0xFED0_0000;
-/// Bytes of register space used.
 const REGION_SIZE: usize = 0x400;
 
-/// Capability/ID register low dword: zero means no HPET is present.
 const CAP_ID: usize = 0x00;
-/// Capability/ID register high dword: main counter tick period in fs.
 const CAP_PERIOD_FS: usize = 0x04;
-/// General configuration register.
 const CFG: usize = 0x10;
-/// Configuration bit: enable the main counter.
 const CFG_ENABLE: u32 = 1 << 0;
 /// Configuration bit: legacy-replacement routing (never enabled).
 const CFG_LEGACY_ROUTE: u32 = 1 << 1;
-/// Main counter register (low dword).
-///
-/// The main counter sits at `0xF0/0xF4`, *not* at `0x20/0x24`. `0x20` is
-/// reserved on the HPET register block: the architecturally placed timer
-/// comparators start at `0x80`, and everything between is reserved.
-///
-/// Reading `0x20/0x24` returns zero on a real HPET and on QEMU, so `counter()`
-/// reported a frozen value, the liveness probe in `tsc::calibrate_via_hpet`
-/// declared a perfectly good timer stalled, and calibration fell through to the
-/// PIT -- which is where the wrong frequency came from.
 const COUNTER_LO: usize = 0xF0;
-/// Main counter register (high dword).
 const COUNTER_HI: usize = 0xF4;
 
 struct Hpet {
-    /// Mapped virtual address of the register block (kept as `usize` so the
-    /// struct stays `Send + Sync` for `OnceCell`).
     base: usize,
-    /// Main counter tick period in femtoseconds.
     period_fs: u128,
 }
 
@@ -68,8 +38,6 @@ impl Hpet {
         unsafe { ptr::write_volatile((self.base as *mut u32).add(offset / 4), value) }
     }
 
-    /// Snapshot the 64-bit main counter, compensating for rollover of the
-    /// low dword between the two reads.
     fn counter(&self) -> u64 {
         loop {
             let hi = self.read32(COUNTER_HI) as u64;
@@ -82,7 +50,6 @@ impl Hpet {
         }
     }
 
-    /// Monotonic nanoseconds since the counter was enabled.
     fn nanos(&self) -> u64 {
         let ticks = self.counter() as u128;
         (ticks * self.period_fs / 1_000_000) as u64
@@ -91,12 +58,10 @@ impl Hpet {
 
 static HPET: OnceCell<Hpet> = OnceCell::new();
 
-/// True once an HPET is initialized and usable.
 pub fn available() -> bool {
     HPET.get().is_some()
 }
 
-/// Probe for, map and enable the HPET main counter.
 pub fn init() {
     if HPET.get().is_some() {
         return;
@@ -128,17 +93,14 @@ pub fn init() {
     }
 }
 
-/// Main counter tick period in femtoseconds.
 pub fn period_fs() -> u128 {
     HPET.get().map(|h| h.period_fs).unwrap_or(0)
 }
 
-/// Current free-running main counter value.
 pub fn counter() -> u64 {
     HPET.get().map(|h| h.counter()).unwrap_or(0)
 }
 
-/// Monotonic nanoseconds since the HPET counter was enabled.
 pub fn nanos() -> u64 {
     HPET.get().map(|h| h.nanos()).unwrap_or(0)
 }

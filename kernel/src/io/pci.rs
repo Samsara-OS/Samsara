@@ -15,57 +15,36 @@ const PCI_CAP_ID_MSI: u8 = 0x05;
 const PCI_CAP_ID_MSIX: u8 = 0x11;
 const PCI_CAP_ID_PCIE: u8 = 0x10;
 
-/// PCI class codes
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
 pub enum PciClass {
     /// Non-volatile memory controller (NVMe) mass-storage class.
     Nvme = 0x0108,
-    /// Device whose class code is not classified by [`PciClass`].
     Unknown = 0xFFFF,
 }
 
-/// A PCI device discovered during bus enumeration.
 #[derive(Debug, Clone)]
 pub struct PciDevice {
-    /// Bus/device/function address of this device.
     pub addr: PciAddress,
-    /// Device vendor identifier from config space.
     pub vendor_id: u16,
-    /// Device identifier from config space.
     pub device_id: u16,
-    /// PCI base class/subclass code.
     pub class_code: u16,
-    /// PCI subclass code.
     pub subclass: u8,
-    /// Programming interface byte from config space.
     pub prog_if: u8,
-    /// Revision ID byte from config space.
     pub revision: u8,
-    /// Base address registers `BAR0`..`BAR5`.
     pub bar: [u64; 6],
-    /// Probed size (bytes) of each base address register.
     pub bar_size: [u64; 6],
-    /// Legacy interrupt line read from config space.
     pub irq_line: u8,
-    /// Legacy interrupt pin read from config space.
     pub irq_pin: u8,
-    /// Raw capability list discovered during enumeration.
     pub capabilities: Vec<PciCapability>,
-    /// Config-space offset of the MSI capability, if present.
     pub msi_cap_offset: Option<u8>,
-    /// Config-space offset of the MSI-X capability, if present.
     pub msix_cap_offset: Option<u8>,
-    /// Config-space offset of the PCIe capability, if present.
     pub pcie_cap_offset: Option<u8>,
 }
 
-/// A single entry of a PCI capability list.
 #[derive(Debug, Clone, Copy)]
 pub struct PciCapability {
-    /// Capability identifier (see `PCI_CAP_ID_*`).
     pub cap_id: u8,
-    /// Config-space offset of this capability.
     pub offset: u8,
 }
 
@@ -100,12 +79,6 @@ impl PciDevice {
         outl(CONFIG_DATA, value);
     }
 
-    /// Base address of the BAR whose config word starts at `0x10 + index*4`,
-    /// with type flags stripped: the low nibble of a memory BAR holds decode
-    /// mode bits, not address bits — leaving them in put one device's register
-    /// map four bytes past its true base, and the 64-bit upper half of the
-    /// address lives in the *next* config word, which is not a BAR of its own.
-    /// Returns the address and whether this BAR spans the next config word.
     fn bar_address(&self, index: usize) -> (u64, bool) {
         let offset = 0x10 + index * 4;
         let lo = self.read_config32(offset as u8);
@@ -121,10 +94,6 @@ impl PciDevice {
         }
     }
 
-    /// Size of the BAR starting at config word `index`, probed by the
-    /// standard mask trick. Writes `!0` into both halves of a 64-bit BAR and
-    /// restores whatever was there; a device that answers the probe finds its
-    /// config space exactly as it was.
     fn bar_probe(&mut self, index: usize) -> u64 {
         let offset = 0x10 + index * 4;
         let original = self.read_config32(offset as u8);
@@ -196,7 +165,6 @@ impl PciDevice {
 
 static PCI_DEVICES: OnceCell<Spinlock<Vec<PciDevice>>> = OnceCell::new();
 
-/// Enumerate all PCI devices on the bus.
 pub fn enumerate() -> Vec<PciDevice> {
     let mut devices = Vec::new();
     
@@ -250,8 +218,6 @@ pub fn enumerate() -> Vec<PciDevice> {
                     pci_dev.bar_size[word] = pci_dev.bar_probe(word);
                     if spans_hi {
                         // The next config word is this BAR's upper half; it
-                        // must not be re-probed as an independent BAR, or the
-                        // size probes of both halves corrupt each other.
                         word += 1;
                         pci_dev.bar[word] = 0;
                         pci_dev.bar_size[word] = 0;
@@ -263,11 +229,6 @@ pub fn enumerate() -> Vec<PciDevice> {
                 pci_dev.irq_pin = pci_dev.read_config8(0x3D);
                 
                 // The capability walk is bounded twice: config space holds at
-                // most 256 offsets, and a device that points a capability's
-                // next field back at an earlier entry would otherwise grow
-                // `capabilities` forever — the exact 256 MiB allocation
-                // failure a QEMU NVMe model exposed here. A device with a
-                // broken list is enumerated as-is, minus its untrusted tail.
                 let mut cap_ptr = pci_dev.read_config8(0x34);
                 let mut cap_seen: [bool; 256] = [false; 256];
                 while cap_ptr != 0 && cap_ptr != 0xFF && !cap_seen[cap_ptr as usize] {
@@ -299,8 +260,6 @@ pub fn enumerate() -> Vec<PciDevice> {
     devices
 }
 
-/// Scan all 256 buses/32 devices/8 functions and cache the result in the
-/// global device list.
 pub fn init() {
     let devices = enumerate();
     crate::log::kinfo!("pci: enumerated {} devices", devices.len());
@@ -319,17 +278,14 @@ pub fn init() {
     }
 }
 
-/// Snapshot of the enumerated PCI device list, if initialization has run.
 pub fn get_devices() -> Option<alloc::vec::Vec<PciDevice>> {
     PCI_DEVICES.get().map(|l| l.lock().clone())
 }
 
-/// Find the first device matching a vendor and device ID.
 pub fn find_device(vendor_id: u16, device_id: u16) -> Option<PciDevice> {
     get_devices()?.into_iter().find(|d| d.vendor_id == vendor_id && d.device_id == device_id)
 }
 
-/// Find all devices whose base class/subclass code matches `class_code`.
 pub fn find_class(class_code: u16) -> Vec<PciDevice> {
     get_devices().unwrap_or_default()
         .into_iter()
@@ -337,21 +293,18 @@ pub fn find_class(class_code: u16) -> Vec<PciDevice> {
         .collect()
 }
 
-/// Read PCI config space (32-bit)
 pub fn pci_read_config32(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
     let addr = PciAddress::new(bus, device, function);
     outl(CONFIG_ADDRESS, addr.config_addr(offset));
     inl(CONFIG_DATA)
 }
 
-/// Write PCI config space (32-bit)
 pub fn pci_write_config32(bus: u8, device: u8, function: u8, offset: u8, value: u32) {
     let addr = PciAddress::new(bus, device, function);
     outl(CONFIG_ADDRESS, addr.config_addr(offset));
     outl(CONFIG_DATA, value);
 }
 
-/// Find PCI devices by class code, mapping them to [`PciDeviceInfo`].
 pub fn pci_find_class(class_code: u16) -> alloc::vec::Vec<PciDeviceInfo> {
     let devices = get_devices().unwrap_or_default();
     devices

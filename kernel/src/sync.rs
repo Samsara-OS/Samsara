@@ -2,10 +2,6 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! Kernel synchronization primitives.
-//!
-//! These are deliberately hand-rolled so Samsara stays fully independent of
-//! external crates. Interrupt management is layered on top of these as the
-//! kernel grows; for now the spinlock is the single-core workhorse.
 
 use core::arch::asm;
 use core::cell::UnsafeCell;
@@ -19,10 +15,7 @@ pub use core::sync::atomic::AtomicUsize;
 /// Re-export of [`AtomicBool`] used by early boot code before locking exists.
 pub type SpinAtomicFlag = AtomicBool;
 
-/// Disable interrupts, returning whether they were enabled beforehand. The
-/// CPU must restore [`irq_enable`] the flag with the same answer, otherwise a
-/// lock taken from an already-interrupt-disabled context would spuriously
-/// re-enable interrupts on release.
+/// Disable interrupts, returning whether they were enabled beforehand.
 fn irq_disable() -> bool {
     let flags: u64;
     unsafe {
@@ -43,13 +36,6 @@ fn irq_enable(was_enabled: bool) {
 }
 
 /// A mutual exclusion primitive built on an atomic test-and-set spin loop.
-///
-/// The lock deliberately masks interrupts for the duration of the critical
-/// section (restoring the prior IF state on release). This single-CPU kernel
-/// has no other CPU to starve, so the only way a holder can be preempted is
-/// by a local IRQ; if an IRQ handler then re-enters the same lock it spins
-/// forever with interrupts pinned off and the original owner never resumes.
-/// Disabling interrupts inside the lock closes that deadlock class.
 pub struct Spinlock<T> {
     locked: AtomicBool,
     data: UnsafeCell<T>,

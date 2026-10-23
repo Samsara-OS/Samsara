@@ -2,37 +2,17 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! Structured kernel logging with level filtering, timestamps and colors.
-//!
-//! Output resembles the kernel ring buffer:
-//!
-//! ```text
-//! [    0.123] INFO: Samsara initialized successfully
-//! ```
-//!
-//! Each line is emitted as a single ANSI stream: the timestamp is tinted
-//! through a red-to-orange ramp so the start of every line is immediately
-//! visible, then the level tag and message are colored per level (red family
-//! for errors, yellow for warnings, green for info, cyan for debug). The same
-//! stream goes to the serial console and to the framebuffer console, which
-//! parses the SGR escapes to color each segment — dimmed timestamps and
-//! per-attribute lines are gone.
 
 use core::fmt::{self, Write as _};
 use core::sync::atomic::{AtomicU8, Ordering};
 
-/// Log severity levels, ordered from most to least urgent.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Level {
-    /// System is unusable / panic path.
     Emerg = 0,
-    /// Error conditions.
     Error = 1,
-    /// Warning conditions.
     Warn = 2,
-    /// Informational messages (default floor at boot).
     Info = 3,
-    /// Debug detail.
     Debug = 4,
 }
 
@@ -47,8 +27,6 @@ impl Level {
         }
     }
 
-    /// ANSI foreground/background escape that prefixes the level tag and
-    /// message. Bright white on red for emergencies, bright colors otherwise.
     fn ansi(self) -> &'static str {
         match self {
             Level::Emerg => "\x1b[1;97;41m",
@@ -60,16 +38,9 @@ impl Level {
     }
 }
 
-/// First hue of the timestamp ramp: a hot red.
 const TS_START: (u8, u8, u8) = (0xFF, 0x30, 0x00);
-/// Last hue of the timestamp ramp: orange.
 const TS_END: (u8, u8, u8) = (0xFF, 0xA5, 0x00);
 
-/// Color of the timestamp character at position `i` of `len`.
-///
-/// The ramp goes from [`TS_START`] (red) to [`TS_END`] (orange) across the
-/// line's opening `[    0.000]`, so the reader's eye always lands on the start
-/// of each log line.
 fn timestamp_color(i: usize, len: usize) -> (u8, u8, u8) {
     if len <= 1 {
         return TS_START;
@@ -88,7 +59,6 @@ fn timestamp_color(i: usize, len: usize) -> (u8, u8, u8) {
 
 static MAX_LEVEL: AtomicU8 = AtomicU8::new(Level::Info as u8);
 
-/// Set the maximum level that will be emitted.
 pub fn init(max: Level) {
     MAX_LEVEL.store(max as u8, Ordering::Relaxed);
 }
@@ -113,8 +83,6 @@ impl fmt::Write for BufWriter<'_> {
     }
 }
 
-/// Core logging routine: one formatted, timestamped, colorized line to both
-/// consoles. Bounded buffers only — safe from exception contexts.
 pub fn log(level: Level, args: fmt::Arguments<'_>) {
     if !enabled(level) {
         return;
@@ -162,10 +130,6 @@ pub fn log(level: Level, args: fmt::Arguments<'_>) {
     let line_len = lw.pos;
 
     // The console mirrors to the serial line when the framebuffer console
-    // is detached, so writing the serial here unconditionally would double
-    // every line in exactly that state; the direct write is only needed
-    // while a framebuffer console holds the console and would swallow the
-    // line from the serial reader's point of view.
     if crate::console::active() {
         crate::io::uart::write(&line[..line_len]);
     }

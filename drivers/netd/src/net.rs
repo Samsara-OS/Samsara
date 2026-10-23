@@ -2,11 +2,6 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! Virtio-net network device driver.
-//!
-//! Mirrors the reference virtio-net driver: queue 0 receives, queue 1
-//! transmits, RX buffers are pre-submitted pages (each holding a 12-byte
-//! virtio-net header followed by the frame), and TX frames are copied into
-//! a fresh page per send.
 
 #![allow(missing_docs)]
 
@@ -23,13 +18,10 @@ use driver_common::{
 
 use crate::virtio::{DescChain, VirtioDevice, VirtQueue};
 
-/// virtio-net header is 12 bytes when VERSION_1 is negotiated.
 const VIRTIO_NET_HDR_LEN: usize = 12;
 
-/// Maximum supported frame size (standard Ethernet).
 const MAX_FRAME_LEN: usize = 1518;
 
-/// One physical page per RX descriptor, indexed by descriptor head id.
 struct RxBuf {
     phys: u64,
     pages: usize,
@@ -47,7 +39,6 @@ impl Drop for RxBuf {
     }
 }
 
-/// A TX buffer submitted to the device, awaiting completion.
 struct TxBuf {
     chain: DescChain,
     phys: u64,
@@ -60,7 +51,6 @@ impl Drop for TxBuf {
     }
 }
 
-/// A virtio-net device: two virtqueues (RX, TX) and buffer pools.
 pub struct NetDeviceInner {
     virtio: Mutex<VirtioDevice>,
     recv_queue: Arc<Mutex<VirtQueue>>,
@@ -75,7 +65,6 @@ unsafe impl Send for NetDeviceInner {}
 unsafe impl Sync for NetDeviceInner {}
 
 impl NetDeviceInner {
-    /// Create a new virtio-net device from a PCI device.
     pub fn new(pci: &crate::pci::PciDevice) -> DriverResult<Self> {
         let mut virtio = VirtioDevice::new(pci)?;
         virtio.negotiate_features()?;
@@ -126,7 +115,6 @@ impl NetDeviceInner {
         })
     }
 
-    /// Reclaim completed TX buffers.
     fn reap_tx(&self, queue: &mut VirtQueue) {
         while let Some(used) = queue.get_used() {
             queue.release_used_chain(used.chain);
@@ -138,12 +126,6 @@ impl NetDeviceInner {
         }
     }
 
-    /// One-shot datapath self-test: transmit an ARP request for the user-mode
-    /// NAT gateway (10.0.2.2), wait for the TX completion on the used ring,
-    /// then wait for the ARP reply to land on the RX ring.
-    ///
-    /// Returns (tx_completed, rx_reply). Each wait is bounded by spin
-    /// iterations; failure only affects the report line, not the boot.
     pub fn run_selftest(&self) -> (bool, bool) {
         static ARP_REQUEST: [u8; 42] = [
             // Ethernet: broadcast dst, our MAC src, ARP ethertype.

@@ -2,37 +2,13 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! AP bring-up: the trampoline blob, per-CPU execution state, the INIT/SIPI
-//! dance, and the entry point an AP lands in.
-//!
-//! The sequence, in one reading: the BSP patches a four-word parameter block
-//! into the linked `boot/ap_boot.s` blob — kernel CR3, the address of
-//! [`ap_entry`], and the per-CPU idle-stack region — reserves those low
-//! physical frames so no allocation can hand them out mid-boot, and copies
-//! the blob to physical `0x8000` (SIPI vector 8). [`wake`] then sends INIT,
-//! waits a real 10 ms — the spec's "more than 200 us" hedge leaves startup
-//! latency uncomfortably fuzzy, and the universal recipe is two SIPI rounds
-//! spaced 25 ms apart — and SIPIs vector 8, which drops the AP into the
-//! blob's 16-bit real-mode entry. The blob builds page tables, reads its own
-//! APIC id from the LAPIC's always-readable ID register, and jumps into
-//! [`ap_entry`] on the kernel page tables.
-//!
-//! [`ap_entry`] builds the AP's view of the world from static per-CPU areas:
-//! its own GDT and TSS — a single shared one is impossible the moment two
-//! CPUs differ on RSP0 or IST — the shared IDT, and a LAPIC with every local
-//! interrupt source masked. It marks itself online with a release store; the
-//! BSP pairs that with acquire loads in [`wake`]. Then it sleeps forever
-//! with interrupts open, which is where the spine leaves it: no scheduler
-//! runs on an AP yet, so there is nothing for it to do but drink IPIs.
 
 use super::{apic_id, cpu_count, index_of, APIC_ID_UNSET, MAX_CPUS};
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 extern "C" {
-    /// Start / end of the `.apboot` section (linker script). The blob is
-    /// linked in the higher half like the rest of the kernel (its LMA is
-    /// the matching low physical address); reading it in place needs only
-    /// the kernel's own mapping, which survives `vmm::init`.
+    /// Start / end of the `.apboot` section (linker script).
     static ap_boot_start: u8;
     static ap_boot_end: u8;
     /// Parameter block inside the blob; slot 0 is the kernel CR3, 1
@@ -56,15 +32,9 @@ const PARAM_STACK_SIZE: usize = 3;
 
 // --- ICR delivery-mode constants (xAPIC) ------------------------------------
 
-/// INIT delivery, level asserted. On integrated APICs (everything after the
-/// 486 era) one asserted INIT is the whole ceremony; the two-step
-/// assert/deassert dance exists only for external 82489DX units.
+/// INIT delivery, level asserted.
 const ICR_DM_INIT: u32 = 0x0000_4500;
 /// Startup IPI: the vector field carries the 4 KiB page number.
-/// STARTUP delivery, vector in bits 0-7. STARTUP is delivery mode `110`
-/// (bits 8-10 of the ICR = `6 << 8`); an earlier `0x200` constant encoded
-/// delivery mode `010` = SMI, which made each SIPI an SMI: APs entered
-/// firmware SMM and parked there, refusing every further SIPI.
 const ICR_DM_STARTUP: u32 = 0x0000_0600;
 /// SIPI vector page: `BLOB_DEST >> 12`.
 const BLOB_VECTOR: u32 = (BLOB_DEST as u32) >> 12;
@@ -79,8 +49,6 @@ type Stack = [u8; IDLE_STACK_SIZE];
 #[repr(C, align(16))]
 struct CpuArea {
     /// GDT: null | kernel code 0x08 | kernel data 0x10 | user data 0x18 |
-    /// user code 0x20 | TSS 0x28 (16 bytes) | null. Same selector topology
-    /// as the boot GDT, so the IDT's gates and `STAR` need no edit.
     gdt: [u64; 8],
     /// The TSS the 0x28 descriptor names.
     tss: crate::interrupts::gdt::TaskStateSegment,
@@ -99,17 +67,6 @@ static mut CPU_AREAS: [CpuArea; MAX_CPUS] = [const { CpuArea::new() }; MAX_CPUS]
 static mut IDLE_STACKS: [Stack; MAX_CPUS] = [[0; IDLE_STACK_SIZE]; MAX_CPUS];
 
 /// Raw pointer to CPU `idx`'s per-CPU TSS.
-///
-/// The scheduler writes RSP0/io-bitmap on its *own* CPU's TSS; CPU 0 has no
-/// area of its own (it runs the boot GDT built in `interrupts::init`), whose
-/// static is handed to it by `set_rsp0`'s dispatch — this accessor therefore
-/// covers indexes `1..MAX_CPUS` only.
-///
-/// # Safety
-/// The TSS is plain memory; concurrent CPU access is by construction only to
-/// each CPU's own slot. The returned pointer is only embedded in GDT setup
-/// and scheduler bookkeeping, so no serialization is needed beyond the IF=0
-/// the callers run in.
 pub fn cpu_tss(idx: usize) -> *mut crate::interrupts::gdt::TaskStateSegment {
     debug_assert!(idx > 0, "cpu 0 owns the boot GDT's static TSS");
     // SAFETY: static cell, read-only use as a raw pointer to its field.
@@ -133,8 +90,6 @@ pub(crate) fn online(index: usize) -> bool {
 // -- bring-up ----------------------------------------------------------------
 
 /// Copy the trampoline to its SIPI page and fill in the parameter block.
-///
-/// Returns the number of APs provisioned, all of them on success.
 pub fn prepare(ap_count: usize) -> usize {
     // SAFETY: single BSP thread; every AP is still parked, so these statics
     // have exactly one writer.
@@ -144,11 +99,6 @@ pub fn prepare(ap_count: usize) -> usize {
         let size = end - start;
         let code_page = &ap_boot_pml4 as *const u8 as usize - start;
         // The blob lives in the kernel image; nothing at 0x8000 needs a
-        // fresh PMM grant — `pmm::init` already reserves the whole first
-        // MiB (IVT/BDA/EBDA/loader remnants), which is where the SIPI page
-        // sits. These asserts pin the *layout* the trampoline hardwires:
-        // its CR3 load names `BLOB_DEST + 0x1000` as the PML4, so the code
-        // page and the table positions cannot drift unnoticed.
         assert!(code_page == 0x1000, "apboot pml4 drifted to +{:#x}, trampoline expects +0x1000", code_page);
         assert!(
             size <= BLOB_RESERVE_BYTES,
@@ -181,11 +131,7 @@ pub fn prepare(ap_count: usize) -> usize {
             crate::interrupts::gdt::build_cpu_gdt(&mut (*area).gdt, tss_addr);
         }
 
-        // Copy the blob to its SIPI page. The source is the blob's own
-        // higher-half kernel-image address — it is legal kernel memory and
-        // needs no phys-map translation: `phys_to_virt(start)` on a kernel
-        // virtual address produces nonsense (it re-adds the physmap base on
-        // top of a base that is already a virtual offset).
+        // Copy the blob to its SIPI page.
         let dest = crate::memory::phys_to_virt(BLOB_DEST) as *mut u8;
         let src = start as *const u8;
         core::ptr::copy_nonoverlapping(src, dest, size);
@@ -244,10 +190,6 @@ fn wait_ms(ms: u64) {
 }
 
 /// The AP's landing point in the kernel.
-///
-/// # Safety
-/// Called only by the trampoline; `rsp` sits at this CPU's idle stack top
-/// and `edi` carries its APIC id.
 unsafe extern "C" fn ap_entry(apic_id: u8) -> ! {
     // A CPU the table does not name cannot proceed: touching a shared
     // structure would scribble over another core's state. Sleep instead.
@@ -258,14 +200,6 @@ unsafe extern "C" fn ap_entry(apic_id: u8) -> ! {
     };
 
     // ---- per-CPU execution state --------------------------------------
-    //
-    // The trampoline left this core running on the *blob's* GDT (selector
-    // 0x08, flat cache); that descriptor still describes the current CS even
-    // after `lgdt` — the hidden cache survives until the segment itself is
-    // reloaded — so the sequence below is the far-return CS reload first,
-    // the data segments, then the TSS. Every lookup after this lands in this
-    // CPU's GDT, because descriptor tables that describe more than one
-    // core's state stop meaning anything the moment two cores disagree.
     unsafe {
         let area = &raw mut CPU_AREAS[idx];
         let gp = PseudoDescriptor {
@@ -329,10 +263,6 @@ unsafe extern "C" fn ap_entry(apic_id: u8) -> ! {
 }
 
 /// `lgdt`/`lidt` operand layout (also how `idt::load` and `gdt::init` build
-/// theirs). The base sits at offset *2*, right after `limit`; an `align(8)`
-/// would pad it to offset 8 and make every AP load its per-CPU GDT with a
-/// garbage base -- the far-return reload then #GP-s itself into a triple
-/// fault.
 #[repr(C, packed(2))]
 struct PseudoDescriptor {
     limit: u16,

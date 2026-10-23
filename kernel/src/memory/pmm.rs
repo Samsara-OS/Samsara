@@ -7,17 +7,12 @@
 use super::{MemRegion, RegionKind, MAX_MANAGED_PHYS};
 use crate::sync::{OnceCell, Spinlock};
 
-/// Page/frame size in bytes.
 pub const FRAME_SIZE: usize = 4096;
 
 struct FrameAllocator {
-    /// Bitmap storage (physical-mapped), one bit per managed frame.
     bitmap: &'static mut [u8],
-    /// Number of frames covered by the bitmap.
     total_frames: usize,
-    /// Frames currently allocated.
     used_frames: usize,
-    /// Scan hint to keep allocations roughly front-to-back.
     hint: usize,
 }
 
@@ -68,14 +63,6 @@ impl FrameAllocator {
             return None;
         }
         // One rotation-invariant pass over the bitmap, starting at the
-        // allocation hint. A workload that allocates and frees the same
-        // window over and over — the per-transfer DMA buffers of a storage
-        // driver are exactly that — then reuses its just-freed block on the
-        // next call, instead of re-testing every frame below the hint on a
-        // scan that always started at zero: a full 262k-frame sweep per
-        // transfer, which under emulation alone is minutes per file read.
-        // Windows that would run past the end of the bitmap are skipped:
-        // contiguous physical memory cannot wrap the region it lives in.
         'search: for skip in 0..total {
             let base = (self.hint + skip) % total;
             if base + count > total {
@@ -103,8 +90,6 @@ impl FrameAllocator {
         self.clear(index);
         self.used_frames -= 1;
         // A freed frame is the most attractive place for the next search to
-        // start whenever it sits below the current hint; skewed this way the
-        // hint tends to hover over the densest churn region of the map.
         if index < self.hint {
             self.hint = index;
         }
@@ -113,10 +98,6 @@ impl FrameAllocator {
 
 static PMM: OnceCell<Spinlock<FrameAllocator>> = OnceCell::new();
 
-/// Initialize the frame allocator from the firmware memory map.
-///
-/// `kernel_start`/`kernel_end` delimit the loaded kernel image in physical
-/// memory and are permanently reserved, along with the bitmap itself.
 pub fn init(regions: &[MemRegion], kernel_start: usize, kernel_end: usize) {
     // Clamp every usable region to what the current physical map addresses.
     let mut usable: [(u64, u64); 16] = [(0, 0); 16];
@@ -184,12 +165,6 @@ pub fn init(regions: &[MemRegion], kernel_start: usize, kernel_end: usize) {
         guard.mark_range(kernel_start, kernel_end - kernel_start);
         guard.mark_range(bitmap_phys, bitmap_size);
         // The bootloader's Multiboot2 modules: the root filesystem archive
-        // lives here, and its pages are only read -- every frame in them is
-        // reserved at least until `bootfs` has copied the archive into the
-        // ramfs, which is the only consumer. Handing these frames out was a
-        // silent corruption: the PMM saw ordinary free RAM, and the first
-        // heap/paging allocation landed partway through the tar, which then
-        // failed its header checksum halfway through the boot.
         for module in super::boot_modules().iter().flatten() {
             guard.mark_range(module.start as usize, module.length as usize);
             crate::log::kdebug!(
@@ -216,7 +191,6 @@ fn lock() -> crate::sync::SpinlockGuard<'static, FrameAllocator> {
     }
 }
 
-/// Allocate one physical frame, returning its physical address.
 pub fn alloc_frame() -> Option<usize> {
     let mut a = lock();
     match a.alloc() {
@@ -230,29 +204,23 @@ pub fn alloc_frame() -> Option<usize> {
     }
 }
 
-/// Allocate `count` contiguous frames, returning the first physical address.
 pub fn alloc_contiguous(count: usize) -> Option<usize> {
     lock().alloc_contiguous(count)
 }
 
-/// Return a previously allocated frame to the pool.
 pub fn free_frame(phys: usize) {
     lock().free(phys);
 }
 
-/// Snapshot of allocator statistics: `(total, used)` frame counts.
 pub fn stats() -> (usize, usize) {
     let g = lock();
     (g.total_frames, g.used_frames)
 }
 
-/// Allocate physically contiguous pages for DMA.
-/// Returns the physical address of the first page.
 pub fn alloc_dma_pages(pages: usize) -> Option<u64> {
     alloc_contiguous(pages).map(|p| p as u64)
 }
 
-/// Free DMA pages previously allocated with `alloc_dma_pages`.
 pub fn free_dma_pages(phys: u64, pages: usize) {
     let start = phys as usize;
     for i in 0..pages {

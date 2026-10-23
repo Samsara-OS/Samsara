@@ -2,41 +2,15 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! Entropy for `getrandom(2)`.
-//!
-//! This is deliberately the most cautious thing in the tree, because the
-//! failure mode of getting it wrong is silent and severe: a program that asks
-//! for random bytes and gets predictable ones builds session tokens, temp-file
-//! names and hash seeds on them, and nothing reports an error. A stub that
-//! returns `ENOSYS` is strictly safer than a generator that is not actually
-//! random, so that is what this falls back to.
-//!
-//! Sources, in order of preference:
-//!
-//!   1. **RDSEED / RDRAND.** A hardware entropy generator with its own health
-//!      test. This is the only source here that is a real entropy source rather
-//!      than a physical measurement, and it is what a machine with it should
-//!      use. Availability comes from CPUID, never from assuming.
-//!   2. **HPET jitter.** The HPET is a free-running counter on its own clock
-//!      domain, sampled around a variable busy-wait. The spread comes from
-//!      interrupt and bus timing rather than from the instruction stream, which
-//!      is what makes it more than a PRNG with a constant seed. It is *not*
-//!      cryptographically strong and is documented as such.
-//!
-//! The pool is hashed with SipHash-1-3 between fills, so callers never see raw
-//! counter values and successive requests do not correlate.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Whether the CPU has a hardware entropy instruction we may use.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
-    /// `RDSEED` (16 bytes, own health test).
     RdSeed,
-    /// `RDRAND` (64 bits, no health test of its own).
     RdRand,
-    /// Measured jitter from a free-running counter. Not a true entropy source.
     Jitter,
-    /// Nothing usable; callers get `ENOSYS`.
     None,
 }
 
@@ -44,12 +18,6 @@ static SOURCE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(
 static POOL: AtomicU64 = AtomicU64::new(0);
 static POOL_SEED: AtomicU64 = AtomicU64::new(0);
 
-/// `cpuid(leaf, subleaf)` -> `(eax, ebx, ecx, edx)`.
-///
-/// `core::arch::__cpuid_count` rather than hand-written asm: `ebx` is the PIC
-/// register on x86-64 and LLVM refuses to name it as an asm operand, so the
-/// intrinsic's internal push/pop is the way to read it without fighting the
-/// compiler.
 fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
     // SAFETY: `cpuid` is side-effect free apart from its outputs, and the
     // intrinsic handles the `rbx` save/restore.
@@ -57,7 +25,6 @@ fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
     (r.eax, r.ebx, r.ecx, r.edx)
 }
 
-/// Probe once for the best available source.
 fn source() -> Source {
     let cached = SOURCE.load(Ordering::Relaxed);
     if cached != 0xff {
@@ -69,14 +36,10 @@ fn source() -> Source {
         };
     }
     // CPUID leaf 0 gives the highest supported leaf; asking for a leaf the CPU
-    // does not implement returns whatever it *does* implement, so the bound has
-    // to be checked before trusting a feature bit from a high leaf.
     let (max_leaf, _, _, _) = cpuid(0, 0);
     let mut found = Source::None;
     if max_leaf >= 7 {
-        // RDSEED: leaf 7, subleaf 0, EBX bit 18. Preferred: it has its own
-        // health test, so a starved or failing generator says so instead of
-        // returning a biased digit.
+        // RDSEED: leaf 7, subleaf 0, EBX bit 18.
         let (_, ebx, _, _) = cpuid(7, 0);
         if ebx & (1 << 18) != 0 {
             found = Source::RdSeed;
@@ -108,20 +71,12 @@ fn source() -> Source {
     found
 }
 
-/// Draw 64 bits, or `None` if this attempt failed.
-///
-/// An entropy instruction can legitimately report failure -- RDSEED when its
-/// health test rejects the raw digit, RDRAND when a core is starved -- so a
-/// single call is not guaranteed to produce anything. The caller retries.
 fn draw() -> Option<u64> {
     match source() {
         Source::RdSeed => {
             let (lo, hi): (u64, u64);
             let ok: u32;
             // SAFETY: `rdseed` writes its two destinations and sets the carry
-            // flag on failure. It is a plain read with no memory effects, and
-            // it is only reached once CPUID has confirmed the instruction
-            // exists. `setc` needs an 8-bit destination, hence `ok: u8`.
             unsafe {
                 core::arch::asm!(
                     "rdseed {lo}",
@@ -163,26 +118,11 @@ fn draw() -> Option<u64> {
     }
 }
 
-/// One jitter sample.
-///
-/// The value that carries the uncertainty is the *interval* the sample took,
-/// not the counter's own reading: a counter is a clock, and clocks are
-/// predictable to anyone able to time one. What is not predictable to an
-/// outsider is exactly when an interrupt landed and how much work the CPU
-/// actually retired during the wait.
-///
-/// Several sources are mixed rather than one, because any single one of them
-/// repeats: a free-running counter sampled around a short spin returns the same
-/// interval every time under emulation, which is how an earlier version of this
-/// produced identical bytes on consecutive calls.
 fn jitter() -> u64 {
-    /// Incremented per draw, so two samples in the same interval still differ.
     static DRAWS: AtomicU64 = AtomicU64::new(0);
     let seq = DRAWS.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
 
-    // The pool, folded, decides how long to wait. Drawing the wait length from
-    // the pool is what keeps successive samples from being the same
-    // measurement.
+    // The pool, folded, decides how long to wait.
     let mut x = POOL.load(Ordering::Relaxed) ^ seq;
     x ^= x >> 33;
     x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
@@ -191,10 +131,7 @@ fn jitter() -> u64 {
 
     let hpet0 = crate::io::hpet::counter();
     let tsc0 = crate::io::tsc::rdtsc();
-    // Busy-wait a bounded, variable number of times. `pause` is the
-    // architectural hint for exactly this spin and lowers the memory-order cost
-    // on an SMT sibling; the bound keeps a syscall from being able to hang the
-    // machine.
+    // Busy-wait a bounded, variable number of times.
     let mut i = 0u64;
     let mut tsc1 = tsc0;
     while i < target || (tsc1.wrapping_sub(tsc0) & 0x3f) != 0 {
@@ -208,9 +145,7 @@ fn jitter() -> u64 {
     }
     let hpet1 = crate::io::hpet::counter();
 
-    // Mix the two counter *deltas* and the trip count. Deltas rather than
-    // absolute readings, because the absolute readings are shared state that
-    // any two calls can see; the deltas are what this call actually observed.
+    // Mix the two counter *deltas* and the trip count.
     let dh = hpet1.wrapping_sub(hpet0);
     let dt = tsc1.wrapping_sub(tsc0);
     let mut acc = seq
@@ -226,10 +161,6 @@ fn jitter() -> u64 {
 /// SipHash-1-3 of `(seed, input)`, the mixing step for a hardware-free draw.
 fn siphash13(seed: u64, input: u64) -> u64 {
     // The constants and rounds are SipHash-1-3 from the reference
-    // implementation. This is not here to be a general-purpose hash: it is
-    // here because its diffusion is strong enough that leaking part of the
-    // output does not narrow the input, which a multiply-xorshift does not
-    // give for free.
     const K0: u64 = 0x736f_6d65_7073_6575;
     const K1: u64 = 0x646f_7261_6e64_6f6d;
     const K2: u64 = 0x6c79_6765_6e65_7261;
@@ -273,12 +204,6 @@ fn siphash13(seed: u64, input: u64) -> u64 {
     v0 ^ v1 ^ v2 ^ v3
 }
 
-/// Fill `out` with `out.len()` random bytes.
-///
-/// Returns `false` if no source is available, which the caller turns into
-/// `ENOSYS`. A short fill is never reported as success: a caller that asked for
-/// 32 bytes and got 8 has a buffer full of stale stack contents, which is the
-/// same problem as never filling it at all.
 pub fn fill(out: &mut [u8]) -> bool {
     if out.is_empty() {
         return true;
@@ -315,12 +240,10 @@ pub fn fill(out: &mut [u8]) -> bool {
     true
 }
 
-/// Whether a real entropy source is present, for a diagnostic.
 pub fn have_source() -> bool {
     source() != Source::None
 }
 
-/// Name of the chosen source, for a diagnostic.
 pub fn source_name() -> &'static str {
     match source() {
         Source::RdSeed => "rdseed",
@@ -330,10 +253,6 @@ pub fn source_name() -> &'static str {
     }
 }
 
-/// One-shot boot diagnostic: which source was found, and does it actually work.
-///
-/// Probing availability is not the same as producing bytes -- an RDRAND
-/// implementation can be present and starved -- so this draws once and says so.
 pub fn diag() {
     let name = source_name();
     let mut probe = [0u8; 8];

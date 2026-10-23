@@ -2,22 +2,13 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! SMP: CPU enumeration, AP bring-up, inter-processor interrupts.
-//!
-//! This is the skeleton, not the scheduler: the BSP runs all tasks, APs come
-//! up, take IPIs, and halt. What this module establishes is the parts
-//! everything later grows on — knowing which CPUs exist (ACPI MADT), a way to
-//! start them (INIT-SIPI into the `boot/ap_boot.s` trampoline), a per-CPU
-//! stack/GDT/TSS identity, cross-core interrupt delivery, and a TLB-shootdown
-//! IPI whose acknowledgment proves it arrived.
 
 pub mod ipi;
 pub mod startup;
 
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
-/// Largest CPU count the kernel's static tables cover. A `-smp` beyond this
-/// truncates rather than corrupts: extra MADT entries are ignored and a
-/// warning says so.
+/// Largest CPU count the kernel's static tables cover.
 pub const MAX_CPUS: usize = 8;
 
 /// Sentinel APIC id for a table slot no CPU occupies.
@@ -55,14 +46,6 @@ pub fn online(index: usize) -> bool {
 }
 
 /// Index of the scheduler slot physically executing this code.
-///
-/// Every CPU answers by reading its own LAPIC ID (fixed MMIO, no shared
-/// state) and looking it up in the MADT-discovered id table. That read is
-/// authoritative from task context and from interrupt handlers alike — both
-/// are exactly "executing now" — and costs one local MMIO access per switch
-/// or tick rather than any per-CPU shadow that would need an invariant to
-/// maintain. Before the LAPIC is enabled the read returns the reset id (0),
-/// which maps to the BSP's slot 0; also correct.
 pub fn this_cpu() -> usize {
     let id = crate::interrupts::apic::local_id();
     index_of(id).unwrap_or(0)
@@ -127,8 +110,6 @@ pub fn init(info: &crate::multiboot2::BootInfo) {
     }
     crate::log::kinfo!(
         // Say how many cores actually came up: a MADT with silent APs does
-        // not make `1 + woke` wrong, and `count` would claim cores the
-        // machine does not have.
         "smp: {} cpus online ({} ap{}, bsp apic id {})",
         1 + woke,
         woke,
@@ -139,31 +120,12 @@ pub fn init(info: &crate::multiboot2::BootInfo) {
     ipi::self_test();
 }
 
-// ---------------------------------------------------------------------------
 // ACPI table walking
-// ---------------------------------------------------------------------------
-//
-// One physical address to parse (the RSDP, grub's Multiboot2 tag) yields the
-// APIC (MADT) table:
-//
-//     RSDP --(rev 1: RSDT / rev 2+: XSDT)--> root system description table
-//           --(child table scan, signature "APIC")--> MADT
-//           --(type-0 / type-9 entries)--> enabled processor APIC ids
-//
-// All reads go through the physical map, which covers the first GiB; every
-// structure ACPI firmware places sits in the low megabytes, so this is a firm
-// assumption on QEMU and one that holds on PC firmware generally.
 
 mod acpi {
     use super::MAX_CPUS;
 
     /// Read a physical byte / u32 through the higher-half physical map.
-    ///
-    /// ACPI pointers are trusted only under this ceiling, which the physmap
-    /// covers; anything above would dereference unmapped (often
-    /// non-canonical) virtual memory. This is deliberately independent of
-    /// the allocator's managed-RAM cap: SeaBIOS keeps its tables near the
-    /// top of the installed RAM, which the allocator never hands out.
     const PHYS_CEIL: usize = 0x1_0000_0000; // 4 GiB
 
     #[inline]
@@ -204,13 +166,8 @@ mod acpi {
     }
 
     /// CPUs (enabled APIC ids) named by the MADT found via `rsdp`.
-    ///
-    /// Returns how many were written into `out`.
     pub fn processor_list(rsdp: u64, out: &mut [u8; MAX_CPUS]) -> usize {
         // Every structure ACPI firmware names sits in the low megabytes and
-        // our physical map covers the first GiB only. An address above that
-        // is never valid — refusing it turns what would be a non-canonical
-        // (=> #GP) dereference into a quiet "no SMP" log line.
         if rsdp == 0 || rsdp as usize >= PHYS_CEIL {
             return 0;
         }
@@ -224,9 +181,7 @@ mod acpi {
             return 0;
         }
         let revision = byte(rsdp as usize + 15);
-        // rev 1: 20 bytes, checksum at 10. rev 2: 36 bytes with a second
-        // checksum at 32. One sum over the whole structure fails on a
-        // truncated or mistyped pointer in either shape.
+        // rev 1: 20 bytes, checksum at 10.
         let span = if revision >= 2 { 36usize } else { 20usize };
         if !checksum_ok(rsdp as usize, span) {
             crate::log::kdebug!("smp: rsdp rev {} checksum failed", revision);

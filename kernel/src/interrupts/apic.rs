@@ -2,16 +2,6 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! Local APIC driver.
-//!
-//! Brings the local APIC up out of its power-on "inactive" state, software
-//! enables it, masks every LVT source, calibrates the timer bus frequency
-//! against the (already calibrated) TSC, and then programs the LAPIC timer as
-//! the kernel's periodic tick source at [`crate::time::TIMER_HZ`].
-//!
-//! Once `online()`, all interrupt acknowledgement flows through the LAPIC's
-//! EOI register: fixed-delivery IOAPIC redirections are releveled by the
-//! LAPIC EOI broadcast, so device EOI is a single register write regardless
-//! of which line fired.
 
 use crate::memory;
 use crate::time;
@@ -29,26 +19,16 @@ const APIC_BASE_MASK: u64 = 0x0000_000F_FFFF_F000;
 
 // --- Local APIC register offsets ------------------------------------------
 
-/// Local APIC ID register.
 const REG_ID: usize = 0x20;
-/// Local APIC version register (`VER`).
 const REG_VER: usize = 0x30;
-/// Task priority register.
 const REG_TPR: usize = 0x80;
-/// End-of-interrupt register.
 const REG_EOI: usize = 0xB0;
-/// Logical destination register.
 const REG_LDR: usize = 0xD0;
-/// Destination format register.
 const REG_DFR: usize = 0xE0;
-/// Spurious interrupt vector register (`SVR`).
 const REG_SVR: usize = 0xF0;
-/// Error status register.
 const REG_ESR: usize = 0x280;
-/// Interrupt command register (low/high).
 const REG_ICR_LO: usize = 0x300;
 const REG_ICR_HI: usize = 0x310;
-/// LVT entries.
 const REG_LVT_CMCI: usize = 0x2F0;
 const REG_LVT_TIMER: usize = 0x320;
 const REG_LVT_THERMAL: usize = 0x330;
@@ -56,37 +36,26 @@ const REG_LVT_PERF: usize = 0x340;
 const REG_LVT_LINT0: usize = 0x350;
 const REG_LVT_LINT1: usize = 0x360;
 const REG_LVT_ERROR: usize = 0x370;
-/// Timer registers.
 const REG_TIMER_ICR: usize = 0x380;
 const REG_TIMER_CCR: usize = 0x390;
 const REG_TIMER_DCR: usize = 0x3E0;
 
-/// Spurious-interrupt vector installed in `SVR`; the handler at IDT `0xFF`.
 const SPURIOUS_VECTOR: u32 = 0xFF;
-/// LAPIC error vector; the handler at IDT `0xFE`.
 const ERROR_VECTOR: u32 = 0xFE;
-/// Software-enable plus focus-processor-check disable bits for `SVR`.
 const SVR_ENABLE: u32 = 1 << 8;
 
-/// LVT mask bit.
 const LVT_MASKED: u32 = 1 << 16;
-/// LVT timer mode: periodic.
 const LVT_TIMER_PERIODIC: u32 = 1 << 17;
 
-/// Timer divide-configurations: value -> actual divider.
 const DCR_DIV1: u32 = 0xB; //  1
 const DCR_DIV16: u32 = 0x3; // 16
 
-/// True once the LAPIC is enabled and driving EOI + the scheduler tick.
 static ONLINE: AtomicBool = AtomicBool::new(false);
 
-/// Mapped virtual base of the LAPIC register window.
 static APIC_VIRT: AtomicUsize = AtomicUsize::new(0);
 
-/// Calibrated LAPIC timer bus frequency in Hz.
 static TIMER_BUS_HZ: AtomicUsize = AtomicUsize::new(0);
 
-/// True once the LAPIC is driving interrupts.
 pub fn online() -> bool {
     ONLINE.load(Ordering::Relaxed)
 }
@@ -105,10 +74,6 @@ fn write(offset: usize, value: u32) {
     unsafe { ptr::write_volatile(base().add(offset / 4), value) }
 }
 
-/// `cpuid(leaf)` -> (eax, ebx, ecx, edx).
-///
-/// `rbx` is reserved by LLVM, so the `ebx` result is shuttled through a
-/// scratch register around the call.
 fn cpuid(leaf: u32) -> (u32, u32, u32, u32) {
     let (mut eax, mut ebx, mut ecx, mut edx): (u32, u32, u32, u32) = (0, 0, 0, 0);
     // SAFETY: cpuid is side-effect free apart from its outputs.
@@ -151,10 +116,6 @@ fn wrmsr(msr: u32, value: u64) {
     }
 }
 
-/// Detect and enable the local APIC, returning `false` when none exists.
-///
-/// Performs no calibration; call [`calibrate_and_start_timer`] afterwards to
-/// arm the scheduler tick.
 fn enable_lapic() -> bool {
     // CPUID.1:EDX bit 9 reports an on-chip APIC.
     let (_, _, _, edx) = cpuid(1);
@@ -223,10 +184,6 @@ fn enable_lapic() -> bool {
     true
 }
 
-/// Measure the LAPIC timer bus frequency in Hz using the calibrated TSC.
-///
-/// Runs the timer in a masked one-shot from a full initial count and times an
-/// observed count decrement against TSC cycles.
 fn calibrate_bus_hz() -> Option<u64> {
     let tsc_hz = tsc::hz();
     if tsc_hz == 0 {
@@ -264,8 +221,6 @@ fn calibrate_bus_hz() -> Option<u64> {
     Some(best as u64)
 }
 
-/// Full bring-up. Returns `true` when the LAPIC is software-enabled, its
-/// timer is calibrated and the periodic scheduler tick is armed.
 pub fn init() -> bool {
     if ONLINE.load(Ordering::Relaxed) {
         return true;
@@ -307,27 +262,10 @@ pub fn init() -> bool {
     true
 }
 
-/// Bring the LAPIC up on an application processor: software-enable, LVT
-/// sources masked, done. No calibration (that read the TSC against a live
-/// timer and is the BSP's job — the measured bus frequency is the same
-/// hardware clock either way) and no tick (per-CPU timers come with the
-/// scheduler; until then the APs stay silent and only take IPIs).
 pub fn ap_enable() -> bool {
     enable_lapic()
 }
 
-/// Arm this CPU's LAPIC timer as the periodic tick source.
-///
-/// The BSP runs a full calibration (TSC-measured bus frequency) in
-/// `calibrate_and_start_timer`; an AP cannot re-run that (it would need a
-/// live tick to piggy-back on), but it does not have to: the measurement is a
-/// *silicon* property of dev bus speed, and `TIMER_BUS_HZ` was stored by the
-/// BSP before the first SIPI went out. Programming the same periodic vector
-/// on every CPU means the scheduler tick (and with it slice accounting,
-/// aging and sleep wakeup) is a per-core facility — the whole point of this
-/// function.
-///
-/// Returns false (arming nothing) when the calibration has not run yet.
 pub fn ap_arm_timer() -> bool {
     let bus_hz = TIMER_BUS_HZ.load(Ordering::Acquire);
     if bus_hz == 0 {
@@ -347,14 +285,6 @@ pub fn ap_arm_timer() -> bool {
     true
 }
 
-/// Send an inter-processor interrupt. `icr_low` carries the delivery mode;
-/// [`crate::smp`] owns the mode constants so the ICR layout stays next to
-/// the users of it.
-///
-/// The ICR write is the send; reading bit 12 (delivery status) is how the
-/// sender learns the interrupt left the register. Without that wait, two
-/// sends in a row can drop the first on wedged firmware — and an IPI that
-/// silently never lands defeats every protocol built on it.
 pub fn send_ipi(target: u8, icr_low: u32) {
     write(REG_ICR_HI, (target as u32) << 24);
     write(REG_ICR_LO, icr_low);
@@ -364,12 +294,10 @@ pub fn send_ipi(target: u8, icr_low: u32) {
     }
 }
 
-/// Send end-of-interrupt to the local APIC.
 pub fn end_of_interrupt() {
     write(REG_EOI, 0);
 }
 
-/// Clear + log the LAPIC error status (called from the error vector handler).
 pub fn clear_error() {
     write(REG_ESR, 0);
     let _ = read(REG_ESR);
@@ -377,16 +305,10 @@ pub fn clear_error() {
     write(REG_LVT_ERROR, LVT_MASKED | ERROR_VECTOR);
 }
 
-/// Local APIC ID of the boot processor, the physical delivery target for the
-/// IO-APIC's redirection entries.
 pub fn local_id() -> u8 {
     (read(REG_ID) >> 24) as u8
 }
 
-/// Diagnostics for the `#GP` panic handler: the LAPIC IRR/ISR bitmaps
-/// (pending / in-service vectors), plus SVR, TPR and the error register.
-/// A stray interrupt with no IDT gate shows up here as a pending vector
-/// bit the moment the CPU tried to deliver it.
 pub(crate) fn diag_dump_vectors() {
     if !ONLINE.load(Ordering::Relaxed) {
         crate::log::kwarn!("lapic: not online, skipping vector dump");
@@ -407,7 +329,6 @@ pub(crate) fn diag_dump_vectors() {
     );
 }
 
-/// Calibrated LAPIC timer bus frequency, for diagnostics.
 pub fn timer_bus_hz() -> u64 {
     TIMER_BUS_HZ.load(Ordering::Relaxed) as u64
 }

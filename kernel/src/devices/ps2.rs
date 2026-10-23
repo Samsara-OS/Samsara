@@ -2,15 +2,11 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! i8042 PS/2 controller driver.
-//!
-//! Handles controller initialization, port enabling, device identification
-//! and the command/ACK protocol shared by both device ports.
 
 use crate::io::{inb, io_wait, outb};
 
 const STATUS: u16 = 0x64;
 const COMMAND: u16 = 0x64;
-/// Data port shared by both device channels (selection is via controller state).
 pub const DATA_PORT: u16 = 0x60;
 
 const STATUS_OUTPUT_FULL: u8 = 1 << 0;
@@ -33,31 +29,16 @@ const DEV_SET_DEFAULTS: u8 = 0xF6;
 const DEV_ENABLE_SCANNING: u8 = 0xF4;
 const DEV_DISABLE_SCANNING: u8 = 0xF5;
 
-/// ACK response byte for device commands.
 pub const RESP_ACK: u8 = 0xFA;
-/// "Resend that": the byte was not understood. Answered to a command *or* to a
-/// parameter, and answering it does not finish the command -- the device is
-/// still waiting for what it did not get, which is the part that has to be
-/// remembered. A driver that treats this as a failure and moves on leaves the
-/// device mid-command, and the next command it sends becomes this one's
-/// argument.
 pub const RESP_RESEND: u8 = 0xFE;
-/// "Resend failed": the device has given up on the byte. Distinct from RESEND
-/// because repeating it cannot help.
 pub const RESP_FAILED: u8 = 0xFC;
-/// Self-test passed.
 const RESP_SELF_TEST_OK: u8 = 0x55;
-/// First-port interface test OK.
 const RESP_PORT_OK: u8 = 0x00;
-/// Device self-test (BAT) completed successfully. A mouse sends the same byte.
 pub const RESP_BAT_OK: u8 = 0xAA;
 
-/// Which devices the controller reports.
 #[derive(Debug, Clone, Copy)]
 pub struct Detected {
-    /// A keyboard answered on the first port.
     pub keyboard: bool,
-    /// A pointing device answered on the second port.
     pub mouse: bool,
 }
 
@@ -74,19 +55,6 @@ fn wait_write() {
     }
 }
 
-/// How long to wait for a device byte, in `io_wait` ticks.
-///
-/// `io_wait` is a write to a scratch port and costs on the order of a
-/// microsecond, so this is a fraction of a second -- which sounds like a great
-/// deal for a device sitting on the same bus, and is not.
-///
-/// A PS/2 device is not answered by the same processor that wrote to it. The
-/// byte goes out through the controller, and the reply comes back whenever the
-/// device gets round to it, which on an emulated machine under a host that is
-/// itself busy is not now. A wait that is too short does not fail cleanly: it
-/// returns "nothing yet", the caller moves on, and the reply turns up a moment
-/// later as the answer to the *next* command. That is how a driver ends up
-/// convinced that a device is absent because it asked too quickly twice.
 const READ_TICKS: u32 = 200_000;
 
 fn wait_read_timeout() -> Option<u8> {
@@ -96,10 +64,7 @@ fn wait_read_timeout() -> Option<u8> {
             return None;
         }
         guard -= 1;
-        // Waiting rather than spinning. A tight spin over two port reads takes
-        // microseconds and never gives the other side a chance to be scheduled;
-        // a tick on a scratch port is a real delay on real hardware and a real
-        // yield to whatever is emulating the device underneath.
+        // Waiting rather than spinning.
         io_wait();
     }
     Some(inb(DATA_PORT))
@@ -123,15 +88,12 @@ fn write_config(cfg: u8) {
     unsafe { CONFIG_CACHE = cfg };
 }
 
-/// Send a device-level command byte to the *first* (keyboard) port and
-/// wait for its ACK. Returns false on timeout.
 pub fn device_command_first(cmd: u8) -> bool {
     wait_write();
     outb(DATA_PORT, cmd);
     matches!(wait_read_timeout(), Some(RESP_ACK))
 }
 
-/// Send a device-level command to the *second* (mouse) port.
 pub fn device_command_second(cmd: u8) -> bool {
     send_command(0xD4); // route next data byte to aux port
     wait_write();
@@ -139,61 +101,38 @@ pub fn device_command_second(cmd: u8) -> bool {
     matches!(wait_read_timeout(), Some(RESP_ACK))
 }
 
-/// Select the auxiliary port for the *next* data byte, and write that byte.
-///
-/// The split from [`device_command_second`] is the whole of what a pointing
-/// device's protocol needs: every command the mouse driver sends is a `0xD4`
-/// followed by one data byte, and the driver has to interleave its own reads of
-/// the output buffer between them. A helper that sent command and argument
-/// together could not, because the acknowledgement has to be taken before the
-/// argument goes out -- a device that receives the argument before its
-/// acknowledgement has been read has no way to pair the two replies, and the
-/// driver then reads its own acknowledgement as an identifier.
 pub fn send_to_second_port(byte: u8) {
     send_command(0xD4);
     wait_write();
     outb(DATA_PORT, byte);
 }
 
-/// Read one byte from the output buffer, or `None` if none arrives.
-///
-/// The public face of [`read_data`], under a name that says what it does with
-/// the answer: a device command's reply has to be *matched*, and a caller that
-/// cannot tell a timeout from a byte cannot do that.
 pub fn read_data_timeout() -> Option<u8> {
     wait_read_timeout()
 }
 
-/// Read one raw data byte from the first port (blocking, bounded).
 pub fn read_data() -> Option<u8> {
     wait_read_timeout()
 }
 
-/// True when the output buffer holds a byte from the auxiliary (mouse) port.
 pub fn status_is_aux() -> bool {
     inb(STATUS) & STATUS_AUX_DATA != 0
 }
 
-/// True when the output buffer has data waiting.
 pub fn status_has_output() -> bool {
     inb(STATUS) & STATUS_OUTPUT_FULL != 0
 }
 
-/// Drain any stale bytes from the output buffer.
 fn flush_output() {
     while status_has_output() {
         let _ = inb(DATA_PORT);
     }
 }
 
-/// Drain any stale bytes from the output buffer (public: used before
-/// unmasking the keyboard IRQ line so a byte left over from boot-time
-/// probing cannot hold the line asserted and swallow every later edge).
 pub fn flush_input() {
     flush_output();
 }
 
-/// Initialize the controller; returns what was detected on each port.
 pub fn init() -> Detected {
     flush_output();
 
@@ -233,8 +172,6 @@ pub fn init() -> Detected {
     let keyboard = probe_keyboard();
 
     // Some controllers answer the final enable command only after our last
-    // read drained; re-check briefly so no late ACK is left behind to wedge
-    // the IRQ line once a driver binds it.
     for _ in 0..3 {
         io_wait();
         flush_output();
@@ -284,13 +221,10 @@ fn probe_keyboard() -> bool {
     ok || bat == Some(RESP_BAT_OK)
 }
 
-/// Re-enable the second port clock line (used by the mouse driver).
 pub fn enable_second_port() {
     send_command(0xA8); // enable second port
 }
 
-/// Enable first/second port interrupt lines in the controller config.
-/// Call once driver IRQ handlers are routed.
 pub fn enable_interrupts() {
     let mut cfg = read_config();
     cfg |= 0b0000_0011; // IRQ1 + IRQ12 enabled

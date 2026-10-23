@@ -8,7 +8,6 @@
 
 use core::mem;
 
-/// ATA Commands
 pub mod commands {
     pub const READ_SECTORS: u8 = 0x20;
     pub const READ_SECTORS_EXT: u8 = 0x24;
@@ -35,7 +34,6 @@ pub mod commands {
     pub const DATA_SET_MANAGEMENT: u8 = 0x06;
 }
 
-/// ATA Feature subcommands
 pub mod features {
     pub const ENABLE_WRITE_CACHE: u8 = 0x02;
     pub const ENABLE_SATA_FEATURE: u8 = 0x10;
@@ -47,7 +45,6 @@ pub mod features {
     pub const SET_TRANSFER_MODE: u8 = 0x03;
 }
 
-/// ATA Identify Device data structure (512 bytes)
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 pub struct IdentifyData {
@@ -124,7 +121,6 @@ pub struct IdentifyData {
 }
 
 impl IdentifyData {
-    /// Parse from raw bytes
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < mem::size_of::<Self>() {
             return None;
@@ -133,32 +129,26 @@ impl IdentifyData {
         Some(*data)
     }
     
-    /// Check if LBA48 is supported
     pub fn supports_lba48(&self) -> bool {
         (self.command_set_1 & (1 << 10)) != 0
     }
     
-    /// Check if DMA is supported
     pub fn supports_dma(&self) -> bool {
         (self.capabilities_1 & (1 << 8)) != 0
     }
     
-    /// Check if FLUSH CACHE EXT is supported
     pub fn supports_flush_ext(&self) -> bool {
         (self.command_set_2 & (1 << 13)) != 0
     }
     
-    /// Check if FUA is supported
     pub fn supports_fua(&self) -> bool {
         (self.command_set_2 & (1 << 6)) != 0
     }
     
-    /// Check if NCQ is supported
     pub fn supports_ncq(&self) -> bool {
         (self.command_set_2 & (1 << 10)) != 0
     }
     
-    /// Get max LBA (28-bit or 48-bit)
     pub fn max_lba(&self) -> u64 {
         if self.supports_lba48() {
             self.max_48bit_lba
@@ -168,7 +158,6 @@ impl IdentifyData {
     }
 }
 
-/// ATA Status Register bits
 pub mod status {
     pub const ERR: u32 = 1 << 0;
     pub const IDX: u32 = 1 << 1;
@@ -180,7 +169,6 @@ pub mod status {
     pub const BSY: u32 = 1 << 7;
 }
 
-/// ATA Error Register bits
 pub mod error {
     pub const AMNF: u8 = 1 << 0;
     pub const TK0NF: u8 = 1 << 1;
@@ -192,7 +180,6 @@ pub mod error {
     pub const BBK: u8 = 1 << 7;
 }
 
-/// ATA Device Control Register bits
 pub mod device_control {
     pub const HD: u8 = 1 << 0;
     pub const RST: u8 = 1 << 2;
@@ -200,7 +187,6 @@ pub mod device_control {
     pub const NIEN: u8 = 1 << 1;
 }
 
-/// PRDT Entry (Physical Region Descriptor Table Entry)
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 pub struct PrdtEntry {
@@ -225,7 +211,6 @@ impl PrdtEntry {
     }
 }
 
-/// Command Table (for AHCI)
 #[repr(C)]
 pub struct CommandTable {
     pub cfis: [u8; 64],       // Command FIS
@@ -234,7 +219,6 @@ pub struct CommandTable {
     pub prdt: [PrdtEntry; 64], // PRDT Entries (max 64)
 }
 
-/// Build a READ DMA EXT command FIS
 pub fn build_read_dma_ext_fis(lba: u64, sector_count: u16) -> [u8; 64] {
     let mut fis = [0u8; 64];
     fis[0] = 0x27; // FIS_TYPE_REG_H2D
@@ -260,7 +244,6 @@ pub fn build_read_dma_ext_fis(lba: u64, sector_count: u16) -> [u8; 64] {
     fis
 }
 
-/// Build a WRITE DMA EXT command FIS
 pub fn build_write_dma_ext_fis(lba: u64, sector_count: u16, fua: bool) -> [u8; 64] {
     let mut fis = [0u8; 64];
     fis[0] = 0x27; // FIS_TYPE_REG_H2D
@@ -286,7 +269,6 @@ pub fn build_write_dma_ext_fis(lba: u64, sector_count: u16, fua: bool) -> [u8; 6
     fis
 }
 
-/// Build a FLUSH CACHE EXT command FIS
 pub fn build_flush_cache_ext_fis() -> [u8; 64] {
     let mut fis = [0u8; 64];
     fis[0] = 0x27; // FIS_TYPE_REG_H2D
@@ -296,7 +278,6 @@ pub fn build_flush_cache_ext_fis() -> [u8; 64] {
     fis
 }
 
-/// Build an IDENTIFY DEVICE command FIS
 pub fn build_identify_fis() -> [u8; 64] {
     let mut fis = [0u8; 64];
     fis[0] = 0x27; // FIS_TYPE_REG_H2D
@@ -306,7 +287,6 @@ pub fn build_identify_fis() -> [u8; 64] {
     fis
 }
 
-/// Build a SET FEATURES command FIS
 pub fn build_set_features_fis(feature: u8, count: u16) -> [u8; 64] {
     let mut fis = [0u8; 64];
     fis[0] = 0x27; // FIS_TYPE_REG_H2D

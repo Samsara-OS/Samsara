@@ -2,59 +2,6 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 // lwipd — Samsara's userland network stack.
-//
-// The daemon owns three things and refuses to know about anything else:
-//
-//   * the interface: it opens /dev/eth0, feeds every frame it reads into
-//     lwIP's ethernet_input, and writes every pbuf the stack hands back out
-//     through the same descriptor;
-//   * the stack: lwIP runs here, with its tcpip thread and its timers, as
-//     ordinary userspace code linked against liblwip;
-//   * the POSIX face: every program's socket(AF_INET) lands on a unix-domain
-//     channel to this daemon, and one thread per channel turns the frames
-//     the client sends into netconn calls.
-//
-// One thread per channel does the whole job of one session: reading the
-// client's frames, running the netconn call, and writing the reply. The
-// thread therefore serializes its own work without locks, and — because
-// every blocking netconn call is made from the session thread — a client
-// blocked in recv(2) holds one thread, not the daemon.
-//
-// Readiness for poll(2) is answered the same disciplined way: a client polls
-// by sending a POLL frame, and the daemon examines the netconn's receive and
-// accept mailboxes (via the sys_arch port's msgcount helper) and returns
-// which bits are set, pausing between checks. Nothing is ever pushed down a
-// channel unasked, which is what keeps the framing protocol proof against
-// two threads writing into one socket.
-//
-// The numbers both ends agree on, fixed in one place:
-//
-//   address       DHCP (fallback: 10.0.2.15/24, slirp's default guest side)
-//   gateway       DHCP (fallback: 10.0.2.2, slirp's virtual gateway)
-//   socket path   /tmp/.netd.sock   init makes /tmp before spawning us
-//
-// DHCP is attempted on every boot with the static slirp defaults in reserve:
-// the lease is what says who we are on a network that is not the one fixed
-// slirp net, and it carries the resolver's address. Either answer is
-// published to /etc/resolv.conf, whatever it was. The static defaults keep
-// the stack answering from the first tick even on a wire with no server.
-//
-// Frame reference — every channel carries:
-//
-//   [1-byte tag][2-byte big-endian payload length][payload]
-//
-//   client → daemon                      reply (same tag)
-//   'N' NEW    u16 dom, u16 type         u32 err, u32 token
-//   '@' ATTACH u32 token                  u32 err
-//   'R' RECV   u32 maxlen                 u32 err, addr, data
-//   'S' SEND   u8 flags, [addr], data     u32 err
-//   'C' CTRL   u8 op, body                per-op
-//   'A' ACCEPT —                          u32 err, u32 token, addr
-//   'B' BYE    —                          u32 err
-//   'P' POLL   u32 tm, u16 n, n×u32 tok   u32 err, u16 n, n×u8 revents
-//
-// addr is u16 af, u16 port, 4-byte v4 address; AF_INET is the only family the
-// stack answers today, and EAFNOSUPPORT is the reply for everything else.
 
 #include <errno.h>
 #include <fcntl.h>
@@ -93,17 +40,11 @@
 #include <bits/syscall.h>
 
 // The daemon's account of its own boot: stderr lands on the console pty (a
-// framebuffer terminal, unreadable from a serial verification boot), so the
-// facts a boot report needs go through the kernel's debug-write channel,
-// which reaches the UART directly. Deliberately terse: only what a boot
-// report quotes, not per-packet noise.
 static void kbootlog(const char *s) {
 	syscall(SYSCALL_DEBUG_WRITE, (long)s, (long)strlen(s));
 }
 
-// ---------------------------------------------------------------------------
 // the device
-// ---------------------------------------------------------------------------
 
 #define NIC_GET_INFO 0x4e69 /* from kernel vfs/nic.rs */
 
@@ -112,14 +53,9 @@ static unsigned char eth_mac[6];
 static unsigned short eth_mtu = 1500;
 
 // The largest frame the device carries: an Ethernet frame of MTU 1500 plus
-// room for a VLAN tag and the checksum bytes. Everything above this in lwIP
-// gets segmented by TCP long before it reaches the wire.
 #define MAX_FRAME 2048
 
-// The largest payload any single frame carries on the wire. A recv reply is
-// the biggest: bounded by the client's own maxlen request, which the daemon
-// clamps to this before copying, so a hostile-or-bugged client cannot make
-// the daemon address memory it did not allocate.
+// The largest payload any single frame carries on the wire.
 
 // Frame tags, exactly as documented in the header comment above.
 #define F_N 'N'
@@ -163,9 +99,7 @@ static unsigned long samsara_ms(void) {
 	return (unsigned long)ts.tv_sec * 1000 + ts.tv_nsec / 1000 / 1000;
 }
 
-// ---------------------------------------------------------------------------
 // frame wire helpers
-// ---------------------------------------------------------------------------
 
 static void put_u16be(unsigned char *p, unsigned v) {
 	p[0] = (unsigned char)((v >> 8) & 0xff);
@@ -226,13 +160,7 @@ static void frame_start(unsigned char hdr[3], unsigned char tag, unsigned payloa
 	put_u16be(hdr + 1, payload_len);
 }
 
-// ---------------------------------------------------------------------------
 // lwIP errno mapping
-//
-// lwIP's own err-to-errno table lives in the archive, but its ABI belongs to
-// lwIP and is unversioned; keeping the mapping here means the POSIX face owns
-// the exact numbers its callers see, whatever lwipopts.h does to err.c.
-// ---------------------------------------------------------------------------
 
 static int lwip_errno(err_t e) {
 	switch (e) {
@@ -269,15 +197,9 @@ static int lwip_errno(err_t e) {
 	}
 }
 
-// ---------------------------------------------------------------------------
 // the interface
-// ---------------------------------------------------------------------------
 
 // lwIP hands back chain-fragmented pbufs; the device takes frames, not
-// fragments. Linearize into one buffer. Full TX rings are transient — they
-// drain with the peer's ACKs — so a short write waits at tick cadence; the
-// device node's own write path parks between attempts, which is where the
-// time actually goes.
 static unsigned char out_scratch[MAX_FRAME];
 
 static err_t samsara_output(struct netif *netif, struct pbuf *p) {
@@ -300,10 +222,6 @@ static err_t samsara_output(struct netif *netif, struct pbuf *p) {
 		}
 		if (w > 0) {
 			// A partial frame is garbage on the wire either way, so
-			// drop it and let TCP retransmission repair things. The
-			// device node writes all-or-nothing, so this branch fires
-			// only where it cannot actually happen; the pessimism is
-			// cheaper than pretending the case is impossible.
 			return ERR_IF;
 		}
 		if (w < 0 && (errno == EINTR || errno == EAGAIN)) {
@@ -330,17 +248,12 @@ static err_t samsara_netif_init(struct netif *netif) {
 }
 
 // The RX pump: one thread, forever, pulling a frame off the ring and giving
-// it to lwIP. The virtio-net driver is polled — no interrupt wakes readers —
-// but the kernel's device node parks a blocked read and re-probes on every
-// timer tick, so this loop only runs when there is actually a frame in hand.
 static void rx_pump(void) {
 	static unsigned char frame[MAX_FRAME];
 	for (;;) {
 		ssize_t n = read(eth_fd, frame, sizeof(frame));
 		if (n <= 0) {
-			// "No frame now" (ring raced empty) or a signal. Back off
-			// briefly and probe again; the device's read parks on the
-			// scheduler anyway, so this costs nothing real.
+			// "No frame now" (ring raced empty) or a signal.
 			msleep(1);
 			continue;
 		}
@@ -350,8 +263,6 @@ static void rx_pump(void) {
 		struct pbuf *p = pbuf_alloc(PBUF_RAW, (u16_t)n, PBUF_POOL);
 		if (p == NULL) {
 			// Out of pool space under sustained load: the frame silently
-			// falls on the floor, and lwIP recovers from loss the same
-			// way every real stack always has.
 			continue;
 		}
 		if (pbuf_take(p, frame, (u16_t)n) != ERR_OK) {
@@ -374,9 +285,7 @@ static void *rx_sched(void *arg) {
 	return NULL;
 }
 
-// ---------------------------------------------------------------------------
 // lwipd's fixed address constants, parsed once into ip_addr_t
-// ---------------------------------------------------------------------------
 
 static int parse_v4(const char *text, ip_addr_t *out) {
 	unsigned a, b, c, d;
@@ -388,21 +297,7 @@ static int parse_v4(const char *text, ip_addr_t *out) {
 	return 0;
 }
 
-// ---------------------------------------------------------------------------
 // the lease and the resolver
-//
-// Addressing comes from DHCP, with the static slirp defaults held in reserve:
-// a lease answers who we are on whichever network we happen to boot on, and
-// the static block answers only the one fixed slirp network. The negotiated
-// lease also carries the resolver's address, and that is the whole point:
-// mlibc's own resolver reads /etc/resolv.conf and asks over ordinary UDP,
-// so the daemon's only job is to learn the value and write the file.
-//
-// dhcp_supplied_address() and dns_getserver() are read from this thread
-// while the tcpip thread may be renewing: a torn read is impossible on the
-// bytes involved (u8 state lane read, 4-byte aligned u32), and every field
-// consulted is stable across a renewal of the same lease.
-// ---------------------------------------------------------------------------
 
 // One line per chosen resolver, then nothing else: the file exists to name
 // servers, and mlibc's reader wants exactly this shape.
@@ -410,17 +305,12 @@ static int parse_v4(const char *text, ip_addr_t *out) {
 #define DHCP_WAIT_MS 8000
 
 // Netif fields store the address in lwIP's network-byte-order form; the
-// standard converter renders it dottily without the byte-order arithmetic
-// this function first got wrong (it printed the lease byte-swapped).
 static const char *v4text(const ip_addr_t *a, char *buf, size_t n) {
 	ip4addr_ntoa_r(ip_2_ip4(a), buf, (int)n);
 	return buf;
 }
 
 // Publish the resolver list, DHCP-learned when we have one, slirp's fixed
-// 10.0.2.3 when we do not. Writing unconditionally (not "only when changed")
-// keeps the file owned by whoever answered last boot's address question,
-// which is the same daemon that will be asked about it next boot.
 static void write_resolv_conf(int from_dhcp) {
 	if (mkdir("/etc", 0777) != 0 && errno != EEXIST) {
 		return;
@@ -431,8 +321,6 @@ static void write_resolv_conf(int from_dhcp) {
 	}
 	if (from_dhcp) {
 		// lwIP's nameserver table is cap width DNS_MAX_SERVERS; the lease
-		// rarely carries more than two, and only servers that are set
-		// (non-zero) are printed.
 		for (int i = 0; i < DNS_MAX_SERVERS; i++) {
 			const ip_addr_t *ns = dns_getserver((u8_t)i);
 			if (ip_addr_isany_val(*ns)) {
@@ -442,9 +330,7 @@ static void write_resolv_conf(int from_dhcp) {
 			fprintf(f, "nameserver %s\n", v4text(ns, t, sizeof(t)));
 		}
 	} else {
-		// No lease and no learned server: slirp's fixed resolver. A
-		// correct value on the one network the static address also
-		// assumes, and a comment saying so.
+		// No lease and no learned server: slirp's fixed resolver.
 		fprintf(f, "nameserver 10.0.2.3\n");
 	}
 	fclose(f);
@@ -473,10 +359,7 @@ static void dhcp_bringup(void) {
 			ip, nm, gw, RESOLV_CONF_PATH);
 		kbootlog(line);
 	} else {
-		// The offer never came. The static block is still installed from
-		// the netif_add below, so the stack answers on it; say so, and
-		// publish the fixed slirp resolver for the library resolver to
-		// read.
+		// The offer never came.
 		write_resolv_conf(0);
 		fprintf(stderr, "lwipd: dhcp: no lease in %ums, keeping static 10.0.2.15/24, resolver fixed to 10.0.2.3\n",
 			DHCP_WAIT_MS);
@@ -484,16 +367,7 @@ static void dhcp_bringup(void) {
 	}
 }
 
-// ---------------------------------------------------------------------------
 // session registry
-//
-// One record per open lwIP netconn. The token is the daemon's own identity
-// for the session — minted here and told to the client on NEW/ACCEPT/FORK —
-// and poll requests name sessions by token. Every record lives for exactly
-// as long as one session thread, EXCEPT records born from ACCEPT into their
-// own heap slots: a client can die between accept and attach, and the heap
-// record is what makes the netconn findable and freeable after that.
-// ---------------------------------------------------------------------------
 
 struct session {
 	struct netconn *conn; // NULL once closed
@@ -539,23 +413,7 @@ static void session_unregister(struct session *s) {
 	pthread_mutex_unlock(&sessions_lock);
 }
 
-// ---------------------------------------------------------------------------
 // poll(2) readiness, computed from lwIP's own state
-//
-//   POLLIN   a receive (or, for a listener, an accept) event waits in a
-//            mailbox; or the peer's FIN has been seen
-//   POLLOUT  tcp: not mid-connect, pcb present, send window has room in it —
-//            exactly the condition a nonblocking connect resolves at
-//            udp: always; a datagram socket can always be handed a packet
-//   POLLERR  an asynchronous error is pending
-//   POLLHUP  FIN/RST seen
-//
-// Reading a netconn's mailboxes needs the sys_arch port's msgcount, which
-// takes the same lock the mailboxes are posted under; reading conn->state /
-// pending_err from the session thread races the tcpip thread on purpose —
-// both are aligned u32s written with single stores, and a poll answer one
-// event late only costs a re-probe.
-// ---------------------------------------------------------------------------
 
 #define POLLIN_BIT 0x1
 #define POLLOUT_BIT 0x4
@@ -597,9 +455,7 @@ static unsigned session_events(struct session *s) {
 	return r;
 }
 
-// ---------------------------------------------------------------------------
 // addresses on the wire
-// ---------------------------------------------------------------------------
 
 static void ip_to_wire(unsigned char dst[/* ADDR_WIRE */], ip_addr_t ip, u16_t port) {
 	put_u16be(dst, AF_INET);
@@ -619,10 +475,6 @@ static void wire_to_ip(const unsigned char *p, ip_addr_t *ip, u16_t *port) {
 }
 
 // One reply shape used everywhere except the token-carrying NEW/ACCEPT
-// replies: u32be err, optional address section, optional data section. The
-// build buffer is a lazy thread-local — a recv reply can carry a full
-// datagram, 64 KiB, which is heap territory and will not fit a daemon
-// thread's default stack.
 #define MAX_PAYLOAD (65536 + 64)
 
 static __thread unsigned char *t_reply_buf;
@@ -665,19 +517,7 @@ static int send_plain_reply(int fd, unsigned char tag, int err) {
 	return send_reply(fd, tag, err, (ip_addr_t){0}, 0, 0, NULL, 0);
 }
 
-// ---------------------------------------------------------------------------
 // the stash: frames that arrive while the thread is blocked in lwIP
-//
-// A client may write BYE (its process is closing the socket) or a normal
-// request (one thread of it sends while another recvs) while this thread is
-// parked inside netconn_recv. The frame in question cannot stay in the
-// kernel socket queue — poll(2) cannot tell EOF from data down here — so the
-// blocked probe consumes it and STASHES it, and the thread resumes lwIP's
-// fetch; the stash is drained in order at the top of the dispatch loop, so
-// replies go out in the order the requests arrived and nothing skips a
-// thread's expectations. A BYE (or EOF) consumed mid-block ends the session
-// right here: whoever sent it is never going to wait for this reply.
-// ---------------------------------------------------------------------------
 
 struct stash {
 	struct stash *next;
@@ -727,8 +567,6 @@ static void stash_free_all(struct stash **head) {
 }
 
 // Called from inside a blocked lwIP fetch (recv/accept) when the fetch timed
-// out. Returns: 1 = try the fetch again, 0 = channel is over (EOF, or BYE
-// arrived): the caller tears down.
 static int blocked_probe(int fd, struct stash **q) {
 	struct pollfd pfd;
 	pfd.fd = fd;
@@ -761,9 +599,7 @@ static int blocked_probe(int fd, struct stash **q) {
 	return 1;
 }
 
-// ---------------------------------------------------------------------------
 // the session thread
-// ---------------------------------------------------------------------------
 
 static void *session_thread(void *arg) {
 	int fd = (int)(long)arg;
@@ -822,9 +658,6 @@ static void *session_thread(void *arg) {
 				continue;
 			}
 			// A bounded receive wait is what keeps a client that dies
-			// inside a blocking recv from owning a daemon thread
-			// forever: the below fetches come back every 300 ms and
-			// re-check the channel for BYE/EOF between tries.
 			netconn_set_recvtimeout(s.conn, 300);
 			opened = 1;
 			session_register(&s);
@@ -849,8 +682,6 @@ static void *session_thread(void *arg) {
 			pthread_mutex_lock(&sessions_lock);
 			other = session_by_token(tok);
 			// Steal the record's netconn for this thread's stack record,
-			// and remove the accept-born record from the registry: it
-			// was heap, and once the netconn moves it frees here.
 			if (other != NULL) {
 				s.conn = other->conn;
 				s.kind = other->kind;
@@ -875,8 +706,6 @@ static void *session_thread(void *arg) {
 			free(other);
 			opened = 1;
 			// Register this thread's own record under the token the
-			// client already knows, so poll keeps answering without a
-			// re-walk. Teardown now belongs to this thread alone.
 			pthread_mutex_lock(&sessions_lock);
 			if (nsessions < MAX_SESSIONS) {
 				sessions[nsessions++] = &s;
@@ -911,11 +740,6 @@ static void *session_thread(void *arg) {
 		if (tag == F_RC) {
 			unsigned maxlen = (unsigned)get_u32be(body);
 			// Frame extension: a second byte carrying bit 0 = "don't wait"
-			// (POSIX MSG_DONTWAIT). Honoured by flipping the netconn into
-			// nonblocking mode for the duration of this one fetch — safe,
-			// because the session thread is the netconn's only user — and
-			// restored before the reply, so the socket's own state is
-			// exactly as the caller left it.
 			unsigned xflags = (plen >= 5) ? body[4] : 0;
 			int was_nonblocking = netconn_is_nonblocking(s.conn);
 			if (xflags & 1) {
@@ -1064,9 +888,6 @@ static void *session_thread(void *arg) {
 				continue;
 			}
 			// The accepted connection gets its own heap record and its
-			// own token NOW, because between this reply and the client's
-			// ATTACH the record must be findable by poll, and freeable
-			// if the client dies on the way.
 			struct session *as = malloc(sizeof(*as));
 			if (as == NULL) {
 				netconn_delete(nc);
@@ -1196,8 +1017,6 @@ static void *session_thread(void *arg) {
 					out_len = 4 + ADDR_WIRE;
 				} else if (!is_peer) {
 					// POSIX: getsockname on an unbound socket is fine,
-					// it just says 0.0.0.0:0 — lwIP calls that an
-					// error only because nothing is bound yet.
 					put_u32be(out, 0);
 					memset(out + 4, 0, ADDR_WIRE);
 					out_len = 4 + ADDR_WIRE;
@@ -1332,9 +1151,7 @@ static void *session_thread(void *arg) {
 		break;
 	}
 
-	// The channel is over. Whatever opened here gets closed and deleted
-	// exactly once; the accepted-but-never-attached case is what makes the
-	// s.conn != NULL guard load-bearing.
+	// The channel is over.
 	if (opened && s.conn != NULL) {
 		session_unregister(&s);
 		if (NETCONNTYPE_GROUP(s.conn->type) == NETCONN_TCP) {
@@ -1348,17 +1165,9 @@ static void *session_thread(void *arg) {
 	return NULL;
 }
 
-// ---------------------------------------------------------------------------
 // loopback self-test
-// ---------------------------------------------------------------------------
 
 // The startup check: one TCP round-trip over 127.0.0.1 through lwIP's own
-// loopback netif (LWIP_NETIF_LOOPBACK). No frame reaches the ethernet device
-// and no peer exists -- passing asks whether the protocol machinery answers
-// for an address the stack owns: netconn plumbing, the tcpip thread and the
-// connect/listen/echo path in both directions. Two detached threads, and the
-// result is one line on the console; failing never stops the daemon, which
-// serves whoever is already waiting for it.
 
 #define LWIPD_ECHO_PORT 4188
 
@@ -1449,14 +1258,10 @@ static void *echo_server_thread(void *arg) {
 	return NULL;
 }
 
-// ---------------------------------------------------------------------------
 // boot
-// ---------------------------------------------------------------------------
 
 int main(void) {
 	// The daemon is driven entirely by the scheduler; a stray SIGPIPE from
-	// a dying client must not end the whole stack. read() tells us the
-	// channel died, which is enough.
 	signal(SIGPIPE, SIG_IGN);
 
 	eth_fd = open("/dev/eth0", O_RDWR);
@@ -1467,19 +1272,13 @@ int main(void) {
 	unsigned char info[8] = {0};
 	if (ioctl(eth_fd, NIC_GET_INFO, info) != 0) {
 		// Loud, not skipped: a failed probe used to be indistinguishable
-		// from a NIC that answered with zeros, and the connection only
-		// showed that later as a hardware address of 00:00:00:00:00:00
-		// on the wire. The loopback self-check below does not need the
-		// address, so the daemon keeps coming up.
 		fprintf(stderr, "lwipd: NIC_GET_INFO: %s\n", strerror(errno));
 	} else {
 		memcpy(eth_mac, info, 6);
 		eth_mtu = (unsigned short)(((unsigned)info[6] << 8) | info[7]);
 	}
 
-	// lwIP up. tcpip_init leaves its own thread looping; netif setup and
-	// every netconn call below are mailboxed to it, so the order of these
-	// calls is what lwIP decides it wants, not the order our threads run.
+	// lwIP up.
 	tcpip_init(NULL, NULL);
 
 	ip_addr_t ip, nm, gw;
@@ -1497,9 +1296,7 @@ int main(void) {
 	netifapi_netif_set_default(&eth_netif);
 	netif_ready = 1;
 
-	// RX pump. Frames that arrive while the daemon was setting up are not
-	// lost — the ring held them — but they wait until the stack exists to
-	// receive them, which is why netif_ready gates the pump.
+	// RX pump.
 	pthread_attr_t at;
 	pthread_attr_init(&at);
 	pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
@@ -1511,17 +1308,9 @@ int main(void) {
 	pthread_attr_destroy(&at);
 
 	// Ask for a lease now, before the control listener opens: a client
-	// that connects in the first ticks must see the addresses that will
-	// stand for the rest of the boot, not the ones being swapped out from
-	// under it. The DISCOVER reply needs the pump above; this blocks for
-	// at most the lease-wait window, then the daemon is fully up on the
-	// static block.
 	dhcp_bringup();
 
-	// The control listener: /tmp/.netd.sock. A stale file survives a
-	// reboot on the ext2 image, so unlink before bind rather than after —
-	// otherwise the accept loop from the previous image's daemon is the
-	// one still answering.
+	// The control listener: /tmp/.netd.sock.
 	mkdir("/tmp", 0777);
 	unlink("/tmp/.netd.sock");
 	int ls = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -1543,8 +1332,6 @@ int main(void) {
 	}
 
 	// Start the loopback self-test: listener first, client second (its
-	// connect retries cover the gap). Both detached, so nothing here can
-	// stall the daemon's own accept loop behind them.
 	pthread_attr_t ea;
 	pthread_attr_init(&ea);
 	pthread_attr_setdetachstate(&ea, PTHREAD_CREATE_DETACHED);
@@ -1565,8 +1352,6 @@ int main(void) {
 				continue;
 			}
 			// Every other accept failure is unexplained by
-			// anything the daemon does; simple honesty says so,
-			// briefly, and keeps going.
 			msleep(10);
 			continue;
 		}

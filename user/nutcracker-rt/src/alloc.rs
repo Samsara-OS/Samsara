@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
-//
-// Ring-3 heap. A classic first-fit free list of header blocks, grown in
-// multi-page chunks via the kernel's `MAP_ANON` grant. Processes are
-// single-threaded, so the free list lives in plain static state.
+// Ring-3 heap.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr;

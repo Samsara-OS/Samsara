@@ -2,9 +2,6 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! Legacy 8259 Programmable Interrupt Controller pair.
-//!
-//! Samsara remaps the PICs to vectors `0x20..0x30`. The APIC path will take
-//! over as the kernel grows; until then this is the sole IRQ source.
 
 use crate::io::{io_wait, outb};
 
@@ -22,9 +19,6 @@ const ICW4_8086: u8 = 0x01;
 
 const EOI_SIGNAL: u8 = 0x20;
 
-/// Remap both PICs to their new vector bases and apply an IRQ mask.
-///
-/// `unmasked` lists IRQ lines that stay enabled; everything else is masked.
 pub fn remap_and_mask(unmasked: &[u8]) {
     outb(MASTER_CMD, ICW1_INIT);
     io_wait();
@@ -54,7 +48,6 @@ pub fn remap_and_mask(unmasked: &[u8]) {
     );
 }
 
-/// Signal end-of-interrupt for the given IRQ line.
 pub fn end_of_interrupt(irq: u8) {
     outb(MASTER_CMD, EOI_SIGNAL);
     if irq >= 8 {
@@ -62,16 +55,6 @@ pub fn end_of_interrupt(irq: u8) {
     }
 }
 
-/// Mask every 8259 input.
-///
-/// Called *before* the LAPIC is enabled, not after: an APIC that is live while
-/// the 8259 can still assert is the state that produces an undeliverable
-/// vector, and the 8259 must never reach that state on this path. See the
-/// ordering note in [`crate::interrupts::init`].
-///
-/// The `io_wait()` calls are what make it a real barrier. An `outb` to the
-/// 8259 command port is posted, not completed, so without them the mask may
-/// still be in flight when the very next instruction enables the APIC.
 pub fn mask_all() {
     outb(MASTER_DATA, 0xFF);
     io_wait();

@@ -2,26 +2,6 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! Pipes: kernel-mediated byte streams between processes.
-//!
-//! A `pipe()` syscall creates two vnodes — a read end and a write end —
-//! sharing one bounded ring buffer. Both ends are ordinary descriptors, so
-//! everything the VFS already provides (per-task fd tables, fork duplication
-//! via `fdtab::copy_table`) applies unchanged.
-//!
-//! Semantics follow the classic pipe contract:
-//!
-//! * a read on an empty buffer **blocks** until data arrives, or returns
-//!   `0` (EOF) once every writer end has been closed;
-//! * a write **blocks** until room appears; writes no larger than
-//!   [`PIPE_BUF`] are atomic with respect to other writers;
-//! * a write whose last reader end has closed fails with `EPIPE`;
-//! * operating on the wrong end of a pipe fails with `EBADF`.
-//!
-//! Reads and writes park the calling task via [`crate::task::sched::block_current`]
-//! and are resumed with [`crate::task::sched::wake`] — the same machinery the
-//! IPC layer uses, so a blocked end releases the CPU rather than spinning.
-//! All pipe state lives behind one [`Spinlock`], and no other lock is ever
-//! held across a `block_current`, so a parked reader can never jam a writer.
 
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
@@ -33,39 +13,25 @@ use crate::task::TaskId;
 use driver_common::{FsError, NodeKind, Vnode, VnodeRef};
 
 /// Maximum size below which a single write is atomic (cannot interleave with
-/// another writer). Larger writes may be broken up.
 pub const PIPE_BUF: usize = 4096;
-/// Ring buffer capacity in bytes.
 pub const PIPE_CAPACITY: usize = 64 * 1024;
 
 /// Mask for the ring-index arithmetic; `PIPE_CAPACITY` must stay a power of
-/// two so wrapping is a cheap `&` rather than a divide.
 const RING_MASK: usize = PIPE_CAPACITY - 1;
 
-/// Mutable per-pipe state, guarded by [`PipeCore::state`].
 struct Inner {
-    /// Ring storage; only the `[head, head + len)` region is live.
     buf: Vec<u8>,
-    /// Index of the next byte to read.
     head: usize,
-    /// Number of bytes currently buffered.
     len: usize,
-    /// Number of open read-end file descriptions.
     readers: usize,
-    /// Number of open write-end file descriptions.
     writers: usize,
-    /// Tasks blocked in `read` waiting for data (or EOF).
     read_waiters: VecDeque<TaskId>,
-    /// Tasks blocked in `write` waiting for space (or `EPIPE`).
     write_waiters: VecDeque<TaskId>,
-    /// Tasks in `poll` waiting for read readiness (`POLLIN` / EOF).
     read_pollers: VecDeque<TaskId>,
-    /// Tasks in `poll` waiting for write readiness (`POLLOUT` / `EPIPE`).
     write_pollers: VecDeque<TaskId>,
 }
 
 impl Inner {
-    /// Bytes of free space left in the buffer.
     fn space(&self) -> usize {
         PIPE_CAPACITY - self.len
     }
@@ -78,7 +44,6 @@ impl Inner {
         }
     }
 
-    /// Copy up to `out.len()` buffered bytes out of the ring (FIFO).
     fn pop_into(&mut self, out: &mut [u8]) -> usize {
         let n = self.len.min(out.len());
         for i in 0..n {
@@ -90,30 +55,21 @@ impl Inner {
     }
 }
 
-/// State shared between the two ends of one pipe.
 struct PipeCore {
     state: Spinlock<Inner>,
 }
 
-/// Which side of the pipe a vnode represents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EndRole {
-    /// The readable end.
     Reader,
-    /// The writable end.
     Writer,
 }
 
-/// One end of a pipe, usable as a VFS vnode.
 struct PipeEnd {
     core: Arc<PipeCore>,
     role: EndRole,
 }
 
-/// Create a pipe; returns the `(read_end, write_end)` vnode pair sharing one
-/// ring buffer. Reader and writer counts start at zero — each descriptor
-/// installed signals the appropriate end via [`Vnode::on_open`], and each
-/// [`Vnode::on_close`] releases it again.
 pub fn create() -> (VnodeRef, VnodeRef) {
     let core = Arc::new(PipeCore {
         state: Spinlock::new(Inner {
@@ -140,9 +96,6 @@ pub fn create() -> (VnodeRef, VnodeRef) {
 }
 
 /// Drain the waiters that must wake for one pipe state transition into a
-/// wake batch: a data push wakes one blocking reader plus every poller waiting
-/// on `POLLIN`; freeing space wakes one blocked writer plus every poller
-/// waiting on `POLLOUT`. Batches are woken after the state lock is dropped.
 fn wake_batch(one: &mut VecDeque<TaskId>, all: &mut VecDeque<TaskId>) -> Vec<TaskId> {
     let mut batch = Vec::new();
     if let Some(w) = one.pop_front() {
@@ -157,9 +110,6 @@ impl Vnode for PipeEnd {
         NodeKind::Pipe
     }
 
-    /// Blocking stream read. Returns buffered bytes when available, parks the
-    /// caller while the buffer is empty and a writer still exists, and returns
-    /// `Ok(0)` — EOF — once every writer end is closed.
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         if self.role != EndRole::Reader {
             return Err(FsError::BadDescriptor);
@@ -196,8 +146,6 @@ impl Vnode for PipeEnd {
             }
             if parked {
                 // A deliverable catchable/fatal signal interrupts the block
-                // (`EINTR`). Drop our waiter slot so a later writer cannot
-                // wake a dead queue entry.
                 if crate::sig::deliverable_now() {
                     {
                         let mut g = self.core.state.lock();
@@ -214,9 +162,6 @@ impl Vnode for PipeEnd {
         }
     }
 
-    /// Blocking stream write. Writes no larger than [`PIPE_BUF`] wait until
-    /// the whole thing fits (atomicity); larger writes send whatever room
-    /// exists now. Fails with `EPIPE` when no reader end is open.
     fn write_at(&self, _offset: u64, buf: &[u8]) -> Result<usize, FsError> {
         if self.role != EndRole::Writer {
             return Err(FsError::BadDescriptor);
@@ -274,10 +219,6 @@ impl Vnode for PipeEnd {
         }
     }
 
-    /// Readiness snapshot for poll: the read end is readable with data
-    /// buffered, or at EOF once every writer is gone; the write end is
-    /// writable while a reader exists and the buffer has room, and reports
-    /// `POLLERR` (the pre-image of an `EPIPE` write) once no reader exists.
     fn poll_events(&self, _interest: u16) -> u16 {
         let g = self.core.state.lock();
         match self.role {
@@ -306,22 +247,6 @@ impl Vnode for PipeEnd {
         }
     }
 
-    /// Register `task` for a readiness wakeup, atomically with the readiness
-    /// check (under the pipe lock), so a writer/reader/close between the two
-    /// cannot be missed. Returns `true` when already ready.
-    ///
-    /// The readiness test is gated on `interest`, and that gating is the whole
-    /// point of the parameter. A pipe end is ready in one direction and not the
-    /// other: a read end with data in it is ready to read and never ready to
-    /// write. Reporting "ready" to a caller that asked about the *other*
-    /// direction makes the poller cancel its registration and immediately
-    /// re-probe, get the same answer, and repeat -- forever, at full CPU, with
-    /// no error and no way to tell it from a hang.
-    ///
-    /// The registration is gated the same way, for the same reason: waiting to
-    /// be told about data on a descriptor nobody is reading would park a task
-    /// that is waiting to write, and the write event would never arrive because
-    /// it is not the event being watched for.
     fn poll_park(&self, task: usize, interest: u16) -> bool {
         let cur = crate::task::TaskId(task);
         let want_read = interest & driver_common::POLLIN != 0;
@@ -353,7 +278,6 @@ impl Vnode for PipeEnd {
         }
     }
 
-    /// Remove `task` from both poller lists; idempotent.
     fn poll_cancel(&self, task: usize) {
         let cur = crate::task::TaskId(task);
         let mut g = self.core.state.lock();
@@ -361,7 +285,6 @@ impl Vnode for PipeEnd {
         g.write_pollers.retain(|t| *t != cur);
     }
 
-    /// One more open file description references this end.
     fn on_open(&self) {
         let mut g = self.core.state.lock();
         match self.role {
@@ -370,10 +293,6 @@ impl Vnode for PipeEnd {
         }
     }
 
-    /// One open file description referencing this end was released. When the
-    /// last writer closes, parked readers are woken so they observe EOF; when
-    /// the last reader closes, parked writers are woken so they observe
-    /// `EPIPE`.
     fn on_close(&self) {
         let to_wake: Vec<TaskId> = {
             let mut g = self.core.state.lock();

@@ -2,50 +2,23 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! Text console rendered on the linear framebuffer.
-//!
-//! When the bootloader hands over a supported graphics mode the kernel draws
-//! an 8x8 bitmap font straight into the framebuffer, with a block cursor,
-//! per-byte colors and scrolling. The console parses a practical subset of
-//! ANSI SGR escapes (`\x1b[...m`, plain and truecolor) so each log segment —
-//! timestamp, level tag, message — can carry its own color instead of one
-//! attribute per whole line. Without a framebuffer the console stays silent
-//! (only a `None` exists) and logging goes out over the debug UART.
 
 use crate::framebuffer;
 use crate::sync::Spinlock;
 
-/// Width of one source glyph in pixels.
 const GLYPH_W: usize = 8;
-/// Height of one source glyph in pixels.
 const GLYPH_H: usize = 8;
-/// Horizontal source-pixel scale.  Keeping this at one preserves 128 columns
-/// on a 1024-pixel framebuffer, as on a classic Linux VGA console.
 const FONT_SCALE_X: usize = 1;
-/// Vertical source-pixel scale.
 const FONT_SCALE_Y: usize = 1;
-/// Empty pixels left between text rows for legible log separation.  The gap
-/// is split above and below each glyph so consecutive lines (for example
-/// timestamped log entries) read as clearly separated rows instead of one
-/// crammed block.
 const LINE_GAP: usize = 4;
-/// Blank pixel rows above each glyph; the rest of [`LINE_GAP`] falls below it.
 const GLYPH_OFFSET_Y: usize = LINE_GAP / 2;
-/// Width of one rendered text cell in pixels.
 pub const FONT_W: usize = GLYPH_W * FONT_SCALE_X;
-/// Height of one rendered text cell in pixels.
 pub const FONT_H: usize = GLYPH_H * FONT_SCALE_Y + LINE_GAP;
 
-/// Default light-grey foreground index (palette entry 7).
 const PEN_DEFAULT: u8 = 0x07;
 
-/// Maps an ANSI base color (0..=7: black, red, green, yellow, blue, magenta,
-/// cyan, white) to its index in the VGA-ordered palette used by the
-/// framebuffer (black, blue, green, cyan, red, magenta, brown, light grey).
 const ANSI_TO_VGA: [u8; 8] = [0, 4, 2, 6, 1, 5, 3, 7];
 
-/// CP437-derived 8x8 bitmap font, public domain. Bit 0 of each row is the
-/// leftmost pixel; [[0; 8]; 128] placeholders are never reached because the
-/// writer skips control bytes and substitutes `?` beyond ASCII.
 const FONT: [[u8; GLYPH_H]; 128] = [
     [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // 0x00
     [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // 0x01
@@ -177,11 +150,8 @@ const FONT: [[u8; GLYPH_H]; 128] = [
     [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // 0x7F
 ];
 
-/// State of a minimal ANSI escape-sequence parser.
 struct Ansi {
-    /// 0 = plain text, 1 = `ESC` seen, 2 = CSI (collecting parameters).
     state: u8,
-    /// Parameter bytes captured so far (digits and `;`).
     buf: [u8; 32],
     len: usize,
 }
@@ -192,22 +162,13 @@ impl Ansi {
     }
 }
 
-/// A text cell renderer tied to one row/column grid over the framebuffer.
-///
-/// The pen tracks a packed foreground/background color plus the ANSI bold
-/// flag; each glyph is drawn with the colors in effect at the moment its
-/// byte streams through, so one line can be divided into differently colored
-/// segments.
 struct Console {
     cols: usize,
     rows: usize,
     col: usize,
     row: usize,
-    /// Packed foreground color of the current pen.
     fg: u32,
-    /// Packed background color of the current pen.
     bg: u32,
-    /// ANSI bold attribute; brightens indexed (non-truecolor) colors.
     bold: bool,
     ansi: Ansi,
 }
@@ -217,17 +178,12 @@ impl Console {
         framebuffer::get()
     }
 
-    /// Resolve an ANSI color number (0..=15, bit 3 set for the bright
-    /// variants) to a packed pixel color. `allow_bold` lets the pen's bold
-    /// attribute brighten the color; terminals only brighten the foreground,
-    /// so background callers pass `false`.
     fn indexed(&self, fb: &framebuffer::Framebuffer, ansi: u8, allow_bold: bool) -> u32 {
         let idx = ANSI_TO_VGA[(ansi & 0x07) as usize];
         let bright = ansi & 0x08 != 0 || (allow_bold && self.bold);
         fb.packed(if bright { idx | 0x08 } else { idx })
     }
 
-    /// Apply an SGR (`\x1b[...m`) parameter list to the pen.
     fn apply_sgr(&mut self) {
         let Some(fb) = Self::fb() else { return };
 
@@ -307,14 +263,12 @@ impl Console {
         }
     }
 
-    /// Fill one cell with the background color, erasing any cursor block.
     fn blank_cell(&mut self, col: usize, row: usize) {
         if let Some(fb) = Self::fb() {
             fb.fill_rect(col * FONT_W, row * FONT_H, FONT_W, FONT_H, self.bg);
         }
     }
 
-    /// Draw `ch` into a cell using the pen colors, centered as usual.
     fn draw_cell(&mut self, col: usize, row: usize, ch: u8) {
         let Some(fb) = Self::fb() else { return };
         let fg = self.fg;
@@ -340,9 +294,6 @@ impl Console {
         }
     }
 
-    /// Paint the block cursor. A cursor parked past the last column wraps to
-    /// the start of the next line, mirroring how the old hardware cursor
-    /// behaved on a full row.
     fn cursor_cell(&mut self) {
         let mut col = self.col;
         let mut row = self.row;
@@ -456,7 +407,6 @@ impl Console {
     }
 }
 
-/// RGB value of an xterm 256-color palette entry (index 0..=255).
 fn xterm_rgb(idx: usize) -> (u8, u8, u8) {
     const BASIC: [(u8, u8, u8); 16] = [
         (0x00, 0x00, 0x00),
@@ -492,8 +442,6 @@ fn xterm_rgb(idx: usize) -> (u8, u8, u8) {
 
 static CONSOLE: Spinlock<Option<Console>> = Spinlock::new(None);
 
-/// Bring up the console on the framebuffer (if one is active): clear the
-/// screen, reset the cursor and show the initial cursor block.
 pub fn init() {
     let mut guard = CONSOLE.lock();
     let Some(fb) = framebuffer::get() else {
@@ -521,7 +469,6 @@ pub fn init() {
     *guard = Some(con);
 }
 
-/// Write raw bytes to the console (used by the logger and panics).
 pub fn write(bytes: &[u8]) {
     let mut guard = CONSOLE.lock();
     match guard.as_mut() {
@@ -529,15 +476,7 @@ pub fn write(bytes: &[u8]) {
             con.write(bytes);
             con.cursor_cell();
         }
-        // Detached. The framebuffer belongs to a terminal emulator now, but the
-        // serial line is still ours and nothing else is writing to it.
-        //
-        // Dropping these bytes is what made a detached console a black hole: a
-        // program writing to /dev/console got no output and no error, which is
-        // indistinguishable from the program having written nothing. It is also
-        // why a login prompt could not be diagnosed after the display changed
-        // hands -- the prompt went to the terminal, so its diagnostics had
-        // nowhere to go either.
+        // Detached.
         None => {
             drop(guard);
             crate::io::uart::write(bytes);
@@ -545,16 +484,10 @@ pub fn write(bytes: &[u8]) {
     }
 }
 
-/// Whether a framebuffer console is currently active.
 pub fn active() -> bool {
     CONSOLE.lock().is_some()
 }
 
-/// The console's text-mode geometry, as `TIOCGWINSZ` reports it.
-///
-/// A program asks this to size its drawing, so an inactive console reports a
-/// conventional 80x24 rather than zeroes -- a zero-sized terminal makes
-/// line-wrapping arithmetic divide by zero in callers that trust the answer.
 pub fn winsize() -> crate::drivers::pty::Winsize {
     let guard = CONSOLE.lock();
     match guard.as_ref() {
@@ -573,15 +506,9 @@ pub fn winsize() -> crate::drivers::pty::Winsize {
     }
 }
 
-/// Give up ownership of the framebuffer so a ring-3 terminal can draw to it
-/// directly. Subsequent kernel/user log output is still emitted on the debug
-/// UART but no longer paints over the display.
 pub fn detach() {
     *CONSOLE.lock() = None;
 }
 
 /// Final safety net for the panic path: best-effort, lock-free.
-///
-/// A framebuffer console has no hardware cursor to park; the block cursor
-/// just stays where the panic left it.
 pub fn freeze_output() {}

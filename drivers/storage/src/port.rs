@@ -18,7 +18,6 @@ use driver_common::{DriverError, DriverResult, alloc_dma_pages, free_dma_pages, 
 use crate::ahci::{AhciRegisters, AhciPortRegisters, AhciCommandHeader};
 use crate::ata::{IdentifyData, CommandTable, PrdtEntry, build_read_dma_ext_fis, build_write_dma_ext_fis, build_flush_cache_ext_fis, build_identify_fis, build_set_features_fis, status};
 
-/// SATA Port - wraps an AHCI port and provides ATA command interface
 pub struct SataPort {
     controller: NonNull<AhciRegisters>,
     port_num: u8,
@@ -27,14 +26,12 @@ pub struct SataPort {
 }
 
 impl SataPort {
-    /// Create a new SATA port
     pub fn new(port_num: u8) -> DriverResult<Self> {
         // This is a placeholder - the actual AHCI port is created in ahci.rs
         // This constructor is used for the block device interface
         Err(DriverError::NotSupported)
     }
     
-    /// Create from AHCI port registers
     pub(crate) fn from_ahci_port(controller: NonNull<AhciRegisters>, port_num: u8) -> Self {
         let port_regs = unsafe { 
             NonNull::new_unchecked(
@@ -50,12 +47,10 @@ impl SataPort {
         }
     }
     
-    /// Get port registers
     fn port_regs(&self) -> &AhciPortRegisters {
         unsafe { self.port_regs.as_ref() }
     }
     
-    /// Wait for port to be ready (not busy, DRQ clear)
     fn wait_ready(&self, timeout_ms: u32) -> DriverResult<()> {
         let port_regs = self.port_regs();
         let mut timeout = timeout_ms * 1000;
@@ -80,7 +75,6 @@ impl SataPort {
         }
     }
     
-    /// Find a free command slot
     fn find_free_slot(&self) -> Option<u32> {
         let port_regs = self.port_regs();
         let ci = port_regs.ci.load(Ordering::Acquire);
@@ -95,7 +89,6 @@ impl SataPort {
         None
     }
     
-    /// Execute a command with PRDT
     fn execute_command(&mut self, fis: [u8; 64], prdt: &[PrdtEntry], is_write: bool) -> DriverResult<()> {
         let slot = self.find_free_slot().ok_or(DriverError::Busy)?;
         self.cmd_slot = slot;
@@ -138,7 +131,6 @@ impl SataPort {
         self.wait_for_completion(slot, is_write)
     }
     
-    /// Wait for command completion
     fn wait_for_completion(&self, slot: u32, _is_write: bool) -> DriverResult<()> {
         let port_regs = self.port_regs();
         let mut timeout = 10000000; // ~10 seconds
@@ -174,7 +166,6 @@ impl SataPort {
         }
     }
     
-    /// Identify the device
     pub fn identify(&mut self) -> DriverResult<IdentifyData> {
         // Allocate buffer for identify data (512 bytes)
         let buf_pages = 1;
@@ -199,7 +190,6 @@ impl SataPort {
         Ok(identify)
     }
     
-    /// Read sectors from device
     pub fn read_sectors(&mut self, lba: u64, count: usize, buf: &mut [u8]) -> DriverResult<usize> {
         if count == 0 || count > 65535 {
             return Err(DriverError::InvalidArgument);
@@ -219,7 +209,6 @@ impl SataPort {
         Ok(count)
     }
     
-    /// Write sectors to device
     pub fn write_sectors(&mut self, lba: u64, count: usize, buf: &[u8]) -> DriverResult<usize> {
         if count == 0 || count > 65535 {
             return Err(DriverError::InvalidArgument);
@@ -239,14 +228,12 @@ impl SataPort {
         Ok(count)
     }
     
-    /// Flush cache
     pub fn flush_cache(&mut self) -> DriverResult<()> {
         let fis = build_flush_cache_ext_fis();
         let prdt: [PrdtEntry; 0] = [];
         self.execute_command(fis, &prdt, false)
     }
     
-    /// Set features (enable write cache, etc.)
     pub fn set_features(&mut self, feature: u8, count: u16) -> DriverResult<()> {
         let fis = build_set_features_fis(feature, count);
         let prdt: [PrdtEntry; 0] = [];

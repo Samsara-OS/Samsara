@@ -2,55 +2,31 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! IO-APIC driver.
-//!
-//! The IO-APIC is probed at its architecturally fixed address, `0xFEC0_0000`
-//! (chipsets may relocate it via the ACPI MADT; the fixed address is universal
-//! in practice and is what QEMU and every post-Pentium chipset ships).
-//!
-//! Only the legacy 16-line identity map (GSI == ISA IRQ) is used: each
-//! redirection entry delivers its vector to the boot processor's local APIC
-//! in physical destination mode, so a fixed-delivery interrupt is releveled
-//! by the LAPIC's EOI broadcast — no per-line IO-APIC acknowledge is needed.
-//!
-//! Every entry starts masked; the kernel unmasks a line when a handler binds
-//! to it (see [`crate::interrupts::idt`]) so stray edges are never delivered.
 
 use crate::memory;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// Architecturally fixed physical base of the IO-APIC register block.
 const IOAPIC_PHYS: usize = 0xFEC0_0000;
-/// Bytes of register space used.
 const REGION_SIZE: usize = 0x20;
 
-/// Register-select indices (written to IOREGSEL before reading IOWIN).
 const REG_IOAPICID: u32 = 0x00;
 const REG_IOAPICVER: u32 = 0x01;
 
-/// Byte offset of the I/O window register read/written after a select.
 const IOWIN_OFFSET: usize = 0x10;
 
-/// First redirection entry index; entry `gsi` occupies indices `0x10 + 2*gsi`
-/// (low dword) and `0x10 + 2*gsi + 1` (high dword).
 const REDIR_BASE: u32 = 0x10;
 
-/// Redirection low dword: interrupt mask bit.
 const REDIR_MASKED: u32 = 1 << 16;
 
-/// First vector handed out; shares the IDT's `0x20..0x30` IRQ window.
 const VECTOR_BASE: u32 = 0x20;
 
-/// Mapped virtual base of the IO-APIC register window.
 static IOAPIC_VIRT: AtomicUsize = AtomicUsize::new(0);
 
-/// True once the IO-APIC exists, is mapped and all entries are masked.
 static ONLINE: AtomicBool = AtomicBool::new(false);
 
-/// Highest GSI that has a redirection entry (`IOAPICVER` max-redir field).
 static MAX_GSI: AtomicUsize = AtomicUsize::new(15);
 
-/// True when the IO-APIC is driving delivery.
 pub fn online() -> bool {
     ONLINE.load(Ordering::Relaxed)
 }
@@ -59,7 +35,6 @@ fn base() -> *mut u32 {
     IOAPIC_VIRT.load(Ordering::Relaxed) as *mut u32
 }
 
-/// Program the register-select index ahead of an IOWIN access.
 fn select(index: u32) {
     // SAFETY: `base` aliases the mapped, uncached IO-APIC window.
     unsafe { ptr::write_volatile(base(), index) }
@@ -89,9 +64,6 @@ fn set_redir_high(gsi: u32, value: u32) {
     set_reg(REDIR_BASE + 2 * gsi + 1, value)
 }
 
-/// Diagnostics for the `#GP` panic handler: every redirection entry, so a
-/// stray vector (e.g. the 0xFA that occasionally precedes a boot-time
-/// `#GP`) can be traced to a specific line and mask state.
 pub(crate) fn diag_dump_redirs() {
     if !ONLINE.load(Ordering::Relaxed) {
         crate::log::kwarn!("ioapic: not online, skipping redir dump");
@@ -103,13 +75,11 @@ pub(crate) fn diag_dump_redirs() {
     }
 }
 
-/// Physical delivery target for every entry: the boot processor's LAPIC.
 fn dest_id() -> u32 {
     (super::apic::local_id() as u32) << 24
 }
 
 /// Probe, map and mask the whole IO-APIC. Skipped entirely when the local
-/// APIC never came online (delivery requires one).
 pub fn init(lapic_ok: bool) {
     if !lapic_ok || ONLINE.load(Ordering::Relaxed) {
         return;
@@ -143,7 +113,6 @@ pub fn init(lapic_ok: bool) {
     );
 }
 
-/// Mask the redirection entry for a legacy IRQ line (no-op if offline).
 pub fn mask(irq: u8) {
     if !ONLINE.load(Ordering::Relaxed) {
         return;
@@ -156,7 +125,6 @@ pub fn mask(irq: u8) {
     set_redir_low(gsi as u32, low | REDIR_MASKED);
 }
 
-/// Unmask the redirection entry for a legacy IRQ line (no-op if offline).
 pub fn unmask(irq: u8) {
     if !ONLINE.load(Ordering::Relaxed) {
         return;

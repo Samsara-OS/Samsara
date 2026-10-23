@@ -2,15 +2,6 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! Storage driver for Samsara - AHCI/SATA controller driver.
-//!
-//! Implements the AHCI (Advanced Host Controller Interface) specification
-//! for SATA controllers. Supports:
-//! - AHCI 1.3.1 specification
-//! - Command queuing (NCQ)
-//! - Port multiplier support
-//! - Hot plug detection
-//! - DMA setup and data transfer
-//! - Block device registration for each attached drive
 
 #![no_std]
 #![allow(missing_docs)]
@@ -39,10 +30,8 @@ pub mod port;
 use ahci::{AhciController, AhciPort};
 use port::SataPort;
 
-/// Global AHCI controller instance
 static AHCI_CONTROLLER: Mutex<Option<Arc<AhciController>>> = Mutex::new(None);
 
-/// Initialize AHCI/SATA subsystem
 pub fn init() {
     driver_common::kinfo!("storage: init() started");
     // Find AHCI controllers via PCI
@@ -78,7 +67,6 @@ pub fn init() {
     }
 }
 
-/// Register SATA ports as block devices
 fn register_ports(controller: &Arc<AhciController>) -> DriverResult<()> {
     let mut port_id = 0;
     
@@ -100,7 +88,6 @@ fn register_ports(controller: &Arc<AhciController>) -> DriverResult<()> {
     Ok(())
 }
 
-/// SATA disk block device
 pub struct SataDisk {
     port: Arc<Mutex<SataPort>>,
     capacity: u64,
@@ -110,7 +97,6 @@ pub struct SataDisk {
 }
 
 impl SataDisk {
-    /// Create a new SATA disk from a port
     pub fn new(port: Arc<Mutex<SataPort>>) -> DriverResult<Self> {
         let mut port_guard = port.lock();
         
@@ -139,17 +125,14 @@ impl SataDisk {
         })
     }
     
-    /// Get capacity in MB
     pub fn capacity_mb(&self) -> u64 {
         (self.capacity * self.block_size as u64) / (1024 * 1024)
     }
     
-    /// Get model string
     pub fn model(&self) -> &str {
         &self.model
     }
     
-    /// Get serial string
     pub fn serial(&self) -> &str {
         &self.serial
     }
@@ -202,7 +185,6 @@ impl BlockDevice for SataDisk {
     }
 }
 
-/// Storage driver entry point
 pub struct StorageDriver;
 
 impl DriverEntry for StorageDriver {
@@ -246,7 +228,6 @@ impl DriverEntry for StorageDriver {
     }
 }
 
-/// Storage driver capabilities (const-evaluable via `from_bits_truncate`).
 const STORAGE_CAPABILITIES: DeviceCapabilities = DeviceCapabilities::from_bits_truncate(
     DeviceCapabilities::READ.bits()
         | DeviceCapabilities::WRITE.bits()

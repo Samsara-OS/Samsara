@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
-//
-// IPC wire format mirror of the kernel's `abi::MsgFrame`. The kernel copies
-// this structure verbatim across address spaces on `IPC_SEND`/`IPC_RECV`.
+// IPC wire format mirror of the kernel's `abi::MsgFrame`.
 
 use crate::syscall::{self, IPC_CALL, IPC_RECV, IPC_REPLY, IPC_SEND};
 
@@ -137,11 +135,6 @@ pub fn reply(dst: u64, call_id: u64, f: &MsgFrame) -> Result<(), i64> {
 }
 
 /// Take a message if one is already waiting; `EAGAIN` if not.
-///
-/// For a program that also waits on a device. Blocking on messages means the
-/// device is only looked at when something happens to arrive, and blocking on
-/// the device means messages are never seen; the message is the side that can
-/// afford to give way.
 pub fn recv_nonblock(f: &mut MsgFrame) -> Result<(), i64> {
     // SAFETY: kernel writes at most one MsgFrame into `f`.
     let r = unsafe { syscall::raw(IPC_RECV, f as *mut MsgFrame as u64, 1, 0, 0, 0, 0) };
