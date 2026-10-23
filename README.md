@@ -50,6 +50,10 @@ When contributing to Samsara. We demand quality in code and safe code whenever i
 
 Samsara prioritizes good commenting and documentation over anything. This started as a learning project. Its here mainly to teach us and other people new stuff. This means that its expected to see thick commenting everywhere. And this also means that your code and patches must follow the same commenting style and tone when contributing.
 
+And remember:
+"AI is a tool. tools don't submit garbage. lazy fucks do"
+- Harsh Nikarsa
+
 ---
 ## Maintainers<br>
 
