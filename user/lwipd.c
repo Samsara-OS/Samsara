@@ -29,14 +29,15 @@
 //
 // The numbers both ends agree on, fixed in one place:
 //
-//   address       10.0.2.15/24      slirp's default guest side
-//   gateway       10.0.2.2          slirp's virtual gateway (host loopback)
+//   address       DHCP (fallback: 10.0.2.15/24, slirp's default guest side)
+//   gateway       DHCP (fallback: 10.0.2.2, slirp's virtual gateway)
 //   socket path   /tmp/.netd.sock   init makes /tmp before spawning us
 //
-// DHCP is off on purpose: a static address starts working at the first tick,
-// never negotiates, and slirp's virtual network is fixed for as long as the
-// command line is. A stack you cannot trust to come up on the address it was
-// told has already lost most of its point.
+// DHCP is attempted on every boot with the static slirp defaults in reserve:
+// the lease is what says who we are on a network that is not the one fixed
+// slirp net, and it carries the resolver's address. Either answer is
+// published to /etc/resolv.conf, whatever it was. The static defaults keep
+// the stack answering from the first tick even on a wire with no server.
 //
 // Frame reference — every channel carries:
 //
@@ -81,10 +82,24 @@
 #include "lwip/tcp.h"
 #include "lwip/tcpip.h"
 
-#include "lwip/etharp.h"    /* etharp_output */
+#include "lwip/dhcp.h"    /* netifapi_dhcp_start, dhcp_supplied_address */
+#include "lwip/dns.h"     /* dns_getserver: the lease's nameserver list */
+#include "lwip/etharp.h"  /* etharp_output */
 #include "netif/ethernet.h" /* ethernet_input */
 
 #include "arch/sys_arch.h" /* sys_mbox_msgcount lives beside the port's types */
+
+#include <bits/samsara-abi.h>
+#include <bits/syscall.h>
+
+// The daemon's account of its own boot: stderr lands on the console pty (a
+// framebuffer terminal, unreadable from a serial verification boot), so the
+// facts a boot report needs go through the kernel's debug-write channel,
+// which reaches the UART directly. Deliberately terse: only what a boot
+// report quotes, not per-packet noise.
+static void kbootlog(const char *s) {
+	syscall(SYSCALL_DEBUG_WRITE, (long)s, (long)strlen(s));
+}
 
 // ---------------------------------------------------------------------------
 // the device
@@ -371,6 +386,102 @@ static int parse_v4(const char *text, ip_addr_t *out) {
 	}
 	IP_ADDR4(out, a, b, c, d);
 	return 0;
+}
+
+// ---------------------------------------------------------------------------
+// the lease and the resolver
+//
+// Addressing comes from DHCP, with the static slirp defaults held in reserve:
+// a lease answers who we are on whichever network we happen to boot on, and
+// the static block answers only the one fixed slirp network. The negotiated
+// lease also carries the resolver's address, and that is the whole point:
+// mlibc's own resolver reads /etc/resolv.conf and asks over ordinary UDP,
+// so the daemon's only job is to learn the value and write the file.
+//
+// dhcp_supplied_address() and dns_getserver() are read from this thread
+// while the tcpip thread may be renewing: a torn read is impossible on the
+// bytes involved (u8 state lane read, 4-byte aligned u32), and every field
+// consulted is stable across a renewal of the same lease.
+// ---------------------------------------------------------------------------
+
+// One line per chosen resolver, then nothing else: the file exists to name
+// servers, and mlibc's reader wants exactly this shape.
+#define RESOLV_CONF_PATH "/etc/resolv.conf"
+#define DHCP_WAIT_MS 8000
+
+// Netif fields store the address in lwIP's network-byte-order form; the
+// standard converter renders it dottily without the byte-order arithmetic
+// this function first got wrong (it printed the lease byte-swapped).
+static const char *v4text(const ip_addr_t *a, char *buf, size_t n) {
+	ip4addr_ntoa_r(ip_2_ip4(a), buf, (int)n);
+	return buf;
+}
+
+// Publish the resolver list, DHCP-learned when we have one, slirp's fixed
+// 10.0.2.3 when we do not. Writing unconditionally (not "only when changed")
+// keeps the file owned by whoever answered last boot's address question,
+// which is the same daemon that will be asked about it next boot.
+static void write_resolv_conf(int from_dhcp) {
+	if (mkdir("/etc", 0777) != 0 && errno != EEXIST) {
+		return;
+	}
+	FILE *f = fopen(RESOLV_CONF_PATH, "w");
+	if (!f) {
+		return;
+	}
+	if (from_dhcp) {
+		// lwIP's nameserver table is cap width DNS_MAX_SERVERS; the lease
+		// rarely carries more than two, and only servers that are set
+		// (non-zero) are printed.
+		for (int i = 0; i < DNS_MAX_SERVERS; i++) {
+			const ip_addr_t *ns = dns_getserver((u8_t)i);
+			if (ip_addr_isany_val(*ns)) {
+				continue;
+			}
+			char t[16];
+			fprintf(f, "nameserver %s\n", v4text(ns, t, sizeof(t)));
+		}
+	} else {
+		// No lease and no learned server: slirp's fixed resolver. A
+		// correct value on the one network the static address also
+		// assumes, and a comment saying so.
+		fprintf(f, "nameserver 10.0.2.3\n");
+	}
+	fclose(f);
+}
+
+// Ask for a lease and wait for the answer. Runs after the RX pump exists,
+// because the offer arrives as an ordinary frame that only the pump reads.
+static void dhcp_bringup(void) {
+	netifapi_dhcp_start(&eth_netif);
+	for (unsigned waited = 0; waited < DHCP_WAIT_MS; waited += 100) {
+		if (dhcp_supplied_address(&eth_netif)) {
+			break;
+		}
+		msleep(100);
+	}
+	if (dhcp_supplied_address(&eth_netif)) {
+		char ip[16], nm[16], gw[16];
+		v4text(netif_ip_addr4(&eth_netif), ip, sizeof(ip));
+		v4text(netif_ip_netmask4(&eth_netif), nm, sizeof(nm));
+		v4text(netif_ip_gw4(&eth_netif), gw, sizeof(gw));
+		write_resolv_conf(1);
+		fprintf(stderr, "lwipd: dhcp lease %s netmask %s gateway %s, resolver written to %s\n",
+			ip, nm, gw, RESOLV_CONF_PATH);
+		char line[96];
+		snprintf(line, sizeof(line), "lwipd: dhcp lease %s nm %s gw %s; resolver in %s\n",
+			ip, nm, gw, RESOLV_CONF_PATH);
+		kbootlog(line);
+	} else {
+		// The offer never came. The static block is still installed from
+		// the netif_add below, so the stack answers on it; say so, and
+		// publish the fixed slirp resolver for the library resolver to
+		// read.
+		write_resolv_conf(0);
+		fprintf(stderr, "lwipd: dhcp: no lease in %ums, keeping static 10.0.2.15/24, resolver fixed to 10.0.2.3\n",
+			DHCP_WAIT_MS);
+		kbootlog("lwipd: no dhcp lease; static 10.0.2.15/24, resolver 10.0.2.3\n");
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1399,6 +1510,14 @@ int main(void) {
 	}
 	pthread_attr_destroy(&at);
 
+	// Ask for a lease now, before the control listener opens: a client
+	// that connects in the first ticks must see the addresses that will
+	// stand for the rest of the boot, not the ones being swapped out from
+	// under it. The DISCOVER reply needs the pump above; this blocks for
+	// at most the lease-wait window, then the daemon is fully up on the
+	// static block.
+	dhcp_bringup();
+
 	// The control listener: /tmp/.netd.sock. A stale file survives a
 	// reboot on the ext2 image, so unlink before bind rather than after —
 	// otherwise the accept loop from the previous image's daemon is the
@@ -1436,8 +1555,8 @@ int main(void) {
 	}
 	pthread_attr_destroy(&ea);
 
-	fprintf(stderr, "lwipd: up, %02x:%02x:%02x:%02x:%02x:%02x on 10.0.2.15/24\n", eth_mac[0],
-		eth_mac[1], eth_mac[2], eth_mac[3], eth_mac[4], eth_mac[5]);
+	fprintf(stderr, "lwipd: up, %02x:%02x:%02x:%02x:%02x:%02x (address via dhcp or 10.0.2.15/24)\n",
+		eth_mac[0], eth_mac[1], eth_mac[2], eth_mac[3], eth_mac[4], eth_mac[5]);
 
 	for (;;) {
 		int cfd = accept(ls, NULL, NULL);
