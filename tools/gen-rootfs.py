@@ -68,6 +68,21 @@ DISTRIBUTION = [
     ("/etc/fastfetch/config.jsonc", "fastfetch-config.jsonc"),
 ]
 
+# Text files generated here (always rewritten into target/), packed exactly
+# like the binaries. They are the honest defaults for a machine whose network
+# daemon did not come up, not per-program configuration: lwipd rewrites
+# resolv.conf from its DHCP lease (fallback block below) on every boot with a
+# NIC; these files only answer when lwipd never ran, so their contents name
+# the one resolver the static fallback address also assumes (slirp's fixed
+# 10.0.2.3 for resolv.conf).
+TEXTFILES = [
+    ("/etc/resolv.conf", "textfile-resolv.conf",
+     "# static fallback; lwipd rewrites this from its DHCP lease\n"
+     "nameserver 10.0.2.3\n"),
+    ("/etc/hosts", "textfile-hosts",
+     "127.0.0.1 localhost\n"),
+]
+
 # Directories that must exist and carry special meaning. `init` creates its
 # own (and more of them); the archive carries these so the unpacker places the
 # same namespace one way only. /etc and /etc/fastfetch make the shipped
@@ -86,6 +101,10 @@ def main():
         src = TARGET / image
         if not src.is_file():
             die(f"{image} is missing -- the build that produced the images did not run")
+        sources.append((path, src))
+    for path, image, text in TEXTFILES:
+        src = TARGET / image
+        src.write_text(text)
         sources.append((path, src))
     for d in DIRECTORIES:
         sources.append((d, None))

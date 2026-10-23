@@ -49,8 +49,12 @@ trap 'rm -f "$SCRIPT"' EXIT
 	echo "mkdir /etc/fastfetch"
 	echo "mkdir /usr"
 	echo "mkdir /usr/bin"
-	# DISTRIBUTION rows, already shell-quoted fasta pairs: parse with sed.
-	grep -oE '\("[^"]+", "[^"]+"\)' "$ROOT/tools/gen-rootfs.py" |
+	# DISTRIBUTION and TEXTFILES rows from gen-rootfs.py: parse the leading
+	# ( "path", "image" ) pair of each. The cut picks column-by-quote, which
+	# reads the same two fields off rows that carry a third string (the
+	# textfiles' content), so the image and the tar layout cannot drift
+	# apart.
+	grep -oE '\("[^"]+", "[^"]+"' "$ROOT/tools/gen-rootfs.py" |
 	while IFS= read -r line; do
 		path=$(printf '%s' "$line" | cut -d'"' -f2)
 		image=$(printf '%s' "$line" | cut -d'"' -f4)
