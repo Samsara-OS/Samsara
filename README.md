@@ -29,7 +29,7 @@ Port and run XFCE and GNOME<br>
 
 And much more as it goes. This is worked on whenever I (Harsh) have time for it.<br>
 
-Port's tree can be found [here](https://gitlab.com/monderasdor/samsara-ports). It contains all of Samsara's ports and all the build time patches needed for each port to run on the Nutcracker userspace. Feel free to step up to maintain packages. Or contribute. 
+Port's tree can be found [here](https://gitlab.com/clownkun/samsara-ports). It contains all of Samsara's ports and all the build time patches needed for each port to run on the Nutcracker userspace. Feel free to step up to maintain packages. Or contribute. 
 
 ---
 ## FAQ (Frequently Asked Questions)
