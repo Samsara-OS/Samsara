@@ -865,7 +865,24 @@ pub fn yield_now() {
         // written yet. Stage the release instead: this cpu's next tick
         // requeues it, after `switch_raw` below has landed the park.
         park_for_release(&mut g, id);
-        g.dequeue_best()
+        match g.dequeue_best() {
+            Some(n) => Some(n),
+            None => {
+                // Nobody else runnable: this thread keeps the cpu. The
+                // staged entry self-cleans (release only requeues Ready
+                // threads), so revert the yield here — under the same lock
+                // hold, exactly like the tick's preempt branch. Skipping
+                // this revert used to leave the yielder Running-but-Ready,
+                // so its staged release pushed a *running* task onto the
+                // shared queues ten ticks later and a second core resumed
+                // it from a stale `saved_rsp`: two runners in one kstack.
+                // (The source of the fbterm poisoned-resume panic.)
+                let t = g.tasks.get_mut(&id).expect("unknown task");
+                t.state = State::Running;
+                t.slice_used = 0;
+                None
+            }
+        }
     };
     if let Some(n) = next {
         {
