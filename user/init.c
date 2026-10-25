@@ -328,6 +328,38 @@ static void start_fbterm(void) {
     fbterm_dead = 0;
 }
 
+// TEMPORARY demo boot (GTK 3): start the X session straight from init, with
+// the GTK 3 demo client (ports/gtk3demo) as the session client, instead of
+// the fbterm/getty hand-off below -- so the bootscreen test with no login in
+// the way. When the session ends, the supervised login takes back over.
+// Revert both this function and its call in main() to restore the console
+// boot. Kept as a marked hunk rather than a fork of init so the revert is
+// one edit.
+static void demo_session(void) {
+    pid_t pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "init: fork for xinit: %s\n", strerror(errno));
+        return;
+    }
+    if (pid == 0) {
+        char* const argv[] = {(char*)"/usr/bin/xinit", (char*)"--",
+                              (char*)"/usr/bin/gtkdemo", NULL};
+        execve(argv[0], argv, environ);
+        fprintf(stderr, "init: /usr/bin/xinit: %s\n", strerror(errno));
+        _exit(1);
+    }
+    for (;;) {
+        int status = 0;
+        pid_t r = waitpid((pid_t)-1, &status, 0);
+        if (r < 0 && errno != EINTR) break;
+        if (r == pid) {
+            fprintf(stderr, "init: the X session ended (status %d)\n", status);
+            return;
+        }
+        // Any other child -- reaped, and that is all it earns.
+    }
+}
+
 // The login prompt, supervised.
 static void supervise(void) {
     signal(SIGWINCH, on_sigwinch);
@@ -403,6 +435,11 @@ int main(void) {
 
     // The graphical session is not started here.
     setenv("DISPLAY", "/tmp/.X11-unix/X0", 1);
+
+    // TEMPORARY demo boot (GTK 3): see demo_session() above. The line
+    // after it is what the console boot does, and takes back over when
+    // the X session ends.
+    demo_session();
 
     // The supervised session: the terminal emulator, the login prompt, and
     supervise();

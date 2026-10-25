@@ -62,6 +62,7 @@ DISTRIBUTION = [
     ("/usr/bin/xinit", "user-xinit.elf"),
     ("/usr/bin/feh", "user-feh.elf"),
     ("/usr/bin/fbterm", "user-fbterm.elf"),
+    ("/usr/bin/gtkdemo", "user-gtkdemo.elf"),
     # The fastfetch configuration, shipped by the fastfetch port: its build.sh
     # copies ports/fastfetch/config.jsonc to target/ next to the fastfetch
     # binary it belongs to.
