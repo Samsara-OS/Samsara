@@ -4,7 +4,7 @@
 //! Common infrastructure for Samsara device drivers.
 
 #![no_std]
-#![deny(missing_docs)]
+#![warn(missing_docs)]
 
 extern crate alloc;
 

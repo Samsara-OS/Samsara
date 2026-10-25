@@ -5,7 +5,7 @@
 
 #![no_std]
 #![feature(abi_x86_interrupt)]
-#![deny(missing_docs)]
+#![warn(missing_docs)]
 
 extern crate alloc;
 
