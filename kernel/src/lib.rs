@@ -14,6 +14,7 @@ use alloc::sync::Arc;
 use driver_common::{BlockDevice, CharDevice, NetDevice, Vnode, VnodeRef};
 
 pub mod abi;
+pub mod bootargs;
 pub mod bootfs;
 pub mod console;
 pub mod cred;
@@ -131,11 +132,30 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
     drivers::pty::init();
 
     // ---- persistent filesystem (ext2) ---------------------------------------
-    {
-        let candidates = crate::vfs::devfs::block_devices();
-        match drivers::ext2::mount_first("/", &candidates) {
-            Ok(()) => {}
-            Err(e) => log::kdebug!("ext2: no mountable filesystem found: {:?}", e),
+    // RAMFS FIRST. The session root is the unpacked rootfs module, and it
+    // stays the root: the disk's filesystems are detected (the NVMe and
+    // AHCI/SATA probes above ran to completion and registered their block
+    // devices) but mounted only when the boot command line names a disk
+    // root -- `root=ext2`. A mount at "/" *replaces* the base filesystem
+    // (vfs::MountTable), so the old unconditional mount put every write of
+    // every process on the disk the moment an ext2 signature was found on
+    // it. On hardware whose disk the operator did not prepare for a
+    // Samsara filesystem that is the wrong default in the direction of
+    // disaster, so the default is now the ramfs and the disk-root boot is
+    // grub.cfg's second menu entry.
+    match crate::bootargs::root(boot_info.command_line) {
+        crate::bootargs::Root::Ext2 => {
+            let candidates = crate::vfs::devfs::block_devices();
+            match drivers::ext2::mount_first("/", &candidates) {
+                Ok(()) => {}
+                Err(e) => log::kdebug!("ext2: no mountable filesystem found: {:?}", e),
+            }
+        }
+        crate::bootargs::Root::Ramfs => {
+            log::kinfo!(
+                "root: ramfs (rootfs module); disk filesystems detected but not mounted \
+                 -- boot with \"root=ext2\" to run from the disk"
+            );
         }
     }
 

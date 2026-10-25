@@ -3,7 +3,9 @@
 # Copyright (C) 2026 Harsh Nikarsa
 #
 # Build target/ext2.img: an ext2 filesystem carrying the distribution userland,
-# for the NVMe + ext2 boot path.
+# for the NVMe + ext2 boot path -- the kernel booted with `root=ext2`
+# (grub.cfg's second menu entry; the default boot is ramfs-only and never
+# reads this image).
 #
 # This is the disk the machine boots its userland from: ext2 mounts at /, so
 # every exec -- including the kernel's boot spawns -- resolves against this
