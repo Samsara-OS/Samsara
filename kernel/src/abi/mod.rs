@@ -2661,7 +2661,7 @@ fn sys_futex(
         let cur_pre = unsafe {
             (crate::memory::phys_to_virt(phys) as *const u32).read_volatile() as u64
         };
-        if cur_pre != val
+        if (cur_pre as u32) != (val as u32)
             && EG.load(core::sync::atomic::Ordering::Relaxed) < 16
         {
             EG.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -2718,9 +2718,14 @@ fn sys_futex(
     match base_op {
         FUTEX_WAIT => {
             // Linux's check, and it is not optional: storing the value before
+            // parking avoids a lost wake. The word is 32 bits and the kernel
+            // ABI's `val` is the *sign-extended* register value (a negative
+            // futex word like a locked mutex with waiters arrives as
+            // 0xFFFF_FFFF_8000_000B); comparing the full 64-bit register
+            // against the zero-extended word would EAGAIN forever.
             let current =
-                unsafe { (crate::memory::phys_to_virt(phys) as *const u32).read_volatile() } as u64;
-            if current != val {
+                unsafe { (crate::memory::phys_to_virt(phys) as *const u32).read_volatile() };
+            if current != val as u32 {
                 return errno::EAGAIN;
             }
             // Park rather than yield.
