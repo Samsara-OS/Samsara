@@ -988,15 +988,13 @@ pub fn on_timer_tick() {
                 }
             }
         } else {
-            // The scheduling loop owns the CPU (nothing running to account);
-            match s.dequeue_best() {
-                Some(i) => {
-                    s.tasks.get_mut(&i).expect("dequeued unknown").state =
-                        State::Running;
-                    switch_to = Some(i);
-                }
-                None => {}
-            }
+            // The scheduling loop owns the CPU (nothing running to account).
+            // The tick must not pick for it: `enter_scheduler` has not run
+            // yet this boot, so the "owner" here is the boot thread mid-
+            // spawn — switching away from it orphans its continuation (no
+            // task owns it, so no wake ever resumes it, and the machine
+            // halts mid-boot). After `enter_scheduler`, the parked loop
+            // wakes on the next tick anyway and does its own picking.
         }
         switch_to
     };
