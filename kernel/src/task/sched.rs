@@ -1189,6 +1189,14 @@ pub fn current_endpoint() -> Option<crate::ipc::EndpointId> {
     s.tasks.get(&TaskId(id)).map(|t| t.endpoint)
 }
 
+/// TEMP freeze-debug: the parked context base of a task, so a sys_futex
+/// storm-sampler outside the scheduler can resolve the caller's user stack.
+pub fn debug_saved_rsp() -> Option<usize> {
+    let id = current_raw();
+    let s = SCHED.lock();
+    s.tasks.get(&TaskId(id)).map(|t| t.saved_rsp)
+}
+
 /// Record `parent` as the creator of `child` so it can reap the child's exit
 /// status with `waitpid`. Ignored silently for unknown tasks.
 pub fn set_parent(child: TaskId, parent: TaskId) {

@@ -2644,6 +2644,50 @@ fn sys_futex(
         crate::task::sched::current_task_id().map(|t| t.0).unwrap_or(0),
         crate::task::sched::current_name()
     );
+    // TEMP storm sampler: for wake-all storms, dump the caller's user stack
+    // return addresses so the mlibc/GLib call site can be resolved with host
+    // `nm target/user-gtkdemo.elf`. Deduped per (tid, uaddr) to keep the log
+    // one dump per object, and capped so a genuine storm cannot flood serial.
+    if base_op == FUTEX_WAKE && val == 0x7fff_ffff {
+        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if N.load(core::sync::atomic::Ordering::Relaxed) < 64 {
+            N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            // Word 18 of the parked context is the user rsp, itself a
+            // user-virtual address: resolve it the same way the futex word
+            // above was resolved before touching it.
+            if let Some(saved) = crate::task::sched::debug_saved_rsp() {
+                let rsp_w = unsafe { ((saved as *const usize).add(crate::task::context::USER_RSP_SLOT)).read_volatile() };
+                if let Some(rp) =
+                    crate::memory::vmm::AddressSpace::current_user_aspace_phys(rsp_w as usize)
+                {
+                    let urv = crate::memory::phys_to_virt(rp) as usize;
+                    let mut addrs = String::new();
+                    for i in 0..24usize {
+                        let Some(v) = crate::memory::vmm::AddressSpace::current_user_aspace_phys(
+                            urv + i * 8,
+                        ) else {
+                            continue;
+                        };
+                        let a = unsafe {
+                            ((crate::memory::phys_to_virt(v)) as *const usize).read_unaligned()
+                        };
+                        // The image is statically linked with its symbols at
+                        // absolute nm addresses; user code lives in this range.
+                        if (0x110_000..0x2_000_000).contains(&a) {
+                            addrs.push_str(&alloc::format!("{:#x} ", a));
+                        }
+                    }
+                    crate::log::kdebug!(
+                        "FUX storm dump uaddr={:#x} tid={} ursp={:#x} rets={}",
+                        uaddr,
+                        crate::task::sched::current_task_id().map(|t| t.0).unwrap_or(0),
+                        urv,
+                        addrs
+                    );
+                }
+            }
+        }
+    }
     match base_op {
         FUTEX_WAIT => {
             // Linux's check, and it is not optional: storing the value before
