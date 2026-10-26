@@ -439,7 +439,7 @@ int main(void) {
     // TEMPORARY demo boot (GTK 3): see demo_session() above. The line
     // after it is what the console boot does, and takes back over when
     // the X session ends.
-    demo_session();
+    // demo_session(); // TEMP-BISECT: console boot instead of the X demo
 
     // The supervised session: the terminal emulator, the login prompt, and
     supervise();

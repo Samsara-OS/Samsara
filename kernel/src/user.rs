@@ -253,9 +253,11 @@ fn spawn_or_warn(index: usize) {
         Some(p) => p.path,
         None => "?",
     };
+    crate::log::kdebug!("user: boot: spawning {}", name); // TEMP
     if let Err(e) = spawn_program(index) {
         crate::log::kwarn!("user: could not start \"{}\": {}", name, errno_name(e));
     }
+    crate::log::kdebug!("user: boot: spawned {}", name); // TEMP
 }
 
 /// As [`spawn_or_warn`], for a program that needs the console attached.
