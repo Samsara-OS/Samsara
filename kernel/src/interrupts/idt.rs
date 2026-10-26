@@ -68,6 +68,24 @@ fn set_entry(vector: u8, handler: usize) {
     set_entry_ist(vector, handler, 1);
 }
 
+/// Like `set_entry`, but callable from ring 3 (type_attr 0xEE = 32-bit
+/// interrupt gate with DPL 3). Linux does the same for int3/int4 so user
+/// breakpoints and `into` raise signals instead of #GP.
+fn set_entry_user(vector: u8, handler: usize) {
+    unsafe {
+        let e = &mut IDT.0[vector as usize];
+        *e = Entry {
+            offset_low: (handler & 0xFFFF) as u16,
+            selector: super::gdt::KERNEL_CODE,
+            ist: 1,
+            type_attr: 0xEE,
+            offset_mid: ((handler >> 16) & 0xFFFF) as u16,
+            offset_high: (handler >> 32) as u32,
+            reserved: 0,
+        };
+    }
+}
+
 fn set_entry_ist(vector: u8, handler: usize, ist: u8) {
     unsafe {
         let e = &mut IDT.0[vector as usize];
@@ -104,25 +122,45 @@ struct InterruptFrame {
     rflags: usize,
     rsp: usize,
     ss: usize,
-}extern "x86-interrupt" fn divide_error(_: InterruptFrame) {
+}extern "x86-interrupt" fn divide_error(f: InterruptFrame) {
+    if user_ring(&f) {
+        user_fault(&f, "divide error (#DE)", crate::sig::SIGFPE);
+    }
     die("divide error (#DE)", 0);
 }
 extern "x86-interrupt" fn debug_trap(_: InterruptFrame) {
     log_fault("debug trap");
 }
-extern "x86-interrupt" fn breakpoint(_: InterruptFrame) {
+extern "x86-interrupt" fn breakpoint(f: InterruptFrame) {
+    if user_ring(&f) {
+        // GLib's G_BREAKPOINT() executes int3 in userland; with the DPL-3
+        // gate this arrives as #BP instead of #GP. Standard SIGTRAP
+        // disposition applies (g_log_abort's default fate; caught SIGTRAP is
+        // hard-terminated rather than resumed).
+        crate::log::kerror!("#BP in ring 3 rip={:#x} rsp={:#x}; SIGTRAP", f.rip, f.rsp);
+        user_fault(&f, "", crate::sig::SIGTRAP);
+    }
     log_fault("breakpoint (#BP)");
 }
-extern "x86-interrupt" fn overflow(_: InterruptFrame) {
+extern "x86-interrupt" fn overflow(f: InterruptFrame) {
+    if user_ring(&f) {
+        user_fault(&f, "overflow (#OF)", crate::sig::SIGFPE);
+    }
     die("overflow (#OF)", 0);
 }
-extern "x86-interrupt" fn bound_range(_: InterruptFrame) {
+extern "x86-interrupt" fn bound_range(f: InterruptFrame) {
+    if user_ring(&f) {
+        user_fault(&f, "bound range exceeded (#BR)", crate::sig::SIGSEGV);
+    }
     die("bound range exceeded (#BR)", 0);
 }
 extern "x86-interrupt" fn invalid_opcode(f: InterruptFrame) {
     // The faulting instruction pointer is the only clue about what executed
     // something illegal; without it a #UD from ring 3 is unactionable.
     crate::log::kerror!("#UD rip={:#x} rsp={:#x}", f.rip, f.rsp);
+    if user_ring(&f) {
+        user_fault(&f, "", crate::sig::SIGILL);
+    }
     die("invalid opcode (#UD)", 0);
 }
 extern "x86-interrupt" fn device_not_available(_: InterruptFrame) {
@@ -135,28 +173,46 @@ extern "x86-interrupt" fn double_fault(frame: InterruptFrame, error: u64) -> ! {
 extern "x86-interrupt" fn invalid_tss(_: InterruptFrame, error: u64) {
     die("invalid TSS (#TS)", error);
 }
-extern "x86-interrupt" fn segment_not_present(_: InterruptFrame, error: u64) {
+extern "x86-interrupt" fn segment_not_present(f: InterruptFrame, error: u64) {
+    if user_ring(&f) {
+        user_fault(&f, "segment not present (#NP)", crate::sig::SIGBUS);
+    }
     die("segment not present (#NP)", error);
 }
-extern "x86-interrupt" fn stack_fault(_: InterruptFrame, error: u64) {
+extern "x86-interrupt" fn stack_fault(f: InterruptFrame, error: u64) {
+    if user_ring(&f) {
+        user_fault(&f, "stack fault (#SS)", crate::sig::SIGSEGV);
+    }
     raw_diag(b"[#SS]", error as usize, 0, 0);
     die("stack fault (#SS)", error);
 }
-extern "x86-interrupt" fn general_protection(frame: InterruptFrame, error: u64) {
-    raw_diag(b"GP", frame.rip, error as usize, frame.rsp);
+extern "x86-interrupt" fn general_protection(f: InterruptFrame, error: u64) {
+    if user_ring(&f) {
+        // A userland int3 hitting a ring-0 gate (err = IDT bit set) lands
+        // here on kernels without DPL-3 trap gates; deliver SIGSEGV like
+        // Linux (SI_KERNEL) rather than panicking the whole machine.
+        crate::log::kerror!(
+            "#GP in ring 3 rip={:#x} err={:#x} rsp={:#x}; SIGSEGV",
+            f.rip,
+            error,
+            f.rsp
+        );
+        user_fault(&f, "", crate::sig::SIGSEGV);
+    }
+    raw_diag(b"GP", f.rip, error as usize, f.rsp);
     crate::log::kerror!(
         "#GP rip={:#x} err={:#x} rsp={:#x} (rsp%16={})",
-        frame.rip,
+        f.rip,
         error,
-        frame.rsp,
-        frame.rsp % 16,
+        f.rsp,
+        f.rsp % 16,
     );
     // Which stack are we on?
     crate::log::kerror!(
         "    rsp={:#x} cs={:#x} on_ist0={} ist0={:#x}",
-        frame.rsp,
-        frame.cs,
-        frame.rsp >= super::gdt::current_ist0(),
+        f.rsp,
+        f.cs,
+        f.rsp >= super::gdt::current_ist0(),
         super::gdt::current_ist0(),
     );
     // Panic-state: a sign-extended vector in the error code means an
@@ -164,10 +220,16 @@ extern "x86-interrupt" fn general_protection(frame: InterruptFrame, error: u64) 
     super::ioapic::diag_dump_redirs();
     die("general protection fault (#GP)", error);
 }
-extern "x86-interrupt" fn alignment_check(_: InterruptFrame, error: u64) {
+extern "x86-interrupt" fn alignment_check(f: InterruptFrame, error: u64) {
+    if user_ring(&f) {
+        user_fault(&f, "alignment check (#AC)", crate::sig::SIGFPE);
+    }
     die("alignment check (#AC)", error);
 }
-extern "x86-interrupt" fn simd_floating_point(_: InterruptFrame) {
+extern "x86-interrupt" fn simd_floating_point(f: InterruptFrame) {
+    if user_ring(&f) {
+        user_fault(&f, "SIMD floating point exception (#XM)", crate::sig::SIGFPE);
+    }
     die("SIMD floating point exception (#XM)", 0);
 }
 extern "x86-interrupt" fn control_protection(_: InterruptFrame, error: u64) {
@@ -460,6 +522,42 @@ fn die(name: &str, error: u64) -> ! {
     panic!("{} (error={:#x})", name, error)
 }
 
+/// Was this fault taken from ring 3?
+fn user_ring(f: &InterruptFrame) -> bool {
+    f.cs & 3 == 3
+}
+
+/// The ring-3 end of a CPU fault: explain, deliver `sig` to the user task,
+/// and never resume the faulting code (the default disposition terminates
+/// inside `kill`; a caught or blocked signal is hard-terminated below).
+fn user_fault(f: &InterruptFrame, name: &str, sig: u32) -> ! {
+    let task = match crate::task::sched::current_task_id() {
+        Some(t) if t.0 != crate::task::sched::SCHEDULER_ID => t,
+        _ => die("user fault without a task", 0),
+    };
+    if crate::task::sched::current_as_root().is_none() {
+        die("user fault without an address space", 0);
+    }
+    if !name.is_empty() {
+        crate::log::kerror!(
+            "#fault {} in user task: killing pid {} (rip={:#x} cs={:#x})",
+            name,
+            task.0,
+            f.rip,
+            f.cs
+        );
+    }
+    let _ = crate::sig::kill(task.0 as u64, sig);
+    crate::log::kerror!(
+        "sig {} was not fatal for pid {}; terminating rather than resuming {:#x}",
+        sig,
+        task.0,
+        f.rip
+    );
+    crate::task::sched::exit_current(128 + sig as i32);
+    die("user fault exit", 0)
+}
+
 pub fn init() {
     assert!(LOADED.get().is_none(), "IDT initialized twice");
 
@@ -469,8 +567,9 @@ pub fn init() {
 
     set_entry(0, divide_error as usize);
     set_entry(1, debug_trap as usize);
-    set_entry(3, breakpoint as usize);
-    set_entry(4, overflow as usize);
+    // int3/int4 are user-callable on Linux (G_BREAKPOINT, into) — DPL 3 gates.
+    set_entry_user(3, breakpoint as usize);
+    set_entry_user(4, overflow as usize);
     set_entry(5, bound_range as usize);
     set_entry(6, invalid_opcode as usize);
     set_entry(7, device_not_available as usize);
