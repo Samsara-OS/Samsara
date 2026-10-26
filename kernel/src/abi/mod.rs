@@ -2648,13 +2648,40 @@ fn sys_futex(
     // return addresses so the mlibc/GLib call site can be resolved with host
     // `nm target/user-gtkdemo.elf`. Deduped per (tid, uaddr) to keep the log
     // one dump per object, and capped so a genuine storm cannot flood serial.
+    // TEMP storm diagnostics: EAGAIN on a recheck is the spin engine that
+    // freezes the guest; print the kernel-side view of the word a few times so
+    // the divergence (current vs expected, and the phys key) is visible.
+    if base_op == FUTEX_WAIT {
+        static EG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        // The word was already read as `current` below; capture it here too via
+        // a second read so the EAGAIN branch can be placed before the match.
+        // (A second volatile read races in principle; both reads sit inside the
+        // same interrupt-disabled syscall on a single-CPU kernel, so the data
+        // observed is the same page the recheck below examines.)
+        let cur_pre = unsafe {
+            (crate::memory::phys_to_virt(phys) as *const u32).read_volatile() as u64
+        };
+        if cur_pre != val
+            && EG.load(core::sync::atomic::Ordering::Relaxed) < 16
+        {
+            EG.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            crate::log::kdebug!(
+                "FUX wait-EAGAIN exp={:#x} cur={:#x} uaddr={:#x} phys={:#x} tid={}",
+                val as u32,
+                cur_pre as u32,
+                uaddr,
+                phys,
+                crate::task::sched::current_task_id().map(|t| t.0).unwrap_or(0)
+            );
+        }
+    }
     if base_op == FUTEX_WAKE && val == 0x7fff_ffff {
         static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         if N.load(core::sync::atomic::Ordering::Relaxed) < 64 {
             N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            // Word 18 of the parked context is the user rsp, itself a
-            // user-virtual address: resolve it the same way the futex word
-            // above was resolved before touching it.
+            if crate::task::sched::debug_saved_rsp().is_none() {
+                crate::log::kdebug!("FUX sampler: no saved rsp for the calling task");
+            }
             if let Some(saved) = crate::task::sched::debug_saved_rsp() {
                 let rsp_w = unsafe { ((saved as *const usize).add(crate::task::context::USER_RSP_SLOT)).read_volatile() };
                 if let Some(rp) =
