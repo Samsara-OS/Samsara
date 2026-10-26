@@ -550,6 +550,7 @@ fn shm_release_n(handle: u64, n: u32) {
                     pmm::free_frame(p);
                 }
             }
+            SYSV_SEGS.lock().retain(|s| s.handle != handle);
         }
     }
 }
@@ -620,6 +621,175 @@ pub fn shm_destroy(handle: u64) -> Result<(), i64> {
 }
 
 // Address-space cloning / teardown (fork, exec, exit)
+
+/// SysV shared memory (`shmget` / `shmat` / `shmdt` / `shmctl(IPC_RMID)`),
+/// layered on the region store the fork-inheritance grants and the
+/// SHM_CREATE/SHM_MAP/SHM_DESTROY syscalls already use. A SysV segment is an
+/// anonymous `SharedRegion` addressed by its handle, plus a key-row for
+/// `shmget`'s find-or-create semantics.
+const SYSV_MAX_SEGS: usize = 128;
+
+struct SysVSeg {
+    key: i64,
+    handle: u64,
+    size: u64,
+    removed: bool,
+}
+
+static SYSV_SEGS: Spinlock<Vec<SysVSeg>> = Spinlock::new(Vec::new());
+
+fn sysv_frames(size: u64) -> usize {
+    (((size + FRAME_SIZE as u64 - 1) / FRAME_SIZE as u64) as usize).max(1)
+}
+
+// SAFETY-shared with `shm_destroy`: the region's frames are handed back only
+// from the one place (freed here directly, or through `shm_release_n` when the
+// last attach detaches), so a segment cannot be freed twice.
+fn sysv_create(key: i64, size: u64) -> Result<u64, i64> {
+    let frames = sysv_frames(size);
+    if frames > MAX_SHM_FRAMES {
+        return Err(crate::abi::errno::EINVAL);
+    }
+    if SHM_REGIONS.lock().iter().filter(|s| s.is_some()).count() >= MAX_SHM_REGIONS
+        || SYSV_SEGS.lock().len() >= SYSV_MAX_SEGS
+    {
+        return Err(crate::abi::errno::ENOMEM);
+    }
+    let phys = match shm_alloc_frames(frames) {
+        Some(p) => p,
+        None => return Err(crate::abi::errno::ENOMEM),
+    };
+    let handle = NEXT_SHM_HANDLE.fetch_add(1, Ordering::Relaxed) as u64;
+    SHM_REGIONS.lock().push(Some(SharedRegion {
+        handle,
+        phys,
+        refs: 0,
+    }));
+    // An IPC_PRIVATE segment is registered under its own id: the X server's
+    // MIT-SHM attach resolves a client segment exactly this way, with
+    // `shmget(client_shmid, 0, 0)` (see the comment at the top).
+    SYSV_SEGS.lock().push(SysVSeg {
+        key: if key == 0 { handle as i64 } else { key },
+        handle,
+        size: (frames * FRAME_SIZE) as u64,
+        removed: false,
+    });
+    Ok(handle)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sysv_shmget(key: i64, size: u64, flags: u64) -> Result<u64, i64> {
+    if cur_id() == 0 {
+        return Err(crate::abi::errno::EINVAL);
+    }
+    const IPC_CREAT: u64 = 0o1000;
+    const IPC_EXCL: u64 = 0o2000;
+    const IPC_PRIVATE: i64 = 0;
+    if key != IPC_PRIVATE {
+        let found = SYSV_SEGS.lock().iter().find(|s| s.key == key).map(|s| {
+            (s.handle, s.size, s.removed)
+        });
+        if let Some((handle, seg_size, removed)) = found {
+            if removed {
+                // Removed segments stay allocated only while they are still
+                // attached; they are unreachable by key, like Linux.
+                return Err(crate::abi::errno::ENOENT);
+            }
+            if size != 0 && size > seg_size {
+                return Err(crate::abi::errno::EINVAL);
+            }
+            if flags & IPC_CREAT != 0 && flags & IPC_EXCL != 0 {
+                return Err(crate::abi::errno::EEXIST);
+            }
+            return Ok(handle);
+        }
+        if flags & IPC_CREAT == 0 {
+            return Err(crate::abi::errno::ENOENT);
+        }
+    }
+    sysv_create(key, size)
+}
+
+/// Attach: map the segment's frames into the calling address space and return
+/// the virtual base. The kernel chooses the address (an `addr != 0` attach is
+/// refused, not silently mis-mapped).
+pub fn sysv_shmat(handle: u64, addr: u64) -> Result<usize, i64> {
+    if cur_id() == 0 {
+        return Err(crate::abi::errno::EINVAL);
+    }
+    if addr != 0 {
+        return Err(crate::abi::errno::EINVAL);
+    }
+    shm_map(handle)
+}
+
+/// Detach: drop the caller's mapping at `va`, and free the segment if it was
+/// `IPC_RMID`-removed while this was the last attach.
+pub fn sysv_shmdt(va: usize) -> Result<(), i64> {
+    let owner = cur_id();
+    if owner == 0 {
+        return Err(crate::abi::errno::EPERM);
+    }
+    let (frames, handle) = {
+        let g = MAPPINGS.lock();
+        let m = g.get(&va).filter(|m| {
+            matches!(m.kind, GrantKind::Shared) && m.owner == owner
+        });
+        match m {
+            Some(m) => (m.frames, m.handle),
+            None => return Err(crate::abi::errno::EINVAL),
+        }
+    };
+    let as_root = crate::task::sched::current_as_root().ok_or(crate::abi::errno::EPERM)?;
+    let mut aspace = vmm::AddressSpace::from_root(as_root);
+    // SAFETY: the mapping is recorded as ours.
+    unsafe {
+        for i in 0..frames {
+            aspace.unmap_page(va + i * FRAME_SIZE);
+            vmm::invlpg(va + i * FRAME_SIZE);
+        }
+    }
+    take(va);
+    shm_release_n(handle, 1);
+    Ok(())
+}
+
+/// `shmctl(IPC_RMID)`: mark the segment for destruction; frames go away when
+/// the last attached mapping detaches (or right away if none is attached).
+pub fn sysv_shmctl_rmid(handle: u64) -> Result<(), i64> {
+    if cur_id() == 0 {
+        return Err(crate::abi::errno::EINVAL);
+    }
+    let marked = {
+        let mut segs = SYSV_SEGS.lock();
+        match segs.iter_mut().find(|s| s.handle == handle) {
+            Some(s) => {
+                let was = s.removed;
+                s.removed = true;
+                was
+            }
+            None => return Err(crate::abi::errno::ENOENT),
+        }
+    };
+    if marked {
+        return Ok(());
+    }
+    let attached = {
+        let mut g = SHM_REGIONS.lock();
+        let slot = match g.iter().position(|s| matches!(s, Some(r) if r.handle == handle)) {
+            Some(i) => i,
+            None => return Err(crate::abi::errno::ENOENT),
+        };
+        let r = g[slot].as_mut().expect("checked present");
+        r.refs == 0
+    };
+    if attached {
+        // No one is mapped: free now, the same way a last-detach would.
+        shm_release_n(handle, 0);
+    }
+    Ok(())
+}
+
 
 fn active_shared_map() -> BTreeMap<usize, usize> {
     let mut out = BTreeMap::new();

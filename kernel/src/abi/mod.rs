@@ -94,6 +94,10 @@ pub mod nr {
     pub const PREAD: u64 = 122;
     pub const SET_CONSOLE_TERMINAL: u64 = 123;
     pub const FUTEX: u64 = 202;
+    pub const SHMGET: u64 = 203;
+    pub const SHMAT: u64 = 204;
+    pub const SHMDT: u64 = 205;
+    pub const SHMCTL_R: u64 = 206;
     pub const WAITPID: u64 = 25;
     pub const PIPE: u64 = 26;
     pub const STAT: u64 = 27;
@@ -439,6 +443,10 @@ pub fn register_defaults() {
     register(nr::FORK, sys_fork);
     register(nr::CLONE, sys_clone);
     register(nr::FUTEX, sys_futex);
+    register(nr::SHMGET, sys_shmget);
+    register(nr::SHMAT, sys_shmat);
+    register(nr::SHMDT, sys_shmdt);
+    register(nr::SHMCTL_R, sys_shmctl_r);
     register(nr::WAITPID, sys_waitpid);
     register(nr::POLL, sys_poll);
     register(nr::IOCTL, sys_ioctl);
@@ -4047,6 +4055,46 @@ fn sys_shm_map(handle: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) ->
 
 fn sys_shm_destroy(handle: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     match crate::memory::user_map::shm_destroy(handle) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// SysV `shmget(key, size, flags)`. The key is signed like the ABI presents
+/// it (IPC_PRIVATE is 0; caller keys are positive).
+fn sys_shmget(key: u64, size: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    match crate::memory::user_map::sysv_shmget(key as i64, size, flags) {
+        Ok(h) => h as i64,
+        Err(e) => e,
+    }
+}
+
+/// SysV `shmat(shmid, addr, shmflg)`. `addr` must be zero; the return is the
+/// virtual base the segment was mapped at.
+fn sys_shmat(shmid: u64, addr: u64, _shmflg: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    match crate::memory::user_map::sysv_shmat(shmid, addr) {
+        Ok(va) => va as i64,
+        Err(e) => e,
+    }
+}
+
+/// SysV `shmdt(shmaddr)`: the address is the base `shmat` returned.
+fn sys_shmdt(va: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    match crate::memory::user_map::sysv_shmdt(va as usize) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// SysV `shmctl(shmid, cmd, buf)`. Only `IPC_RMID` (0) is implemented: it is
+/// the one command MIT-SHM clients and the X server need. Other commands
+/// return ENOSYS rather than accept a buf they will not fill.
+fn sys_shmctl_r(shmid: u64, cmd: u64, _buf: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    const IPC_RMID: u64 = 0;
+    if cmd != IPC_RMID {
+        return crate::abi::errno::ENOSYS;
+    }
+    match crate::memory::user_map::sysv_shmctl_rmid(shmid) {
         Ok(()) => 0,
         Err(e) => e,
     }
