@@ -122,6 +122,17 @@ pub const SHM_MAP: u64 = 69;
 /// Drop the caller's mapping of a shared-memory region; frames are freed when
 /// the last mapping goes away: `(handle) -> 0`.
 pub const SHM_DESTROY: u64 = 70;
+/// SysV `shmget(key, size, flags)`; the kernel's SysV layer over the region
+/// store (`sysv_shmget`). Numbers mirror the mlibc samsara ABI header.
+pub const SHMGET: u64 = 203;
+/// SysV `shmat(shmid, addr, shmflg)`; a zero `addr` is the only attach the
+/// kernel takes, and the return is the virtual base.
+pub const SHMAT: u64 = 204;
+/// SysV `shmdt(shmaddr)`.
+pub const SHMDT: u64 = 205;
+/// SysV `shmctl(shmid, IPC_RMID, buf)`; other commands are unimplemented in
+/// the kernel and return ENOSYS.
+pub const SHMCTL_R: u64 = 206;
 
 /// `MAP_PHYS` mapping flags (mirror the kernel's `vmm` bits).
 pub mod map_flags {
@@ -783,6 +794,40 @@ pub fn shm_map(handle: u64) -> Result<usize, i64> {
 pub fn shm_destroy(handle: u64) -> Result<(), i64> {
     // SAFETY: kernel validates the handle.
     let r = unsafe { raw(SHM_DESTROY, handle, 0, 0, 0, 0, 0) };
+    if r < 0 {
+        Err(r)
+    } else {
+        Ok(())
+    }
+}
+
+/// SysV `shmget(key, size, flags)`, over the same region store as
+/// [`shm_create`]. Called by the mlibc sysdeps; exposed so Rust consumers of
+/// the raw numbers agree with the ABI. See the SHMGET note in
+/// `ports/mlibc/sysdeps/samsara/include/bits/samsara-abi.h`.
+pub fn sysv_shmget(key: i64, size: u64, flags: u64) -> Result<i64, i64> {
+    let r = unsafe { raw(SHMGET, key as u64, size, flags, 0, 0, 0) };
+    if r < 0 {
+        Err(r)
+    } else {
+        Ok(r)
+    }
+}
+
+/// SysV `shmat(shmid, addr, shmflg)` with a zero `addr`; returns the virtual
+/// base the kernel chose.
+pub fn sysv_shmat(shmid: i64) -> Result<usize, i64> {
+    let r = unsafe { raw(SHMAT, shmid as u64, 0, 0, 0, 0, 0) };
+    if r < 0 {
+        Err(r)
+    } else {
+        Ok(r as usize)
+    }
+}
+
+/// SysV `shmdt(shmaddr)`.
+pub fn sysv_shmdt(va: usize) -> Result<(), i64> {
+    let r = unsafe { raw(SHMDT, va as u64, 0, 0, 0, 0, 0) };
     if r < 0 {
         Err(r)
     } else {
