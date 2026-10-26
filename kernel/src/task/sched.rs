@@ -112,6 +112,16 @@ impl Scheduler {
 
 static SCHED: Spinlock<Scheduler> = Spinlock::new(Scheduler::new());
 
+/// The scheduler loop is parked and its bookkeeping is live. The tick's idle
+/// branch gates its pick on this: before `enter_scheduler`, the boot thread
+/// is mid-spawn under a "current" that belongs to no task, and picking then
+/// orphans the boot continuation; after it, the parked loop relies on the
+/// tick to run a wake that the loop itself only honours on its own pass.
+/// (Set plain rather than per-CPU: the BSP flips it once, and that is the
+/// only path to `enter_scheduler`.)
+static SCHED_ONLINE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 /// TEMP trace: last pid the heartbeat printed (see on_timer_tick).
 static HEARTBEAT_LAST: crate::sync::AtomicU64 = crate::sync::AtomicU64::new(u64::MAX);
 
@@ -641,6 +651,10 @@ pub fn enter_scheduler() -> ! {
     // Record the kernel AS as the currently loaded MMU state before the
     // first switch, so CR3 is only rewritten when it actually changes.
     CPUS[0].active_cr3.store(crate::memory::vmm::kernel_root(), Ordering::Release);
+    // The tick's idle branch may pick for this CPU from here on: before this
+    // point its "current" is the boot thread's mid-spawn continuation, which
+    // no task owns, and picking would orphan it (see on_timer_tick).
+    SCHED_ONLINE.store(true, Ordering::Release);
     sched_loop(0)
 }
 
@@ -1014,12 +1028,23 @@ pub fn on_timer_tick() {
             }
         } else {
             // The scheduling loop owns the CPU (nothing running to account).
-            // The tick must not pick for it: `enter_scheduler` has not run
-            // yet this boot, so the "owner" here is the boot thread mid-
+            // Before `enter_scheduler`, that "owner" is the boot thread mid-
             // spawn — switching away from it orphans its continuation (no
             // task owns it, so no wake ever resumes it, and the machine
-            // halts mid-boot). After `enter_scheduler`, the parked loop
-            // wakes on the next tick anyway and does its own picking.
+            // halts mid-boot). After `enter_scheduler`, the loop is parked in
+            // its own frame and a task can exit into that state from
+            // `exit_current`'s own hlt park; the tick is then the only thing
+            // that runs a freshly released wake, so it picks again here.
+            if SCHED_ONLINE.load(Ordering::Acquire) {
+                match s.dequeue_best() {
+                    Some(i) => {
+                        s.tasks.get_mut(&i).expect("dequeued unknown").state =
+                            State::Running;
+                        switch_to = Some(i);
+                    }
+                    None => {}
+                }
+            }
         }
         switch_to
     };
