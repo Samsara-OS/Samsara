@@ -112,6 +112,9 @@ impl Scheduler {
 
 static SCHED: Spinlock<Scheduler> = Spinlock::new(Scheduler::new());
 
+/// TEMP trace: last pid the heartbeat printed (see on_timer_tick).
+static HEARTBEAT_LAST: crate::sync::AtomicU64 = crate::sync::AtomicU64::new(u64::MAX);
+
 /// Threads waiting for their owner CPU to finish saving context.
 static PARKED: Spinlock<Vec<(u8, TaskId, u64)>> = Spinlock::new(Vec::new());
 
@@ -905,6 +908,28 @@ pub fn on_timer_tick() {
     // Poll-style device readers (the NICs — see vfs::nic): their drivers have
     crate::vfs::nic::nudge();
 
+    // TEMP trace (see sys_poll in abi): print the running task whenever it
+    // changes, so a serial log of a frozen session shows the task in the
+    // saddle at the moment of the stall. Cheap: one atomic compare.
+    {
+        let cur_hb = current_raw();
+        let last = HEARTBEAT_LAST.load(Ordering::Relaxed);
+        if cur_hb as u64 != last {
+            HEARTBEAT_LAST.store(cur_hb as u64, Ordering::Relaxed);
+            let name = if cur_hb == SCHEDULER_ID {
+                String::from("scheduler")
+            } else if let Some(s) = SCHED.try_lock() {
+                match s.tasks.get(&TaskId(cur_hb)) {
+                    Some(t) => t.name.clone(),
+                    None => String::from("unknown"),
+                }
+            } else {
+                String::from("(contended)")
+            };
+            crate::log::kdebug!("HB {} {} at {}", name, cur_hb, now);
+        }
+    }
+
     // Slice accounting + preemption decision, per CPU: the tick that runs here
     let switch_to = {
         let mut s = match SCHED.try_lock() {
@@ -1215,6 +1240,13 @@ pub fn clone_current(
         FDTAB_KEYS.lock().insert(id.0, cur);
     }
     let mut task = Task::new_forked(id, &name, cr3);
+    // TEMP trace (see sys_poll in abi): thread bookkeeping near the freeze.
+    crate::log::kdebug!(
+        "TR thread {} -> {} ({})",
+        cur,
+        id.0,
+        name
+    );
 
     // The child resumes by replaying a copy of this thread's own syscall frame,
     let frame = task.kstack_top() - context::SYSCALL_FRAME_SIZE;
@@ -1351,6 +1383,9 @@ pub fn exit_current(status: i32) -> ! {
 
     // Remove the process from every scheduler structure, then find the next
     let mut g = SCHED.lock();
+    // TEMP trace (see sys_poll in abi): ends a task; near the freeze window.
+    let name = g.tasks.get(&id).map(|t| t.name.clone()).unwrap_or_default();
+    crate::log::kdebug!("TR exit pid={} {} status={}", cur, name, status);
     // Release this cpu's staged threads before picking the successor: a
     // thread this cpu yielded/preempted may be the one that should run next.
     release_parked_locked(&mut g, crate::time::ticks());
@@ -1710,6 +1745,13 @@ pub fn exec_path_with_env(
         env
     };
     let loaded = crate::user::build_image_bytes(&image, name, &args, &env)?;
+    // TEMP trace (see sys_poll in abi): image load volume near the freeze.
+    crate::log::kdebug!(
+        "TR exec pid={} {} image={}b",
+        cur,
+        name,
+        image.len()
+    );
     exec_finish(cur, loaded, args, env)
 }
 
