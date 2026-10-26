@@ -61,6 +61,12 @@ const AT_PHNUM: u64 = 5;
 const AT_PAGESZ: u64 = 6;
 const AT_BASE: u64 = 7;
 const AT_ENTRY: u64 = 9;
+const AT_PLATFORM: u64 = 15;
+const AT_HWCAP: u64 = 16;
+const AT_SECURE: u64 = 23;
+const AT_RANDOM: u64 = 25;
+const AT_HWCAP2: u64 = 26;
+const AT_EXECFN: u64 = 31;
 const AT_TCB: u64 = 0x100;
 
 const MAX_ARG: usize = 64;
@@ -487,7 +493,11 @@ fn write_entry_stack(
     args: &[String],
     env: &[String],
 ) -> usize {
-    let auxv: [(u64, u64); 7] = [
+    let execfn: &str = args.first().map(|s| s.as_str()).unwrap_or("");
+    // Linux x86_64 flag bits: FPU, SSE, SSE2 (qemu64-class CPUs always have
+    // these; richer ids only add optional SIMD paths).
+    let hwcap: u64 = (1 << 0) | (1 << 25) | (1 << 26);
+    let auxv: [(u64, u64); 13] = [
         (AT_PHDR, phdr_vaddr as u64),
         (AT_PHENT, 56),
         (AT_PHNUM, phnum as u64),
@@ -495,6 +505,12 @@ fn write_entry_stack(
         (AT_BASE, 0),
         (AT_ENTRY, entry as u64),
         (AT_TCB, tcb as u64),
+        (AT_SECURE, 0),
+        (AT_HWCAP, hwcap),
+        (AT_HWCAP2, 0),
+        (AT_PLATFORM, 0),
+        (AT_RANDOM, 0),
+        (AT_EXECFN, 0),
     ];
     // One byte at a time downward, so strings need no alignment care.
     let mut cur = stack_end;
@@ -515,11 +531,33 @@ fn write_entry_stack(
         *cur -= 8;
     };
 
-    // Strings first, at the very top.
+    // Strings first, at the very top. The auxv strings (random bytes for
+    // AT_RANDOM, platform name, executable path) sit above the env/argument
+    // strings; no further auxv changes below need care.
     let mut env_ptrs = [0u64; MAX_ENV];
     let mut arg_ptrs = [0u64; MAX_ARG];
     let mut n_env = 0usize;
     let mut n_arg = 0usize;
+
+    // AT_RANDOM: 16 entropy bytes (the stack-protector seed consumers want).
+    let mut random16 = [0u8; 16];
+    if !crate::entropy::fill(&mut random16) {
+        // No entropy source: nondeterministically-bad but nonzero bytes so a
+        // deref of AT_RANDOM still behaves; entropy::diag() reports sources.
+        for (i, b) in random16.iter_mut().enumerate() {
+            *b = ((entry >> (i % 8)) as u8) ^ 0x5a;
+        }
+    }
+    put_bytes(&mut cur, &random16, aspace);
+    let random_ptr = cur as u64;
+    // AT_PLATFORM.
+    put_bytes(&mut cur, &[0], aspace);
+    put_bytes(&mut cur, b"x86_64", aspace);
+    let platform_ptr = cur as u64;
+    // AT_EXECFN.
+    put_bytes(&mut cur, &[0], aspace);
+    put_bytes(&mut cur, execfn.as_bytes(), aspace);
+    let execfn_ptr = cur as u64;
 
     // NUL terminator first, then the body.
     for e in env.iter().take(MAX_ENV) {
@@ -543,6 +581,12 @@ fn write_entry_stack(
     }
 
     // AT_NULL goes highest; auxv pairs follow in reverse so the first pair a
+    // loader sees is the last we list. The three string pointers were left
+    // zeroed above: patch them in now that the stack addresses exist.
+    let mut auxv = auxv;
+    auxv[10].1 = platform_ptr;
+    auxv[11].1 = random_ptr;
+    auxv[12].1 = execfn_ptr;
     for (t, v) in core::iter::once((AT_NULL, 0u64)).chain(auxv.iter().rev().copied()) {
         for word in [v, t] {
             put_word(&mut cur, word, aspace);
