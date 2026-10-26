@@ -1333,16 +1333,6 @@ fn ms_to_ticks(ms: u64) -> u64 {
 const POLL_MAX_SPINS: u32 = 4;
 
 fn sys_poll(fds: u64, nfds: u64, timeout_ms: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    // TEMP trace: the freeze the GTK/X session hits. The per-call entry line
-    // plus the heartbeat in on_timer_tick put the last syscall class before a
-    // stall on the serial log. Remove the whole temporary block with it.
-    crate::log::kdebug!(
-        "TR poll nfds={} tmo={} pid={} {}",
-        nfds,
-        timeout_ms as i64,
-        crate::task::sched::current_task_id().map(|t| t.0).unwrap_or(0),
-        crate::task::sched::current_name()
-    );
     let task = match current_task() {
         Ok(t) => t,
         Err(e) => return e,
@@ -2594,13 +2584,6 @@ fn sys_clone(
         return errno::EINVAL;
     }
 
-    // TEMP trace (see sys_poll).
-    crate::log::kdebug!(
-        "TR clone flags={:#x} pid={} {}",
-        flags,
-        crate::task::sched::current_task_id().map(|t| t.0).unwrap_or(0),
-        crate::task::sched::current_name()
-    );
     match crate::task::sched::clone_current(
         child_stack as usize,
         tls as usize,
@@ -2635,15 +2618,6 @@ fn sys_futex(
         return errno::EFAULT;
     };
 
-    // TEMP trace (see sys_poll). Not per-op spammy: futex traffic is rare.
-    crate::log::kdebug!(
-        "TR futex op={} val={} uaddr={:#x} pid={} {}",
-        base_op,
-        val,
-        uaddr,
-        crate::task::sched::current_task_id().map(|t| t.0).unwrap_or(0),
-        crate::task::sched::current_name()
-    );
     // TEMP storm sampler: for wake-all storms, dump the caller's user stack
     // return addresses so the mlibc/GLib call site can be resolved with host
     // `nm target/user-gtkdemo.elf`. Deduped per (tid, uaddr) to keep the log
@@ -3392,13 +3366,6 @@ fn sys_accept(fd: u64, addr: u64, addrlen: u64, flags: u64, _a5: u64, _a6: u64) 
         Ok(t) => t,
         Err(e) => return e,
     };
-    // TEMP trace (see sys_poll).
-    crate::log::kdebug!(
-        "TR accept fd={} pid={} {}",
-        fd,
-        crate::task::sched::current_task_id().map(|t| t.0).unwrap_or(0),
-        crate::task::sched::current_name()
-    );
     let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
         Ok(c) => c,
         Err(e) => return e.into(),
@@ -3432,13 +3399,6 @@ fn sys_accept(fd: u64, addr: u64, addrlen: u64, flags: u64, _a5: u64, _a6: u64) 
 }
 
 fn sys_connect(fd: u64, addr: u64, addrlen: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    // TEMP trace (see sys_poll).
-    crate::log::kdebug!(
-        "TR connect fd={} pid={} {}",
-        fd,
-        crate::task::sched::current_task_id().map(|t| t.0).unwrap_or(0),
-        crate::task::sched::current_name()
-    );
     let task = match current_task() {
         Ok(t) => t,
         Err(e) => return e,
@@ -4142,14 +4102,6 @@ fn sys_map_anon(frames: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -
 }
 
 fn sys_map_anon_at(frames: u64, va: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    // TEMP trace (see sys_poll).
-    crate::log::kdebug!(
-        "TR anonat frames={} va={:#x} pid={} {}",
-        frames,
-        va,
-        crate::task::sched::current_task_id().map(|t| t.0).unwrap_or(0),
-        crate::task::sched::current_name()
-    );
     match crate::memory::user_map::map_anon_at(frames as usize, va as usize) {
         Ok(placed) => placed as i64,
         Err(e) => e,
@@ -4187,15 +4139,6 @@ fn sys_shm_destroy(handle: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64
 /// SysV `shmget(key, size, flags)`. The key is signed like the ABI presents
 /// it (IPC_PRIVATE is 0; caller keys are positive).
 fn sys_shmget(key: u64, size: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    // TEMP trace (see sys_poll).
-    crate::log::kdebug!(
-        "TR shmget key={} size={:#x} flags={:#x} pid={} {}",
-        key as i64,
-        size,
-        flags,
-        crate::task::sched::current_task_id().map(|t| t.0).unwrap_or(0),
-        crate::task::sched::current_name()
-    );
     match crate::memory::user_map::sysv_shmget(key as i64, size, flags) {
         Ok(h) => h as i64,
         Err(e) => e,
@@ -4205,13 +4148,6 @@ fn sys_shmget(key: u64, size: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> 
 /// SysV `shmat(shmid, addr, shmflg)`. `addr` must be zero; the return is the
 /// virtual base the segment was mapped at.
 fn sys_shmat(shmid: u64, addr: u64, _shmflg: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    // TEMP trace (see sys_poll).
-    crate::log::kdebug!(
-        "TR shmat id={} pid={} {}",
-        shmid as i64,
-        crate::task::sched::current_task_id().map(|t| t.0).unwrap_or(0),
-        crate::task::sched::current_name()
-    );
     match crate::memory::user_map::sysv_shmat(shmid, addr) {
         Ok(va) => va as i64,
         Err(e) => e,
@@ -4220,13 +4156,6 @@ fn sys_shmat(shmid: u64, addr: u64, _shmflg: u64, _a4: u64, _a5: u64, _a6: u64) 
 
 /// SysV `shmdt(shmaddr)`: the address is the base `shmat` returned.
 fn sys_shmdt(va: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    // TEMP trace (see sys_poll).
-    crate::log::kdebug!(
-        "TR shmdt va={:#x} pid={} {}",
-        va,
-        crate::task::sched::current_task_id().map(|t| t.0).unwrap_or(0),
-        crate::task::sched::current_name()
-    );
     match crate::memory::user_map::sysv_shmdt(va as usize) {
         Ok(()) => 0,
         Err(e) => e,
@@ -4241,13 +4170,6 @@ fn sys_shmctl_r(shmid: u64, cmd: u64, _buf: u64, _a4: u64, _a5: u64, _a6: u64) -
     if cmd != IPC_RMID {
         return crate::abi::errno::ENOSYS;
     }
-    // TEMP trace (see sys_poll).
-    crate::log::kdebug!(
-        "TR shmctl rmid id={} pid={} {}",
-        shmid as i64,
-        crate::task::sched::current_task_id().map(|t| t.0).unwrap_or(0),
-        crate::task::sched::current_name()
-    );
     match crate::memory::user_map::sysv_shmctl_rmid(shmid) {
         Ok(()) => 0,
         Err(e) => e,
