@@ -1358,10 +1358,11 @@ pub fn futex_wake(phys: u64, count: i64) -> usize {
     if wakers.is_empty() {
         return 0;
     }
+    let woken = wakers.len();
     for t in wakers.drain(..) {
         wake(t);
     }
-    count as usize
+    woken
 }
 
 /// Wake tasks blocked on the futex word at physical address `phys`.
