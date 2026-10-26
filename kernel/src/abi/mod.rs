@@ -2637,9 +2637,10 @@ fn sys_futex(
 
     // TEMP trace (see sys_poll). Not per-op spammy: futex traffic is rare.
     crate::log::kdebug!(
-        "TR futex op={} val={} pid={} {}",
+        "TR futex op={} val={} uaddr={:#x} pid={} {}",
         base_op,
         val,
+        uaddr,
         crate::task::sched::current_task_id().map(|t| t.0).unwrap_or(0),
         crate::task::sched::current_name()
     );
