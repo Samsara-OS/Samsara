@@ -342,6 +342,14 @@ static void demo_session(void) {
         return;
     }
     if (pid == 0) {
+        // TEMP freeze-debug: put the session's stdio on the console so GTK/GLib
+        // fatal log text lands on the serial log (revert with the function).
+        int dfd = open("/dev/console", O_WRONLY);
+        if (dfd >= 0) {
+            dup2(dfd, 1);
+            dup2(dfd, 2);
+            close(dfd);
+        }
         char* const argv[] = {(char*)"/usr/bin/xinit", (char*)"--",
                               (char*)"/usr/bin/gtkdemo", NULL};
         execve(argv[0], argv, environ);
