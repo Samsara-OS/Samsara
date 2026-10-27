@@ -19,6 +19,8 @@ unsafe extern "C" {
     fn syscall_entry_7();
 }
 
+pub mod drm;
+
 pub mod errno {
     pub const EPERM: i64 = -1;
     pub const ENOENT: i64 = -2;
