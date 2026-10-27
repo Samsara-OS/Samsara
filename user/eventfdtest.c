@@ -142,9 +142,16 @@ static void test_blocking_wake(void) {
 		_exit(r == 0 ? 0 : 1);
 	}
 	eventfd_t got = 0;
+	errno = 0;
 	int r = eventfd_read(fd, &got);
+	// TEMP diagnosis: report the actual readings, whatever the outcome --
+	// errno printed after several tests can be stale, and the conjunct that
+	// failed is not shown by check() itself.
+	int rerr = errno;
 	int st = 0;
 	waitpid(child, &st, 0);
+	printf("eventfdtest wake: r=%d rerr=%d got=%llu st=0x%x\n", r, rerr,
+		(unsigned long long)got, st);
 	check(r == 0 && got == 42 && WIFEXITED(st) && WEXITSTATUS(st) == 0,
 		"a blocked read unblocks when another task writes");
 	close(fd);

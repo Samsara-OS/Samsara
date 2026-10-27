@@ -351,6 +351,13 @@ fn wait_readable(task: usize, node: &VnodeRef, status: u32) -> Result<(), FsErro
             return Ok(());
         }
         if status & super::O_NONBLOCK != 0 {
+            // TEMP eventfd diagnosis: who is reaching the EAGAIN exit here,
+            // with which fd status. Remove with the diagnostic.
+            crate::log::kdebug!(
+                "wtr: nb-eagain task={} status={:#x}",
+                task,
+                status
+            );
             return Err(FsError::WouldBlock);
         }
         if crate::sig::deliverable_now() {
