@@ -521,6 +521,20 @@ pub trait Vnode: Send + Sync {
         ready & interest != 0
     }
     fn poll_cancel(&self, _task: usize) {}
+    /// Whether this node's own `read_at`/`write_at` block until I/O is
+    /// possible. Every node here except the eventfd blocks internally, which
+    /// is why `O_NONBLOCK` on the *fd* cannot be honoured for them: the fd's
+    /// status flags live in the fdtab, which a `Vnode` method never sees.
+    ///
+    /// A node that opts out (`false`) follows the fd-driven readiness
+    /// protocol instead: `fdtab::read`/`write` wait on `readable_now()` /
+    /// `writable_now()` themselves -- honouring the fd's `O_NONBLOCK`, its
+    /// signal state and `poll_park` -- and then call `read_at`/`write_at`,
+    /// which must complete immediately (returning `WouldBlock` if the state
+    /// raced away from them, never parking).
+    fn waits_in_io(&self) -> bool {
+        true
+    }
     fn on_open(&self) {}
     fn on_close(&self) {}
     fn size_hint(&self) -> u64 {
