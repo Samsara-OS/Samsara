@@ -98,6 +98,10 @@ pub mod nr {
     pub const SHMAT: u64 = 204;
     pub const SHMDT: u64 = 205;
     pub const SHMCTL_R: u64 = 206;
+    /// `eventfd(2)` (Linux's `EVENTFD2`, flags form; the bare `eventfd` form
+    /// needs no separate number). The file returned talks `read`/`write`/`poll`
+    /// of exactly eight little-endian bytes; see kernel/src/eventfd.rs.
+    pub const EVENTFD2: u64 = 207;
     pub const WAITPID: u64 = 25;
     pub const PIPE: u64 = 26;
     pub const STAT: u64 = 27;
@@ -384,6 +388,7 @@ pub fn register_defaults() {
     register(nr::READ, sys_read);
     register(nr::WRITE, sys_write);
     register(nr::PIPE, sys_pipe);
+    register(nr::EVENTFD2, sys_eventfd2);
 
     // File metadata + credentials / permissions surface.
     register(nr::STAT, sys_stat);
@@ -1315,6 +1320,43 @@ fn sys_pipe(pair: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 
     mem[..4].copy_from_slice(&(fd_r as u32).to_le_bytes());
     mem[4..8].copy_from_slice(&(fd_w as u32).to_le_bytes());
     0
+}
+
+/// `eventfd2(initval, flags)`: one wakeup counter behind an fd readable and
+/// writable in both directions, the object Linux event loops use (`g_wakeup`,
+/// galera-style thread pools, signalfd replacements). The counter, blocking
+/// and semaphore semantics are Linux's; see kernel/src/eventfd.rs.
+///
+/// The flag bits are Linux's too (`<sys/eventfd.h>`), and deliberately so:
+/// they *are* the `open(2)` bits the names pretend to be -- `EFD_NONBLOCK` is
+/// literally `O_NONBLOCK` and `EFD_CLOEXEC` literally `O_CLOEXEC` -- so the
+/// fd status lands here bit-for-bit and the masquerading bits come through.
+fn sys_eventfd2(initval: u64, flags: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    const EFD_SEMAPHORE: u64 = 1;
+    // `EFD_NONBLOCK` == `O_NONBLOCK` and `EFD_CLOEXEC` == `O_CLOEXEC`.
+    const EFD_NONBLOCK: u64 = 0x800;
+    const EFD_CLOEXEC: u64 = 0x80000;
+    if (flags & !(EFD_SEMAPHORE | EFD_NONBLOCK | EFD_CLOEXEC)) != 0 {
+        return errno::EINVAL;
+    }
+    // A caller asking for a counter the file could never take (a write of
+    // `u64::MAX` is EINVAL) would park on a readiness that never arrives:
+    // refuse at creation, like Linux does.
+    if initval > crate::eventfd::EVENTFD_MAX {
+        return errno::EINVAL;
+    }
+    let task = match current_task() {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let node = crate::eventfd::create(initval, (flags & EFD_SEMAPHORE) != 0);
+    crate::vfs::fdtab::install_full_cloexec(
+        task,
+        node,
+        crate::vfs::O_RDWR,
+        flags as u32 & EFD_NONBLOCK as u32, // == O_NONBLOCK
+        (flags & EFD_CLOEXEC) != 0,
+    ) as i64
 }
 
 #[repr(C)]

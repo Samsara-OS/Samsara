@@ -22,6 +22,7 @@ pub mod devices;
 pub mod drivers;
 pub mod elf;
 pub mod entropy;
+pub mod eventfd;
 pub mod framebuffer;
 pub mod interrupts;
 pub mod ipc;

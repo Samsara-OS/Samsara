@@ -315,10 +315,26 @@ pub fn read(task: usize, fd: usize, buf: &mut [u8]) -> Result<usize, FsError> {
         return Ok(0);
     }
     // A terminal is the one node where "no input yet" is a normal state rather
-    if node.is_terminal() {
+    // than an error, so `read_at` must not be entered blind. The fd-driven
+    // nodes (`!waits_in_io`, see the trait) share this shape for the same
+    // reason plus one more: `O_NONBLOCK` and the signal state are fd facts a
+    // `Vnode` never sees, so the wait belongs here.
+    let n = if node.is_terminal() || !node.waits_in_io() {
         wait_readable(task, &node, status)?;
-    }
-    let n = node.read_at(offset, buf)?;
+        loop {
+            match node.read_at(offset, buf) {
+                // Lost the race with another reader of the same description:
+                // restart the wait in blocking mode rather than report
+                // `EAGAIN` out of nowhere. Nonblocking fds get `WouldBlock`
+                // from `wait_readable` first and feed `EAGAIN` honestly.
+                Ok(n) => break n,
+                Err(FsError::WouldBlock) if status & super::O_NONBLOCK == 0 => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    } else {
+        node.read_at(offset, buf)?
+    };
     {
         let mut tables = TABLES.lock();
         if let Some(h) = tables.get_mut(&key(task)).and_then(|t| t.get_mut(fd)) {
@@ -356,20 +372,69 @@ fn wait_readable(task: usize, node: &VnodeRef, status: u32) -> Result<(), FsErro
     }
 }
 
+/// Block until `node` reports writable, or return `EAGAIN` when the
+/// descriptor is `O_NONBLOCK`. The fd-driven mirror of [`wait_readable`]; a
+/// write readiness protocol needs the same loop: re-check under the device's
+/// own lock via `poll_park`, honour signals, park only when registered.
+fn wait_writable(task: usize, node: &VnodeRef, status: u32) -> Result<(), FsError> {
+    loop {
+        if node.writable_now() {
+            return Ok(());
+        }
+        if status & super::O_NONBLOCK != 0 {
+            return Err(FsError::WouldBlock);
+        }
+        if crate::sig::deliverable_now() {
+            if crate::sig::should_restart() {
+                crate::sig::defer_pending();
+            } else {
+                return Err(FsError::Interrupted);
+            }
+        }
+        if node.poll_park(task, driver_common::POLLOUT) {
+            continue;
+        }
+        if crate::task::sched::current_task_id().is_none() {
+            return Err(FsError::WouldBlock);
+        }
+        crate::task::sched::block_until(None);
+    }
+}
 /// Offset-aware write through `task`'s descriptor.
 pub fn write(task: usize, fd: usize, buf: &[u8]) -> Result<usize, FsError> {
-    let (node, offset, access) = {
+    let (node, offset, access, status) = {
         let mut tables = TABLES.lock();
         let h = tables
             .get_mut(&key(task))
             .and_then(|t| t.get_mut(fd))
             .ok_or(FsError::BadDescriptor)?;
-        (h.node.clone(), h.offset.load(Ordering::Relaxed), h.access)
+        (
+            h.node.clone(),
+            h.offset.load(Ordering::Relaxed),
+            h.access,
+            h.status,
+        )
     };
     if access == super::O_RDONLY {
         return Err(FsError::BadDescriptor);
     }
-    let n = node.write_at(offset, buf)?;
+    let n = if !node.waits_in_io() {
+        // An fd-driven node (see `Vnode::waits_in_io`) never blocks inside
+        // write_at: the space wait happens here, honouring the fd's
+        // `O_NONBLOCK`. `WouldBlock` after a granted wait is the race with
+        // another writer of the same description -- restart the wait rather
+        // than report `EAGAIN` out of nowhere.
+        loop {
+            wait_writable(task, &node, status)?;
+            match node.write_at(offset, buf) {
+                Ok(n) => break n,
+                Err(FsError::WouldBlock) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    } else {
+        node.write_at(offset, buf)?
+    };
     {
         let mut tables = TABLES.lock();
         if let Some(h) = tables.get_mut(&key(task)).and_then(|t| t.get_mut(fd)) {
