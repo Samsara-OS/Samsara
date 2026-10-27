@@ -347,6 +347,24 @@ static void demo_session(void) {
             dup2(dfd, 2);
             close(dfd);
         }
+        char* const targv[] = {(char*)"/usr/bin/drmtest", NULL};
+        execve(targv[0], targv, environ);
+        fprintf(stderr, "init: /usr/bin/drmtest: %s\n", strerror(errno));
+        _exit(127);
+    }
+    {
+        int tst = 0;
+        waitpid(tpid, &tst, 0);
+        fprintf(stderr, "init: drmtest status %d\n", tst);
+    }
+    pid_t tpid = fork();
+    if (tpid == 0) {
+        int dfd = open("/dev/console", O_WRONLY);
+        if (dfd >= 0) {
+            dup2(dfd, 1);
+            dup2(dfd, 2);
+            close(dfd);
+        }
         char* const targv[] = {(char*)"/usr/bin/eventfdtest", NULL};
         execve(targv[0], targv, environ);
         fprintf(stderr, "init: /usr/bin/eventfdtest: %s\n", strerror(errno));
