@@ -111,5 +111,31 @@ pub fn init() {
             pitch,
             lfb
         );
+        BOOT.set((virtual_width, height)).ok();
+    }
+}
+
+/// The fbdev scanout geometry as it came up: virtual width in pixels and the
+/// visible height, captured at init. DRM's scanout programming replaces the
+/// virtual window for its objects and this is what it restores.
+static BOOT: crate::sync::OnceCell<(usize, usize)> = crate::sync::OnceCell::new();
+
+/// Point the scanout at an arbitrary window: the virtual width defines the
+/// scanline stride the controller reads (so it must be the framebuffer's
+/// pitch in pixels), the virtual height covers the object's start row plus
+/// its height, and y_off is the scan start row. The visible geometry (xres/
+/// yres/bpp) is left as-is.
+pub fn scanout_program(virt_width_px: u16, virt_height: u16, y_off_rows: u16) {
+    reg_write(REG_VIRT_WIDTH, virt_width_px);
+    reg_write(REG_VIRT_HEIGHT, virt_height);
+    reg_write(REG_X_OFFSET, 0);
+    reg_write(REG_Y_OFFSET, y_off_rows);
+}
+
+/// Back to the fbdev arrangement: the boot virtual geometry, offsets zero,
+/// i.e. the console framebuffer is the scanout again.
+pub fn scanout_restore() {
+    if let Some((w, h)) = BOOT.get().copied() {
+        scanout_program(w as u16, h as u16, 0);
     }
 }

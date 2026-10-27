@@ -55,6 +55,8 @@ pub const SUBPIXEL_UNKNOWN: u32 = 1;
 pub const FORMAT_XRGB8888: u32 = 0x3432_5258;
 /// `DRM_FORMAT_ARGB8888` (`fourcc 'AR24'`).
 pub const FORMAT_ARGB8888: u32 = 0x3432_4258;
+/// `DRM_FORMAT_RGB565` (`fourcc 'RG16'`).
+pub const FORMAT_RGB565: u32 = 0x3631_4752;
 /// `DRM_FORMAT_MOD_LINEAR`.
 pub const MOD_LINEAR: u64 = 0;
 
