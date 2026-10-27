@@ -556,6 +556,10 @@ unsafe fn user_bytes(buf: u64, len: u64) -> Option<&'static mut [u8]> {
     Some(core::slice::from_raw_parts_mut(buf as *mut u8, len))
 }
 
+pub(crate) unsafe fn user_ptr_bytes(buf: u64, len: u64) -> Option<&'static mut [u8]> {
+    user_bytes(buf, len)
+}
+
 pub(crate) fn user_read_u32(ptr: u64) -> Option<u32> {
     let bytes = unsafe { user_bytes(ptr, 4) }?;
     Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))

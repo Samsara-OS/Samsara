@@ -20,6 +20,7 @@ pub mod console;
 pub mod cred;
 pub mod devices;
 pub mod drivers;
+pub mod drm;
 pub mod elf;
 pub mod entropy;
 pub mod eventfd;
@@ -105,6 +106,9 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
     if framebuffer::active() {
         let _ = vfs::devfs::register("fb0", alloc::sync::Arc::new(vfs::devfs::FbDevice));
     }
+    // `/dev/dri/card0`, the DRM card: master/auth, GEM dumb buffers and KMS
+    // over the same stdvga aperture the fbdev scanout lives in.
+    drm::init();
     let _ = vfs::mount("/proc", vfs::procfs::new_root());
     vfs::procfs::register_defaults();
 

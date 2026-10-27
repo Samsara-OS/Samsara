@@ -105,6 +105,15 @@ pub struct DrmAuth {
 }
 const _: () = assert!(size_of::<DrmAuth>() == 4);
 
+// struct drm_gem_close -- sizeof 8.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrmGemClose {
+    pub handle: u32,
+    pub pad: u32,
+}
+const _: () = assert!(size_of::<DrmGemClose>() == 8);
+
 // struct drm_get_cap -- sizeof 16.
 #[repr(C)]
 #[derive(Clone, Copy)]
