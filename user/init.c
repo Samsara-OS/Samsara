@@ -336,6 +336,27 @@ static void start_fbterm(void) {
 // boot. Kept as a marked hunk rather than a fork of init so the revert is
 // one edit.
 static void demo_session(void) {
+    // TEMP eventfd verification: run the eventfd self-check before the X
+    // session, so the serial log carries its ok/FAIL lines and exit status.
+    // Revert with the rest of this boot's temporary hunk.
+    pid_t tpid = fork();
+    if (tpid == 0) {
+        int dfd = open("/dev/console", O_WRONLY);
+        if (dfd >= 0) {
+            dup2(dfd, 1);
+            dup2(dfd, 2);
+            close(dfd);
+        }
+        char* const targv[] = {(char*)"/usr/bin/eventfdtest", NULL};
+        execve(targv[0], targv, environ);
+        fprintf(stderr, "init: /usr/bin/eventfdtest: %s\n", strerror(errno));
+        _exit(127);
+    }
+    {
+        int tst = 0;
+        waitpid(tpid, &tst, 0);
+        fprintf(stderr, "init: eventfdtest status %d\n", tst);
+    }
     pid_t pid = fork();
     if (pid < 0) {
         fprintf(stderr, "init: fork for xinit: %s\n", strerror(errno));
