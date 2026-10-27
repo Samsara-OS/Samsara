@@ -1221,6 +1221,12 @@ fn ioctl_arg_len(cmd: u32) -> Option<usize> {
         FBIOGET_FBTAKER => Some(8),
         // lwipd's one device probe, `_IO('N','i')` (see `vfs::nic`): eight
         NIC_GET_INFO => Some(8),
+        // DRM, type 'd': these words carry their argument size in the
+        // command itself (see `abi::drm`), so the size is read back out of
+        // it, bounded like every other copy length.
+        _ if cmd >> IOC_TYPE_SHIFT & IOC_TYPE_MASK == DRM_IOCTL_TYPE => Some(
+            ((cmd >> IOC_SIZE_SHIFT) & IOC_SIZE_MASK).min(4096) as usize,
+        ),
         // Linux input devices, `_IO*('E', ...)`.
         _ if cmd >> IOC_TYPE_SHIFT & IOC_TYPE_MASK == EVDEV_IOCTL_TYPE => {
             // Bounded like every other length here, and for the same reason: this
@@ -1248,7 +1254,7 @@ fn dispatch_value_ioctl(task: usize, fd: u64, cmd: u32, arg: u64) -> i64 {
         Ok(node) => node,
         Err(e) => return e.into(),
     };
-    match node.ioctl(cmd, &mut data) {
+    match node.ioctl_as(task as usize, cmd, &mut data) {
         Ok(()) => 0,
         Err(crate::vfs::FsError::NotSupported) => errno::ENOTTY,
         Err(e) => e.into(),
@@ -1260,6 +1266,7 @@ const IOC_TYPE_MASK: u32 = 0xff;
 const IOC_SIZE_SHIFT: u32 = 16;
 const IOC_SIZE_MASK: u32 = 0x3fff;
 const EVDEV_IOCTL_TYPE: u32 = b'E' as u32;
+const DRM_IOCTL_TYPE: u32 = b'd' as u32;
 
 fn sys_ioctl(fd: u64, request: u64, arg: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     let task = match current_task() {
@@ -1291,7 +1298,7 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64, _a4: u64, _a5: u64, _a6: u64) -> i
         Ok(node) => node,
         Err(e) => return e.into(),
     };
-    match node.ioctl(cmd, &mut data) {
+    match node.ioctl_as(task as usize, cmd, &mut data) {
         Ok(()) => {
             user.copy_from_slice(&data);
             0
@@ -1655,8 +1662,10 @@ fn sys_device_mmap(fd: u64, offset: u64, len: u64, prot: u64, _a5: u64, _a6: u64
         Ok(n) => n,
         Err(e) => return e.into(),
     };
-    // Only a node that declares a physical range can be mapped this way.
-    let (base_phys, base_len) = match node.mmap_phys() {
+    // Only a node that declares a physical range can be mapped this way;
+    // `mmap_phys_for` lets an offset-keyed device (DRM's GEM objects) answer
+    // per object, while the plain range devices take the default.
+    let (base_phys, base_len) = match node.mmap_phys_for(task as usize, offset) {
         Some(r) => r,
         None => return errno::ENODEV,
     };

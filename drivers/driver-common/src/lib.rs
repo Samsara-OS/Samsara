@@ -428,6 +428,20 @@ pub trait Vnode: Send + Sync {
     fn ioctl(&self, _cmd: u32, _data: &mut [u8]) -> Result<(), FsError> {
         Err(FsError::NotSupported)
     }
+    /// `ioctl` with the caller's task id, for devices whose request answers
+    /// depend on *which descriptor* asked: a per-fd owner record, a
+    /// per-client handle namespace. Defaults to [`Vnode::ioctl`], which is
+    /// the right shape for everything that answers identically no matter
+    /// who called.
+    fn ioctl_as(&self, task: usize, cmd: u32, data: &mut [u8]) -> Result<(), FsError> {
+        let _ = task;
+        self.ioctl(cmd, data)
+    }
+    /// The node's mappable physical range. Defaults to [`Vnode::mmap_phys`].
+    fn mmap_phys_for(&self, task: usize, _offset: u64) -> Option<(u64, u64)> {
+        let _ = task;
+        self.mmap_phys()
+    }
     fn is_terminal(&self) -> bool {
         false
     }
