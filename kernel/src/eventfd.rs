@@ -77,6 +77,17 @@ impl Vnode for Eventfd {
         NodeKind::Pipe
     }
 
+    fn waits_in_io(&self) -> bool {
+        // The fd-driven readiness protocol, for real: nothing here parks, and
+        // an empty counter must block (or `EAGAIN` by the fd's flags) in
+        // `fdtab::read`'s wait, not surface out of `read_at` as `EAGAIN` from
+        // a *blocking* read. Forgetting this override is the f11/f12 bug: the
+        // trait default told fdtab the file blocks internally, so a parked
+        // wait never engaged and the blocking-wake test only passed when the
+        // scheduler delayed the reader until the writer had already run.
+        false
+    }
+
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         if buf.len() < OP_SIZE {
             return Err(FsError::Invalid);
