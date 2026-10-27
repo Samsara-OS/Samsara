@@ -1,26 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Harsh Nikarsa
-#
-# Build target/ext2.img: an ext2 filesystem carrying the distribution userland,
-# for the NVMe + ext2 boot path -- the kernel booted with `root=ext2`
-# (grub.cfg's second menu entry; the default boot is ramfs-only and never
-# reads this image).
-#
-# This is the disk the machine boots its userland from: ext2 mounts at /, so
-# every exec -- including the kernel's boot spawns -- resolves against this
-# image, not against the rootfs tar. A stale image therefore shadows every
-# fresh build: after the boot-spawn cleanup, a disk built before it kept
-# exec'ing a netproof test and a pre-setsid getty it still carried -- there is
-# nothing in the fresh tar to notice, because the tar was correct and simply
-# not being read.
-#
-# Loop mounts want root; debugfs does not. File placements mirror the
-# gen-rootfs DISTRIBUTION table (parsed from it, so the image and the tar
-# layout cannot drift apart).
-#
-# Usage: sh tools/gen-ext2-testimg.sh
-
+# This is a basic shell script to make an ext2 image for virtual testing
 set -e
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)

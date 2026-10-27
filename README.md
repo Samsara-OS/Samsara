@@ -9,6 +9,8 @@ It does implement some extensions from Linux and BSD. It can run a decent amount
 *Running fastfetch on a TTY terminal (FbTerm)*<br>
 ![Screenie](screenshots/screenshot1.jpg)<br>
 *an X11 session runnning with TWM. alongside xeyes. and xclock. and ST (Suckless Terminal)*<br>
+![Screenie](screenshots/screenshot3.jpg)<br>
+*A basic "about" application running with GTK3.*<br>
 ## Roadmap<br>
 ~~Improve and finish implementing Fbdev-like framebuffer~~<br>
 ~~Port some X11 demo's<br>~~
