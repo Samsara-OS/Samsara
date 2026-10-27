@@ -6,19 +6,19 @@ Samsara/Nutcracker is a 64-bit, POSIX-compliant microkernel-inspired monolithic 
 It does implement some extensions from Linux and BSD. It can run a decent amount of software. it can also run other cool stuff like X11 ported to it with very minimal to no patching at all. 
 
 ![Screenie](screenshots/screenshot2.jpg)<br>
-*Running fastfetch on a TTY terminal (FbTerm)*<br>
+*Running fastfetch on a TTY terminal (FbTerm). 2026/6/24*<br>
 ![Screenie](screenshots/screenshot1.jpg)<br>
-*an X11 session runnning with TWM. alongside xeyes. and xclock. and ST (Suckless Terminal)*<br>
+*an X11 session runnning with TWM. alongside xeyes. and xclock. and ST (Suckless Terminal). 2026/8/20*<br>
 ![Screenie](screenshots/screenshot3.jpg)<br>
-*A basic "about" application running with GTK3.*<br>
+*A basic "about" application running with GTK3. 2026/10/27*<br>
 ## Roadmap<br>
 ~~Improve and finish implementing Fbdev-like framebuffer~~<br>
 ~~Port some X11 demo's<br>~~
 ~~Port Suckless Terminal (st)<br>~~
 ~~Port Bash<br>~~
 Port llvmpipe for a proper 3D rendering stack (and some demo's)<br>
-Implement a proper DRM fully<br>
-port mesa's libdrm<br>
+~~Implement a proper DRM fully~~<br>
+port mesa's libdrm *(Next Upcoming Port)*<br>
 ~~Port FreeType<br>~~
 Port HarfBuzz<br>
 ~~Port Fontconfig<br>~~
