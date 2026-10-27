@@ -204,6 +204,14 @@ target/user-mkpasswd.elf: user/mkpasswd.c build/anchor.c | $(MLIBC_LIB)/libc.a
 	    user/mkpasswd.c build/anchor.c \
 	    $(MLIBC_LIB)/crt1.o $(MLIBC_LIB)/libc.a $(MLIBC_LINK)
 
+# The wakeup-counter self-check: eventfd is what event loops call, so its
+# correctness is proven the same way a login prompt is -- by running on the
+# machine and counting its own checks (see user/eventfdtest.c for the list).
+target/user-eventfdtest.elf: user/eventfdtest.c build/anchor.c | $(MLIBC_LIB)/libc.a
+	$(MLIBC_CC) -isystem $(SYSROOT_USR)/include -isystem $(MLIBC_HDRS) -o $@ \
+	    user/eventfdtest.c build/anchor.c \
+	    $(MLIBC_LIB)/crt1.o $(MLIBC_LIB)/libc.a $(MLIBC_LINK)
+
 # lwipd, the userspace network stack daemon, linked against the lwip port's
 # archive. Its POSIX face is mlibc's socket layer over that archive; the
 # archive is what the netstack capability builds.
@@ -271,7 +279,7 @@ fbterm-run: build/.fbterm.stamp   # bisecting against a kernel-console-only boot
 # image as part of the same pass.
 C_PROGRAMS := target/user-init.elf target/user-getty.elf \
               target/user-mkpasswd.elf target/user-lwipd.elf \
-              target/user-fontdraw.elf
+              target/user-fontdraw.elf target/user-eventfdtest.elf
 user-bins: $(PORT_STAMPS) $(C_PROGRAMS)
 	cd user && CARGO_TARGET_DIR="$(CURDIR)/target/user" cargo build --release --target x86_64-unknown-none --examples --bins
 	@# The data tables the C programs embed: the fonts and the xkb keymaps.
