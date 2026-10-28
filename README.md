@@ -20,27 +20,27 @@ Port llvmpipe for a proper 3D rendering stack (and some demo's)<br>
 ~~Implement a proper DRM fully~~<br>
 port mesa's libdrm *(Next Upcoming Port)*<br>
 ~~Port FreeType<br>~~
-Port HarfBuzz<br>
+~~Port HarfBuzz~~<br>
 ~~Port Fontconfig<br>~~
-Port Pango<br>
+~~Port Pango~~<br>
 ~~Port Expat<br>~~
-Port Cairo<br>
-Port Glib<br>
-Port GTK3/4<br>
-Port and run XFCE and GNOME<br>
+~~Port Cairo~~<br>
+~~Port Glib~~<br>
+~~Port GTK3~~<br>
+Port and run XFCE<br>
 
-And much more as it goes. This is worked on whenever I (Harsh) have time for it.<br>
+And much more as it goes. This is worked on whenever I (Harsh) have time for it (Which most of the time i dont.)<br>
 
 Port's tree can be found [here](https://gitlab.com/clownkun/samsara-ports). It contains all of Samsara's ports and all the build time patches needed for each port to run on the Nutcracker userspace. Feel free to step up to maintain packages. Or contribute. 
 
 ---
 ## FAQ (Frequently Asked Questions)
 
-**Is Samsara a Linux based operating system ?** Absolutely not ! Samsara is a fully independant kernel. It does implement (ocasionally) some linux extensions. thats so it can be able to run software that expect a linux-ish layer.
+**Is Samsara a Linux based operating system ?** Samsara is a fully independant kernel. It does implement (ocasionally) some linux extensions. Thats so it can be able to run software that expect a linux-ish layer. But its not linux.
 
 **What does micro kernel inspired monolithic mean ?** In current context. Micro-Kernel inspired monolithic kernel/operating system means that Samsara has isolation and IPC boundaries of a micro kernel. except that critical drivers still runs on ring 0. Which technically speaking still makes it monolithic.
 
-**What make's this project special ?** A lot of other operating systems and kernels implement posix compliance. Samsara is one of those. BUT it also targets speed. reliability. and working with minmal resources at maximum peformance. Samsara focuses on serving the software. More then the hardware
+**What make's this project special ?** A lot of other operating systems and kernels implement posix compliance. Samsara is one of those. BUT it also targets speed. reliability. and working with minmal resources at maximum peformance. Samsara focuses on serving the software. More then the hardware. Samsara is mainly a learning and research project that focuses on giving a modern OS experience.
  
 ---
 
