@@ -19,14 +19,16 @@ system. No compression: the kernel reads cartloads of blob already, and
 compression would put a decompressor between the boot and the first mistake.
 
 Reproducible: entries are packed in sorted path order, and every header field
-that is content-independent is fixed (mtime 0, uid/gid 0, mode 0755). Same
+that is content-independent is fixed (mtime 0, uid/gid 0, 0755 for programs
+and directories, 0644 for data files). Same
 target/ contents, same bytes -- a rebuild differs only when the images do.
 
 Inputs (target/user-*.elf from `make user-bins`, target/fastfetch.elf from
-ports/fastfetch/build.sh): the DISTRIBUTION table below mirrors the placement
-the kernel used to do by hand -- which names go to /bin and which to /usr/bin.
-There is one placement decision per program and this table is where it lives;
-nothing else in the tree carries the same list.
+ports/fastfetch/build.sh, target/about-samsara.png from ports/about/build.sh):
+the DISTRIBUTION and RESOURCES tables below mirror the placement the kernel used
+to do by hand -- which names go to /bin and which to /usr/bin, and where a
+program's data file goes. There is one placement decision per file and these
+tables are where it lives; nothing else in the tree carries the same list.
 """
 
 import sys
@@ -62,7 +64,7 @@ DISTRIBUTION = [
     ("/usr/bin/xinit", "user-xinit.elf"),
     ("/usr/bin/feh", "user-feh.elf"),
     ("/usr/bin/fbterm", "user-fbterm.elf"),
-    ("/usr/bin/gtkdemo", "user-gtkdemo.elf"),
+    ("/usr/bin/about", "user-about.elf"),
     ("/usr/bin/eventfdtest", "user-eventfdtest.elf"),
     ("/usr/bin/drmtest", "user-drmtest.elf"),
     # The fastfetch configuration, shipped by the fastfetch port: its build.sh
@@ -86,11 +88,21 @@ TEXTFILES = [
      "127.0.0.1 localhost\n"),
 ]
 
+# Read-only data files, installed mode 0644 because nothing executes them.
+# Like the binaries they are copied into target/ by the port that owns them.
+RESOURCES = [
+    # The about window's logo, from ports/about. The program probes this path
+    # first, so the window carries the right image no matter the cwd.
+    ("/usr/share/about/samsara.png", "about-samsara.png"),
+]
+
 # Directories that must exist and carry special meaning. `init` creates its
 # own (and more of them); the archive carries these so the unpacker places the
 # same namespace one way only. /etc and /etc/fastfetch make the shipped
-# fastfetch configuration a complete file in a complete directory.
-DIRECTORIES = ["/bin", "/etc", "/etc/fastfetch", "/usr", "/usr/bin"]
+# fastfetch configuration a complete file in a complete directory, and
+# /usr/share/about does the same for the about logo.
+DIRECTORIES = ["/bin", "/etc", "/etc/fastfetch", "/usr", "/usr/bin",
+               "/usr/share", "/usr/share/about"]
 
 
 def die(msg):
@@ -99,26 +111,32 @@ def die(msg):
 
 
 def main():
+    # (path in the archive, source file under target/ or None, mode)
     sources = []
     for path, image in DISTRIBUTION:
         src = TARGET / image
         if not src.is_file():
             die(f"{image} is missing -- the build that produced the images did not run")
-        sources.append((path, src))
+        sources.append((path, src, 0o755))
+    for path, image in RESOURCES:
+        src = TARGET / image
+        if not src.is_file():
+            die(f"{image} is missing -- the build that produced it did not run")
+        sources.append((path, src, 0o644))
     for path, image, text in TEXTFILES:
         src = TARGET / image
         src.write_text(text)
-        sources.append((path, src))
+        sources.append((path, src, 0o644))
     for d in DIRECTORIES:
-        sources.append((d, None))
+        sources.append((d, None, 0o755))
     sources.sort(key=lambda entry: entry[0])
 
     with tarfile.open(OUT, "w", format=tarfile.USTAR_FORMAT) as t:
-        for path, src in sources:
+        for path, src, mode in sources:
             if src is None:
                 info = tarfile.TarInfo(name=path[1:])  # no leading slash in tar
                 info.type = tarfile.DIRTYPE
-                info.mode = 0o755
+                info.mode = mode
                 t.addfile(info)
             else:
                 t.add(
@@ -126,7 +144,7 @@ def main():
                     arcname=path[1:],
                     recursive=False,
                     filter=lambda ti: (
-                        setattr(ti, "mode", 0o755),
+                        setattr(ti, "mode", mode),
                         setattr(ti, "mtime", 0),
                         setattr(ti, "uid", 0),
                         setattr(ti, "gid", 0),
