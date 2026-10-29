@@ -98,11 +98,11 @@ all: iso target/ext2.img
 #   xsession             the X session starter and its helper: xinit and
 #                        xrootblue, one port that builds both images.
 #   netstack             the userspace TCP/IP stack daemon lwipd links against.
-#   gtk-demo             a GTK 3 client (ports/gtk3demo). The temporary demo
-#                        boot runs xinit with it as the session client, so the
-#                        screen the machine comes up on is the full GTK stack
-#                        (see the user/init.c note that starts it).
-CAPS ?= terminal userland sysinfo x11clock x11eyes netstack xsession gtk-demo
+#   about                the GTK 3 about window (ports/about). The temporary
+#                        demo boot runs xinit with it as the session client, so
+#                        the screen the machine comes up on is the full GTK
+#                        stack (see the user/init.c note that starts it).
+CAPS ?= terminal userland sysinfo x11clock x11eyes netstack xsession about
 
 PORTS_RESOLVE := ./ports-resolve.py
 PORT_CAPS    := $(addprefix --cap ,$(CAPS))
