@@ -329,7 +329,7 @@ static void start_fbterm(void) {
 }
 
 // TEMPORARY demo boot (GTK 3): start the X session straight from init, with
-// the GTK 3 demo client (ports/gtk3demo) as the session client, instead of
+// the GTK 3 about window (ports/about) as the session client, instead of
 // the fbterm/getty hand-off below -- so the bootscreen test with no login in
 // the way. When the session ends, the supervised login takes back over.
 // Revert both this function and its call in main() to restore the console
@@ -390,7 +390,7 @@ static void demo_session(void) {
             close(dfd);
         }
         char* const argv[] = {(char*)"/usr/bin/xinit", (char*)"--",
-                              (char*)"/usr/bin/gtkdemo", NULL};
+                              (char*)"/usr/bin/about", NULL};
         execve(argv[0], argv, environ);
         fprintf(stderr, "init: /usr/bin/xinit: %s\n", strerror(errno));
         _exit(1);
