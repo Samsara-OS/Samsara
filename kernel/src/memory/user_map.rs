@@ -266,10 +266,14 @@ pub fn map_anon(frames: usize) -> Option<usize> {
         }
     }
     record(va, phys_base, frames, GrantKind::Anon, cur_id(), 0);
+    // The task name turns a bare bump line into an audit trail: when a user
+    // process floods memory or dies right after its last bump, the name is
+    // what ties the allocations to a suspect.
     crate::log::kdebug!(
-        "umem: anon {} frames at {:#x}",
+        "umem: anon {} frames at {:#x} (task \"{}\")",
         frames,
-        va
+        va,
+        crate::task::sched::current_name()
     );
     Some(va)
 }
