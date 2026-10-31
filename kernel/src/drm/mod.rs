@@ -204,7 +204,7 @@ impl Device {
         Device {
             pool_base,
             pool_len,
-            pool_top: 0,
+            pool_top: PAGE, // offset 0 stays "no object"; MAP_DUMB never answers it
             free: BTreeMap::new(),
             objects: BTreeMap::new(),
             next_object: 0,
@@ -359,6 +359,9 @@ pub fn init() {
         return;
     }
     let pool_len = (aperture_end - pool_start).min(POOL_DESIRED);
+    // mmap over a GEM object coordinate resolves here; without the
+    // registration sys_device_mmap refuses every address in the pool (EPERM).
+    crate::memory::user_map::register_device_region(pool_start, pool_len);
     let a = dev.addr;
     let unique = alloc::format!("pci:{:04x}:{:02x}:{:02x}.{}", a.bus, a.device, a.function, 0);
     let mode = mode_from_geometry(g.width as u32, g.height as u32);
