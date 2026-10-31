@@ -156,8 +156,11 @@ extern "x86-interrupt" fn bound_range(f: InterruptFrame) {
 }
 extern "x86-interrupt" fn invalid_opcode(f: InterruptFrame) {
     // The faulting instruction pointer is the only clue about what executed
-    // something illegal; without it a #UD from ring 3 is unactionable.
-    crate::log::kerror!("#UD rip={:#x} rsp={:#x}", f.rip, f.rsp);
+    // something illegal; without it a #UD from ring 3 is unactionable. The
+    // current task joins it: every user task has its own address space, so a
+    // bare rip like the #PF dump gives is ambiguous across processes.
+    let who = crate::task::sched::current_name();
+    crate::log::kerror!("#UD in \"{}\" rip={:#x} rsp={:#x}", who, f.rip, f.rsp);
     if user_ring(&f) {
         user_fault(&f, "", crate::sig::SIGILL);
     }

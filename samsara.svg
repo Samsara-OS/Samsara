@@ -1,37 +1,4 @@
 <?xml version="1.0" encoding="UTF-8" standalone="no"?>
-<!--
-  Samsara logo.
-
-  A wheel: a ring, eight spokes turning about a hub, and a gap of ground showing
-  between them. Samsara is the wheel that turns, and it is also a micro-kernel
-  the ring is the boundary everything else runs inside, and the hub is the one
-  point the whole machine agrees on.
-
-  Two constraints shaped the drawing, both learned the hard way:
-
-  Filled geometry only. No strokes, no gradients, no filters, no masks. A stroke
-  is centred on its radius, so its apparent weight depends on how a renderer
-  rounds the cap, and at 24px that is the difference between a ring and a smudge.
-  Every renderer from librsvg to a browser shows the same silhouette, which is
-  the only reason a mark like this survives being scaled from a README heading
-  back up to a wall.
-
-  A ground, and it is round. The field is a disc rather than a square, so the
-  mark is circular on its own terms: rendered as an image it needs no CSS, no
-  border-radius and no clipping, which means it looks the same in a browser, in
-  a README, in a terminal emulator and in anything that rasterises SVG without
-  a stylesheet. The shape is in the file, not in whatever happens to display it.
-
-  The cost is honest and worth naming: on a dark background the indigo field
-  recedes, leaving the white rim and spokes floating. That is the intended
-  reading anyway (the wheel is the mark, and the field only holds it), but it
-  is a real difference from a square, which would have sat on any page.
-
-  All the coordinates below were computed, not eyeballed: the spoke is a quad from
-  a narrow base at the hub to a wider tip, and the eight are one element rotated
-  in 45-degree steps, so the wheel has real eightfold symmetry instead of eight
-  similar things.
--->
 <svg
    xmlns="http://www.w3.org/2000/svg"
    width="210mm"
