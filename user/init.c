@@ -357,8 +357,8 @@ static void demo_session(void) {
         waitpid(tpid, &tst, 0);
         fprintf(stderr, "init: drmtest status %d\n", tst);
     }
-    pid_t tpid = fork();
-    if (tpid == 0) {
+    pid_t epid = fork();
+    if (epid == 0) {
         int dfd = open("/dev/console", O_WRONLY);
         if (dfd >= 0) {
             dup2(dfd, 1);
@@ -372,7 +372,7 @@ static void demo_session(void) {
     }
     {
         int tst = 0;
-        waitpid(tpid, &tst, 0);
+        waitpid(epid, &tst, 0);
         fprintf(stderr, "init: eventfdtest status %d\n", tst);
     }
     pid_t pid = fork();
@@ -389,8 +389,15 @@ static void demo_session(void) {
             dup2(dfd, 2);
             close(dfd);
         }
-        char* const argv[] = {(char*)"/usr/bin/xinit", (char*)"--",
-                              (char*)"/usr/bin/about", NULL};
+        // The session client is the XFCE session manager: it starts the
+        // window manager, the panel, the desktop and the settings daemon as
+        // XSMP clients of its own, so xinit is told not to start twm. The bus
+        // under all of it comes from dbus-run-session -- the manager owns a
+        // name on the session bus and xfconfd is activated through it -- and
+        // the bus is torn down when the session exits.
+        char* const argv[] = {(char*)"/usr/bin/xinit", (char*)"--no-wm",
+                              (char*)"--", (char*)"/usr/bin/dbus-run-session",
+                              (char*)"/usr/bin/xfce4-session", NULL};
         execve(argv[0], argv, environ);
         fprintf(stderr, "init: /usr/bin/xinit: %s\n", strerror(errno));
         _exit(1);
