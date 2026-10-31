@@ -31,6 +31,8 @@ program's data file goes. There is one placement decision per file and these
 tables are where it lives; nothing else in the tree carries the same list.
 """
 
+import shutil
+import subprocess
 import sys
 import tarfile
 from pathlib import Path
@@ -199,6 +201,26 @@ def die(msg):
     sys.exit(1)
 
 
+# The stripped copies are build outputs like rootfs.tar itself: they live
+# under target/ and are regenerated, not tree state.
+SCRATCH = TARGET / "rootfs-scratch"
+
+
+def stripped(sysrel, mode=0o755):
+    """A stripped copy of a sysroot image. Returns the copy's path; the
+    archive packs from it. Non-ELF files (shipped scripts) arrive unstripped."""
+    src = SYSROOT / sysrel.lstrip("/")
+    SCRATCH.mkdir(parents=True, exist_ok=True)
+    dst = SCRATCH / (sysrel.replace("/", "__"))
+    if src.read_bytes()[:4] == b"\x7fELF":
+        if subprocess.run(["strip", "-s", str(src), "-o", str(dst)]).returncode != 0:
+            die(f"strip failed for sysroot image /{sysrel}")
+    else:
+        shutil.copyfile(src, dst)
+    dst.chmod(mode)
+    return dst
+
+
 def main():
     # (path in the archive, source file under target/ or None, mode)
     sources = []
@@ -221,10 +243,13 @@ def main():
     if (SYSROOT / XFCE_SESSION.lstrip("/")).is_file():
         for d in XFCE_DIRS:
             sources.append((d, None, 0o755))
-        # A static GTK/XFCE binary is ~32 MB, and the boot unpacks this
-        # archive into RAM, so the packed size matters.
+        # A static GTK/XFCE binary reproduces the debug sections of every
+        # static archive under it: -g0 at the compile stage cannot keep them
+        # out of the link. Unstripped, each of these is ~32 MB, and the boot
+        # unpacks this archive into RAM. Pack stripped copies; the sysroot's
+        # own images stay whole, where the debug info is build material.
         for path in XFCE_BINARIES:
-            src = SYSROOT / path.lstrip("/")
+            src = stripped(path.lstrip("/"), mode=0o755)
             if not src.is_file():
                 die(f"{path} is missing from the sysroot -- the XFCE port that"
                     " installs it did not run")
@@ -234,15 +259,16 @@ def main():
             if not src.is_dir():
                 die(f"{path} is missing from the sysroot -- the XFCE port that"
                     " installs it did not run")
-            # The named directory itself is an entry too -- recursion
-            # never emits it.
+            # Same story as the binaries above, per file; the tree keeps its
+            # shape, each playable image arrives stripped. The named
+            # directory itself is an entry too -- recursion never emits it.
             sources.append((path, None, 0o755))
             for f in sorted(src.rglob("*")):
                 name = str(path / f.relative_to(src))
                 if f.is_dir():
                     sources.append((name, None, 0o755))
                 else:
-                    sources.append((name, SYSROOT / name.lstrip("/"), 0o755))
+                    sources.append((name, stripped(name), 0o755))
         for path in XFCE_TREES:
             src = SYSROOT / path.lstrip("/")
             if not src.is_dir():
