@@ -2,6 +2,12 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! Kernel heap: a first-fit linked-list allocator implementing
+//!
+//! The heap's virtual region is mapped on demand: alloc calls that find no
+//! free chunk map another block of the region through the VMM, which frames
+//! come from the PMM. Unmapped region address space is reserved only at the
+//! page-table level and costs nothing until used, so the heap ceiling is the
+//! physical memory the PMM manages, not a constant typed here.
 
 use super::vmm;
 use crate::sync::{OnceCell, Spinlock};
@@ -11,9 +17,16 @@ use core::ptr::null_mut;
 const HDR: usize = 32;
 const OFF_SLOT: usize = 8;
 const MIN_SPLIT: usize = 64;
+// Fresh heap memory is mapped in blocks of this size; a request larger than
+// the block maps exactly what it needs instead.
+const MAP_BLOCK: usize = 2 * 1024 * 1024;
 
 struct HeapAllocator {
     free_head: usize,
+    // Heap address space above mapped_end is reserved but not present; any
+    // access would fault, so every byte the allocator hands out is first
+    // brought under map_block.
+    mapped_end: usize,
     total_bytes: usize,
     used_bytes: usize,
 }
@@ -43,9 +56,10 @@ unsafe fn set_next(addr: usize, next: usize) {
 }
 
 impl HeapAllocator {
-    const fn empty() -> Self {
+    const fn empty(virt: usize) -> Self {
         Self {
             free_head: 0,
+            mapped_end: virt,
             total_bytes: 0,
             used_bytes: 0,
         }
@@ -64,43 +78,73 @@ impl HeapAllocator {
         let size = layout.size().max(1);
         let align = layout.align().max(HDR);
 
-        let mut prev: usize = 0;
-        let mut cur = self.free_head;
+        loop {
+            let mut prev: usize = 0;
+            let mut cur = self.free_head;
 
-        while cur != 0 {
-            let body_start = cur + HDR;
-            // Place the user pointer so it is aligned to `align`, leaving room
-            // for the 8-byte back-offset slot directly in front of it.
-            let user = (body_start + OFF_SLOT + align - 1) & !(align - 1);
-            let padding = user - body_start;
-            let body = chunk_total(cur) - HDR;
-            let required = padding + size;
+            while cur != 0 {
+                let body_start = cur + HDR;
+                // Place the user pointer so it is aligned to `align`, leaving room
+                // for the 8-byte back-offset slot directly in front of it.
+                let user = (body_start + OFF_SLOT + align - 1) & !(align - 1);
+                let padding = user - body_start;
+                let body = chunk_total(cur) - HDR;
+                let required = padding + size;
 
-            if body >= required {
-                let remainder = body - required;
-                if remainder >= HDR + MIN_SPLIT {
-                    // Split: the tail becomes its own free chunk.
-                    let tail = user + size;
-                    set_total(tail, remainder);
-                    set_next(tail, next_of(cur));
-                    set_next(cur, tail);
-                    set_total(cur, HDR + padding + size);
+                if body >= required {
+                    let remainder = body - required;
+                    if remainder >= HDR + MIN_SPLIT {
+                        // Split: the tail becomes its own free chunk.
+                        let tail = user + size;
+                        set_total(tail, remainder);
+                        set_next(tail, next_of(cur));
+                        set_next(cur, tail);
+                        set_total(cur, HDR + padding + size);
+                    }
+                    // Unlink.
+                    if prev == 0 {
+                        self.free_head = next_of(cur);
+                    } else {
+                        set_next(prev, next_of(cur));
+                    }
+                    ((user - OFF_SLOT) as *mut usize).write_volatile(user - cur);
+                    self.used_bytes += chunk_total(cur);
+                    return user as *mut u8;
                 }
-                // Unlink.
-                if prev == 0 {
-                    self.free_head = next_of(cur);
-                } else {
-                    set_next(prev, next_of(cur));
-                }
-                ((user - OFF_SLOT) as *mut usize).write_volatile(user - cur);
-                self.used_bytes += chunk_total(cur);
-                return user as *mut u8;
+
+                prev = cur;
+                cur = next_of(cur);
             }
 
-            prev = cur;
-            cur = next_of(cur);
+            // No free chunk fits: the region is what it is until another block
+            // of it is mapped in; if the region itself is exhausted the
+            // allocation fails the way every GlobalAlloc reports OOM.
+            if !self.map_block(size, align) {
+                return null_mut();
+            }
+            // Rescan from the head: the fresh block satisfies the request, and
+            // first-fit over the address-ordered list is the rule everywhere.
         }
-        null_mut()
+    }
+
+    // Map another block of the heap region into [.. mapped_end). `size` and
+    // `align` are the pending request; the block always carries a header, the
+    // worst-case padding, and a splittable tail for it.
+    unsafe fn map_block(&mut self, size: usize, align: usize) -> bool {
+        let gran = align.max(MAP_BLOCK);
+        let region_end = super::HEAP_VIRT_BASE + super::HEAP_SIZE;
+        let base = (self.mapped_end + gran - 1) & !(gran - 1);
+        if base < self.mapped_end || base >= region_end {
+            return false;
+        }
+        let span = (size + align + 2 * HDR + MIN_SPLIT + gran - 1) & !(gran - 1);
+        if span > region_end - base {
+            return false;
+        }
+        vmm::map_range(base, span, vmm::WRITABLE | vmm::NO_EXECUTE);
+        self.grow(base, span);
+        self.mapped_end = base + span;
+        true
     }
 
     unsafe fn dealloc_layout(&mut self, ptr: *mut u8) {
@@ -185,18 +229,17 @@ unsafe impl GlobalAlloc for KernelHeap {
 static KERNEL_HEAP: KernelHeap = KernelHeap::new();
 
 pub fn init(virt: usize, size: usize) {
-    vmm::map_range(virt, size, vmm::WRITABLE | vmm::NO_EXECUTE);
     if KERNEL_HEAP
         .inner
-        .set(Spinlock::new(HeapAllocator::empty()))
+        .set(Spinlock::new(HeapAllocator::empty(virt)))
         .is_err()
     {
         panic!("heap initialized twice");
     }
-
-    // SAFETY: region was just mapped and is owned solely by the heap.
-    unsafe {
-        KERNEL_HEAP.lock().grow(virt, size);
-    }
-    crate::log::kdebug!("heap: {} MiB online at {:#x}", size >> 20, virt);
+    crate::log::kdebug!(
+        "heap: region {:#x}..{:#x} ({} MiB address space), mapped on demand",
+        virt,
+        virt + size,
+        size >> 20
+    );
 }

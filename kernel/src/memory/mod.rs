@@ -17,7 +17,11 @@ pub const PHYSMAP_BASE: usize = 0xFFFFFFC000000000;
 
 pub const HEAP_VIRT_BASE: usize = 0xFFFF_FF00_0000_0000;
 
-pub const HEAP_SIZE: usize = 384 * 1024 * 1024;
+// The heap region is mapped on demand (memory/heap.rs); this is its address
+// space reservation, and the device MMIO window begins behind it. Four GiB
+// matches the physmap window boot.s builds, so the heap can never want
+// address space the PMM cannot fill for it.
+pub const HEAP_SIZE: usize = 4 * 1024 * 1024 * 1024;
 
 /// Base virtual address of the device MMIO window allocator.
 pub const DEVICE_MMIO_VIRT_BASE: usize = HEAP_VIRT_BASE + HEAP_SIZE;
@@ -39,7 +43,7 @@ pub fn map_device_mmio(phys: usize, size: usize) -> usize {
     virt + offset
 }
 
-pub const MAX_MANAGED_PHYS: u64 = 0x4000_0000; // 1 GiB
+pub const MAX_MANAGED_PHYS: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB: the physmap window
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegionKind {
@@ -123,7 +127,8 @@ pub fn init(boot_info: &BootInfo) {
     heap::init(HEAP_VIRT_BASE, HEAP_SIZE);
 
     crate::log::kinfo!(
-        "memory: pmm + vmm + {} MiB heap initialized",
-        HEAP_SIZE >> 20
+        "memory: pmm + vmm + heap region at {:#x} ({} GiB address space) initialized",
+        HEAP_VIRT_BASE,
+        HEAP_SIZE >> 30
     );
 }

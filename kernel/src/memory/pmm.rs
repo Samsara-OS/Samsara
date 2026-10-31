@@ -122,7 +122,10 @@ pub fn init(regions: &[MemRegion], kernel_start: usize, kernel_end: usize) {
     }
 
     let total_frames = (total_bytes / FRAME_SIZE as u64) as usize;
-    assert!(total_frames > 0, "no usable physical memory below 1 GiB");
+    assert!(
+        total_frames > 0,
+        "no usable physical memory below the physmap window"
+    );
     let bitmap_size = total_frames.div_ceil(8);
 
     // Place the bitmap just past the kernel image inside a usable region.
