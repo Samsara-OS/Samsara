@@ -102,7 +102,12 @@ all: iso target/ext2.img
 #                        demo boot runs xinit with it as the session client, so
 #                        the screen the machine comes up on is the full GTK
 #                        stack (see the user/init.c note that starts it).
-CAPS ?= terminal userland sysinfo x11clock x11eyes netstack xsession about
+#   xfce                 the XFCE desktop, pulled in by its session manager:
+#                        window manager, panel, desktop, settings daemon and
+#                        the libraries they link. The demo boot starts xinit
+#                        with `xfce4-session` as the client, which in turn
+#                        starts the rest (ports/xfce4-session).
+CAPS ?= terminal userland sysinfo x11clock x11eyes netstack xsession about xfce
 
 PORTS_RESOLVE := ./ports-resolve.py
 PORT_CAPS    := $(addprefix --cap ,$(CAPS))
