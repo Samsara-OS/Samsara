@@ -1714,7 +1714,7 @@ pub fn exec_path(image: Vec<u8>, args: Vec<String>, name: &str) -> Result<(), i6
         env
     };
     let loaded = crate::user::build_image_bytes(&image, name, &args, &env)?;
-    exec_finish(cur, loaded, args, env)
+    exec_finish(cur, loaded, args, env, name)
 }
 
 /// Replace the calling process with `image` and the supplied environment.
@@ -1736,7 +1736,7 @@ pub fn exec_path_with_env(
         env
     };
     let loaded = crate::user::build_image_bytes(&image, name, &args, &env)?;
-    exec_finish(cur, loaded, args, env)
+    exec_finish(cur, loaded, args, env, name)
 }
 
 /// Install a loaded image and enter it in ring 3.
@@ -1745,6 +1745,7 @@ fn exec_finish(
     loaded: crate::elf::Loaded,
     args: Vec<String>,
     env: Vec<String>,
+    name: &str,
 ) -> Result<(), i64> {
     let (cr3, entry, rsp) = (loaded.cr3, loaded.entry, loaded.rsp);
     // The new image starts with a clean signal state.
@@ -1764,6 +1765,9 @@ fn exec_finish(
         t.fs_base = loaded.fs_base;
         // The exec'd image receives the new argv; cwd and envp carry across.
         t.args = args;
+        // The task now runs the new image: log lines and well-known names
+        // answer with it, not with the binary it forked from.
+        t.name = String::from(name);
         if !env.is_empty() {
             t.env = env;
         }
