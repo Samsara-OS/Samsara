@@ -287,8 +287,11 @@ int main(void) {
 		}
 	}
 	if (map != MAP_FAILED) {
+		// Row 767 is the last one the fill loop wrote (y < 768); an
+		// earlier revision indexed row 768, one element past the map's
+		// end, and faulted. Column 700 sits in the fifth bar, gray.
 		check(map[0] == 0xFF0000FF
-		          && map[(size_t)768 * (cd.pitch / 4) + 700] == 0xFFFFFF00,
+		          && map[(size_t)767 * (cd.pitch / 4) + 700] == 0xFF808080,
 		    "the mapped bytes come back exactly as written");
 	}
 
