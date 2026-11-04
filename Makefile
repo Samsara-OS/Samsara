@@ -107,7 +107,11 @@ all: iso target/ext2.img
 #                        the libraries they link. The demo boot starts xinit
 #                        with `xfce4-session` as the client, which in turn
 #                        starts the rest (ports/xfce4-session).
-CAPS ?= terminal userland sysinfo x11clock x11eyes netstack xsession about xfce
+#   x11xkbfile           the keymap file format library. `user-fontdraw` below
+#                        builds unconditionally and links that archive, so
+#                        the capability is on the default list rather than
+#                        left to whoever asks for a keymap-aware build later.
+CAPS ?= terminal userland sysinfo x11clock x11eyes x11xkbfile netstack xsession about xfce
 
 PORTS_RESOLVE := ./ports-resolve.py
 PORT_CAPS    := $(addprefix --cap ,$(CAPS))
