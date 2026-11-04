@@ -228,8 +228,11 @@ target/user-drmtest.elf: user/drmtest.c build/anchor.c | $(MLIBC_LIB)/libc.a
 
 # lwipd, the userspace network stack daemon, linked against the lwip port's
 # archive. Its POSIX face is mlibc's socket layer over that archive; the
-# archive is what the netstack capability builds.
-target/user-lwipd.elf: user/lwipd.c build/anchor.c | $(MLIBC_LIB)/libc.a
+# archive is what the netstack capability builds. The order-only prerequisite
+# is the lwip port's own stamp set, because a parallel make schedules this
+# link against the ports that produce what it names -- without it, a clean
+# tree links `liblwip.a` before the lwip port has written it.
+target/user-lwipd.elf: user/lwipd.c build/anchor.c | $(MLIBC_LIB)/libc.a $(shell $(PORTS_RESOLVE) stamps --port lwip)
 	$(MLIBC_CC) -isystem $(SYSROOT_USR)/include -isystem $(MLIBC_HDRS) -o $@ \
 	    user/lwipd.c build/anchor.c \
 	    $(MLIBC_LIB)/crt1.o $(MLIBC_LIB)/liblwip.a $(MLIBC_LIB)/libc.a $(MLIBC_LINK)
@@ -237,8 +240,13 @@ target/user-lwipd.elf: user/lwipd.c build/anchor.c | $(MLIBC_LIB)/libc.a
 # The face of the shipped fonts, drawn for eyeballing font work rather than
 # for any run of the machine. The -D_DEFAULT_SOURCE and freetype2 include come
 # straight from what the program includes; the X stack it links is what the
-# xsession and font ports put in the sysroot.
-target/user-fontdraw.elf: user/fontdraw.c build/anchor.c | $(MLIBC_LIB)/libc.a
+# xsession and font ports put in the sysroot. The order-only prerequisites
+# are the stamps of every port behind an archive in that link, for the same
+# reason lwipd's are: in a parallel build on a clean tree, the link must wait
+# until the ports it names have written what it includes. fontconfig is listed
+# by hand because libxft's needs in the manifest do not carry it, and the
+# link names libfontconfig.a directly.
+target/user-fontdraw.elf: user/fontdraw.c build/anchor.c | $(MLIBC_LIB)/libc.a $(shell $(PORTS_RESOLVE) stamps --port libxft --port fontconfig --port libxkbfile)
 	$(MLIBC_CC) -D_DEFAULT_SOURCE -isystem $(SYSROOT_USR)/include/freetype2 \
 	    -isystem $(SYSROOT_USR)/include -isystem $(MLIBC_HDRS) -o $@ \
 	    user/fontdraw.c build/anchor.c \
