@@ -1,0 +1,548 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Copyright (C) 2026 Harsh Nikarsa
+
+Honour 24-bit colour, and make the 256-colour palette the xterm one.
+
+Two separate faults, and the second is why the first was so visible.
+
+The palette was almost right. Entries 16 to 255 -- the 6x6x6 cube and the
+greyscale ramp -- were already the xterm values, and the first fourteen were
+not: the bright half was built from 0x55 and 0xaa, so bright red was
+(255,85,85) rather than (255,0,0) and dim blue was (0,0,170) rather than
+(0,0,238). Every colour a program asked for by name came out as one step
+of a four-level-per-channel approximation, which is why the terminal did
+not look like a terminal. Those fourteen entries are now the xterm values,
+and the table is byte-for-byte the standard palette throughout.
+
+The parser is why the palette mattered so much. `set_display_attr` walked
+the parameters of a sequence as if each were an independent attribute, which
+is true of `\e[1;4;31m` and false of `\e[38;2;37;29;79m`. A colour given as an
+RGB triple was read as: set the colour, dim the text for the `2`, then act
+on 37, 29 and 79 as attribute codes. The colour itself was never set -- the
+case for `38` assigned the colour already in effect and switched underline
+on, which `38` has never meant -- so the program got whatever palette entry
+the current attributes happened to name. Rounding the palette then made even
+that wrong in a way that looked deliberate.
+
+A cell holds a palette index, so a colour given as RGB needs an entry of its
+own. The table carries 256 more for that, handed out from DIRECT_COLOR_BASE
+and recycled when exhausted; `CharAttr` widens to 12 bits per colour and the
+renderer takes colour indices as u32 to match. `request` grows an argument
+for the entry number, which used to travel in the top byte of the value and
+so could not exceed 255.
+
+A program that cycles through more distinct colours than the pool holds gets
+the earlier ones reused. That is a bound and not a solution, but it is a
+better failure than the one being replaced, which was silently drawing the
+wrong colour.
+
+Generated with `git diff` in build/fbterm-src, as the other patches here are.
+
+diff --git a/src/screen.h b/src/screen.h
+--- a/src/screen.h
++++ b/src/screen.h
+@@ -23,8 +23,12 @@
+ 
+ #include "type.h"
+ #include "instance.h"
++#include "lib/vterm.h"
+ 
+-#define NR_COLORS 256
++/* The hardware palette is the xterm one. Kept as a name of its own because
++ * fbdev and vesadev mean the hardware register file by it, which is 256 entries
++ * whatever the screen holds. */
++#define NR_COLORS NR_PALETTE
+ 
+ struct Color {
+ 	u8 red, green, blue;
+@@ -45,11 +49,12 @@
+ 	void rotateRect(u32 &x, u32 &y, u32 &w, u32 &h);
+ 	void rotatePoint(u32 w, u32 h, u32 &x, u32 &y);
+ 
+-	void drawText(u32 x, u32 y, u8 fc, u8 bc, u16 num, u16 *text, bool *dw);
++	void drawText(u32 x, u32 y, u32 fc, u32 bc, u16 num, u16 *text, bool *dw);
+ 	void fillRect(u32 x, u32 y, u32 w, u32 h, u8 color);
+ 
+ 	bool move(u16 scol, u16 srow, u16 dcol, u16 drow, u16 w, u16 h);
+ 	void setPalette(const Color *palette);
++	void rebuildFillColors(const Color *palette);
+ 	
+ 	void enableScroll(bool enable) { mScrollEnable = enable; }
+ 
+@@ -77,26 +82,26 @@
+ 	virtual const s8 *drvId() = 0;
+ 
+ 	void eraseMargin(bool top, u16 h);
+-	void drawGlyphs(u32 x, u32 y, u8 fc, u8 bc, u16 num, u16 *text, bool *dw);
+-	void drawGlyph(u32 x, u32 y, u8 fc, u8 bc, u16 code, bool dw);
++	void drawGlyphs(u32 x, u32 y, u32 fc, u32 bc, u16 num, u16 *text, bool *dw);
++	void drawGlyph(u32 x, u32 y, u32 fc, u32 bc, u16 code, bool dw);
+ 	void adjustOffset(u32 &x, u32 &y);
+ 
+ 	void initFillDraw();
+ 	void endFillDraw();
+ 
+-	void fillX(u32 x, u32 y, u32 w, u8 color);
+-	void fillXBg(u32 x, u32 y, u32 w, u8 color);
+-	void draw8(u32 x, u32 y, u32 w, u8 fc, u8 bc, u8 *pixmap);
+-	void draw15(u32 x, u32 y, u32 w, u8 fc, u8 bc, u8 *pixmap);
+-	void draw16(u32 x, u32 y, u32 w, u8 fc, u8 bc, u8 *pixmap);
+-	void draw32(u32 x, u32 y, u32 w, u8 fc, u8 bc, u8 *pixmap);
+-	void draw8Bg(u32 x, u32 y, u32 w, u8 fc, u8 bc, u8 *pixmap);
+-	void draw15Bg(u32 x, u32 y, u32 w, u8 fc, u8 bc, u8 *pixmap);
+-	void draw16Bg(u32 x, u32 y, u32 w, u8 fc, u8 bc, u8 *pixmap);
+-	void draw32Bg(u32 x, u32 y, u32 w, u8 fc, u8 bc, u8 *pixmap);
++	void fillX(u32 x, u32 y, u32 w, u32 color);
++	void fillXBg(u32 x, u32 y, u32 w, u32 color);
++	void draw8(u32 x, u32 y, u32 w, u32 fc, u32 bc, u8 *pixmap);
++	void draw15(u32 x, u32 y, u32 w, u32 fc, u32 bc, u8 *pixmap);
++	void draw16(u32 x, u32 y, u32 w, u32 fc, u32 bc, u8 *pixmap);
++	void draw32(u32 x, u32 y, u32 w, u32 fc, u32 bc, u8 *pixmap);
++	void draw8Bg(u32 x, u32 y, u32 w, u32 fc, u32 bc, u8 *pixmap);
++	void draw15Bg(u32 x, u32 y, u32 w, u32 fc, u32 bc, u8 *pixmap);
++	void draw16Bg(u32 x, u32 y, u32 w, u32 fc, u32 bc, u8 *pixmap);
++	void draw32Bg(u32 x, u32 y, u32 w, u32 fc, u32 bc, u8 *pixmap);
+ 
+-	typedef void (Screen::*fillFun)(u32 x, u32 y, u32 w, u8 color);
+-	typedef void (Screen::*drawFun)(u32 x, u32 y, u32 w, u8 fc, u8 bc, u8 *pixmap);
++	typedef void (Screen::*fillFun)(u32 x, u32 y, u32 w, u32 color);
++	typedef void (Screen::*drawFun)(u32 x, u32 y, u32 w, u32 fc, u32 bc, u8 *pixmap);
+ 
+ 	fillFun fill;
+ 	drawFun draw;
+diff --git a/src/screen.cpp b/src/screen.cpp
+--- a/src/screen.cpp
++++ b/src/screen.cpp
+@@ -197,7 +197,7 @@
+ 	}
+ }
+ 
+-void Screen::drawText(u32 x, u32 y, u8 fc, u8 bc, u16 num, u16 *text, bool *dw)
++void Screen::drawText(u32 x, u32 y, u32 fc, u32 bc, u16 num, u16 *text, bool *dw)
+ {
+ 	u32 startx, fw = FW(1);
+ 
+@@ -240,7 +240,7 @@
+ 	}
+ }
+ 
+-void Screen::drawGlyphs(u32 x, u32 y, u8 fc, u8 bc, u16 num, u16 *text, bool *dw)
++void Screen::drawGlyphs(u32 x, u32 y, u32 fc, u32 bc, u16 num, u16 *text, bool *dw)
+ {
+ 	for (; num--; text++, dw++) {
+ 		drawGlyph(x, y, fc, bc, *text, *dw);
+@@ -269,7 +269,7 @@
+ 	}
+ }
+ 
+-void Screen::drawGlyph(u32 x, u32 y, u8 fc, u8 bc, u16 code, bool dw)
++void Screen::drawGlyph(u32 x, u32 y, u32 fc, u32 bc, u16 code, bool dw)
+ {
+ 	if (x >= mWidth || y >= mHeight) return;
+ 
+diff --git a/src/screen_render.cpp b/src/screen_render.cpp
+--- a/src/screen_render.cpp
++++ b/src/screen_render.cpp
+@@ -29,7 +29,7 @@
+ 
+ static u32 bytes_per_pixel;
+ static u32 ppl, ppw, ppb;
+-static u32 fillColors[NR_COLORS];
++static u32 fillColors[NR_PALETTE_ENTRIES];
+ 
+ static u8 *bgimage_mem;
+ static u8 bgcolor;
+@@ -37,9 +37,38 @@
+ void Screen::setPalette(const Color *palette)
+ {
+ 	if (mPalette == palette) return;
++
++	rebuildFillColors(palette);
++
++	setupPalette(false);
++	eraseMargin(true, mRows);
++}
++
++/* Repack the palette into the pixel values the drawing code indexes.
++ *
++ * Separate from setPalette because a palette can be *edited in place*: a program
++ * that redefines a colour writes one entry of an array the screen already holds,
++ * so the array is the same object and comparing pointers cannot tell that
++ * anything changed. setPalette's early return is right for the case it was
++ * written for -- re-applying the palette already in force on a virtual console
++ * switch -- and wrong for this one, where it means only the first edit after a
++ * palette change is ever seen and every later one draws as whatever the entry
++ * held before.
++ *
++ * The symptom is a program whose first colour works and whose second does not,
++ * with nothing to say so: fastfetch names a colour for its logo, then another
++ * for its module keys, and the keys come out black on a black background.
++ *
++ * The palette is passed rather than read from `mPalette` because the shell keeps
++ * its own array -- `FbShell` has a `mPalette` member that hides the screen's --
++ * and it is the shell's that a program edits. Reading the screen's instead would
++ * repack whatever the screen happened to be pointing at, which for the built-in
++ * palette is a 256-entry table and so means indexing past its end. */
++void Screen::rebuildFillColors(const Color *palette)
++{
+ 	mPalette = palette;
+ 
+-	for (u32 i = 0; i < NR_COLORS; i++) {
++	for (u32 i = 0; i < NR_PALETTE_ENTRIES; i++) {
+ 		switch (mBitsPerPixel) {
+ 		case 8:
+ 			fillColors[i] = (i << 24) | (i << 16) | (i << 8) | i;
+@@ -57,9 +86,6 @@
+ 			break;
+ 		}
+ 	}
+-
+-	setupPalette(false);
+-	eraseMargin(true, mRows);
+ }
+ 
+ void Screen::initFillDraw()
+@@ -109,7 +135,7 @@
+ 	if (bgimage_mem) delete[] bgimage_mem;
+ }
+ 
+-void Screen::fillX(u32 x, u32 y, u32 w, u8 color)
++void Screen::fillX(u32 x, u32 y, u32 w, u32 color)
+ {
+ 	u32 c = fillColors[color];
+ 	u8 *dst = mVMemBase + y * mBytesPerLine + x * bytes_per_pixel;
+@@ -129,7 +155,7 @@
+ 	}
+ }
+ 
+-void Screen::fillXBg(u32 x, u32 y, u32 w, u8 color)
++void Screen::fillXBg(u32 x, u32 y, u32 w, u32 color)
+ {
+ 	if (color == bgcolor) {
+ 		u32 offset = y * mBytesPerLine + x * bytes_per_pixel;
+@@ -139,7 +165,7 @@
+ 	}
+ }
+ 
+-void Screen::draw8(u32 x, u32 y, u32 w, u8 fc, u8 bc, u8 *pixmap)
++void Screen::draw8(u32 x, u32 y, u32 w, u32 fc, u32 bc, u8 *pixmap)
+ {
+ 	bool isfg;
+ 	u8 *dst = mVMemBase + y * mBytesPerLine + x * bytes_per_pixel;
+@@ -150,7 +176,7 @@
+ 	}
+ }
+ 
+-void Screen::draw8Bg(u32 x, u32 y, u32 w, u8 fc, u8 bc, u8 *pixmap)
++void Screen::draw8Bg(u32 x, u32 y, u32 w, u32 fc, u32 bc, u8 *pixmap)
+ {
+ 	if (bc != bgcolor) {
+ 		draw8(x, y, w, fc, bc, pixmap);
+@@ -170,7 +196,7 @@
+ 
+ #define drawX(bits, lred, lgreen, lblue, type, fbwrite) \
+  \
+-void Screen::draw##bits(u32 x, u32 y, u32 w, u8 fc, u8 bc, u8 *pixmap) \
++void Screen::draw##bits(u32 x, u32 y, u32 w, u32 fc, u32 bc, u8 *pixmap) \
+ { \
+ 	u8 red, green, blue; \
+ 	u8 pixel; \
+@@ -199,7 +225,7 @@
+ 
+ #define drawXBg(bits, lred, lgreen, lblue, type, fbwrite) \
+  \
+-void Screen::draw##bits##Bg(u32 x, u32 y, u32 w, u8 fc, u8 bc, u8 *pixmap) \
++void Screen::draw##bits##Bg(u32 x, u32 y, u32 w, u32 fc, u32 bc, u8 *pixmap) \
+ { \
+ 	if (bc != bgcolor) { \
+ 		draw##bits(x, y, w, fc, bc, pixmap); \
+diff --git a/src/fbshell.h b/src/fbshell.h
+--- a/src/fbshell.h
++++ b/src/fbshell.h
+@@ -44,7 +44,7 @@
+ 	virtual bool moveChars(u16 sx, u16 sy, u16 dx, u16 dy, u16 w, u16 h);
+ 	virtual void drawCursor(CharAttr attr, u16 x, u16 y, u16 c);
+ 	virtual void modeChanged(ModeType type);
+-	virtual void request(RequestType type, u32 val = 0);
++	virtual void request(RequestType type, u32 val = 0, u32 index = 0);
+ 
+ 	virtual void initShellProcess();
+ 	virtual void readyRead(s8 *buf, u32 len);
+diff --git a/src/fbshell.cpp b/src/fbshell.cpp
+--- a/src/fbshell.cpp
++++ b/src/fbshell.cpp
+@@ -46,20 +46,20 @@
+ 
+ static const Color defaultPalette[NR_COLORS] = {
+ 	{0x00, 0x00, 0x00}, /* 0 */
+-	{0xaa, 0x00, 0x00}, /* 1 */
+-	{0x00, 0xaa, 0x00}, /* 2 */
+-	{0xaa, 0x55, 0x00}, /* 3 */
+-	{0x00, 0x00, 0xaa}, /* 4 */
+-	{0xaa, 0x00, 0xaa}, /* 5 */
+-	{0x00, 0xaa, 0xaa}, /* 6 */
+-	{0xaa, 0xaa, 0xaa}, /* 7 */
+-	{0x55, 0x55, 0x55}, /* 8 */
+-	{0xff, 0x55, 0x55}, /* 9 */
+-	{0x55, 0xff, 0x55}, /* 10 */
+-	{0xff, 0xff, 0x55}, /* 11 */
+-	{0x55, 0x55, 0xff}, /* 12 */
+-	{0xff, 0x55, 0xff}, /* 13 */
+-	{0x55, 0xff, 0xff}, /* 14 */
++	{0xcd, 0x00, 0x00}, /* 1 */
++	{0x00, 0xcd, 0x00}, /* 2 */
++	{0xcd, 0xcd, 0x00}, /* 3 */
++	{0x00, 0x00, 0xee}, /* 4 */
++	{0xcd, 0x00, 0xcd}, /* 5 */
++	{0x00, 0xcd, 0xcd}, /* 6 */
++	{0xe5, 0xe5, 0xe5}, /* 7 */
++	{0x7f, 0x7f, 0x7f}, /* 8 */
++	{0xff, 0x00, 0x00}, /* 9 */
++	{0x00, 0xff, 0x00}, /* 10 */
++	{0xff, 0xff, 0x00}, /* 11 */
++	{0x5c, 0x5c, 0xff}, /* 12 */
++	{0xff, 0x00, 0xff}, /* 13 */
++	{0x00, 0xff, 0xff}, /* 14 */
+ 	{0xff, 0xff, 0xff}, /* 15 */
+ 
+ 	{0x00, 0x00, 0x00}, /* 16 */
+@@ -513,27 +513,41 @@
+ 	}
+ }
+ 
+-void FbShell::request(RequestType type,  u32 val)
++void FbShell::request(RequestType type, u32 val, u32 index)
+ {
+ 	bool active = (manager->activeShell() == this);
+ 
+ 	switch (type) {
+ 	case PaletteSet:
+-		if ((val >> 24) >= NR_COLORS) break;
++		/* `index` is the entry to write, which for a colour a program invented
++		 * is past the end of the xterm palette and so does not fit in a byte. It
++		 * used to arrive in the top byte of `val`, which capped it at 255 and
++		 * with it the whole idea of direct colours. */
++		if (index >= NR_PALETTE_ENTRIES) break;
+ 
+ 		if (!mPaletteChanged) {
+ 			mPaletteChanged = true;
+ 
+-			if (!mPalette) mPalette = new Color[NR_COLORS];
++			if (!mPalette) mPalette = new Color[NR_PALETTE_ENTRIES];
+ 			memcpy(mPalette, defaultPalette, sizeof(defaultPalette));
++			/* The direct half starts black. It is written before it is ever read
++			 * -- a cell cannot name an entry before the program has asked for the
++			 * colour that goes there -- so this only has to be defined, not
++			 * particular. */
++			memset(mPalette + NR_PALETTE, 0, sizeof(Color) * NR_DIRECT_COLORS);
+ 		}
+ 
+-		mPalette[val >> 24].red = (val >> 16) & 0xff;
+-		mPalette[val >> 24].green = (val >> 8) & 0xff;
+-		mPalette[val >> 24].blue = val & 0xff;
++		mPalette[index].red = (val >> 16) & 0xff;
++		mPalette[index].green = (val >> 8) & 0xff;
++		mPalette[index].blue = val & 0xff;
+ 
+ 		if (active) {
+-			screen->setPalette(mPalette);
++			/* The palette is edited where it lies, so it is repacked rather than
++			 * set again: Screen::setPalette compares pointers and would return
++			 * without doing anything. Cells drawn from here on use the new value;
++			 * that is the same window upstream had, since a program sets a colour
++			 * before drawing with it. */
++			screen->rebuildFillColors(mPalette);
+ 		}
+ 		break;
+ 
+diff --git a/src/lib/vterm.h b/src/lib/vterm.h
+--- a/src/lib/vterm.h
++++ b/src/lib/vterm.h
+@@ -25,6 +25,23 @@
+ 
+ #include "type.h"
+ 
++/*
++ * Where colours live.
++ *
++ * NR_PALETTE is the xterm 256-colour palette, and a program names an entry in it
++ * with `38;5;n`. A colour given as an RGB triple has no entry to name, so the
++ * table carries NR_DIRECT_COLORS more for colours a program invents, handed out
++ * from DIRECT_COLOR_BASE upwards and recycled when it runs out.
++ *
++ * The counts live here rather than in screen.h because the parser allocates
++ * direct colours and the screen stores them, and both have to agree on where one
++ * ends and the other begins. screen.h includes this file for them.
++ */
++#define NR_PALETTE 256
++#define NR_DIRECT_COLORS 256
++#define NR_PALETTE_ENTRIES (NR_PALETTE + NR_DIRECT_COLORS)
++#define DIRECT_COLOR_BASE NR_PALETTE
++
+ class VTerm {
+ public:
+ 	struct CharAttr {
+@@ -35,14 +52,14 @@
+ 				|| italic != a.italic || underline != a.underline || blink != a.blink || reverse != a.reverse;
+ 		}
+ 
+-		u16 fcolor : 8;
+-		u16 bcolor : 8;
+-		u16 intensity : 2; // 0 = half-bright, 1 = normal, 2 = bold
+-		u16 italic : 1;
+-		u16 underline : 1;
+-		u16 blink : 1;
+-		u16 reverse : 1;
+-		u16 type : 2;
++		u32 fcolor : 12;
++		u32 bcolor : 12;
++		u32 intensity : 2; // 0 = half-bright, 1 = normal, 2 = bold
++		u32 italic : 1;
++		u32 underline : 1;
++		u32 blink : 1;
++		u32 reverse : 1;
++		u32 type : 2;
+ 	};
+ 
+ 	typedef enum {
+@@ -96,7 +113,7 @@
+ 	virtual void sendBack(const s8 *data) {}
+ 	virtual void modeChanged(ModeType type) {}
+ 	virtual void historyChanged(u32 cur, u32 total) {}
+-	virtual void request(RequestType type, u32 val = 0) {}
++	virtual void request(RequestType type, u32 val = 0, u32 index = 0) {}
+ 	virtual void requestUpdate(u16 x, u16 y, u16 w, u16 h);
+ 
+ private:
+diff --git a/src/lib/vterm_action.cpp b/src/lib/vterm_action.cpp
+--- a/src/lib/vterm_action.cpp
++++ b/src/lib/vterm_action.cpp
+@@ -460,9 +460,98 @@
+ 	enable_mode(false);
+ }
+ 
++/*
++ * Direct colours: the ones a program names as RGB rather than as a palette
++ * entry.
++ *
++ * A cell holds a palette index, so `38;2;r;g;b` has nowhere to be stored unless
++ * it is given an entry of its own. Entries from DIRECT_COLOR_BASE upwards are
++ * used for that and recycled once the pool is exhausted, which is a bounded
++ * compromise rather than a solution: a program cycling through more distinct
++ * colours than the pool holds gets the earlier ones reused. Reuse is still the
++ * right failure, because the alternative is the one this code had -- ignore the
++ * colour -- which drew every direct colour as whatever the palette happened to
++ * hold and gave no sign that the request was not understood.
++ *
++ * Looking a colour up first means a program that sets the same colour repeatedly,
++ * as fastfetch does per module, costs one lookup rather than a palette write and
++ * a full redraw each time.
++ */
++static u32 direct_color_rgb[NR_DIRECT_COLORS];
++static bool direct_color_used[NR_DIRECT_COLORS];
++static u32 direct_color_next = 0;
++
++/* Entry for an exact colour, reusing an existing one when the colour is already
++ * there. `*rgb` receives the colour to hand to `request(PaletteSet, ...)`, which
++ * is what writes the palette; naming an entry does nothing by itself, and a cell
++ * pointing at an entry still holding its old colour draws the old colour. */
++static u32 direct_color_index(u32 rgb, u32 *r, u32 *g, u32 *b)
++{
++	* r = (rgb >> 16) & 0xff;
++	* g = (rgb >> 8) & 0xff;
++	* b = rgb & 0xff;
++
++	for (u32 i = 0; i < NR_DIRECT_COLORS; i++) {
++		if (direct_color_used[i] && direct_color_rgb[i] == rgb)
++			return DIRECT_COLOR_BASE + i;
++	}
++
++	u32 slot = direct_color_next;
++	direct_color_next = (direct_color_next + 1) % NR_DIRECT_COLORS;
++
++	direct_color_rgb[slot] = rgb;
++	direct_color_used[slot] = true;
++
++	return DIRECT_COLOR_BASE + slot;
++}
++
+ void VTerm::set_display_attr()
+ {
+-	for (u16 n = 0; n <= npar; n++) {
++	u16 n = 0;
++
++	while (n <= npar) {
++		/* `38` and `48` carry parameters of their own, and those parameters are
++		 * not attributes. Left to the loop below each is read as one, so
++		 * `38;2;37;29;79` becomes: set the colour, dim the text for the `2`, then
++		 * act on 37, 29 and 79 as attribute codes. The colour is never set -- the
++		 * case for `38` assigned the colour already in effect and turned underline
++		 * on, which `38` has never meant -- and the three components are drawn as
++		 * attributes. So the parameters are consumed here, and skipped over, rather
++		 * than interpreted.
++		 *
++		 * The index is computed first and assigned afterwards because `fcolor` and
++		 * `bcolor` are bit-fields, which have no address for a temporary to point
++		 * at. */
++		if (param[n] == 38 || param[n] == 48) {
++			bool foreground = (param[n] == 38);
++			u32 index;
++
++			if (n + 2 <= npar && param[n + 1] == 5) {
++				/* Indexed: an ordinary palette entry, used as given. */
++				index = param[n + 2] & 0xff;
++				n += 3;
++			} else if (n + 4 <= npar && param[n + 1] == 2) {
++				/* Direct: an exact colour, which needs an entry of its own. */
++				u32 r, g, b;
++				index = direct_color_index((param[n + 2] & 0xff) << 16 |
++				                           (param[n + 3] & 0xff) << 8 |
++				                           (param[n + 4] & 0xff), &r, &g, &b);
++				request(PaletteSet, r << 16 | g << 8 | b, index);
++				n += 5;
++			} else {
++				/* 38:2:r:g:b with the colon form has the same five values, and a
++				 * truncated sequence is not worth guessing at. */
++				n++;
++				continue;
++			}
++
++			if (foreground)
++				char_attr.fcolor = index;
++			else
++				char_attr.bcolor = index;
++			continue;
++		}
++
+ 		switch (param[n]) {
+ 		case 0:
+ 			char_attr = default_char_attr;
+@@ -519,10 +608,6 @@
+ 		case 30 ... 37:
+ 			char_attr.fcolor = param[n] % 10;
+ 			break;
+-		case 38:
+-			char_attr.fcolor = cur_fcolor;
+-			char_attr.underline = true;
+-			break;
+ 		case 39:
+ 			char_attr.fcolor = cur_fcolor;
+ 			char_attr.underline = false;
+@@ -536,6 +621,8 @@
+ 		default :
+ 			break;
+ 		}
++
++		n++;
+ 	}
+ }
+ 
+@@ -693,7 +780,7 @@
+ 		break;
+ 
+ 	case 3:
+-		if (npar == 4) request(PaletteSet, ((param[1] & 0xff) << 24) | ((param[2] & 0xff) << 16) | ((param[3] & 0xff) << 8) | (param[4] & 0xff));
++		if (npar == 4) request(PaletteSet, ((param[2] & 0xff) << 16) | ((param[3] & 0xff) << 8) | (param[4] & 0xff), param[1] & 0xff);
+ 		break;
+ 
+ 	default:

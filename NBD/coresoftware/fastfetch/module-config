@@ -1,0 +1,242 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Harsh Nikarsa
+#
+# Which fastfetch modules and features this port builds.
+#
+# Sourced by ports/fastfetch/build.sh, which passes the result to `cmake -D`.
+# It is a shell fragment rather than a plain list of flags so that each group
+# can say *why* it is off, which is the part a reviewer needs and the part a
+# bare list of `-DENABLE_X=OFF` throws away. ports/busybox/config is the same
+# idea for a kconfig fragment.
+#
+# The rule the omissions follow, and it is the same rule ports/busybox/config
+# states: a module is disabled when the kernel has no source for the data it
+# reads, not because it is inconvenient. fastfetch is unusually well suited to
+# this, because almost every Linux module answers from a file -- /proc, /sys,
+# DMI, the PCI database -- and this kernel has one filesystem tree and a
+# handful of synthetic procfs files. A module whose only input does not exist
+# would not print a reduced version of itself; it would print nothing, or print
+# a wrong answer, and both are worse than being absent.
+
+# --- Features -------------------------------------------------------------------
+#
+# Every one of these is a host library fastfetch can link against. None of them
+# is here, and `pkg-config` on the build host is the trap: it will happily report
+# the *host's* libvulkan, libdrm and libwayland as available, because the probe
+# asks the host what the host has rather than what the target has. That is the
+# same failure ports/busybox patches/0004 fixes for busybox's own link tests,
+# and it produces a build that compiles the DRM code path and then fails to
+# link, or worse, links the host's shared object into a static Samsara image.
+
+# Terminal and display detection: no display server, no GPU, no DRM device.
+FF_CMAKE_OPTS+=(
+  -DENABLE_VULKAN=OFF
+  -DENABLE_WAYLAND=OFF
+  -DENABLE_XCB_RANDR=OFF
+  -DENABLE_XRANDR=OFF
+  -DENABLE_DRM=OFF
+  -DENABLE_VADRM=OFF
+  -DENABLE_VAX11=OFF
+  -DENABLE_VDPAU=OFF
+  -DENABLE_EGL=OFF
+  -DENABLE_GLX=OFF
+  -DENABLE_OPENCL=OFF
+  -DENABLE_ELF=OFF
+)
+
+# Desktop integration: dbus, gsettings, rpm. A system with one user, one
+# filesystem and no package manager has none of these to ask.
+FF_CMAKE_OPTS+=(
+  -DENABLE_DBUS=OFF
+  -DENABLE_GIO=OFF
+  -DENABLE_DCONF=OFF
+  -DENABLE_RPM=OFF
+  -DENABLE_SQLITE3=OFF
+)
+
+# Logo rendering. The image logos decode PNG/JPEG through ImageMagick or chafa
+# and emit sixel or kitty escape sequences for a graphical terminal. Samsara has
+# a terminal -- fbterm, a text-mode emulator on a linear framebuffer -- and no
+# image decoder and no graphical terminal to emit to. The built-in *text* logos
+# are unaffected and still build; this is only the image pipeline.
+FF_CMAKE_OPTS+=(
+  -DENABLE_IMAGE_LOGO=OFF
+  -DENABLE_IMAGEMAGICK7=OFF
+  -DENABLE_IMAGEMAGICK6=OFF
+  -DENABLE_CHAFA=OFF
+)
+
+# zlib. Used to inflate the compressed PCI and GPU id tables. Those tables are
+# the *other* reason the GPU and package modules are off, so there is nothing
+# left to decompress.
+FF_CMAKE_OPTS+=(-DENABLE_ZLIB=OFF)
+
+# zfs. There is no ZFS.
+FF_CMAKE_OPTS+=(-DENABLE_LIBZFS=OFF)
+
+# Lua scripting for format strings. Lua is found on an ordinary build host, and
+# `find_package(Lua)` will find it there -- again a question about the wrong
+# machine. A format string that runs Lua is a format string that can run code,
+# which is a feature to want deliberately rather than by accident.
+FF_CMAKE_OPTS+=(-DENABLE_LUA=OFF)
+
+# Threads. fastfetch uses one thread per module to overlap the probing. There is
+# one CPU, so there is nothing to overlap *with*: a thread here would be a second
+# context competing for the same core, at the cost of an mlibc TCB the kernel
+# loader does not lay out. mlibc's pthread exists; what does not exist is a
+# reason to use it here.
+FF_CMAKE_OPTS+=(-DENABLE_THREADS=OFF)
+
+# wordexp(3) over glob(3). Both are the same operation -- expand a shell-style
+# pattern into a list -- and both need a working shell to parse the quoting
+# rules. mlibc has glob and not wordexp, and preferring wordexp where it exists
+# would be a host property rather than a target one.
+FF_CMAKE_OPTS+=(-DENABLE_WORDEXP=OFF)
+
+# --- Modules --------------------------------------------------------------------
+#
+# One per module this port does not build. The name is the directory under
+# src/modules/, uppercased, which is what fastfetch's own
+# MODULE_DISABLE_<NAME> option expects.
+
+# No package database, and no `dpkg`, `rpm`, `pacman` or `brew` to ask. What it
+# wants is a `getdents64` syscall that this kernel does not have; it counts
+# entries in a package directory to decide how much work to skip. See
+# patches/0001.
+FF_CMAKE_OPTS+=(-DMODULE_DISABLE_PACKAGES=ON)
+
+# Reads DMI/SMBIOS tables. The firmware tables are not parsed by this kernel and
+# there is no /sys/class/dmi to read them from, so BIOS version and board vendor
+# have no source. `ffGetSmbiosValue` itself is kept -- see README -- because the
+# Host module needs the same helper and disabling it would be a second, different
+# removal of the same thing.
+FF_CMAKE_OPTS+=(
+  -DMODULE_DISABLE_BIOS=ON
+  -DMODULE_DISABLE_BOARD=ON
+  -DMODULE_DISABLE_CHASSIS=ON
+  -DMODULE_DISABLE_BOOTMGR=ON
+)
+
+# Reads /sys/block, /sys/class/*, udev. No sysfs, no udev, no block layer the
+# userland can see.
+FF_CMAKE_OPTS+=(
+  -DMODULE_DISABLE_DISK=ON
+  -DMODULE_DISABLE_DISKIO=ON
+  -DMODULE_DISABLE_PHYSICALDISK=ON
+  -DMODULE_DISABLE_BTRFS=ON
+  -DMODULE_DISABLE_ZPOOL=ON
+  -DMODULE_DISABLE_FFDISK=ON
+)
+
+# Networking. There is no network stack at all: no socket syscall, no interface,
+# no resolver. localip, publicip, dns, netio, wifi and the local network
+# interface list are all programs that could not be started.
+FF_CMAKE_OPTS+=(
+  -DMODULE_DISABLE_LOCALIP=ON
+  -DMODULE_DISABLE_PUBLICIP=ON
+  -DMODULE_DISABLE_DNS=ON
+  -DMODULE_DISABLE_NETIO=ON
+  -DMODULE_DISABLE_WIFI=ON
+)
+
+# Graphics: no DRM, no Vulkan, no OpenGL, no GPU enumeration. gpu_pci.c wants the
+# pci.ids database and a PCI bus walk; neither exists here.
+FF_CMAKE_OPTS+=(
+  -DMODULE_DISABLE_GPU=ON
+  -DMODULE_DISABLE_VULKAN=ON
+  -DMODULE_DISABLE_OPENGL=ON
+  -DMODULE_DISABLE_OPENGPU=ON
+)
+
+# Desktop session: a window manager, a desktop environment, their themes, the
+# cursor, the icons, the fonts. Samsara's terminal is fbterm drawing text.
+FF_CMAKE_OPTS+=(
+  -DMODULE_DISABLE_WM=ON
+  -DMODULE_DISABLE_WMTHE=ON
+  -DMODULE_DISABLE_DISPLAYSERVER=ON
+  -DMODULE_DISABLE_CURSOR=ON
+  -DMODULE_DISABLE_ICONS=ON
+  -DMODULE_DISABLE_FONT=ON
+  -DMODULE_DISABLE_TERMINALFONT=ON
+  -DMODULE_DISABLE_TERMINALTHEME=ON
+  -DMODULE_DISABLE_WALLPAPER=ON
+)
+
+# Sound, camera, gamepad, bluetooth, power adapter, TPM: each wants a /sys
+# device tree node or a udev property that this kernel does not create.
+FF_CMAKE_OPTS+=(
+  -DMODULE_DISABLE_SOUND=ON
+  -DMODULE_DISABLE_CAMERA=ON
+  -DMODULE_DISABLE_GAMEPAD=ON
+  -DMODULE_DISABLE_BLUETOOTH=ON
+  -DMODULE_DISABLE_BLUETOOTHRADIO=ON
+  -DMODULE_DISABLE_POWERADAPTER=ON
+  -DMODULE_DISABLE_TPM=ON
+  -DMODULE_DISABLE_BATTERY=ON
+  -DMODULE_DISABLE_BRIGHTNESS=ON
+  -DMODULE_DISABLE_KEYBOARD=ON
+  -DMODULE_DISABLE_MOUSE=ON
+  -DMODULE_DISABLE_MEDIA=ON
+  -DMODULE_DISABLE_LM=ON
+  -DMODULE_DISABLE_TPM=ON
+)
+
+# CPU topology from /proc/cpuinfo and from cpuid. There is a /proc/cpuinfo in
+# this kernel? No -- see README. What exists is CPUID, which fastfetch does not
+# read on Linux, and the processor count from the scheduler. Disabling the module
+# is the honest answer; a CPU line built from `nproc` alone would be a guess
+# dressed as a reading.
+FF_CMAKE_OPTS+=(
+  -DMODULE_DISABLE_CPU=ON
+  -DMODULE_DISABLE_CPUCACHE=ON
+  -DMODULE_DISABLE_CPUUSAGE=ON
+)
+
+# Physical memory from /proc/meminfo is present (see README) so MEMORY stays on.
+# Swap is not: there is no swap, and /proc/meminfo here has no SwapTotal.
+FF_CMAKE_OPTS+=(-DMODULE_DISABLE_SWAP=ON)
+
+# Load average, running processes and the top-style sampler all read /proc/stat
+# and /proc/<pid>/, which do not exist. `uptime` survives on CLOCK_MONOTONIC
+# alone, which is a different source and does work -- see README.
+FF_CMAKE_OPTS+=(
+  -DMODULE_DISABLE_LOADAVG=ON
+  -DMODULE_DISABLE_PROCESSES=ON
+  -DMODULE_DISABLE_TOP=ON
+)
+
+# Weather, editor, the media player, the command palette. `editor` and `command`
+# shell out to programs that are not installed; weather wants an HTTP client.
+FF_CMAKE_OPTS+=(
+  -DMODULE_DISABLE_WEATHER=ON
+  -DMODULE_DISABLE_EDITOR=ON
+  -DMODULE_DISABLE_COMMAND=ON
+  -DMODULE_DISABLE_PLAYER=ON
+  -DMODULE_DISABLE_MEDIA=ON
+)
+
+# initsystem reads systemd's or OpenRC's files under /etc. Neither is present
+# and neither is this system's init.
+FF_CMAKE_OPTS+=(-DMODULE_DISABLE_INITSYSTEM=ON)
+
+# Locale: no setlocale(3) in mlibc, and no locale archive.
+FF_CMAKE_OPTS+=(-DMODULE_DISABLE_LOCALE=ON)
+
+# Terminal size and terminal name *do* work -- TIOCGWINSZ and TIOCGPTN are both
+# implemented -- and `terminal` (the terminal emulator's own name and type) works
+# too, so those three stay enabled. See README for what the enabled set is.
+
+# --- Platform probes ------------------------------------------------------------
+#
+# Both are false answers from the *build host*, and each one changes what gets
+# compiled rather than only what gets reported.
+#
+# malloc_usable_size is glibc's. mlibc does not have it, and the header that
+# declares it does not exist here -- but `check_function_exists` links a probe
+# with no sysroot, so it finds the host's libc and answers yes. The port then
+# compiles a call to a function that is not in libc.a, and the failure is a link
+# error naming a function fastfetch never mentioned.
+FF_CMAKE_OPTS+=(
+  -DHAVE_MALLOC_USABLE_SIZE=0
+  -DHAVE_MALLOC_SIZE=0
+)

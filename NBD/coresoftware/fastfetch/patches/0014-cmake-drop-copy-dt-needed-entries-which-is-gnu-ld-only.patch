@@ -1,0 +1,30 @@
+From: Harsh Nikarsa <harsh@nikarsa.com>
+Date: Thu, 5 Oct 2026 00:00:00 +0000
+Subject: [PATCH] cmake: drop --copy-dt-needed-entries, which is GNU ld only
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 7e30560..9a08060 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1684,8 +1684,20 @@ endif()
+ if(NOT BINARY_LINK_TYPE STREQUAL "dlopen")
+     message(STATUS "Enabling custom link type: ${BINARY_LINK_TYPE}")
+     target_compile_definitions(libfastfetch PUBLIC FF_DISABLE_DLOPEN=1)
++    # `--copy-dt-needed-entries` is a GNU ld flag and lld has no equivalent for
++    # it -- it errors out with "unknown argument" rather than ignoring it. It is
++    # also a no-op in intent: it tells the linker to carry DT_NEEDED entries for
++    # libraries that are needed by a library rather than by the program itself,
++    # which is what GNU ld declines to do by default. lld has always copied them.
++    #
++    # So there is nothing to ask for here on this linker, and asking produces a
++    # link error naming a flag nobody wants. Dropped rather than translated,
++    # because there is no lld spelling to translate it to.
++    #
++    # This build links with lld because there is no other linker that can produce
++    # a static-PIE image for a freestanding target with no libc of its own.
+     if(NOT WIN32)
+-        set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--copy-dt-needed-entries")
++        message(STATUS "Not adding --copy-dt-needed-entries: GNU ld only, and lld copies needed entries unconditionally")
+     endif()
+ endif()
+ 

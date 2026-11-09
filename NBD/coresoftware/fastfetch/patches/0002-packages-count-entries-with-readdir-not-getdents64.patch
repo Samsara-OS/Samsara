@@ -1,0 +1,88 @@
+From: Harsh Nikarsa <harsh@nikarsa.com>
+Date: Thu, 5 Oct 2026 00:00:00 +0000
+Subject: [PATCH] packages: count entries with readdir, not getdents64
+
+diff --git a/src/detection/packages/packages.c b/src/detection/packages/packages.c
+index a1fbdee..b589006 100644
+--- a/src/detection/packages/packages.c
++++ b/src/detection/packages/packages.c
+@@ -71,64 +71,30 @@ bool ffPackagesWriteCache(FFstrbuf* cacheDir, FFstrbuf* cacheContent, uint32_t n
+ }
+ 
+ #if __linux__
+-#include <sys/syscall.h>
+-
+-struct linux_dirent64 {
+-    uint64_t       d_ino;    /* 64-bit inode number */
+-    int64_t        d_off;    /* Not an offset; see getdents() */
+-    unsigned short d_reclen; /* Size of this dirent */
+-    unsigned char  d_type;   /* File type */
+-    char           d_name[]; /* Filename (null-terminated) */
+-};
++#include <dirent.h>
+ 
+ uint32_t ffPackagesGetNumElements(const char* dirname, bool isdir) {
+-    FF_AUTO_CLOSE_FD int fd = open(dirname, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+-    if (fd < 0) {
++    FF_AUTO_CLOSE_DIR DIR* dir = opendir(dirname);
++    if (!dir) {
+         return 0;
+     }
+ 
+-    alignas(struct linux_dirent64) uint8_t bytes[64 * 1024];
+-
+     uint32_t num_elements = 0;
+-    const size_t nameOffset = offsetof(struct linux_dirent64, d_name);
+-
+-    for (;;) {
+-        long bytesRead = syscall(SYS_getdents64, fd, bytes, sizeof(bytes));
+-        if (bytesRead < 0) {
+-            if (errno == EINTR) {
+-                continue;
+-            }
+-            break;
+-        }
+-        if (bytesRead == 0) {
+-            break;
+-        }
+-
+-        size_t remaining = (size_t) bytesRead;
+-        struct linux_dirent64* entry = (struct linux_dirent64*) bytes;
+ 
+-        while (remaining >= nameOffset + 1) {
+-            bool ok = false;
+-            if (entry->d_name[0] != '.') {
+-                if (__builtin_expect(entry->d_type != DT_UNKNOWN && entry->d_type != DT_LNK, true)) {
+-                    ok = entry->d_type == (isdir ? DT_DIR : DT_REG);
+-                } else {
+-                    struct stat stbuf;
+-                    if (fstatat(fd, entry->d_name, &stbuf, 0) == 0) {
+-                        ok = isdir ? S_ISDIR(stbuf.st_mode) : S_ISREG(stbuf.st_mode);
+-                    }
+-                }
++    // The kernel's READDIR hands back DT_UNKNOWN for every entry, which is what
++    // readdir(3) says a consumer must then stat rather than trust -- so unlike
++    // the getdents64 loop this replaces, the type of every entry is decided by
++    // asking for it. The count is the same count.
++    struct dirent* entry;
++    while ((entry = readdir(dir))) {
++        bool ok = false;
++        if (entry->d_name[0] != '.') {
++            struct stat stbuf;
++            if (fstatat(dirfd(dir), entry->d_name, &stbuf, 0) == 0) {
++                ok = isdir ? S_ISDIR(stbuf.st_mode) : S_ISREG(stbuf.st_mode);
+             }
+-
+-            num_elements += ok;
+-            size_t recordLength = entry->d_reclen;
+-            remaining -= recordLength;
+-            entry = (struct linux_dirent64*) ((uint8_t*) entry + recordLength);
+-        }
+-
+-        if (remaining != 0) {
+-            break;
+         }
++        num_elements += ok;
+     }
+ 
+     return num_elements;

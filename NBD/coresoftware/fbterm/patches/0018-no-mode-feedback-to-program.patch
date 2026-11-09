@@ -1,0 +1,76 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Copyright (C) 2026 Harsh Nikarsa
+
+Stop feeding the program's own input back to it on a mode change.
+
+FbShell::changeMode wrote the mode sequence -- ESC [ ? 1 l, ESC [ ? 8 h, ESC >,
+ESC [ 2 0 l -- to STDIN_FILENO. Which descriptor that is depends on how the
+terminal was attached, and under this port it is the pty master.
+
+Writing to a pty master does not reach the terminal emulator doing the writing.
+It puts the bytes into the slave's input queue, which is where a terminal's
+keystrokes go, so every mode change reached the program on the slave as though
+someone had typed it.
+
+What makes it present as something else is the loop it sets up. The sequences
+land in the program's stdin, the program draws them, drawing changes a mode,
+and the mode change writes again. A shell at a prompt receives it as a command
+line.
+
+That one defect accounts for every report of terminal output appearing in the
+wrong place: the prompt with command output typed into it, `whoami` answering
+`sh: not found`, a getty finding stray characters already in `root login:`, and
+a program requesting colours being made to show its escape sequences as text.
+
+Reporting the change to the input method is what the callback is for, and
+reportMode() already does that. The terminal's own modes are not the program's
+business.
+
+Generated with `git diff` in build/fbterm-src, as the other patches here are.
+
+--- a/src/fbshell.cpp
++++ b/src/fbshell.cpp
+@@ -734,16 +734,33 @@
+ 
+ void FbShell::changeMode(ModeType type, u16 val)
+ {
+-	const s8 *str = 0;
+-
+-	if (type == CursorKeyEscO) str = (val ? "\e[?1h" : "\e[?1l");
+-	else if (type == AutoRepeatKey) str = (val ? "\e[?8h" : "\e[?8l");
+-	else if (type == ApplicKeypad) str = (val ? "\e=" : "\e>");
+-	else if (type == CRWithLF) str = (val ? "\e[20h" : "\e[20l");
+-
+-	if (str) {
+-		s32 ret = ::write(STDIN_FILENO, str, strlen(str));
+-	}
++	/* Notify the input method, not the program.
++	 *
++	 * This used to write the mode sequence itself -- `\e[?1l`, `\e[?8h`, `\e>`,
++	 * `\e[20l` -- to STDIN_FILENO. Which descriptor that is depends entirely on
++	 * how the terminal was attached, and under this port it is the pty *master*.
++	 *
++	 * Writing to a pty master does not reach the terminal emulator that is doing
++	 * the writing: it puts the bytes into the *slave's input queue*, which is
++	 * where a terminal's keystrokes go. So every mode change was delivered to the
++	 * program running on the slave as though the user had typed it.
++	 *
++	 * The loop that follows is the part that makes it look like something else.
++	 * The mode sequences arrive at the program's stdin, the program draws them,
++	 * and the drawing changes a mode, which changes the mode, which writes again.
++	 * A shell sitting at a prompt receives it as a command line: this is why a
++	 * prompt appeared to have command output typed into it, why `whoami` came back
++	 * as `sh: not found`, why the getty found stray characters already sitting in
++	 * `root login:`, and why a program asking for colours could be made to show
++	 * its escape sequences as literal text.
++	 *
++	 * Reporting the change to the input method is what this callback is for --
++	 * `reportMode` below already does exactly that -- and the terminal's own
++	 * settings are not the program's business to be told about. */
++	if (mImProxy)
++		mImProxy->changeTermMode(mode(CRWithLF), mode(ApplicKeypad), mode(CursorKeyEscO));
++	(void)type;
++	(void)val;
+ }
+ 
+ void FbShell::reportCursor()

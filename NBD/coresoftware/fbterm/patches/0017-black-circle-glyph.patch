@@ -1,0 +1,77 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Copyright (C) 2026 Harsh Nikarsa
+
+Draw U+25CF as a disc rather than leaving it to the placeholder.
+
+fastfetch draws a terminal's palette with U+25CF: the `colors` module prints one
+per palette entry, eight of them on one line, space separated -- 31 bytes, and
+the same 31 bytes this terminal receives. So the strip was never wrong in what
+it was sent, only in what came out.
+
+It came out as eight tall bars. With no glyph for the codepoint, the cell reached
+the placeholder path from patch 0016, which fills the cell in the foreground
+colour -- a solid block eight pixels wide and sixteen tall, the full height of
+the line. A terminal draws a circle there instead, so the palette read as a row
+of bars rather than the row of swatches every other terminal shows from the same
+bytes.
+
+The glyph is drawn here rather than taken from the font because Terminus 8x16 has
+no circle: its slot range has the box rules, a full block and two shades, and
+nothing round. A filled circle is fully determined by its codepoint, so this is
+the character rather than artwork in the font's place -- a disc of radius 3.9 on
+the cell's 8x16, supersampled 2x2 so the edge is round and not stepped.
+
+Generated with `git diff` in build/fbterm-src, as the other patches here are.
+
+--- a/src/font.cpp
++++ b/src/font.cpp
+@@ -211,7 +211,7 @@
+  * block characters renders as nothing at all, with no indication that the text
+  * arrived and could not be drawn.
+  */
+-static const u8 block8x16[4][GLYPH_H] = {
++static const u8 block8x16[5][GLYPH_H] = {
+ 	/* U+2500 BOX DRAWINGS LIGHT HORIZONTAL */
+ 	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
+ 	/* U+2580 UPPER HALF BLOCK */
+@@ -220,11 +220,20 @@
+ 	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF },
+ 	/* U+2588 FULL BLOCK */
+ 	{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF },
++	/* U+25CF BLACK CIRCLE */
++	{ 0x00, 0x00, 0x00, 0x00, 0x3C, 0x7E, 0xFF, 0xFF, 0xFF, 0xFF, 0x7E, 0x3C, 0x00, 0x00, 0x00, 0x00 },
+ };
+ 
+ /* Codepoints in `block8x16`, in table order. They are not contiguous, which is
+- * why the table is searched rather than indexed by an offset. */
+-static const u32 block8x16_cps[4] = { 0x2500, 0x2580, 0x2584, 0x2588 };
++ * why the table is searched rather than indexed by an offset.
++ *
++ * U+25CF is here rather than left to the placeholder because a colour palette is
++ * drawn with it: fastfetch's `colors` module prints one per palette entry, and
++ * that is what a terminal shows as a row of round swatches. The placeholder draws
++ * a filled cell, which is a tall bar the full height of the line -- eight pixels
++ * wide against sixteen -- so the strip came out as a row of bars rather than the
++ * row of dots every other terminal draws from the same bytes. */
++static const u32 block8x16_cps[5] = { 0x2500, 0x2580, 0x2584, 0x2588, 0x25CF };
+ 
+ /* Cached glyphs, one slot per codepoint in the font's range. A terminal redraws
+  * the same handful of characters constantly -- fbterm calls getGlyph once per
+@@ -232,7 +241,7 @@
+  * upstream's glyph cache did as well; what is gone is the freetype-rendered
+  * bitmap it was caching. */
+ static Font::Glyph *glyphCache[128];
+-static Font::Glyph *blockCache[4];
++static Font::Glyph *blockCache[5];
+ 
+ /* Build one glyph from a row of packed font bytes. Glyph ends in a flexible
+  * array member, so the pixmap lives immediately after the header -- which is the
+@@ -388,7 +397,7 @@
+ 	 * cache rather than a bigger one: the run of codepoints is sparse and
+ 	 * indexing by `unicode - 0x20` would mean a 10000-entry array to hold four
+ 	 * glyphs. */
+-	for (u32 i = 0; i < 4; i++) {
++	for (u32 i = 0; i < 5; i++) {
+ 		if (block8x16_cps[i] != unicode) continue;
+ 		if (!blockCache[i]) {
+ 			blockCache[i] = makeGlyph(block8x16[i]);

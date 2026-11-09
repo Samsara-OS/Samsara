@@ -1,0 +1,27 @@
+From: Harsh Nikarsa <harsh@nikarsa.com>
+Date: Thu, 5 Oct 2026 00:00:00 +0000
+Subject: [PATCH] main: return 0; freestanding main has no implicit zero
+
+diff --git a/src/fastfetch.c b/src/fastfetch.c
+index 4591301..a71e8e7 100644
+--- a/src/fastfetch.c
++++ b/src/fastfetch.c
+@@ -935,4 +935,18 @@ int main(int argc, char** argv) {
+     yyjson_doc_free(data.configDoc);
+     yyjson_mut_doc_free(data.resultDoc);
+     ffStrbufDestroy(&data.genConfigPath);
++
++    // `return 0` rather than falling off the end.
++    //
++    // C99 5.1.2.2.3 says falling off the end of main is equivalent to
++    // `return 0`, and clang honours that -- except under -ffreestanding, where
++    // `main` is not the hosted entry point and carries no such guarantee. The
++    // warning is -Wreturn-type, which this build promotes to an error, so
++    // without this the compile fails on a function that is correct by the
++    // standard it was written against and undefined by the one it is built with.
++    //
++    // Same root cause as the `-ffreestanding` note in ports/fbterm/Makefile:
++    // freestanding means "no hosted environment", and `main` returning int is
++    // part of that environment. The value is the same 0 either way.
++    return 0;
+ }

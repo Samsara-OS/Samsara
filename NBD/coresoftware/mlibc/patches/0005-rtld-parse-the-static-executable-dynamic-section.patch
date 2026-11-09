@@ -1,0 +1,71 @@
+rtld: parse the static executable's dynamic section
+
+Subject: [PATCH] rtld: parse the static executable's dynamic section
+
+An object registered by `injectStaticObject` never goes through
+`_parseDynamic`. It keeps `hashStyle == none`, and its symbol and string table
+offsets stay zero.
+
+For the main executable in a dynamically linked build that is correct: it was
+described from its own `PT_DYNAMIC` by `injectObjectFromDts`, which does parse.
+For the main executable in a *static* build it is not, because the image is
+described from the program headers and the auxiliary vector instead -- the
+kernel mapped it and the kernel is what applied its relocations -- and the
+dynamic section was simply not looked at.
+
+That matters as soon as anything is loaded at run time. The executable is the
+only place the program's symbols exist, so it has to be searchable: an image
+linked with `--export-dynamic` publishes them precisely so that a
+dynamically loaded object can resolve against them. Without parsing, the scope
+search walks the executable, finds no hash table, and every symbol a loaded
+object needs comes back unresolved:
+
+    rtld: Unresolved JUMP_SLOT symbol __tls_get_addr in object libdltest.so
+
+`__tls_get_addr` is the first one it reaches, and it is the one no loaded
+object can do without -- a thread-local in a loaded object is reached through
+it, and its offset is not known until the object is placed.
+
+Parsing the section is safe here, and the ordering matters. `_parseDynamic`
+records `DT_INIT_ARRAY` and friends, but the block below immediately
+overwrites them from `__init_array_start` and `__init_array_end`, which are the
+linker-provided symbols and the authority for a static image. It also handles
+`DT_NEEDED` by deferring it, and nothing in this path runs dependency
+discovery, so an image with a `DT_NEEDED` gains nothing and loses nothing.
+
+The call is guarded on `object->dynamic != nullptr`, because an image need not
+have a `PT_DYNAMIC` at all. One linked without `--export-dynamic` has none, and
+`_parseDynamic` dereferences `object->dynamic` on its first line. Such an image
+stays exactly as it was: `hashStyle` is `none`, and the search skips it, which
+is what the previous patch made safe.
+
+--- a/options/rtld/generic/linker.cpp
++++ b/options/rtld/generic/linker.cpp
+@@ -247,6 +247,27 @@
+ 		name.data(), std::move(path), true, globalScope.get(), rts);
+ 	_fetchFromPhdrs(object, phdr_pointer, phdr_entry_size, num_phdrs, entry_pointer);
+ 
++	// Parse the dynamic section, if the image has one. Without this the object
++	// keeps `hashStyle == none` and zero symbol and string table offsets, and
++	// the main executable becomes unsearchable: every symbol a dynamically
++	// loaded object needs from the program that loaded it is reported
++	// unresolved, because the scope search walks the executable first, finds
++	// nothing there, and the executable is the only place those symbols exist.
++	//
++	// That is the whole reason a static executable links with `--export-dynamic`
++	// in the first place. The dynamic section is not needed to *run* a static
++	// image -- the kernel already applied its relocations -- but it is what
++	// publishes the program's symbols to a loader, and an image linked for
++	// `dlopen` has one.
++	//
++	// Guarded because an image need not have a `PT_DYNAMIC` at all. One built
++	// without `--export-dynamic` has none, and `_parseDynamic` dereferences
++	// `object->dynamic` on its first line.
++	if(object->dynamic != nullptr) {
++		_parseDynamic(object);
++		_parseVerdef(object);
++	}
++
+ #if MLIBC_STATIC_BUILD
+ 	object->initArray = reinterpret_cast<InitFuncPtr*>(__init_array_start);
+ 	object->initArraySize = static_cast<size_t>((uintptr_t)__init_array_end -

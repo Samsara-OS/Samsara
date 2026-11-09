@@ -1,0 +1,63 @@
+From: Harsh Nikarsa <harsh@nikarsa.com>
+Date: Thu, 5 Oct 2026 00:00:00 +0000
+Subject: [PATCH] libc: report mlibc, not musl
+
+diff --git a/src/detection/libc/libc_linux.c b/src/detection/libc/libc_linux.c
+index 358b717..0fafed8 100644
+--- a/src/detection/libc/libc_linux.c
++++ b/src/detection/libc/libc_linux.c
+@@ -1,23 +1,35 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Copyright (C) 2026 Harsh Nikarsa
++
+ #include "libc.h"
+-#include "common/strutil.h"
+ 
+-#include <features.h>
++// mlibc, not musl.
++//
++// Upstream's test is a chain of three preprocessor branches that ends in a
++// default: uClibc, else glibc, else musl. That default is a guess, and on this
++// platform it guesses wrong. mlibc defines
++// neither __UCLIBC__ nor __GNU_LIBRARY__, so every build here has been
++// reporting "musl" for a libc that shares no code with musl.
++//
++// It is worth fixing rather than leaving, because a libc name is the kind of
++// answer people paste into bug reports and compare against expectations. "musl"
++// on a system whose libc is a from-scratch implementation with its own sysdeps
++// tag is simply false, and false in a way that sends the reader looking for a
++// musl bug that cannot exist.
++//
++// The version is a fixed string rather than a number read from a header. mlibc
++// has no `__MLIBC_MAJOR__`-style macro -- its mlibc-config.h is a list of
++// feature-test macros, not a version -- and this port knows the answer to
++// exactly the precision it cares about, which is "the mlibc that ports/mlibc
++// pins". The port's own README carries the pinned SHA, and the sysroot it
++// produced is what this binary is linked against.
++//
++// Note what is *not* done here: `FF_MUSL_VERSION`, upstream's mechanism for
++// getting a real version when no macro exists, is left alone. It is only read
++// inside the musl branch, which this platform no longer takes.
+ 
+ const char* ffDetectLibc(FFLibcResult* result) {
+-#ifdef __UCLIBC__
+-    result->name = "uClibc";
+-    result->version = FF_STR(__UCLIBC_MAJOR__) "." FF_STR(__UCLIBC_MINOR__) "." FF_STR(__UCLIBC_SUBLEVEL__);
+-#elif defined(__GNU_LIBRARY__)
+-    result->name = "glibc";
+-    result->version = FF_STR(__GLIBC__) "." FF_STR(__GLIBC_MINOR__);
+-#else
+-    result->name = "musl";
+-    #ifdef FF_MUSL_VERSION
+-    result->version = FF_MUSL_VERSION;
+-    #else
+-    result->version = nullptr;
+-    #endif
+-#endif
+-
++    result->name = "mlibc";
++    result->version = "samsara sysdeps";
+     return nullptr;
+-}
++}
+\ No newline at end of file

@@ -1,0 +1,153 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Copyright (C) 2026 Harsh Nikarsa
+
+Cover the block and rule characters the built-in font was missing.
+
+The font table stopped at U+007E, so `getGlyph` returned nothing for anything
+above it and every such character reached `drawGlyph`'s placeholder path. That
+path filled the cell with the background colour, which on a black screen is
+exactly what a space looks like: a program's logo, its separator rules and its
+progress bars were drawn, arrived in full, and were indistinguishable from not
+being sent at all. Nothing on screen said a character was missing.
+
+The four glyphs here are what a `fastfetch` logo is made of. U+2500 and U+2588
+are the font's own, taken from Terminus at the slots where it puts them. Terminus
+8x16 has no half blocks, so U+2580 and U+2584 come from the full block: a half
+block is half of the full block in the same cell, which is what the character is
+defined to be, and clearing half the rows is a truncation rather than a drawing.
+
+The placeholder is fixed alongside, because leaving it invisible would mean the
+next codepoint outside this table failed the same way. A missing glyph is now a
+hollow cell in the foreground colour, which reports the limitation instead of
+hiding it.
+
+Terminus is GPL-2.0-or-later and the rest of this project is GPL-3.0-or-later,
+which is compatible. See patch 0012 for the font's provenance.
+
+Generated with `git diff` in build/fbterm-src, as the other patches here are.
+
+diff --git a/src/font.cpp b/src/font.cpp
+index 759f406..9302fd2 100644
+--- a/src/font.cpp
++++ b/src/font.cpp
+@@ -193,16 +193,55 @@ static const u8 ascii8x16[95][GLYPH_H] = {
+ 	{ 0x00, 0x46, 0x49, 0x31, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, /* ~    */
+ };
+ 
++/*
++ * The 8x16 bitmap for the block and rule characters: U+2500, U+2580, U+2584,
++ * U+2588. Same encoding as the table above -- one byte per row, one bit per
++ * pixel, least significant bit leftmost.
++ *
++ * Terminus does not draw all four of these. Its 8x16 PSF carries the box
++ * drawing rules and a full block, but no half blocks, so U+2580 and U+2584 are
++ * taken from the full block: a half block is half of the full block in the same
++ * cell, which is what the character is defined to be, and half its rows is a
++ * truncation rather than a drawing. Everything else is the font's own ink.
++ *
++ * Without these the terminal is not merely missing decoration. A missing glyph
++ * reaches `drawGlyph`'s placeholder path, which fills the cell with the
++ * background colour -- on a black screen that is indistinguishable from a
++ * space -- so every logo, every separator rule and every progress bar built from
++ * block characters renders as nothing at all, with no indication that the text
++ * arrived and could not be drawn.
++ */
++static const u8 block8x16[4][GLYPH_H] = {
++	/* U+2500 BOX DRAWINGS LIGHT HORIZONTAL */
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
++	/* U+2580 UPPER HALF BLOCK */
++	{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
++	/* U+2584 LOWER HALF BLOCK */
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF },
++	/* U+2588 FULL BLOCK */
++	{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF },
++};
++
++/* Codepoints in `block8x16`, in table order. They are not contiguous, which is
++ * why the table is searched rather than indexed by an offset. */
++static const u32 block8x16_cps[4] = { 0x2500, 0x2580, 0x2584, 0x2588 };
++
+ /* Cached glyphs, one slot per codepoint in the font's range. A terminal redraws
+  * the same handful of characters constantly -- fbterm calls getGlyph once per
+  * character per frame -- so each glyph is built once and kept. This is what
+  * upstream's glyph cache did as well; what is gone is the freetype-rendered
+  * bitmap it was caching. */
+ static Font::Glyph *glyphCache[128];
++static Font::Glyph *blockCache[4];
+ 
+-/* Build one glyph. Glyph ends in a flexible array member, so the pixmap lives
+- * immediately after the header -- which is the entire reason it is one. */
+-static Font::Glyph *makeGlyph(u32 unicode)
++/* Build one glyph from a row of packed font bytes. Glyph ends in a flexible
++ * array member, so the pixmap lives immediately after the header -- which is the
++ * entire reason it is one.
++ *
++ * The caller passes the bytes rather than a codepoint because the font is more
++ * than one table now, and this is the only part of the file that needs to know
++ * which table a character came from. */
++static Font::Glyph *makeGlyph(const u8 *rows)
+ {
+ 	Font::Glyph *g = (Font::Glyph *)malloc(sizeof(Font::Glyph) + GLYPH_W * GLYPH_H);
+ 	if (!g) return 0;
+@@ -246,7 +285,7 @@ static Font::Glyph *makeGlyph(u32 unicode)
+ 	 * express and every pixel is either on or off.
+ 	 */
+ 	for (u32 row = 0; row < GLYPH_H; row++) {
+-		u8 bits = ascii8x16[unicode - 0x20][row];
++		u8 bits = rows[row];
+ 		for (u32 col = 0; col < GLYPH_W; col++) {
+ 			/* Bit 0 is the leftmost pixel.
+ 			 *
+@@ -337,11 +376,25 @@ Font::Glyph *Font::getGlyph(u32 unicode)
+ 	 * font has no glyph for that". A blank glyph would instead make the text
+ 	 * invisible, and the user could not tell a missing glyph from a space or
+ 	 * a cursor -- a far worse failure. */
+-	if (unicode < 0x20 || unicode > 0x7E) return 0;
++	if (unicode >= 0x20 && unicode <= 0x7E) {
++		u32 slot = unicode - 0x20;
++		if (!glyphCache[slot]) {
++			glyphCache[slot] = makeGlyph(ascii8x16[slot]);
++		}
++		return glyphCache[slot];
++	}
+ 
+-	u32 slot = unicode - 0x20;
+-	if (!glyphCache[slot]) {
+-		glyphCache[slot] = makeGlyph(unicode);
++	/* The block characters are outside the ASCII table, so they get their own
++	 * cache rather than a bigger one: the run of codepoints is sparse and
++	 * indexing by `unicode - 0x20` would mean a 10000-entry array to hold four
++	 * glyphs. */
++	for (u32 i = 0; i < 4; i++) {
++		if (block8x16_cps[i] != unicode) continue;
++		if (!blockCache[i]) {
++			blockCache[i] = makeGlyph(block8x16[i]);
++		}
++		return blockCache[i];
+ 	}
+-	return glyphCache[slot];
++
++	return 0;
+ }
+diff --git a/src/screen.cpp b/src/screen.cpp
+index 4da2453..fd5a9a1 100644
+--- a/src/screen.cpp
++++ b/src/screen.cpp
+@@ -279,7 +279,16 @@ void Screen::drawGlyph(u32 x, u32 y, u8 fc, u8 bc, u16 code, bool dw)
+ 
+ 	Font::Glyph *glyph = (Font::Glyph *)Font::instance()->getGlyph(code);
+ 	if (!glyph) {
+-		fillRect(x, y, w, h, bc);
++		/* No glyph for this codepoint. Drawing the cell in the background
++		 * colour is what this used to do, and it renders a character the font
++		 * cannot draw as exactly nothing: on the usual black background a
++		 * missing glyph is indistinguishable from a space, so text the program
++		 * did emit disappears with no mark where it was. A hollow cell drawn in
++		 * the foreground colour says the character arrived and could not be
++		 * drawn, which is the difference between a font limitation and a
++		 * mysterious gap. */
++		fillRect(x, y, w, h, fc);
++		fillRect(x + 1, y + 1, w - 2, h - 2, bc);
+ 		return;
+ 	}
+ 

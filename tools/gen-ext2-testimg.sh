@@ -20,10 +20,10 @@ truncate -s 512M "$IMG"
 mkfs.ext2 -q -F -b 1024 -I 128 -O '^resize_inode' -N 512 -m 0 \
 	-L samsaratest "$IMG"
 
-# One debugfs script: directories, then each DISTRIBUTION entry as
-#   write <host-file> <image-path>
-# followed by a mode fixup, because `write` inherits the host file's mode and
-# an image the loader cannot exec is a wasted boot.
+# One debugfs script: directories, then every entry of the manifest
+# gen-rootfs.py wrote alongside the tar -- the exact same layout, so the
+# disk-root boot path and the ramfs boot cannot drift apart. The manifest is
+# the whole contract: "archive-path<TAB>host-file", one entry per line.
 SCRIPT=$(mktemp)
 trap 'rm -f "$SCRIPT"' EXIT
 {
@@ -32,22 +32,14 @@ trap 'rm -f "$SCRIPT"' EXIT
 	echo "mkdir /etc/fastfetch"
 	echo "mkdir /usr"
 	echo "mkdir /usr/bin"
-	# DISTRIBUTION and TEXTFILES rows from gen-rootfs.py: parse the leading
-	# ( "path", "image" ) pair of each. The cut picks column-by-quote, which
-	# reads the same two fields off rows that carry a third string (the
-	# textfiles' content), so the image and the tar layout cannot drift
-	# apart.
-	grep -oE '\("[^"]+", "[^"]+"' "$ROOT/tools/gen-rootfs.py" |
-	while IFS= read -r line; do
-		path=$(printf '%s' "$line" | cut -d'"' -f2)
-		image=$(printf '%s' "$line" | cut -d'"' -f4)
-		if [ -f "$TARGET/$image" ]; then
-			printf 'write %s %s\n' "$TARGET/$image" "$path"
+	while IFS="	" read -r path host; do
+		if [ -f "$host" ]; then
+			printf 'write %s %s\n' "$host" "$path"
 			printf 'sif %s mode 0100755\n' "$path"
 		else
-			echo "# missing $image" >&2
+			echo "# missing $host" >&2
 		fi
-	done
+	done < "$TARGET/rootfs-manifest.txt"
 } > "$SCRIPT"
 
 debugfs -w -f "$SCRIPT" "$IMG" >/dev/null

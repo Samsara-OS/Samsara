@@ -1,0 +1,62 @@
+Teach config.sub about Samsara, so the triple is canonical rather than a lie
+
+Autoconf will not proceed with a target triple it does not recognise:
+
+    $ ./configure --host=x86_64-pc-samsara
+    configure: error: /bin/sh ./support/config.sub x86_64-pc-samsara failed
+    configure: error: ... OS 'samsara' not recognized
+
+The alternative used by every other autotools port in this tree is to pass
+`--host=x86_64-pc-linux-gnu` and let config.sub canonicalise a triple that is
+not the one being built. That works, because nothing autoconf does afterwards
+cares which OS it was told about -- and it costs exactly one thing here, which
+bash does care about.
+
+`Makefile.in` builds `OS` from `@host_os@` and compiles it in:
+
+    OS = @host_os@
+    SYSTEM_FLAGS = ... -DCONF_OSTYPE='"$(OS)"' ...
+
+and `$OSTYPE` in the shell is that string. Told `x86_64-pc-linux-gnu`, a bash
+built here would report `linux-gnu` to every script that asks -- and a script
+asking is the only thing the value is for. `uname -s`, `$MACHTYPE` and the
+`.made` stamp would all name a system this is not.
+
+So the target is taught about instead. config.sub validates an operating system
+against an explicit list in two places, and both are given the one word:
+
+  * the `case $os in` table that decides whether the name is an OS at all
+  * the `case $kernel-$os-$obj in` table that checks the OS against a kernel
+
+The second is the one that is easy to miss. A triple with no kernel component
+makes the selector `-samsara-`, which matches the catch-all `-*-*` and is
+reported as "Kernel '' not known to work with OS 'samsara'". Recognising it
+there as well is what makes the bare triple acceptable, with no kernel named --
+which is what Samsara is: one kernel and one C library, and a triple that has no
+business splitting them.
+
+`sh support/config.sub x86_64-pc-samsara` then prints the triple back
+unchanged, and configure proceeds.
+---
+--- a/support/config.sub
++++ b/support/config.sub
+@@ -1953,6 +1953,9 @@
+ 	# Sometimes we do "kernel-libc", so those need to count as OSes.
+ 	llvm* | musl* | newlib* | relibc* | uclibc*)
+ 		;;
++	# Samsara, the target this tree is built for.
++	samsara*)
++		;;
+ 	# Likewise for "kernel-abi"
+ 	eabi* | gnueabi*)
+ 		;;
+@@ -2256,6 +2259,9 @@
+ 	-*-)
+ 		# Blank kernel with real OS is always fine.
+ 		;;
++	-samsara-*)
++		# Samsara has no kernel/libc split in its triple.
++		;;
+ 	--*)
+ 		# Blank kernel and OS with real machine code file format is always fine.
+ 		;;
