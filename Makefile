@@ -158,26 +158,39 @@ build/anchor.c:
 # configuration files. It reads /etc/init.conf (shipped from NBD/init.conf by
 # the rootfs packer) for the values a system wants to set: the message of the
 # day, the keymap, the login shell, the console terminal, the daemons to start.
-target/user-init.elf: NBD/init.c build/anchor.c | $(MLIBC_LIB)/libc.a
+target/user-init.elf: NBD/init.c build/anchor.c | $(MLIBC_LIB)/libc.a build/.mlibc.stamp
 	$(MLIBC_CC) -isystem $(SYSROOT_USR)/include -isystem $(MLIBC_HDRS) -o $@ \
 	    NBD/init.c build/anchor.c \
 	    $(MLIBC_LIB)/crt1.o $(MLIBC_LIB)/libc.a $(MLIBC_LINK)
 
 # The login prompt, and the password hasher that goes with it.
-target/user-getty.elf: NBD/getty.c build/anchor.c | $(MLIBC_LIB)/libc.a
+target/user-getty.elf: NBD/getty.c build/anchor.c | $(MLIBC_LIB)/libc.a build/.mlibc.stamp
 	$(MLIBC_CC) -isystem $(SYSROOT_USR)/include -isystem $(MLIBC_HDRS) -o $@ \
 	    NBD/getty.c build/anchor.c \
 	    $(MLIBC_LIB)/crt1.o $(MLIBC_LIB)/libc.a $(MLIBC_LINK)
 
-target/user-mkpasswd.elf: NBD/mkpasswd.c build/anchor.c | $(MLIBC_LIB)/libc.a
+target/user-mkpasswd.elf: NBD/mkpasswd.c build/anchor.c | $(MLIBC_LIB)/libc.a build/.mlibc.stamp
 	$(MLIBC_CC) -isystem $(SYSROOT_USR)/include -isystem $(MLIBC_HDRS) -o $@ \
 	    NBD/mkpasswd.c build/anchor.c \
+	    $(MLIBC_LIB)/crt1.o $(MLIBC_LIB)/libc.a $(MLIBC_LINK)
+
+# The TUI installer: bsddialog over netbsd-curses, the first consumer of the
+# TUI stack the ports build. It writes /etc, which -- with the disk mounted
+# over / by the default boot -- is the install. The archives go before
+# crt1.o/libc.a so the linker resolves bsddialog's curses references from the
+# sysroot's own directories, with a group over curses/terminfo since the two
+# refer to each other.
+target/user-installer.elf: NBD/installer.c build/anchor.c | $(MLIBC_LIB)/libc.a build/.mlibc.stamp build/.bsddialog.stamp
+	$(MLIBC_CC) -isystem $(SYSROOT_USR)/include -isystem $(MLIBC_HDRS) -o $@ \
+	    NBD/installer.c build/anchor.c \
+	    $(MLIBC_LIB)/libbsddialog.a \
+	    -Wl,--start-group $(MLIBC_LIB)/libcurses.a $(MLIBC_LIB)/libterminfo.a -Wl,--end-group \
 	    $(MLIBC_LIB)/crt1.o $(MLIBC_LIB)/libc.a $(MLIBC_LINK)
 
 # The wakeup-counter self-check: eventfd is what event loops call, so its
 # correctness is proven the same way a login prompt is -- by running on the
 # machine and counting its own checks (see NBD/eventfdtest.c for the list).
-target/user-eventfdtest.elf: NBD/eventfdtest.c build/anchor.c | $(MLIBC_LIB)/libc.a
+target/user-eventfdtest.elf: NBD/eventfdtest.c build/anchor.c | $(MLIBC_LIB)/libc.a build/.mlibc.stamp
 	$(MLIBC_CC) -isystem $(SYSROOT_USR)/include -isystem $(MLIBC_HDRS) -o $@ \
 	    NBD/eventfdtest.c build/anchor.c \
 	    $(MLIBC_LIB)/crt1.o $(MLIBC_LIB)/libc.a $(MLIBC_LINK)
@@ -186,7 +199,7 @@ target/user-eventfdtest.elf: NBD/eventfdtest.c build/anchor.c | $(MLIBC_LIB)/lib
 # ioctl words are composed here in C from the _IOC algebra, so every check is
 # also an agreement test between the userland headers' view and the kernel's
 # (see NBD/drmtest.c for the list).
-target/user-drmtest.elf: NBD/drmtest.c build/anchor.c | $(MLIBC_LIB)/libc.a
+target/user-drmtest.elf: NBD/drmtest.c build/anchor.c | $(MLIBC_LIB)/libc.a build/.mlibc.stamp
 	$(MLIBC_CC) -isystem $(SYSROOT_USR)/include -isystem $(MLIBC_HDRS) -o $@ \
 	    NBD/drmtest.c build/anchor.c \
 	    $(MLIBC_LIB)/crt1.o $(MLIBC_LIB)/libc.a $(MLIBC_LINK)
@@ -197,7 +210,7 @@ target/user-drmtest.elf: NBD/drmtest.c build/anchor.c | $(MLIBC_LIB)/libc.a
 # lwip port's stamp, because a parallel make schedules this link against the
 # ports that produce what it names -- without it, a clean tree links
 # `liblwip.a` before the lwip port has written it.
-target/user-lwipd.elf: NBD/lwipd.c build/anchor.c | $(MLIBC_LIB)/libc.a build/.lwip.stamp
+target/user-lwipd.elf: NBD/lwipd.c build/anchor.c | $(MLIBC_LIB)/libc.a build/.mlibc.stamp build/.lwip.stamp
 	$(MLIBC_CC) -isystem $(SYSROOT_USR)/include -isystem $(MLIBC_HDRS) -o $@ \
 	    NBD/lwipd.c build/anchor.c \
 	    $(MLIBC_LIB)/crt1.o $(MLIBC_LIB)/liblwip.a $(MLIBC_LIB)/libc.a $(MLIBC_LINK)
@@ -231,7 +244,8 @@ fbterm-run: build/.fbterm.stamp   # bisecting against a kernel-console-only boot
 # missing one is diagnosed.
 C_PROGRAMS := target/user-init.elf target/user-getty.elf \
               target/user-mkpasswd.elf target/user-lwipd.elf \
-              target/user-eventfdtest.elf target/user-drmtest.elf
+              target/user-eventfdtest.elf target/user-drmtest.elf \
+              target/user-installer.elf
 user-bins: $(PORT_STAMPS) $(C_PROGRAMS)
 	cd NBD && CARGO_TARGET_DIR="$(CURDIR)/target/user" cargo build --release --target x86_64-unknown-none --examples --bins
 	@for b in $(USER_EXAMPLES); do cp \

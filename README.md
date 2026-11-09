@@ -2,8 +2,10 @@
 
 <img src="samsara.svg" width="200" height="200" alt="Samsara logo">
 
-Samsara/Nutcracker is a 64-bit, POSIX-compliant microkernel-inspired monolithic kernel. It's a kernel and an official, author-written reference distro and operating system. Samsara is the kernel. Nutcracker is the userspace + ports tree.
-It does implement some extensions from Linux and BSD. It can run a decent amount of software. it can also run other cool stuff like X11 ported to it with very minimal to no patching at all. 
+(This is the NBD userspace version of Samsara. a minimal stripped userspace based off the nutcracker userspace. its made to come out the box with minimal resources. it focuses mainly on peformance.)
+
+Samsara/Nutcracker is a 64-bit, POSIX-compliant microkernel-inspired monolithic kernel. It's a kernel and an official, author-written reference distro and operating system. Samsara is the kernel. Nutcracker (NBD) is the userspace, which lives in the tree at `NBD/` alongside the core software it's built from.
+It does implement some extensions from Linux and BSD. It can run a decent amount of software. it also runs a full TUI stack (netbsd-curses + bsddialog) ported to it with minimal patching, and it ships its own TUI installer built on that stack.
 
 ![Screenie](screenshots/screenshot2.jpg)<br>
 *Running fastfetch on a TTY terminal (FbTerm). 2026/6/24*<br>
@@ -31,7 +33,7 @@ Port and run XFCE<br>
 
 And much more as it goes. This is worked on whenever I (Harsh) have time for it (Which most of the time i dont.)<br>
 
-Port's tree can be found [here](https://gitlab.com/clownkun/samsara-ports). It contains all of Samsara's ports and all the build time patches needed for each port to run on the Nutcracker userspace. Feel free to step up to maintain packages. Or contribute. 
+The core software (mlibc, busybox, bash, fbterm, netbsd-curses, bsddialog, fastfetch, lwip) lives in-tree at `NBD/coresoftware/`. Each port pins one upstream commit, applies its build-time patches and builds against the Samsara ABI. Feel free to step up to maintain ports. Or contribute.
 
 ---
 ## FAQ (Frequently Asked Questions)
@@ -41,6 +43,8 @@ Port's tree can be found [here](https://gitlab.com/clownkun/samsara-ports). It c
 **What does micro kernel inspired monolithic mean ?** In current context. Micro-Kernel inspired monolithic kernel/operating system means that Samsara has isolation and IPC boundaries of a micro kernel. except that critical drivers still runs on ring 0. Which technically speaking still makes it monolithic.
 
 **What make's this project special ?** A lot of other operating systems and kernels implement posix compliance. Samsara is one of those. BUT it also targets speed. reliability. and working with minmal resources at maximum peformance. Samsara focuses on serving the software. More then the hardware. Samsara is mainly a learning and research project that focuses on giving a modern OS experience.
+
+**When was Samsara's development has first begun ?** The first closed source version of Samsara started as a collage project in 2023. and opensource development started in 2025/4/12
  
 ---
 
