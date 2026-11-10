@@ -144,6 +144,9 @@ clang --target=x86_64-pc-samsara -ffreestanding -nostdinc -fno-builtin \
 clang --target=x86_64-pc-samsara -ffreestanding -nostdinc -fno-builtin -fPIE -O2 \
   -isystem "$SYSROOT/usr/include" -isystem "$FREESTND" -I"$PORT/compat" \
   -c -o "$SRC/hsearch.o" "$PORT/compat/hsearch.c"
+clang --target=x86_64-pc-samsara -ffreestanding -nostdinc -fno-builtin -fPIE -O2 \
+  -isystem "$SYSROOT/usr/include" -isystem "$FREESTND" -I"$PORT/compat" \
+  -c -o "$SRC/mkstemp.o" "$PORT/compat/mkstemp.c"
 
 say "building (all-static, freestanding clang)"
 make -C "$SRC" all-static \
@@ -152,7 +155,7 @@ make -C "$SRC" all-static \
   AR=llvm-ar \
   RANLIB=llvm-ranlib \
   CFLAGS="-O2" \
-  LDFLAGS="$LINK $LIBC/crt1.o $LIBC/libc.a $SRC/anchor.o $SRC/hsearch.o" \
+  LDFLAGS="$LINK $LIBC/crt1.o $LIBC/libc.a $SRC/anchor.o $SRC/hsearch.o $SRC/mkstemp.o" \
   --no-print-directory
 
 # --- 4. Install into the sysroot ----------------------------------------------
