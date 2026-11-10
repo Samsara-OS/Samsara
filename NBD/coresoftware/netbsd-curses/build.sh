@@ -134,11 +134,16 @@ LINK="-nostdlib -static-pie -Wl,--image-base=0x110000 \
   -Wl,--defsym=syscall=__do_syscall4 -Wl,--build-id=none"
 
 # The freestanding-link __dso_handle anchor every program image in this tree
-# links explicitly (see the top-level Makefile's build/anchor.c).
+# links explicitly (see the top-level Makefile's build/anchor.c). The compat
+# hsearch implementation goes beside it: mlibc declares <search.h> but does
+# not implement it, and tic needs it (see compat/hsearch.c).
 ANCHOR="$(mktemp -d)/anchor.c"
 printf 'void *__dso_handle = 0;\n' > "$ANCHOR"
 clang --target=x86_64-pc-samsara -ffreestanding -nostdinc -fno-builtin \
   -c -o "$SRC/anchor.o" "$ANCHOR"
+clang --target=x86_64-pc-samsara -ffreestanding -nostdinc -fno-builtin -fPIE -O2 \
+  -isystem "$SYSROOT/usr/include" -isystem "$FREESTND" -I"$PORT/compat" \
+  -c -o "$SRC/hsearch.o" "$PORT/compat/hsearch.c"
 
 say "building (all-static, freestanding clang)"
 make -C "$SRC" all-static \
@@ -147,7 +152,7 @@ make -C "$SRC" all-static \
   AR=llvm-ar \
   RANLIB=llvm-ranlib \
   CFLAGS="-O2" \
-  LDFLAGS="$LINK $LIBC/crt1.o $LIBC/libc.a $SRC/anchor.o" \
+  LDFLAGS="$LINK $LIBC/crt1.o $LIBC/libc.a $SRC/anchor.o $SRC/hsearch.o" \
   --no-print-directory
 
 # --- 4. Install into the sysroot ----------------------------------------------
