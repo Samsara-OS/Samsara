@@ -154,18 +154,28 @@ say "building (all-static, freestanding clang)"
 # mtime is newer than its prerequisites) and then SIGILLs the host when
 # genterms runs it. This cross build always relinks the host tool.
 rm -f "$SRC/tic/host_tic"
-make -C "$SRC" all-static \
+
+# The variables are named once: every make invocation carries the same
+# toolchain, because the branches they select must not drift. install-static
+# regenerates compiled_terms.c and re-runs the host_tic rules -- and a make
+# invocation without CC/HOSTCC evaluates HOSTCC ?= $(CC) with CC defaulting
+# to cc, flips CROSSCOMPILING to 0, and replaces the host tool with a symlink
+# to the target binary, which the host then executes.
+MAKE_VARS= \
   CC="$CC $COMMON" \
   HOSTCC=cc \
   AR=llvm-ar \
   RANLIB=llvm-ranlib \
   CFLAGS="-O2" \
-  LDFLAGS="$LINK $LIBC/crt1.o $LIBC/libc.a $SRC/anchor.o $SRC/hsearch.o $SRC/mkstemp.o" \
+  LDFLAGS="$LINK $LIBC/crt1.o $LIBC/libc.a $SRC/anchor.o $SRC/hsearch.o $SRC/mkstemp.o"
+make -C "$SRC" all-static \
+  $MAKE_VARS \
   --no-print-directory
 
 # --- 4. Install into the sysroot ----------------------------------------------
 say "installing into the sysroot"
 make -C "$SRC" install-static \
+  $MAKE_VARS \
   DESTDIR="$SYSROOT" \
   PREFIX=/usr \
   LIBDIR=/usr/lib/x86_64-pc-samsara \
