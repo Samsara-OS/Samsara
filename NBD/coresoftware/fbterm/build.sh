@@ -64,11 +64,21 @@ if [ ! -d "$FBTERM_SRC/.git" ]; then
   fi
   say "cloning fbterm @ ${POINT_OF_TRUTH:0:12}"
   rm -rf "$FBTERM_SRC"
-  git clone --quiet "$FBTERM_REPO" "$FBTERM_SRC"
+  # Shallow: one commit, one tree -- the pin. The full history is upstream's,
+  # not ours, and on a slow network it is the difference between minutes and
+  # seconds. A server that refuses fetch-by-SHA falls back to a full fetch.
+  git init -q "$FBTERM_SRC"
+  git -C "$FBTERM_SRC" fetch --quiet --depth 1 "$FBTERM_REPO" "$POINT_OF_TRUTH" \
+    || git -C "$FBTERM_SRC" fetch --quiet "$FBTERM_REPO"
 fi
 
-git -C "$FBTERM_SRC" fetch --quiet "$FBTERM_REPO" "$POINT_OF_TRUTH" \
-  || git -C "$FBTERM_SRC" fetch --quiet origin
+# The pinned object being in the local object store satisfies the pin:
+# contact the network only when it is not (builds stay offline once a
+# pinned checkout is local).
+if ! git -C "$FBTERM_SRC" cat-file -e "$POINT_OF_TRUTH^{commit}" 2>/dev/null; then
+  git -C "$FBTERM_SRC" fetch --quiet --depth 1 "$FBTERM_REPO" "$POINT_OF_TRUTH" \
+    || git -C "$FBTERM_SRC" fetch --quiet "$FBTERM_REPO"
+fi
 if [ "$(git -C "$FBTERM_SRC" rev-parse HEAD)" != "$POINT_OF_TRUTH" ]; then
   say "checking out pinned commit"
   git -C "$FBTERM_SRC" checkout --quiet "$POINT_OF_TRUTH"

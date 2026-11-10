@@ -23,6 +23,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static inline void compat_vwarn(const char* fmt, va_list ap) {
     int e = errno;

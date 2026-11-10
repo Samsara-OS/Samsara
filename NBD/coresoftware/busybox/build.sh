@@ -74,11 +74,21 @@ if [ ! -d "$BUSYBOX_SRC/.git" ]; then
   fi
   say "cloning busybox @ ${POINT_OF_TRUTH:0:12}"
   rm -rf "$BUSYBOX_SRC"
-  git clone --quiet "$BUSYBOX_REPO" "$BUSYBOX_SRC"
+  # Shallow: one commit, one tree -- the pin. The full history is upstream's,
+  # not ours, and on a slow network it is the difference between minutes and
+  # seconds. A server that refuses fetch-by-SHA falls back to a full fetch.
+  git init -q "$BUSYBOX_SRC"
+  git -C "$BUSYBOX_SRC" fetch --quiet --depth 1 "$BUSYBOX_REPO" "$POINT_OF_TRUTH" \
+    || git -C "$BUSYBOX_SRC" fetch --quiet "$BUSYBOX_REPO"
 fi
 
-git -C "$BUSYBOX_SRC" fetch --quiet "$BUSYBOX_REPO" "$POINT_OF_TRUTH" \
-  || git -C "$BUSYBOX_SRC" fetch --quiet origin
+# The pinned object being in the local object store satisfies the pin:
+# contact the network only when it is not (builds stay offline once a
+# pinned checkout is local).
+if ! git -C "$BUSYBOX_SRC" cat-file -e "$POINT_OF_TRUTH^{commit}" 2>/dev/null; then
+  git -C "$BUSYBOX_SRC" fetch --quiet --depth 1 "$BUSYBOX_REPO" "$POINT_OF_TRUTH" \
+    || git -C "$BUSYBOX_SRC" fetch --quiet "$BUSYBOX_REPO"
+fi
 if [ "$(git -C "$BUSYBOX_SRC" rev-parse HEAD)" != "$POINT_OF_TRUTH" ]; then
   say "checking out pinned commit"
   git -C "$BUSYBOX_SRC" checkout --quiet "$POINT_OF_TRUTH"

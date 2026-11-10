@@ -25,6 +25,9 @@ set -euo pipefail
 # The only commit this port is ever built from.
 POINT_OF_TRUTH=9c465866b7d849378369ef700cbe2965aa9691e3
 BASH_REPO="https://git.savannah.gnu.org/git/bash.git"
+# A mirror of the same history, tried when Savannah 500s. The pin is a SHA, so
+# whichever server serves it serves the same tree.
+BASH_MIRROR="https://github.com/bminor/bash.git"
 
 PORT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$PORT/../../.." && pwd)"
@@ -49,18 +52,25 @@ if [ ! -d "$SRC/.git" ]; then
   fi
   say "cloning bash @ ${POINT_OF_TRUTH:0:12}"
   rm -rf "$SRC"
-  # Savannah redirects to https://https.git.savannah.gnu.org/..., which is not a
-  # working URL, and the redirect is announced as a warning rather than followed.
-  # Cloning anyway works; the warning is noise, not a failure.
-  git clone --quiet "$BASH_REPO" "$SRC" 2>/dev/null || git clone --quiet "$BASH_REPO" "$SRC"
+  # Shallow: one commit, one tree -- the pin. The full history is upstream's,
+  # not ours, and on a slow network it is the difference between minutes and
+  # seconds. Savannah 500s often enough that a mirror of the same history is
+  # tried beside it (the pin is a SHA, so a mirror that serves it serves the
+  # same bytes), and a server that refuses fetch-by-SHA falls back to a full
+  # clone of the primary.
+  git init -q "$SRC"
+  git -C "$SRC" fetch --quiet --depth 1 "$BASH_REPO" "$POINT_OF_TRUTH" \
+    || git -C "$SRC" fetch --quiet --depth 1 "$BASH_MIRROR" "$POINT_OF_TRUTH" \
+    || git -C "$SRC" fetch --quiet "$BASH_REPO"
 fi
 
 # The pinned object being in the local object store satisfies the pin:
 # contact the network only when it is not (builds stay offline once a
 # pinned checkout is local).
 if ! git -C "$SRC" cat-file -e "$POINT_OF_TRUTH^{commit}" 2>/dev/null; then
-git -C "$SRC" fetch --quiet "$BASH_REPO" "$POINT_OF_TRUTH" \
-  || git -C "$SRC" fetch --quiet origin
+  git -C "$SRC" fetch --quiet --depth 1 "$BASH_REPO" "$POINT_OF_TRUTH" \
+    || git -C "$SRC" fetch --quiet --depth 1 "$BASH_MIRROR" "$POINT_OF_TRUTH" \
+    || git -C "$SRC" fetch --quiet "$BASH_REPO"
 fi
 if [ "$(git -C "$SRC" rev-parse HEAD)" != "$POINT_OF_TRUTH" ]; then
   say "checking out pinned commit"
