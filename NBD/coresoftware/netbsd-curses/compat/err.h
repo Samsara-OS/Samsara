@@ -60,6 +60,14 @@ static inline void warnx(const char* fmt, ...) {
     va_end(ap);
 }
 
+static inline void vwarn(const char* fmt, va_list ap) {
+    compat_vwarn(fmt, ap);
+}
+
+static inline void vwarnx(const char* fmt, va_list ap) {
+    compat_vwarnx(fmt, ap);
+}
+
 static inline void err(int eval, const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
