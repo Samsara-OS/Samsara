@@ -149,6 +149,11 @@ clang --target=x86_64-pc-samsara -ffreestanding -nostdinc -fno-builtin -fPIE -O2
   -c -o "$SRC/mkstemp.o" "$PORT/compat/mkstemp.c"
 
 say "building (all-static, freestanding clang)"
+# A stale `tic/host_tic` -- the native branch's symlink to the target binary,
+# left by an earlier interrupted run -- survives make's up-to-date check (its
+# mtime is newer than its prerequisites) and then SIGILLs the host when
+# genterms runs it. This cross build always relinks the host tool.
+rm -f "$SRC/tic/host_tic"
 make -C "$SRC" all-static \
   CC="$CC $COMMON" \
   HOSTCC=cc \
