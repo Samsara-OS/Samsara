@@ -143,9 +143,15 @@ static const char *ask_password(void)
 	snprintf(hash_out, sizeof(hash_out), "%s", hash);
 
 	// The answers are not going anywhere from here, but the buffers they
-	// sat in leave memory cleaner without them.
-	explicit_bzero(first, sizeof(first));
-	explicit_bzero(second, sizeof(second));
+	// sat in leave memory cleaner without them. explicit_bzero(3) is not
+	// in mlibc, so the clearing is done the way it would be implemented:
+	// through a volatile pointer the compiler may not optimize away.
+	volatile unsigned char *clear = (volatile unsigned char *)first;
+	for (size_t i = 0; i < sizeof(first); i++)
+		clear[i] = 0;
+	clear = (volatile unsigned char *)second;
+	for (size_t i = 0; i < sizeof(second); i++)
+		clear[i] = 0;
 	return hash_out;
 }
 
@@ -262,7 +268,7 @@ int main(void)
 			// Apply: what was actually set decides what is written.
 			if (!hash && !keymap && !motd) {
 				bsddialog_msgbox(&conf,
-				    "Nothing to apply -- nothing has been set.",
+				    "Nothing to apply. nothing has been set.",
 				    5, 46);
 				continue;
 			}
