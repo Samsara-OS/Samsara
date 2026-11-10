@@ -73,11 +73,20 @@ $(BSDDIALOG_BUILD)/libbsddialog.a: $(LIB_OBJS)
 
 # The static-PIE link: the utility's objects, the port's own archive, the
 # curses stack, then crt1.o and libc -- with a group over the archives, since
-# curses and terminfo reference each other.
-$(BSDDIALOG_BUILD)/bsddialog.elf: $(UTL_OBJS) $(BSDDIALOG_BUILD)/libbsddialog.a
+# curses and terminfo reference each other. mlibc's static-PIE startup
+# references __dso_handle, which the compiler driver would normally supply
+# through crtbegin; with -nostdlib nothing does, so a freestanding anchor
+# definition is generated and linked last (see the top-level Makefile's
+# build/anchor.c).
+$(BSDDIALOG_BUILD)/bsddialog.elf: $(UTL_OBJS) $(BSDDIALOG_BUILD)/libbsddialog.a \
+                                  $(BSDDIALOG_BUILD)/anchor.c
 	$(CC) $(LDFLAGS) -o $@ \
 	    $(UTL_OBJS) $(BSDDIALOG_BUILD)/libbsddialog.a \
-	    $(CURSES) $(LIBS)
+	    $(CURSES) $(LIBS) $(BSDDIALOG_BUILD)/anchor.c
+
+$(BSDDIALOG_BUILD)/anchor.c:
+	@mkdir -p $(BSDDIALOG_BUILD)
+	printf 'void *__dso_handle = 0;\n' > $@
 
 # Headers and the archive into the sysroot, so a future TUI program can link
 # libbsddialog.a the way this one links libcurses.a.
