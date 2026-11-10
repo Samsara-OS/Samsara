@@ -160,22 +160,24 @@ rm -f "$SRC/tic/host_tic"
 # regenerates compiled_terms.c and re-runs the host_tic rules -- and a make
 # invocation without CC/HOSTCC evaluates HOSTCC ?= $(CC) with CC defaulting
 # to cc, flips CROSSCOMPILING to 0, and replaces the host tool with a symlink
-# to the target binary, which the host then executes.
-MAKE_VARS= \
-  CC="$CC $COMMON" \
-  HOSTCC=cc \
-  AR=llvm-ar \
-  RANLIB=llvm-ranlib \
-  CFLAGS="-O2" \
-  LDFLAGS="$LINK $LIBC/crt1.o $LIBC/libc.a $SRC/anchor.o $SRC/hsearch.o $SRC/mkstemp.o"
+# to the target binary, which the host then executes (SIGILL). They travel in
+# a bash array so the CC value's spaces stay inside one make argument.
+MAKE_ARGS=(
+  "CC=$CC $COMMON"
+  "HOSTCC=cc"
+  "AR=llvm-ar"
+  "RANLIB=llvm-ranlib"
+  "CFLAGS=-O2"
+  "LDFLAGS=$LINK $LIBC/crt1.o $LIBC/libc.a $SRC/anchor.o $SRC/hsearch.o $SRC/mkstemp.o"
+)
 make -C "$SRC" all-static \
-  $MAKE_VARS \
+  "${MAKE_ARGS[@]}" \
   --no-print-directory
 
 # --- 4. Install into the sysroot ----------------------------------------------
 say "installing into the sysroot"
 make -C "$SRC" install-static \
-  $MAKE_VARS \
+  "${MAKE_ARGS[@]}" \
   DESTDIR="$SYSROOT" \
   PREFIX=/usr \
   LIBDIR=/usr/lib/x86_64-pc-samsara \
