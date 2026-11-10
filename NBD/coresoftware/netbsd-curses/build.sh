@@ -23,6 +23,9 @@
 # loader on this system, so everything is a static archive. The terminfo
 # database is compiled INTO libterminfo.a (compiled_terms.c), so nothing has
 # to be installed to /usr/share/terminfo at run time.
+# - mlibc's glibc option group is off, so the sysroot has no <err.h>; the
+#   port ships one in `compat/err.h` and every compile reaches it through
+#   `-I$PORT/compat`. See that file's header for what it covers.
 #
 # Build-machine vars go through the environment (so upstream's own `+=`
 # additions survive) and install locations go on the command line (so they
@@ -115,7 +118,8 @@ done
 # the target tools link the static libterminfo archive.
 CC="clang --target=x86_64-pc-samsara"
 COMMON="-ffreestanding -nostdinc -fno-builtin -fPIE -fPIC -D_GNU_SOURCE -O2 \
-  -isystem $SYSROOT/usr/include -isystem $FREESTND"
+  -isystem $SYSROOT/usr/include -isystem $FREESTND \
+  -I$PORT/compat"
 LINK="-nostdlib -static-pie -Wl,--image-base=0x110000 \
   -Wl,--defsym=syscall=__do_syscall4 -Wl,--build-id=none"
 
