@@ -1,0 +1,60 @@
+diff --git a/libcurses/putchar.c b/libcurses/putchar.c
+index 941ee0e..af2aab1 100644
+--- a/libcurses/putchar.c
++++ b/libcurses/putchar.c
+@@ -31,6 +31,9 @@
+ 
+ #include <netbsd_sys/cdefs.h>
+ 
++#include <limits.h>
++#include <string.h>
++#include <wchar.h>
+ #include "curses.h"
+ #include "curses_private.h"
+ 
+@@ -84,12 +87,44 @@ __cputwchar_args(wchar_t wch, void *args)
+ {
+ 	FILE *outfd = (FILE *)args;
+ 	int status;
++	char mb[MB_LEN_MAX];
++	mbstate_t st;
++	size_t n, i;
+ 
+ #ifdef DEBUG
+ 	__CTRACE(__CTRACE_OUTPUT, "__cputwchar_args: 0x%x on fd %d\n",
+ 	    wch, outfd->_file);
+ #endif
+-	status = putwc(wch, outfd);
++	/*
++	 * Samsara: the glyphs must not go through putwc().
++	 *
++	 * curses writes escape sequences with putc() -- every tputs() callback
++	 * here is __cputchar on the same FILE -- and glyphs with putwc() on
++	 * that same FILE. C says a stream takes its orientation from its first
++	 * operation and a wide write on a byte-oriented stream fails with EIO,
++	 * which is exactly what mlibc implements: the first putc() orients the
++	 * stream byte-wide, and from then on every putwc() silently returns
++	 * WEOF and nothing is written. Every character a program draws --
++	 * text, borders, everything -- vanishes, while the surrounding
++	 * sequences (clears, colours, cursor addressing) survive. What looks
++	 * like an invisible dialog is a stream of attribute changes with no
++	 * glyphs in it.
++	 *
++	 * NetBSD does not lose this because its stdio does not enforce the
++	 * orientation rule. Rather than relax mlibc, convert here: wcrtomb the
++	 * character and putc() the bytes, which keeps the stream byte-oriented
++	 * the way the rest of this file writes it. The terminal decodes UTF-8
++	 * (see the fbterm port), and that is what wcrtomb produces.
++	 */
++	memset(&st, 0, sizeof(st));
++	n = wcrtomb(mb, wch, &st);
++	if (n == (size_t)-1)
++		return WEOF;
++	status = 0;
++	for (i = 0; i < n; i++) {
++		if (putc((unsigned char)mb[i], outfd) == EOF)
++			status = EOF;
++	}
+ 	fflush(outfd);
+ 	return status;
+ }
