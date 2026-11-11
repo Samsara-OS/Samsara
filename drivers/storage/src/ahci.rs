@@ -39,7 +39,12 @@ pub struct AhciRegisters {
     pub em_ctl: AtomicU32,     // 0x20: Enclosure Management Control
     pub cap2: AtomicU32,       // 0x24: Host Capabilities Extended
     pub bohc: AtomicU32,       // 0x28: BIOS/OS Handoff Control and Status
-    _reserved: [u8; 0xA0 - 0x2C],
+    // Pad 0x2C..0x100: the AHCI spec reserves this gap for NVMHCI and the
+    // port registers begin at 0x100 (stride 0x80). The previous padding
+    // stopped at 0xA0, shifting every port onto reserved HBA memory --
+    // QEMU returns 0 for reads there and ignores writes, so all ports
+    // looked empty no matter what the engine code did.
+    _reserved: [u8; 0x100 - 0x2C],
     pub ports: [AhciPortRegisters; 32], // 0x100 - 0x10FF
 }
 
