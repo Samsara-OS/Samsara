@@ -227,15 +227,11 @@ impl AhciPort {
             Ordering::Release
         );
         
-        // Start port (FRE and ST)
-        port_regs.cmd.fetch_or((1u32 << 4) | (1u32 << 0), Ordering::Release);
-
-        // Presence is read only after the engine start: emulated controllers
-        // (QEMU's AHCI among them) report SSTS.DET == 3 once the port command
-        // engine is running and stay at 0 before it -- a check earlier in this
-        // function always reads an empty port. Emulated controllers also keep
-        // the link down after an HBA reset until the software issues a
-        // COMRESET (SCTL.DET 1 -> 0), issued here before the poll.
+        // Issue a COMRESET before the engine starts: emulated controllers
+        // (QEMU's AHCI among them) hold the link down after an HBA reset
+        // until the software pulses SCTL.DET 1 -> 0, and the emulated
+        // port reset also clears CMD.ST/FRE -- so anything started before
+        // the pulse would be turned back off again under it.
         let saved_sctl = port_regs.sctl.load(Ordering::Acquire) & !0xF;
         port_regs.sctl.store(saved_sctl | 1, Ordering::Release); // DET=1: COMRESET
         let mut pause = 10_000; // ~1 ms of spin
@@ -271,7 +267,12 @@ impl AhciPort {
                 port_num, ipm
             );
         }
-        
+
+        // Start port (FRE and ST) -- after the COMRESET, since the link
+        // reset cleared both bits on the emulated controller, and a
+        // command issued with the engine off never completes.
+        port_regs.cmd.fetch_or((1u32 << 4) | (1u32 << 0), Ordering::Release);
+
         let sata_port = SataPort::from_ahci_port(controller, port_num);
         
         Ok(Self {

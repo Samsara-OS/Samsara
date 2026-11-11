@@ -85,12 +85,20 @@ fn register_ports(controller: &Arc<AhciController>) -> DriverResult<()> {
         if let Some(ahci_port) = port {
             if ahci_port.is_present() {
                 let sata = ahci_port.sata_port();
-                if let Ok(disk) = SataDisk::new(sata) {
-                    let cap_mb = disk.capacity_mb();
-                    let name = alloc::format!("sd{}", port_id);
-                    register_block_device(&name, Arc::new(disk))?;
-                    driver_common::kinfo!("ahci: registered {} ({} MB)", name, cap_mb);
-                    port_id += 1;
+                match SataDisk::new(sata) {
+                    Ok(disk) => {
+                        let cap_mb = disk.capacity_mb();
+                        let name = alloc::format!("sd{}", port_id);
+                        register_block_device(&name, Arc::new(disk))?;
+                        driver_common::kinfo!("ahci: registered {} ({} MB)", name, cap_mb);
+                        port_id += 1;
+                    }
+                    Err(e) => {
+                        driver_common::kerror!(
+                            "ahci: port {} device present but disk init failed: {:?}",
+                            port_id, e
+                        );
+                    }
                 }
             }
         }
