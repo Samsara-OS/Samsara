@@ -1,0 +1,36 @@
+diff --git a/src/lib/vterm.cpp b/src/lib/vterm.cpp
+index 3a5dcc7..4594096 100644
+--- a/src/lib/vterm.cpp
++++ b/src/lib/vterm.cpp
+@@ -368,6 +368,14 @@ void VTerm::input(const u8 *buf, u32 count)
+ 			if ((c >= 0xd800 && c <= 0xdfff) || c == 0xfffe || c == 0xffff)
+ 				c = 0xfffd;
+ 			tc = c;
++
++			/* Samsara: xterm applies the GL-range (ASCII) portion of the
++			 * active G0/G1 charset even in UTF-8 mode, and curses relies
++			 * on that for DEC graphics characters selected with ESC ( 0.
++			 * Multi-byte UTF-8 sequences always decode to code points
++			 * >= 0x80, so this never mangles them. */
++			if (c < 0x80)
++				tc = translate_char(mode_flags.toggle_meta ? (c | 0x80) : c);
+ 		}  else {	/* no utf or alternate charset mode */
+ 			tc = translate_char(mode_flags.toggle_meta ? (c | 0x80) : c);
+ 		}
+diff --git a/src/lib/vterm_action.cpp b/src/lib/vterm_action.cpp
+index 7e2da68..f6cfd2c 100644
+--- a/src/lib/vterm_action.cpp
++++ b/src/lib/vterm_action.cpp
+@@ -657,10 +657,10 @@ void VTerm::set_charset()
+ 
+ 	switch (cur_char) {
+ 	case '0':
+-		m = Lat1Map;
++		m = GrafMap;
+ 		break;
+ 	case 'B':
+-		m = GrafMap;
++		m = Lat1Map;
+ 		break;
+ 	case 'U':
+ 		m = IbmpcMap;
