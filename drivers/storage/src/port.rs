@@ -266,9 +266,12 @@ impl SataPort {
             unsafe {
                 core::ptr::copy_nonoverlapping(buf.as_ptr().add(done), staging_virt, chunk_bytes);
             }
-        // Build PRDT and WRITE DMA EXT command (FUA) for this chunk
+        // Plain WRITE_DMA_EXT: FUA (0x3D) is only a write-ordering hint
+        // and FLUSH_CACHE covers the durability contract; some
+        // implementations (QEMU's IDE) do not implement FUA and abort
+        // every such write with ABRT.
         let prdt = [PrdtEntry::new(staging_phys, chunk_bytes as u32, true)];
-        let fis = build_write_dma_ext_fis(lba_cur, sectors as u16, true);
+        let fis = build_write_dma_ext_fis(lba_cur, sectors as u16, false);
 
         if let Err(e) = self.execute_command(fis, &prdt, true) {
             driver_common::kerror!(
