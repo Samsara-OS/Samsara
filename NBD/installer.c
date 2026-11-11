@@ -83,6 +83,8 @@ static bool main_menu(int *choice)
 
 	int ret = bsddialog_menu(&conf, "What do you want to configure?",
 	    16, 60, 5, 5, items, &focus);
+	if (ret == BSDDIALOG_ERROR)
+		fprintf(stderr, "installer: menu: %s\n", bsddialog_geterror());
 	if (ret != BSDDIALOG_OK)
 		return false;
 	*choice = focus;
@@ -364,7 +366,7 @@ int main(void)
 	// dialog that follows, none of which reach row 0.
 	bsddialog_backtitle(&conf, "Samsara Installer");
 
-	bsddialog_msgbox(&conf,
+	int mret = bsddialog_msgbox(&conf,
 	    "Welcome to the Samsara installer.\n\n"
 	    "This is a first boot on an unconfigured disk. Name the\n"
 	    "account you will log in with, set its password, and set\n"
@@ -373,6 +375,8 @@ int main(void)
 	    "it to disk.\n\n"
 	    "Nothing is written until you choose Apply.",
 	    15, 60);
+	if (mret == BSDDIALOG_ERROR)
+		fprintf(stderr, "installer: msgbox: %s\n", bsddialog_geterror());
 
 	// What has been set since the last Apply, applied as one batch. The
 	// account name starts at the machine's own: root, until it is named.
