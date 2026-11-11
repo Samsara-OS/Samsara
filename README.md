@@ -20,10 +20,10 @@ It does implement some extensions from Linux and BSD. It can run a decent amount
 ~~Implement NVMe and Ext2 drivers~~<br>
 ~~Implement a proper DRM driver~~<br>
 Implement audio drivers<br>
-Port AMDGPU
-Port I915
-Port iwlwifi
-Port Xe
+Port AMDGPU<br>
+Port I915<br>
+Port iwlwifi<br>
+Port Xe<br>
 
 
 And much more as it goes. This is worked on whenever I (Harsh) have time for it (Which most of the time i dont.)<br>
