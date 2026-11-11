@@ -106,10 +106,12 @@ impl AhciController {
     fn init(&mut self) -> DriverResult<()> {
         let regs = unsafe { self.registers.as_mut() };
         
-        // Reset controller
-        regs.ghc.fetch_or(1u32 << 31, Ordering::Release); // HBA Reset
-        let mut timeout = 10000;
-        while regs.ghc.load(Ordering::Acquire) & (1u32 << 31) != 0 {
+        // HBA Reset: GHC.HR is bit 0, and the bit clears itself when the
+        // reset completes. (Bit 31 is GHC.AE, AHCI Enable, which stays set
+        // -- waiting for it to clear would be a guaranteed timeout.)
+        regs.ghc.fetch_or(1u32, Ordering::Release);
+        let mut timeout = 10_000;
+        while regs.ghc.load(Ordering::Acquire) & 1 != 0 {
             core::hint::spin_loop();
             timeout -= 1;
             if timeout == 0 {
@@ -117,8 +119,8 @@ impl AhciController {
             }
         }
         
-        // Enable AHCI mode
-        regs.ghc.fetch_or(1u32 << 31, Ordering::Release); // AHCI Enable
+        // Enable AHCI mode: GHC.AE (bit 31), set after the reset and left on.
+        regs.ghc.fetch_or(1u32 << 31, Ordering::Release);
         
         // Initialize each implemented port
         let pi = regs.pi.load(Ordering::Acquire);
