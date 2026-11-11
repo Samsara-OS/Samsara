@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use spin::Mutex;
 
 use driver_common::{
-    BlockDevice, DriverError, FsError, NodeKind, Vnode, VnodeRef, kerror, kinfo,
+    BlockDevice, DriverError, FsError, NodeKind, Vnode, VnodeRef, kerror, kinfo, kdebug,
 };
 
 use crate::structs::*;
