@@ -102,11 +102,7 @@ pub struct IdentifyData {
     pub master_pwd_rev: u16,
     pub hardware_reset: u16,
     pub acoustic_mgmt: u16,
-    // Words 94..99: reserved / streaming-feature words. The 48-bit LBA
-    // capacity lives at words 100..103; the previous 2-word gap put the
-    // field at word 95 and a later duplicate of it at word 114, so the
-    // disk registered with capacity 0.
-    _reserved_3: [u16; 6],
+    _reserved_3: [u16; 7], // words 93..99: reserved / streaming-feature words
     pub max_48bit_lba: u64, // words 100..103: user-addressable sectors
 }
 
@@ -219,22 +215,24 @@ pub fn build_read_dma_ext_fis(lba: u64, sector_count: u16) -> [u8; 64] {
     fis[1] = 1 << 7; // C=1 (Command)
     fis[2] = commands::READ_DMA_EXT;
     fis[3] = 0; // Features
-    
-    // LBA Low (48-bit)
+
+    // Register FIS layout for LBA48: bytes 4..6 hold LBA bits 0..23,
+    // byte 7 is the device register (LBA bit 0x40, bit 6), bytes 8..10
+    // hold LBA bits 24..47 in the exponent registers, byte 11 the
+    // feature exponent, bytes 12..13 the sector count (low, exp).
     fis[4] = (lba >> 0) as u8;
     fis[5] = (lba >> 8) as u8;
     fis[6] = (lba >> 16) as u8;
-    fis[7] = (lba >> 24) as u8;
-    fis[8] = (lba >> 32) as u8;
-    fis[9] = (lba >> 40) as u8;
-    
-    // Device register (LBA mode)
-    fis[10] = 0x40 | ((lba >> 24) & 0xF) as u8;
-    
+    fis[7] = 0x40; // Device: LBA addressing, master
+    fis[8] = (lba >> 24) as u8;
+    fis[9] = (lba >> 32) as u8;
+    fis[10] = (lba >> 40) as u8;
+    fis[11] = 0; // Features exp
+
     // Sector count
     fis[12] = sector_count as u8;
     fis[13] = (sector_count >> 8) as u8;
-    
+
     fis
 }
 
@@ -245,21 +243,23 @@ pub fn build_write_dma_ext_fis(lba: u64, sector_count: u16, fua: bool) -> [u8; 6
     fis[2] = if fua { commands::WRITE_DMA_FUA_EXT } else { commands::WRITE_DMA_EXT };
     fis[3] = 0; // Features
     
-    // LBA Low (48-bit)
+    // Register FIS layout for LBA48: bytes 4..6 hold LBA bits 0..23,
+    // byte 7 is the device register (LBA bit 0x40), bytes 8..10 hold
+    // LBA bits 24..47 in the exponent registers, byte 11 the feature
+    // exponent, bytes 12..13 the sector count (low, exp).
     fis[4] = (lba >> 0) as u8;
     fis[5] = (lba >> 8) as u8;
     fis[6] = (lba >> 16) as u8;
-    fis[7] = (lba >> 24) as u8;
-    fis[8] = (lba >> 32) as u8;
-    fis[9] = (lba >> 40) as u8;
-    
-    // Device register (LBA mode)
-    fis[10] = 0x40 | ((lba >> 24) & 0xF) as u8;
-    
+    fis[7] = 0x40; // Device: LBA addressing, master
+    fis[8] = (lba >> 24) as u8;
+    fis[9] = (lba >> 32) as u8;
+    fis[10] = (lba >> 40) as u8;
+    fis[11] = 0; // Features exp
+
     // Sector count
     fis[12] = sector_count as u8;
     fis[13] = (sector_count >> 8) as u8;
-    
+
     fis
 }
 
