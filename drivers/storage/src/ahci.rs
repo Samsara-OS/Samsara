@@ -193,6 +193,10 @@ impl AhciPort {
         for i in 0..32 {
             let entry_ptr = unsafe { cmd_list_virt.add(i * 32) } as *mut AhciCommandHeader;
             unsafe {
+                // CFL = 5 dwords: every FIS we submit is a 64-byte
+                // register H2D. The W bit is per-command, set at issue
+                // time in SataPort::execute_command.
+                (*entry_ptr).opts = AHCI_CMD_FIS_LEN;
                 (*entry_ptr).prdtl = 0;
                 (*entry_ptr).ctba = cmd_tables[i] as u32;
                 (*entry_ptr).ctbau = (cmd_tables[i] >> 32) as u32;
@@ -316,24 +320,28 @@ impl Drop for AhciPort {
     }
 }
 
+// Command list entry, one per slot (stride 32 bytes). The hardware
+// layout is: dword 0 = flags word (CFL, the command FIS length in
+// dwords, bits 0..4; A bit 5; W bit 6; P bit 7; R bit 8; B bit 9;
+// C bit 10; PMP bits 12..15), dword 1 = PRDTL, dword 2 = PRDBC,
+// dword 3 = CTBA, dword 4 = CTBAU. The previous byte-wise layout put
+// prdtl at offset 10 and left the flags word unwritten, so every
+// command advertised CFL == 0 -- emulated controllers drop such
+// commands silently (no error interrupt, CI never clears).
 #[repr(C)]
 pub struct AhciCommandHeader {
-    pub cfl: u8,        // Command FIS Length
-    pub a: u8,          // ATAPI
-    pub w: u8,          // Write
-    pub p: u8,          // Prefetchable
-    pub r: u8,          // Reset
-    pub b: u8,          // BIST
-    pub c: u8,          // Clear Busy
-    rsv0: u8,
-    pub pmp: u8,        // Port Multiplier Port
-    rsv1: u8,
+    pub opts: u16,      // Flags: CFL (bits 0..4), A, W, P, R, B, C, PMP
     pub prdtl: u16,     // Physical Region Descriptor Table Length
     pub prdbc: u32,     // Physical Region Descriptor Byte Count
     pub ctba: u32,      // Command Table Base Address
     pub ctbau: u32,     // Command Table Base Address Upper
-    rsv2: [u32; 4],
+    rsv: [u32; 4],
 }
+
+// CFL for the register H2D FIS we submit (64 bytes / 4), and the W bit
+// marking a host->device (write) transfer.
+pub const AHCI_CMD_FIS_LEN: u16 = 5;
+pub const AHCI_CMD_WRITE: u16 = 1 << 6;
 
 #[repr(u8)]
 enum FisType {

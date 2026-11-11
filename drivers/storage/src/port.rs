@@ -113,7 +113,13 @@ impl SataPort {
         cmd_table.cfis.copy_from_slice(&fis);
         
         // Setup PRDT
+        // Command header flags: CFL = 5 dwords (64-byte register H2D FIS)
+        // and the W bit for host->device transfers. A command with CFL == 0
+        // is dropped by the controller without an error interrupt, leaving
+        // CI set and the wait below spinning until timeout.
+        cmd_header.opts = AHCI_CMD_FIS_LEN | if is_write { AHCI_CMD_WRITE } else { 0 };
         cmd_header.prdtl = prdt.len() as u16;
+        cmd_header.prdbc = 0;
         for (i, entry) in prdt.iter().enumerate() {
             if i >= 64 {
                 return Err(DriverError::InvalidArgument);

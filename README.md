@@ -4,8 +4,10 @@
 
 (This is the NBD userspace version of Samsara. a minimal stripped userspace based off the nutcracker userspace. its made to come out the box with minimal resources. it focuses mainly on peformance.)
 
-Samsara/Nutcracker is a 64-bit, POSIX-compliant microkernel-inspired monolithic kernel. It's a kernel and an official, author-written reference distro and operating system. Samsara is the kernel. Nutcracker (NBD) is the userspace, which lives in the tree at `NBD/` alongside the core software it's built from.
-It does implement some extensions from Linux and BSD. It can run a decent amount of software. it also runs a full TUI stack (netbsd-curses + bsddialog) ported to it with minimal patching, and it ships its own TUI installer built on that stack.
+> **NOTE:** NBD is currently the consumer facing official distro/version of Samsara. Nutcracker itself is more of a dev release where ports and futures are experminted. We strongly suggest you clone and build off this branch. as its the most stable version of the nutcracker userspace.
+
+Nutcracker(NBD)/Samsara is a 64-bit, POSIX-compliant microkernel-inspired monolithic kernel. It's a kernel and an official, author-written reference distro and operating system. Samsara is the kernel. Nutcracker (NBD) is the userspace, which lives in the tree at `NBD/` alongside the core software it's built from.
+It does implement some extensions from Linux and BSD. It can run a decent amount of software. it also ships its own TUI installer built on that stack (netbsd ncurses and bsddialog)
 
 ![Screenie](screenshots/screenshot2.jpg)<br>
 *Running fastfetch on a TTY terminal (FbTerm). 2026/6/24*<br>
@@ -13,23 +15,16 @@ It does implement some extensions from Linux and BSD. It can run a decent amount
 *an X11 session runnning with TWM. alongside xeyes. and xclock. and ST (Suckless Terminal). 2026/8/20*<br>
 ![Screenie](screenshots/screenshot3.jpg)<br>
 *A basic "about" application running with GTK3. 2026/10/27*<br>
-## Roadmap<br>
-~~Improve and finish implementing Fbdev-like framebuffer~~<br>
-~~Port some X11 demo's<br>~~
-~~Port Suckless Terminal (st)<br>~~
-~~Port Bash<br>~~
-Port llvmpipe for a proper 3D rendering stack (and some demo's)<br>
-~~Implement a proper DRM fully~~<br>
-port mesa's libdrm *(Next Upcoming Port)*<br>
-~~Port FreeType<br>~~
-~~Port HarfBuzz~~<br>
-~~Port Fontconfig<br>~~
-~~Port Pango~~<br>
-~~Port Expat<br>~~
-~~Port Cairo~~<br>
-~~Port Glib~~<br>
-~~Port GTK3~~<br>
-Port and run XFCE<br>
+## Roadmap (NBD)<br>
+~~Implement USB drivers~~<br>
+~~Implement NVMe and Ext2 drivers~~<br>
+~~Implement a proper DRM driver~~<br>
+Implement audio drivers<br>
+Port AMDGPU
+Port I915
+Port iwlwifi
+Port Xe
+
 
 And much more as it goes. This is worked on whenever I (Harsh) have time for it (Which most of the time i dont.)<br>
 
@@ -43,6 +38,8 @@ The core software (mlibc, busybox, bash, fbterm, netbsd-curses, bsddialog, fastf
 **What does micro kernel inspired monolithic mean ?** In current context. Micro-Kernel inspired monolithic kernel/operating system means that Samsara has isolation and IPC boundaries of a micro kernel. except that critical drivers still runs on ring 0. Which technically speaking still makes it monolithic.
 
 **What make's this project special ?** A lot of other operating systems and kernels implement posix compliance. Samsara is one of those. BUT it also targets speed. reliability. and working with minmal resources at maximum peformance. Samsara focuses on serving the software. More then the hardware. Samsara is mainly a learning and research project that focuses on giving a modern OS experience.
+
+**Why does NBD nutcracker release have so much minimal ports, And why is it better to be more used if it comes with less software ?** Samsara was mainly developed to be peformance focused. To run on servers and make full usage of its resources. You can say that Samsara serves somewhat same purposes as FreeBSD and BSD systems in general.
 
 **When was Samsara's development has first begun ?** The first closed source version of Samsara started as a collage project in 2023. and opensource development started in 2025/4/12
  
