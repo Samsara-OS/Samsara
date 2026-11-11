@@ -122,12 +122,20 @@ impl AhciController {
         // Enable AHCI mode: GHC.AE (bit 31), set after the reset and left on.
         regs.ghc.fetch_or(1u32 << 31, Ordering::Release);
         
-        // Initialize each implemented port
+        // Initialize each implemented port. A port with no device reports
+        // NotFound and stays empty -- one empty slot must not sink the
+        // controller.
         let pi = regs.pi.load(Ordering::Acquire);
         for i in 0..32 {
             if (pi >> i) & 1 == 1 {
-                let port = AhciPort::new(self.registers, i as u8)?;
-                self.ports.push(Some(Arc::new(port)));
+                match AhciPort::new(self.registers, i as u8) {
+                    Ok(port) => self.ports.push(Some(Arc::new(port))),
+                    Err(DriverError::NotFound) => {
+                        driver_common::kinfo!("ahci: port {} has no device", i);
+                        self.ports.push(None);
+                    }
+                    Err(e) => return Err(e),
+                }
             } else {
                 self.ports.push(None);
             }
@@ -155,13 +163,24 @@ impl AhciPort {
         let regs = unsafe { controller.as_ref() };
         let port_regs = &regs.ports[port_num as usize];
         
-        // Check if device is present
+        // Check if a device is present: SSTS.DET == 3 means device present
+        // with communication established. IPM is the interface power state
+        // and informational for a host that does no power management --
+        // some implementations report 2 (Partial) while idle -- so it is
+        // logged, not required. No device is NotFound: an empty port, not
+        // an error (the controller init skips those).
         let ssts = port_regs.ssts.load(Ordering::Acquire);
         let det = (ssts >> 0) & 0xF;
         let ipm = (ssts >> 8) & 0xF;
         
-        if det != 3 || ipm != 1 {
+        if det != 3 {
             return Err(DriverError::NotFound);
+        }
+        if ipm != 1 {
+            driver_common::kinfo!(
+                "ahci: port {} device present, ipm={} (expected 1), continuing",
+                port_num, ipm
+            );
         }
         
         // Allocate command list (32 commands, 1024 bytes each, 1K aligned)
