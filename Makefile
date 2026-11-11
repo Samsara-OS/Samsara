@@ -115,10 +115,12 @@ target/rootfs.tar: user-bins
 # is what actually runs: the tar shadows behind it for every exec, a
 # boot-spawn included. Leaving it out of the build meant a disk older than
 # the source kept answering execve -- the cleaned-up boot disk still ran a
-# pre-cleanup init that respawned fetchtest forever. Rebuilt whenever any
-# program image changes. The default boot (ramfs-only) never reads this
+# pre-cleanup init that respawned fetchtest forever. Rebuilt whenever the
+# rootfs changes -- gen-rootfs.py emits the manifest the debugfs step
+# populates the disk from, so the disk must build after it (a -j race here
+# produced an empty /bin). The default boot (ramfs-only) never reads this
 # image: it exists so the disk-root entry has a current one to mount.
-target/ext2.img: user-bins
+target/ext2.img: target/rootfs.tar
 	@sh tools/gen-ext2-testimg.sh
 
 all: iso target/ext2.img
