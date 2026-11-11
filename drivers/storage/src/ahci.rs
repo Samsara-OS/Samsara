@@ -163,19 +163,41 @@ impl AhciPort {
         let regs = unsafe { controller.as_ref() };
         let port_regs = &regs.ports[port_num as usize];
         
-        // Check if a device is present: SSTS.DET == 3 means device present
-        // with communication established. IPM is the interface power state
-        // and informational for a host that does no power management --
-        // some implementations report 2 (Partial) while idle -- so it is
-        // logged, not required. No device is NotFound: an empty port, not
-        // an error (the controller init skips those).
-        let ssts = port_regs.ssts.load(Ordering::Acquire);
-        let det = (ssts >> 0) & 0xF;
-        let ipm = (ssts >> 8) & 0xF;
-        
-        if det != 3 {
-            return Err(DriverError::NotFound);
+        // After the HBA reset a port's link is down: SSTS.DET reads 0 even
+        // with a device attached, and emulated controllers bring the link
+        // back only when the software issues a COMRESET (SCTL.DET 1 -> 0).
+        // The command engine is already stopped at this point -- the HBA
+        // reset cleared CMD -- so the sequence is safe to issue directly.
+        let saved_sctl = port_regs.sctl.load(Ordering::Acquire) & !0xF;
+        port_regs.sctl.store(saved_sctl | 1, Ordering::Release); // DET=1: COMRESET
+        let mut pause = 10_000; // ~1 ms of spin
+        while pause != 0 {
+            core::hint::spin_loop();
+            pause -= 1;
         }
+        port_regs.sctl.store(saved_sctl, Ordering::Release); // DET=0: idle
+
+        // Wait for the link to come up: DET == 3 is device present with
+        // communication established. A port that stays down is NotFound --
+        // an empty slot, not an error (the controller init skips those).
+        let mut timeout = 1_000_000;
+        let det = loop {
+            let ssts = port_regs.ssts.load(Ordering::Acquire);
+            let det = (ssts >> 0) & 0xF;
+            if det == 3 {
+                break det;
+            }
+            if timeout == 0 {
+                return Err(DriverError::NotFound);
+            }
+            timeout -= 1;
+            core::hint::spin_loop();
+        };
+
+        // IPM is the interface power state and informational for a host
+        // that does no power management -- some implementations report
+        // 2 (Partial) while idle -- so it is logged, not required.
+        let ipm = (port_regs.ssts.load(Ordering::Acquire) >> 8) & 0xF;
         if ipm != 1 {
             driver_common::kinfo!(
                 "ahci: port {} device present, ipm={} (expected 1), continuing",
