@@ -1,0 +1,46 @@
+--- a/src/fbshell.cpp
++++ b/src/fbshell.cpp
+@@ -366,6 +366,21 @@
+ 
+ void FbShell::drawChars(CharAttr attr, u16 x, u16 y, u16 w, u16 num, u16 *chars, bool *dws)
+ {
++	/* TEMP-DEBUG: is the paint path firing, is the shell active, what colours? */
++	{
++		static u32 dbg_n = 0, dbg_skip = 0;
++		bool dbg_act = (manager->activeShell() == this);
++		if (!dbg_act) dbg_skip++;
++		dbg_n++;
++		if (dbg_n <= 60 || (dbg_n & 0x3f) == 0) {
++			fprintf(stderr,
++				"[dbg] drawChars n=%u skip=%u act=%d x=%u y=%u w=%u num=%u "
++				"fc=%u bc=%u rev=%u c0=%04x\n",
++				dbg_n, dbg_skip, dbg_act ? 1 : 0, x, y, w, num,
++				attr.fcolor, attr.bcolor, attr.reverse, num ? chars[0] : 0);
++		}
++	}
++
+ 	if (manager->activeShell() != this) return;
+ 
+ 	adjustCharAttr(attr);
+--- a/src/lib/vterm.cpp
++++ b/src/lib/vterm.cpp
+@@ -20,6 +20,7 @@
+  */
+ 
+ #include <string.h>
++#include <stdio.h>
+ #include "vterm.h"
+ 
+ #define MIN(a, b) ((a) < (b) ? (a) : (b))
+@@ -281,6 +282,11 @@
+ {
+ 	if (!width) return;
+ 
++	/* TEMP-DEBUG: what chunks reach the vterm parser. */
++	fprintf(stderr, "[dbg] vterm input %uB first=%02x,%02x,%02x,%02x\n", count,
++		count > 0 ? buf[0] : 0, count > 1 ? buf[1] : 0,
++		count > 2 ? buf[2] : 0, count > 3 ? buf[3] : 0);
++
+ 	if (visual_start_line != total_history_lines()) {
+ 		historyDisplay(true, total_history_lines());
+ 		historyChanged(visual_start_line, total_history_lines());
