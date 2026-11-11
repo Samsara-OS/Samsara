@@ -102,22 +102,12 @@ pub struct IdentifyData {
     pub master_pwd_rev: u16,
     pub hardware_reset: u16,
     pub acoustic_mgmt: u16,
-    _reserved_3: [u16; 2],
-    pub max_lba_48: u64,
-    _reserved_4: [u16; 11],
-    pub dma_setup: u16,
-    _reserved_5: [u16; 3],
-    pub max_48bit_lba: u64,
-    _reserved_6: [u16; 28],
-    pub transport_major: u16,
-    pub transport_minor: u16,
-    _reserved_7: [u16; 21],
-    pub sector_size: u16,
-    _reserved_8: [u16; 6],
-    pub additional_supported: u16,
-    pub additional_enabled: u16,
-    _reserved_9: [u16; 25],
-    pub integrity_word: u16,
+    // Words 94..99: reserved / streaming-feature words. The 48-bit LBA
+    // capacity lives at words 100..103; the previous 2-word gap put the
+    // field at word 95 and a later duplicate of it at word 114, so the
+    // disk registered with capacity 0.
+    _reserved_3: [u16; 6],
+    pub max_48bit_lba: u64, // words 100..103: user-addressable sectors
 }
 
 impl IdentifyData {
@@ -198,7 +188,11 @@ pub struct PrdtEntry {
 
 impl PrdtEntry {
     pub fn new(phys_addr: u64, byte_count: u32, ioc: bool) -> Self {
-        let mut dbc = byte_count & 0x3FFFFF;
+        // DBC is zero-based: the field holds byte_count - 1 (QEMU's
+        // ahci_populate_sglist does the same +1). Storing the raw byte
+        // count made every sglist one byte larger than the transfer,
+        // which the emulated drive rejects with a task-file error.
+        let mut dbc = (byte_count - 1) & 0x3FFFFF;
         if ioc {
             dbc |= 1 << 31;
         }
