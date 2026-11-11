@@ -15,7 +15,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 
 use driver_common::{DriverError, DriverResult, alloc_dma_pages, free_dma_pages, phys_to_virt, virt_to_phys};
-use crate::ahci::{AhciRegisters, AhciPortRegisters, AhciCommandHeader};
+use crate::ahci::{AhciRegisters, AhciPortRegisters, AhciCommandHeader, AHCI_CMD_FIS_LEN, AHCI_CMD_WRITE};
 use crate::ata::{IdentifyData, CommandTable, PrdtEntry, build_read_dma_ext_fis, build_write_dma_ext_fis, build_flush_cache_ext_fis, build_identify_fis, build_set_features_fis, status};
 
 pub struct SataPort {
