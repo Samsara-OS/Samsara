@@ -1,0 +1,56 @@
+From: Samsara port (TEMP debug, remove before finishing)
+Subject: TEMP: log charset designator and translation activity
+
+Console-bound stderr reaches the serial log, so these fprintf()s are the
+ground-truth channel for what the vterm parser does with ESC ( 0: whether
+set_charset() runs, what it sets, and whether translate_char() is asked to
+translate the GL-range bytes afterwards.
+
+---
+ src/lib/vterm_action.cpp | 5 ++++++
+ src/lib/charsetmap.cpp   | 5 ++++++
+ 2 files changed, 10 insertions(+)
+
+--- a/src/lib/vterm_action.cpp
++++ b/src/lib/vterm_action.cpp
+@@ -567,6 +567,9 @@
+ void VTerm::set_charset()
+ {
+ 	CharsetMap &m = (g0_is_current ? g0_charset : g1_charset);
+ 
++	/* TEMP-DEBUG */
++	fprintf(stderr, "[dbg] set_charset cur=%c g0cur=%d g0act=%d\n",
++		cur_char, (int)g0_is_current, (int)g0_is_active);
++
+ 	switch (cur_char) {
+ 	case '0':
+ 		m = GrafMap;
+@@ -588,6 +591,11 @@
+ 	if (g0_is_current == g0_is_active)
+ 		charset = m;
++
++	/* TEMP-DEBUG */
++	fprintf(stderr, "[dbg] set_charset done map=%d charset=%d\n",
++		(int)m, (int)charset);
+ }
+ 
+ void VTerm::active_g0()
+--- a/src/lib/charsetmap.cpp
++++ b/src/lib/charsetmap.cpp
+@@ -21,6 +21,7 @@
+ 
+ #include "vterm.h"
++#include <stdio.h>
+ 
+ static u16 translations[][256] = {
+@@ -167,6 +168,11 @@
+ 
+ u32 VTerm::translate_char(u32 c)
+ {
++	/* TEMP-DEBUG: only report the DEC graphics GL range */
++	if (c >= 'j' && c <= 'x')
++		fprintf(stderr, "[dbg] translate c=%c charset=%d -> %04x\n",
++			c, (int)charset, (unsigned)translations[charset][c]);
+ 	if (c >= 256) return c;
+ 	return translations[charset][c];
+ }
