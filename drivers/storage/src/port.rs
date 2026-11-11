@@ -147,7 +147,11 @@ impl SataPort {
             // Check for errors
             if is & ((1u32 << 30) | (1u32 << 26) | (1u32 << 25) | (1u32 << 24) | (1u32 << 23) | (1u32 << 22)) != 0 {
                 let serr = port_regs.serr.load(Ordering::Acquire);
-                driver_common::kerror!("sata: port {} error: is={:08x} serr={:08x}", self.port_num, is, serr);
+                let tfd = port_regs.tfd.load(Ordering::Acquire);
+                driver_common::kerror!(
+                    "sata: port {} error: is={:08x} serr={:08x} tfd={:08x}",
+                    self.port_num, is, serr, tfd
+                );
                 // Clear error
                 port_regs.is.store(is, Ordering::Release);
                 return Err(DriverError::IoError);
@@ -222,8 +226,14 @@ impl SataPort {
         let prdt = [PrdtEntry::new(staging_phys, chunk_bytes as u32, true)];
         let fis = build_read_dma_ext_fis(lba_cur, sectors as u16);
 
-        self.execute_command(fis, &prdt, false)?;
-
+        if let Err(e) = self.execute_command(fis, &prdt, false) {
+            driver_common::kerror!(
+                "sata: read lba={} sectors={} failed: {:?}",
+                lba_cur, sectors, e
+            );
+            unsafe { free_dma_pages(staging_phys, pages) };
+            return Err(e);
+        }
         unsafe {
             core::ptr::copy_nonoverlapping(staging_virt, buf.as_mut_ptr().add(done), chunk_bytes);
             free_dma_pages(staging_phys, pages);
@@ -233,7 +243,7 @@ impl SataPort {
         }
         Ok(count)
     }
-    
+
     pub fn write_sectors(&mut self, lba: u64, count: usize, buf: &[u8]) -> DriverResult<usize> {
         if count == 0 || count > 65535 {
             return Err(DriverError::InvalidArgument);
@@ -260,8 +270,14 @@ impl SataPort {
         let prdt = [PrdtEntry::new(staging_phys, chunk_bytes as u32, true)];
         let fis = build_write_dma_ext_fis(lba_cur, sectors as u16, true);
 
-        self.execute_command(fis, &prdt, true)?;
-
+        if let Err(e) = self.execute_command(fis, &prdt, true) {
+            driver_common::kerror!(
+                "sata: write lba={} sectors={} failed: {:?}",
+                lba_cur, sectors, e
+            );
+            unsafe { free_dma_pages(staging_phys, pages) };
+            return Err(e);
+        }
         unsafe { free_dma_pages(staging_phys, pages) };
         done += chunk_bytes;
         lba_cur += sectors as u64;
