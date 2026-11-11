@@ -26,6 +26,7 @@ pub fn mount_first(
     path: &str,
     candidates: &[(String, Arc<dyn BlockDevice>)],
 ) -> DriverResult<()> {
+    kdebug!("ext2: probing {} block device(s) for a mountable root", candidates.len());
     for (name, dev) in candidates {
         match superblock::Ext2Super::read(Arc::clone(dev)) {
             Ok(sb) => {

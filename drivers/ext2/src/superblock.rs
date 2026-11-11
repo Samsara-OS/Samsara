@@ -68,6 +68,12 @@ impl Ext2Super {
             core::ptr::read_unaligned(buf.as_ptr().add(1024) as *const Ext2SuperBlock)
         };
         if raw.s_magic != EXT2_MAGIC {
+            kdebug!(
+                "ext2: magic mismatch: read {:#06x}, want {:#06x}; first superblock bytes {:02x?}",
+                raw.s_magic,
+                EXT2_MAGIC,
+                &buf[1024..1032]
+            );
             return Err(FsError::NotFound);
         }
 
