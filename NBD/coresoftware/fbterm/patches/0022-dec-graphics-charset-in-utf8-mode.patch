@@ -18,7 +18,7 @@ index 3a5dcc7..4594096 100644
  			tc = translate_char(mode_flags.toggle_meta ? (c | 0x80) : c);
  		}
 diff --git a/src/lib/vterm_action.cpp b/src/lib/vterm_action.cpp
-index 7e2da68..f6cfd2c 100644
+index 7e2da68..12d8bca 100644
 --- a/src/lib/vterm_action.cpp
 +++ b/src/lib/vterm_action.cpp
 @@ -657,10 +657,10 @@ void VTerm::set_charset()
@@ -34,3 +34,17 @@ index 7e2da68..f6cfd2c 100644
  		break;
  	case 'U':
  		m = IbmpcMap;
+@@ -671,6 +671,13 @@ void VTerm::set_charset()
+ 	default:
+ 		break;
+ 	}
++
++	/* Samsara: xterm makes designating the currently invoked charset take
++	 * effect at once. fbterm only refreshed `charset` on SO/SI, so a program
++	 * that selects DEC graphics with ESC ( 0 and then draws rules without
++	 * an explicit SO kept drawing Latin-1 letters. */
++	if (g0_is_current == g0_is_active)
++		charset = m;
+ }
+ 
+ void VTerm::active_g0()
