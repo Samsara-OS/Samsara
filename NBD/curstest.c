@@ -39,11 +39,33 @@ int main(void)
 	initscr();
 
 	printw("HELLO CURSES");
+	{
+		int y = 0, x = 0;
+		getyx(stdscr, y, x);
+		fprintf(stderr, "PROBE getyx y=%d x=%d\n", y, x);
+		move(0, 0);
+		fprintf(stderr, "PROBE inch0=%x\n", (unsigned)inch());
+		move(0, 0);
+	}
 	refresh();
+	napms(1500);
+
+	/* Force a full repaint: if the cells hold the glyphs but the first
+	 * refresh somehow matched curscr, this must emit them. */
+	touchwin(stdscr);
+	wrefresh(stdscr);
 	napms(1500);
 
 	move(5, 5);
 	addstr("STAGE2 TEXT");
+	{
+		int y = 0, x = 0;
+		getyx(stdscr, y, x);
+		fprintf(stderr, "PROBE getyx2 y=%d x=%d\n", y, x);
+		move(5, 5);
+		fprintf(stderr, "PROBE inch5=%x\n", (unsigned)inch());
+		move(5, 5);
+	}
 	refresh();
 	napms(1500);
 
