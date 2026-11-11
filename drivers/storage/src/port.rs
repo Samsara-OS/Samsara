@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 
-use driver_common::{DriverError, DriverResult, alloc_dma_pages, free_dma_pages, phys_to_virt, virt_to_phys};
+use driver_common::{DriverError, DriverResult, alloc_dma_pages, free_dma_pages, phys_to_virt};
 use crate::ahci::{AhciRegisters, AhciPortRegisters, AhciCommandHeader, AHCI_CMD_FIS_LEN, AHCI_CMD_WRITE};
 use crate::ata::{IdentifyData, CommandTable, PrdtEntry, build_read_dma_ext_fis, build_write_dma_ext_fis, build_flush_cache_ext_fis, build_identify_fis, build_set_features_fis, status};
 
@@ -201,17 +201,36 @@ impl SataPort {
             return Err(DriverError::InvalidArgument);
         }
         
-        let buf_phys = unsafe { virt_to_phys(buf.as_mut_ptr() as u64) };
         let byte_count = count * 512;
+
+        // The caller's buffer is kernel-heap virtual memory, outside the
+        // physmap: virt_to_phys cannot translate it, and heap pages are
+        // not physically contiguous. Stage the transfer through DMA pages
+        // (physmap-resident) and copy, in chunks that fit one command's
+        // PRDT (64 entries x 4K).
+        const MAX_CHUNK: usize = 64 * 4096;
+        let mut done = 0usize;
+        let mut lba_cur = lba;
+        while done < byte_count {
+            let chunk_bytes = (byte_count - done).min(MAX_CHUNK);
+            let pages = chunk_bytes.div_ceil(4096);
+            let staging_phys = unsafe { alloc_dma_pages(pages) }.ok_or(DriverError::OutOfMemory)?;
+            let staging_virt = unsafe { phys_to_virt(staging_phys) } as *mut u8;
+            let sectors = chunk_bytes / 512;
         
-        // Build PRDT (assuming contiguous buffer for now)
-        let prdt = [PrdtEntry::new(buf_phys, byte_count as u32, true)];
-        
-        // Build READ DMA EXT command
-        let fis = build_read_dma_ext_fis(lba, count as u16);
-        
+        // Build PRDT and READ DMA EXT command for this chunk
+        let prdt = [PrdtEntry::new(staging_phys, chunk_bytes as u32, true)];
+        let fis = build_read_dma_ext_fis(lba_cur, sectors as u16);
+
         self.execute_command(fis, &prdt, false)?;
-        
+
+        unsafe {
+            core::ptr::copy_nonoverlapping(staging_virt, buf.as_mut_ptr().add(done), chunk_bytes);
+            free_dma_pages(staging_phys, pages);
+        }
+        done += chunk_bytes;
+        lba_cur += sectors as u64;
+        }
         Ok(count)
     }
     
@@ -220,17 +239,33 @@ impl SataPort {
             return Err(DriverError::InvalidArgument);
         }
         
-        let buf_phys = unsafe { virt_to_phys(buf.as_ptr() as u64) };
         let byte_count = count * 512;
-        
-        // Build PRDT
-        let prdt = [PrdtEntry::new(buf_phys, byte_count as u32, true)];
-        
-        // Build WRITE DMA EXT command with FUA
-        let fis = build_write_dma_ext_fis(lba, count as u16, true);
-        
+
+        // Same staging discipline as read_sectors: heap buffers are not
+        // DMA-addressable, so copy through DMA pages per command chunk.
+        const MAX_CHUNK: usize = 64 * 4096;
+        let mut done = 0usize;
+        let mut lba_cur = lba;
+        while done < byte_count {
+            let chunk_bytes = (byte_count - done).min(MAX_CHUNK);
+            let pages = chunk_bytes.div_ceil(4096);
+            let staging_phys = unsafe { alloc_dma_pages(pages) }.ok_or(DriverError::OutOfMemory)?;
+            let staging_virt = unsafe { phys_to_virt(staging_phys) } as *mut u8;
+            let sectors = chunk_bytes / 512;
+
+            unsafe {
+                core::ptr::copy_nonoverlapping(buf.as_ptr().add(done), staging_virt, chunk_bytes);
+            }
+        // Build PRDT and WRITE DMA EXT command (FUA) for this chunk
+        let prdt = [PrdtEntry::new(staging_phys, chunk_bytes as u32, true)];
+        let fis = build_write_dma_ext_fis(lba_cur, sectors as u16, true);
+
         self.execute_command(fis, &prdt, true)?;
-        
+
+        unsafe { free_dma_pages(staging_phys, pages) };
+        done += chunk_bytes;
+        lba_cur += sectors as u64;
+        }
         Ok(count)
     }
     
