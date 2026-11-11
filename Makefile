@@ -176,6 +176,15 @@ target/user-mkpasswd.elf: NBD/mkpasswd.c build/anchor.c | $(MLIBC_LIB)/libc.a bu
 	    NBD/mkpasswd.c build/anchor.c \
 	    $(MLIBC_LIB)/crt1.o $(MLIBC_LIB)/libc.a $(MLIBC_LINK)
 
+# TEMP curses self-check: minimal libcurses text/ACS stages, to bisect which
+# TUI layer drops characters (see NBD/curstest.c). Revert with the TEMP
+# wiring in NBD/init.c when the TUI renders.
+target/user-curstest.elf: NBD/curstest.c build/anchor.c | $(MLIBC_LIB)/libc.a build/.mlibc.stamp build/.netbsd-curses.stamp
+	$(MLIBC_CC) -isystem $(SYSROOT_USR)/include -isystem $(MLIBC_HDRS) -o $@ \
+	    NBD/curstest.c build/anchor.c \
+	    -Wl,--start-group $(MLIBC_LIB)/libcurses.a $(MLIBC_LIB)/libterminfo.a -Wl,--end-group \
+	    $(MLIBC_LIB)/crt1.o $(MLIBC_LIB)/libc.a $(MLIBC_LINK)
+
 # The TUI installer: bsddialog over netbsd-curses, the first consumer of the
 # TUI stack the ports build. It writes /etc, which -- with the disk mounted
 # over / by the default boot -- is the install. The archives go before
@@ -247,6 +256,7 @@ fbterm-run: build/.fbterm.stamp   # bisecting against a kernel-console-only boot
 C_PROGRAMS := target/user-init.elf target/user-getty.elf \
               target/user-mkpasswd.elf target/user-lwipd.elf \
               target/user-eventfdtest.elf target/user-drmtest.elf \
+              target/user-curstest.elf \
               target/user-installer.elf
 user-bins: $(PORT_STAMPS) $(C_PROGRAMS)
 	cd NBD && CARGO_TARGET_DIR="$(CURDIR)/target/user" cargo build --release --target x86_64-unknown-none --examples --bins
