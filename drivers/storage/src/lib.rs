@@ -46,13 +46,18 @@ pub fn init() {
             pci_dev.class_code, pci_dev.subclass, pci_dev.prog_if,
             pci_dev.bar.get(5)
         );
-        if pci_dev.prog_if == 0x01 { // AHCI 1.0+
+        // prog_if 0x01 is AHCI 1.0, 0x02 is "AHCI 1.1 and above" -- QEMU's
+        // ICH9 (8086:2922) reports 0x02, real 1.0-era controllers report
+        // 0x01. Anything else in this class is not AHCI and is skipped out
+        // loud, so a mismatch shows up in the boot log instead of a silent
+        // no-disk mount failure.
+        if pci_dev.prog_if == 0x01 || pci_dev.prog_if == 0x02 { // AHCI
             match AhciController::new(pci_dev) {
                 Ok(controller) => {
                     driver_common::kinfo!("storage: AhciController::new OK");
                     let controller_arc = Arc::new(controller);
                     *AHCI_CONTROLLER.lock() = Some(controller_arc.clone());
-                    
+
                     // Initialize ports and register block devices
                     if let Err(e) = register_ports(&controller_arc) {
                         driver_common::kerror!("storage: register_ports failed: {:?}", e);
@@ -63,6 +68,12 @@ pub fn init() {
                     driver_common::kerror!("ahci: failed to initialize controller: {:?}", e);
                 }
             }
+        } else {
+            driver_common::kinfo!(
+                "storage: skipping {:02x}:{:02x}.{:x} [{:04x}:{:04x}] -- prog_if={:02x} is not AHCI",
+                pci_dev.addr.0, pci_dev.addr.1, pci_dev.addr.2,
+                pci_dev.vendor_id, pci_dev.device_id, pci_dev.prog_if
+            );
         }
     }
 }
