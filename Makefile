@@ -111,7 +111,7 @@ target/rootfs.tar: user-bins
 	@python3 tools/gen-rootfs.py
 
 # The ext2 boot disk, for the disk-root boot path. When the kernel is booted
-# with `root=ext2` (grub.cfg's second menu entry), ext2 mounts over / and this
+# with `root=ext2` (grub.cfg's menu entry), ext2 mounts over / and this
 # is what actually runs: the tar shadows behind it for every exec, a
 # boot-spawn included. Leaving it out of the build meant a disk older than
 # the source kept answering execve -- the cleaned-up boot disk still ran a
