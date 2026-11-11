@@ -287,6 +287,81 @@ int main(void)
 	}
 	bsddialog_initconf(&conf);
 	conf.title = "Samsara Installer";
+	// Dashed borders drawn with plain "|", "-", "+" characters, the way
+	// the classic installers drew their boxes. bsddialog's default is
+	// line-drawing characters through curses' ACS, which depends on the
+	// terminal font carrying the box-drawing block; ASCII is honest ink
+	// on every terminal this system talks to.
+	conf.ascii_lines = true;
+	// Repaint the dialog's area with the screen colour when it closes,
+	// so consecutive dialogs do not leave each other behind.
+	conf.clear = true;
+
+	// The auto-detected theme is not trustworthy on a terminal whose
+	// colour support curses may or may not report, and its failure mode
+	// is a button drawn black on black. Set the colours the same way the
+	// classic installers had them: blue screen, silver dialog, buttons
+	// as <Ok> with the shortcut letter in red.
+	struct bsddialog_theme t;
+	bsddialog_get_theme(&t);
+	t.screen.color = bsddialog_color(BSDDIALOG_CYAN, BSDDIALOG_BLUE, 0);
+	t.dialog.color = bsddialog_color(BSDDIALOG_BLACK, BSDDIALOG_WHITE, 0);
+	t.dialog.titlecolor =
+	    bsddialog_color(BSDDIALOG_BLUE, BSDDIALOG_WHITE, BSDDIALOG_BOLD);
+	t.dialog.lineraisecolor =
+	    bsddialog_color(BSDDIALOG_BLACK, BSDDIALOG_WHITE, 0);
+	t.dialog.linelowercolor =
+	    bsddialog_color(BSDDIALOG_BLACK, BSDDIALOG_WHITE, 0);
+	t.dialog.bottomtitlecolor =
+	    bsddialog_color(BSDDIALOG_BLUE, BSDDIALOG_WHITE, BSDDIALOG_BOLD);
+	t.dialog.arrowcolor = bsddialog_color(BSDDIALOG_BLUE, BSDDIALOG_WHITE, 0);
+	t.menu.f_prefixcolor =
+	    bsddialog_color(BSDDIALOG_BLACK, BSDDIALOG_WHITE, 0);
+	t.menu.prefixcolor = bsddialog_color(BSDDIALOG_BLACK, BSDDIALOG_WHITE, 0);
+	t.menu.f_selectorcolor =
+	    bsddialog_color(BSDDIALOG_WHITE, BSDDIALOG_BLUE, 0);
+	t.menu.selectorcolor = bsddialog_color(BSDDIALOG_WHITE, BSDDIALOG_BLUE, 0);
+	t.menu.f_desccolor = bsddialog_color(BSDDIALOG_BLACK, BSDDIALOG_WHITE, 0);
+	t.menu.desccolor = bsddialog_color(BSDDIALOG_BLACK, BSDDIALOG_WHITE, 0);
+	t.menu.f_namecolor = bsddialog_color(BSDDIALOG_WHITE, BSDDIALOG_BLUE, 0);
+	t.menu.namecolor = bsddialog_color(BSDDIALOG_BLACK, BSDDIALOG_WHITE, 0);
+	t.menu.f_shortcutcolor =
+	    bsddialog_color(BSDDIALOG_RED, BSDDIALOG_BLUE, 0);
+	t.menu.shortcutcolor = bsddialog_color(BSDDIALOG_RED, BSDDIALOG_WHITE, 0);
+	t.menu.bottomdesccolor =
+	    bsddialog_color(BSDDIALOG_BLACK, BSDDIALOG_WHITE, 0);
+	t.menu.sepnamecolor = bsddialog_color(BSDDIALOG_RED, BSDDIALOG_WHITE, 0);
+	t.menu.sepdesccolor = bsddialog_color(BSDDIALOG_RED, BSDDIALOG_WHITE, 0);
+	t.form.f_fieldcolor =
+	    bsddialog_color(BSDDIALOG_WHITE, BSDDIALOG_BLUE, 0);
+	t.form.fieldcolor =
+	    bsddialog_color(BSDDIALOG_WHITE, BSDDIALOG_BLUE, BSDDIALOG_BOLD);
+	t.form.readonlycolor = bsddialog_color(BSDDIALOG_BLACK, BSDDIALOG_WHITE, 0);
+	t.form.bottomdesccolor =
+	    bsddialog_color(BSDDIALOG_WHITE, BSDDIALOG_BLUE, 0);
+	t.bar.f_color = bsddialog_color(BSDDIALOG_WHITE, BSDDIALOG_BLUE, 0);
+	t.bar.color = bsddialog_color(BSDDIALOG_WHITE, BSDDIALOG_BLUE, 0);
+	t.button.minmargin = 1;
+	t.button.maxmargin = 2;
+	t.button.leftdelim = '<';
+	t.button.rightdelim = '>';
+	t.button.f_delimcolor =
+	    bsddialog_color(BSDDIALOG_WHITE, BSDDIALOG_BLUE, 0);
+	t.button.delimcolor = bsddialog_color(BSDDIALOG_BLACK, BSDDIALOG_WHITE, 0);
+	t.button.f_color = bsddialog_color(BSDDIALOG_WHITE, BSDDIALOG_BLUE, 0);
+	t.button.color = bsddialog_color(BSDDIALOG_BLACK, BSDDIALOG_WHITE, 0);
+	t.button.f_shortcutcolor =
+	    bsddialog_color(BSDDIALOG_RED, BSDDIALOG_BLUE, BSDDIALOG_BOLD);
+	t.button.shortcutcolor =
+	    bsddialog_color(BSDDIALOG_RED, BSDDIALOG_WHITE, BSDDIALOG_BOLD);
+	t.spinbox.f_color = bsddialog_color(BSDDIALOG_WHITE, BSDDIALOG_BLUE, 0);
+	t.spinbox.color = bsddialog_color(BSDDIALOG_BLACK, BSDDIALOG_WHITE, 0);
+	bsddialog_set_theme(&t);
+	// The top bar: program name on row 0 and a dashed rule across the
+	// screen, the banner the classic installers sat their dialogs under.
+	// It is drawn once on the screen background and survives every
+	// dialog that follows, none of which reach row 0.
+	bsddialog_backtitle(&conf, "Samsara Installer");
 
 	bsddialog_msgbox(&conf,
 	    "Welcome to the Samsara installer.\n\n"

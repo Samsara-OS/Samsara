@@ -338,7 +338,7 @@ impl PtyMaster {
         drop(output);
         // TEMP-DEBUG: ground truth on what the terminal (fbterm) takes.
         if n > 0 {
-            let m = core::cmp::min(n, 28);
+            let m = core::cmp::min(n, 256);
             driver_common::kdebug!("ptym: read {}B first{:?}", n, &buf[..m]);
         }
         // Whatever was just taken is room a blocked writer can use.
@@ -466,7 +466,7 @@ impl PtySlave {
         }
         // TEMP-DEBUG: ground truth on what the program on the slave sends.
         {
-            let n = core::cmp::min(buf.len(), 28);
+            let n = core::cmp::min(buf.len(), 256);
             driver_common::kdebug!(
                 "ptys: write {}B first{:?} last{:?}",
                 buf.len(),
