@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 #include <bsddialog.h>
+#include <bsddialog_theme.h>
 
 // The alphabet crypt(3)'s base64 encoding uses, and therefore the only
 // characters a salt may contain. (The same table mkpasswd carries; the two
