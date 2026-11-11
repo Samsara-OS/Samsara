@@ -27,6 +27,12 @@ extern char** environ;
 
 static int failures;
 
+// Setup gate: a disk without the installer's /etc/setup-done marker is an
+// unconfigured disk. No default account is written on one, and the installer
+// owns the terminal before the first login prompt (see supervise). Once the
+// marker is on the disk, boots go straight to the login.
+static int setup_mode;
+
 // --- configuration --------------------------------------------------------------
 
 #define MAX_SERVICES 8
@@ -215,7 +221,11 @@ static void mkdirs(void) {
 static void files(void) {
     write_file("/etc/motd", cfg.motd, strlen(cfg.motd), 0644);
     write_file("/etc/keymap.conf", cfg.keymap, strlen(cfg.keymap), 0644);
-    passwd_file();
+    // In setup mode the account is the installer's to write; a default
+    // root/root line here would defeat the point of choosing one. The
+    // default goes in place only if the installer ends without applying.
+    if (!setup_mode)
+        passwd_file();
     write_file("/etc/group", group, sizeof(group) - 1, 0644);
     write_file("/etc/os-release", os_release, sizeof(os_release) - 1, 0644);
     write_file("/usr/lib/os-release", os_release, sizeof(os_release) - 1, 0644);
@@ -362,6 +372,13 @@ static void supervise(void) {
     if (fbterm_pid == 0) {
         start_fbterm();
     }
+
+    // Setup mode: the installer is the first program of the chain, spawned
+    // exactly like the getty below -- same fds, same console pty -- so the
+    // dialogs draw on fbterm just as the prompt does. When it is done, the
+    // loop falls through to the getty chain for the rest of the boot.
+    const char* first_program = setup_mode ? "/bin/installer" : NULL;
+
     for (;;) {
         if (fbterm_dead) {
             start_fbterm();
@@ -375,6 +392,12 @@ static void supervise(void) {
             continue;
         }
         if (pid == 0) {
+            if (first_program) {
+                char* argv[] = {(char*)first_program, NULL};
+                execve(first_program, argv, environ);
+                fprintf(stderr, "init: %s: %s\n", first_program, strerror(errno));
+                _exit(1);
+            }
             login();
             // login() does not return unless execve failed, in which case it
             // has already said so; this child is done either way.
@@ -404,6 +427,19 @@ static void supervise(void) {
                 continue;
             }
             if (r == pid) {
+                if (first_program) {
+                    // The installer had its turn. It left /etc/setup-done
+                    // when it applied; without a marker the default account
+                    // goes in place, so this boot still ends at a working
+                    // prompt -- and the next one starts with the installer
+                    // again, since setup is not done.
+                    if (access("/etc/setup-done", F_OK) != 0) {
+                        fprintf(stderr, "init: installer did not apply; "
+                            "the default root account is in place\n");
+                        passwd_file();
+                    }
+                    first_program = NULL;
+                }
                 // The getty chain ended: logout, a killed shell, EOF. A new
                 // prompt is the whole answer, so the outer loop forks one.
                 break;
@@ -416,6 +452,10 @@ static void supervise(void) {
 int main(void) {
     // The configuration first: everything below writes or starts what it names.
     read_config(CONF_PATH);
+
+    // The setup gate, before anything writes: the installer's marker on the
+    // disk is what separates an unconfigured machine from a set-up one.
+    setup_mode = (access("/etc/setup-done", F_OK) != 0);
 
     mkdirs();
     files();

@@ -3,12 +3,13 @@
 
 // The Samsara TUI installer.
 //
-// A bsddialog front end for the system's configuration: the root password,
-// the keyboard layout, the message of the day. It writes /etc, and since the
-// machine now boots with `root=ext2` -- the first ext2-bearing block device
-// mounted over / -- every one of those writes lands on the disk. That is the
-// install: run this on a freshly provisioned disk image and the machine is
-// set up.
+// A bsddialog front end for the system's configuration: the login account
+// (name and password), the keyboard layout, the message of the day. It writes
+// /etc, and since the machine now boots with `root=ext2` -- the first ext2-
+// bearing block device mounted over / -- every one of those writes lands on
+// the disk. That is the install: run this on a freshly provisioned disk image
+// and the machine is set up. It runs before the first login prompt, and again
+// on every boot until it has applied an account and left /etc/setup-done.
 //
 // The dialogs are bsddialog (NBD/coresoftware/bsddialog) over netbsd-curses
 // (NBD/coresoftware/netbsd-curses), which is the whole point: this program is
@@ -37,13 +38,33 @@ static const char B64[] =
 
 static struct bsddialog_conf conf;
 
+// A login name: non-empty, at most 31 characters, and made of the characters
+// getpwnam and the shell both survive -- a letter or underscore first, then
+// letters, digits, underscores, hyphens. This is not a law of the passwd
+// format; it is the intersection of what every consumer of the name assumes.
+static bool name_ok(const char *name)
+{
+	if (name[0] == '\0')
+		return false;
+	if (!((name[0] >= 'a' && name[0] <= 'z') ||
+	      (name[0] >= 'A' && name[0] <= 'Z') || name[0] == '_'))
+		return false;
+	for (const char *p = name; *p != '\0'; p++) {
+		if (!(( *p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+		      (*p >= '0' && *p <= '9') || *p == '_' || *p == '-'))
+			return false;
+	}
+	return true;
+}
+
 // One menu row: a name, a description, and where the cursor lands.
 static bool main_menu(int *choice)
 {
 	struct bsddialog_menuitem items[] = {
 		{ .prefix = "", .on = false, .depth = 0,
-		  .name = "password", .desc = "Set the root password",
-		  .bottomdesc = "Hashed with SHA-512-crypt and written to /etc/passwd." },
+		  .name = "account", .desc = "Set the username and password",
+		  .bottomdesc = "The account is named here and its password is "
+		      "hashed (SHA-512-crypt) into /etc/passwd." },
 		{ .prefix = "", .on = false, .depth = 0,
 		  .name = "keymap", .desc = "Set the keyboard layout",
 		  .bottomdesc = "Written to /etc/keymap.conf; inputd reads it at startup." },
@@ -67,45 +88,68 @@ static bool main_menu(int *choice)
 	return true;
 }
 
-// The root password: asked twice, hidden, hashed here. Returns the hash in a
-// static buffer, or NULL when the user backed out or the two did not match.
-static const char *ask_password(void)
+// The account: a name, a password asked twice, hashed here. Returns the hash
+// in a static buffer and the name in `user_out`, or NULL when the user backed
+// out or the form did not validate. The account keeps uid 0 and the home
+// /root -- it is the machine's administrator account, merely named; the home
+// directory story is one less thing a first boot can get wrong.
+static const char *ask_account(char *user_out, size_t user_len)
 {
 	static char hash_out[256];
+	static char user[32];
 	static char first[MAX_PASSWORD];
 	static char second[MAX_PASSWORD];
-	struct bsddialog_formitem fields[2];
+	struct bsddialog_formitem fields[3];
 	int focus = 0;
 
 	memset(fields, 0, sizeof(fields));
+	memset(user, 0, sizeof(user));
 	memset(first, 0, sizeof(first));
 	memset(second, 0, sizeof(second));
 
-	fields[0].label = "Password:";
-	fields[0].ylabel = 1;
+	// The label and field rows follow the bsddialog form example: one row
+	// per item, the form as tall as the items.
+	fields[0].label = "Username:";
+	fields[0].ylabel = 0;
 	fields[0].xlabel = 1;
-	fields[0].yfield = 1;
+	fields[0].yfield = 0;
 	fields[0].xfield = 12;
 	fields[0].fieldlen = 24;
-	fields[0].maxvaluelen = MAX_PASSWORD - 1;
-	fields[0].value = first;
-	fields[0].flags = BSDDIALOG_FIELDHIDDEN;
+	fields[0].maxvaluelen = sizeof(user) - 1;
+	fields[0].value = user;
 
-	fields[1].label = "Confirm:";
-	fields[1].ylabel = 3;
+	fields[1].label = "Password:";
+	fields[1].ylabel = 1;
 	fields[1].xlabel = 1;
-	fields[1].yfield = 3;
+	fields[1].yfield = 1;
 	fields[1].xfield = 12;
 	fields[1].fieldlen = 24;
 	fields[1].maxvaluelen = MAX_PASSWORD - 1;
-	fields[1].value = second;
+	fields[1].value = first;
 	fields[1].flags = BSDDIALOG_FIELDHIDDEN;
 
-	int ret = bsddialog_form(&conf, "New root password", 9, 50, 2, 2,
+	fields[2].label = "Confirm:";
+	fields[2].ylabel = 2;
+	fields[2].xlabel = 1;
+	fields[2].yfield = 2;
+	fields[2].xfield = 12;
+	fields[2].fieldlen = 24;
+	fields[2].maxvaluelen = MAX_PASSWORD - 1;
+	fields[2].value = second;
+	fields[2].flags = BSDDIALOG_FIELDHIDDEN;
+
+	int ret = bsddialog_form(&conf, "New account", 11, 50, 3, 3,
 	    fields, &focus);
 	if (ret != BSDDIALOG_OK)
 		return NULL;
 
+	if (!name_ok(user)) {
+		bsddialog_msgbox(&conf,
+		    "The username is empty or has a character that is not\n"
+		    "a letter, digit, underscore, or hyphen -- nothing changed.",
+		    7, 54);
+		return NULL;
+	}
 	if (first[0] == '\0') {
 		bsddialog_msgbox(&conf, "The password is empty -- nothing changed.",
 		    5, 45);
@@ -141,12 +185,16 @@ static const char *ask_password(void)
 		return NULL;
 	}
 	snprintf(hash_out, sizeof(hash_out), "%s", hash);
+	snprintf(user_out, user_len, "%s", user);
 
 	// The answers are not going anywhere from here, but the buffers they
 	// sat in leave memory cleaner without them. explicit_bzero(3) is not
 	// in mlibc, so the clearing is done the way it would be implemented:
 	// through a volatile pointer the compiler may not optimize away.
-	volatile unsigned char *clear = (volatile unsigned char *)first;
+	volatile unsigned char *clear = (volatile unsigned char *)user;
+	for (size_t i = 0; i < sizeof(user); i++)
+		clear[i] = 0;
+	clear = (volatile unsigned char *)first;
 	for (size_t i = 0; i < sizeof(first); i++)
 		clear[i] = 0;
 	clear = (volatile unsigned char *)second;
@@ -242,14 +290,18 @@ int main(void)
 
 	bsddialog_msgbox(&conf,
 	    "Welcome to the Samsara installer.\n\n"
-	    "This configures the running system: the root password, the\n"
-	    "keyboard layout, the message of the day. The machine booted\n"
-	    "with the disk mounted over /, so applying writes it to disk.\n\n"
+	    "This is a first boot on an unconfigured disk. Name the\n"
+	    "account you will log in with, set its password, and set\n"
+	    "the keyboard layout and message of the day. The machine\n"
+	    "booted with the disk mounted over /, so applying writes\n"
+	    "it to disk.\n\n"
 	    "Nothing is written until you choose Apply.",
-	    13, 60);
+	    15, 60);
 
-	// What has been set since the last Apply, applied as one batch.
+	// What has been set since the last Apply, applied as one batch. The
+	// account name starts at the machine's own: root, until it is named.
 	const char *hash = NULL;
+	char username[32] = "root";
 	const char *keymap = NULL;
 	const char *motd = NULL;
 
@@ -259,7 +311,7 @@ int main(void)
 			break;  // Esc / Cancel quits the installer.
 
 		if (choice == 0) {
-			hash = ask_password();
+			hash = ask_account(username, sizeof(username));
 		} else if (choice == 1) {
 			keymap = ask_keymap();
 		} else if (choice == 2) {
@@ -276,28 +328,34 @@ int main(void)
 			char summary[512];
 			snprintf(summary, sizeof(summary),
 			    "Write the configuration to /etc?\n\n"
-			    "  root password: %s\n"
+			    "  account: %s\n"
+			    "  password: %s\n"
 			    "  keyboard layout: %s\n"
 			    "  message of the day: %s\n",
+			    username,
 			    hash ? "set" : "(unchanged)",
 			    keymap ? keymap : "(unchanged)",
 			    motd ? "set" : "(unchanged)");
-			if (bsddialog_yesno(&conf, summary, 11, 50)
+			if (bsddialog_yesno(&conf, summary, 12, 50)
 			    != BSDDIALOG_YES)
 				continue;
 
 			bsddialog_infobox(&conf, "Writing...", 4, 24);
 
 			// The password line, in the format init writes and getty
-			// reads: one root account whose shell is the configured
-			// one, and the nobody account after it.
+			// reads: the named account with uid 0 and the home /root,
+			// and the nobody account after it.
 			if (hash) {
 				char passwd[512];
 				snprintf(passwd, sizeof(passwd),
-				    "root:%s:0:0:root:/root:/bin/bash\n"
+				    "%s:%s:0:0:%s:/root:/bin/bash\n"
 				    "nobody:x:65534:65534:nobody:/nonexistent:/bin/false\n",
-				    hash);
+				    username, hash, username);
 				write_file("/etc/passwd", passwd);
+
+				// The setup marker: init runs this installer again
+				// at the next boot until the file is on the disk.
+				write_file("/etc/setup-done", "applied\n");
 			}
 			if (keymap) {
 				char line[32];
