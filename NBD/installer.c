@@ -395,8 +395,10 @@ int main(void)
 		    "it to disk.\n\n"
 		    "Nothing is written until you choose Apply.", head);
 		int mret = bsddialog_msgbox(&conf, text, 15, 60);
-	if (mret == BSDDIALOG_ERROR)
-		fprintf(stderr, "installer: msgbox: %s\n", bsddialog_geterror());
+		if (mret == BSDDIALOG_ERROR)
+			fprintf(stderr, "installer: msgbox: %s\n",
+			    bsddialog_geterror());
+	}
 
 	// What has been set since the last Apply, applied as one batch. The
 	// account name starts at the machine's own: root, until it is named.
