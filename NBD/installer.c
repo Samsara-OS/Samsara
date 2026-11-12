@@ -384,16 +384,17 @@ int main(void)
 		else
 			snprintf(head, sizeof(head), "ws errno=%d curses=%dx%d\n\n",
 			    errno, LINES, COLS);
-		int mret = bsddialog_msgbox(&conf,
-		    head
+		char text[1024];
+		snprintf(text, sizeof(text),
+		    "%s"
 		    "Welcome to the Samsara installer.\n\n"
-	    "This is a first boot on an unconfigured disk. Name the\n"
-	    "account you will log in with, set its password, and set\n"
-	    "the keyboard layout and message of the day. The machine\n"
-	    "booted with the disk mounted over /, so applying writes\n"
-	    "it to disk.\n\n"
-	    "Nothing is written until you choose Apply.",
-	    15, 60);
+		    "This is a first boot on an unconfigured disk. Name the\n"
+		    "account you will log in with, set its password, and set\n"
+		    "the keyboard layout and message of the day. The machine\n"
+		    "booted with the disk mounted over /, so applying writes\n"
+		    "it to disk.\n\n"
+		    "Nothing is written until you choose Apply.", head);
+		int mret = bsddialog_msgbox(&conf, text, 15, 60);
 	if (mret == BSDDIALOG_ERROR)
 		fprintf(stderr, "installer: msgbox: %s\n", bsddialog_geterror());
 
