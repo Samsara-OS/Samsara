@@ -26,6 +26,10 @@
 #include <bsddialog.h>
 #include <bsddialog_theme.h>
 
+// TEMP-DEBUG: ground truth on what curses believes the screen to be.
+#include <termios.h>
+#include <sys/ioctl.h>
+
 // The alphabet crypt(3)'s base64 encoding uses, and therefore the only
 // characters a salt may contain. (The same table mkpasswd carries; the two
 // programs hash the same field of the same file.)
@@ -365,6 +369,19 @@ int main(void)
 	// It is drawn once on the screen background and survives every
 	// dialog that follows, none of which reach row 0.
 	bsddialog_backtitle(&conf, "Samsara Installer");
+
+	// TEMP-DEBUG: where curses thinks the screen is, and the raw pty
+	// answer beside it.
+	{
+		struct winsize ws;
+		fprintf(stderr, "installer: curses screen %dx%d\n", LINES, COLS);
+		if (ioctl(0, TIOCGWINSZ, &ws) == 0)
+			fprintf(stderr, "installer: pty winsize %ux%u\n",
+			    ws.ws_row, ws.ws_col);
+		else
+			fprintf(stderr, "installer: pty winsize errno %d\n",
+			    errno);
+	}
 
 	int mret = bsddialog_msgbox(&conf,
 	    "Welcome to the Samsara installer.\n\n"

@@ -1,0 +1,82 @@
+diff --git a/libcurses/resize.c b/libcurses/resize.c
+index 4a9431e..e3602d2 100644
+--- a/libcurses/resize.c
++++ b/libcurses/resize.c
+@@ -250,10 +250,15 @@ __resizewin(WINDOW *win, int nlines, int ncols)
+ 	__LINE			*lp, *olp, **newlines, *newlspace;
+ 	__LDATA			*sp;
+ 	__LDATA			*newwspace;
++	__LDATA			*oldcells;
+ 	int			 i, j;
+ 	int			 y, x;
++	int			 omaxy, omaxx;
+ 	WINDOW			*swin;
+ 
++	oldcells = NULL;
++	omaxy = omaxx = 0;
++
+ #ifdef	DEBUG
+ 	__CTRACE(__CTRACE_WINDOW, "resize: (%p, %d, %d)\n", win, nlines, ncols);
+ 	__CTRACE(__CTRACE_WINDOW, "resize: win->wattr = %08x\n", win->wattr);
+@@ -274,6 +279,29 @@ __resizewin(WINDOW *win, int nlines, int ncols)
+ 	__cursesi_win_free_nsp(win);
+ #endif
+ 
++	/*
++	 * Samsara: preserve the cell contents across the reallocation.
++	 * Upstream zots the whole window here -- every cell blanked with
++	 * attr 0, not the window background -- on the theory that "the
++	 * client will redraw the window anyway". Some clients do not:
++	 * bsddialog grows its text pad with wresize while the text is
++	 * still being written into it, and resizes its dialog window
++	 * after painting the background, so the zot erased both the text
++	 * and the background colour. Growing a window now keeps what was
++	 * in it, and the newly exposed cells take the window's own
++	 * background, which is what a caller that does not redraw needs
++	 * and what a caller that does redraw overwrites anyway.
++	 */
++	if (win->orig == NULL && nlines > 0 && ncols > 0 &&
++	    win->maxy > 0 && win->maxx > 0) {
++		omaxy = win->maxy;
++		omaxx = win->maxx;
++		oldcells = malloc(omaxy * omaxx * sizeof(*oldcells));
++		if (oldcells != NULL)
++			memcpy(oldcells, win->wspace,
++			    omaxy * omaxx * sizeof(*oldcells));
++	}
++
+ 	if (nlines <= 0 || ncols <= 0)
+ 		nlines = ncols = 0;
+ 	else {
+@@ -350,20 +378,29 @@ __resizewin(WINDOW *win, int nlines, int ncols)
+ 	for (i = 0; i < win->maxy; i++) {
+ 		lp = win->alines[i];
+ 		for (sp = lp->line, j = 0; j < win->maxx; j++, sp++) {
+-			sp->attr = 0;
++			if (oldcells != NULL && i < omaxy && j < omaxx) {
++				*sp = oldcells[i * omaxx + j];
++				continue;
++			}
++			/* Same fill werase() uses: the window's own
++			 * background character and attributes. */
++			sp->attr = win->battr & __ATTRIBUTES;
+ #ifndef HAVE_WCHAR
+ 			sp->ch = win->bch;
+ #else
+ 			sp->ch = (wchar_t)btowc((int)win->bch);
+ 			sp->nsp = NULL;
+-			if (_cursesi_copy_nsp(win->bnsp, sp) == ERR)
++			if (_cursesi_copy_nsp(win->bnsp, sp) == ERR) {
++				free(oldcells);
+ 				return ERR;
++			}
+ 			SET_WCOL(*sp, 1);
+ #endif /* HAVE_WCHAR */
+ 		}
+ 		lp->hash = __hash((char *)(void *)lp->line,
+ 				  (size_t)(ncols * __LDATASIZE));
+ 	}
++	free(oldcells);
+ 
+ #ifdef DEBUG
+ 	__CTRACE(__CTRACE_WINDOW, "resize: win->wattr = %08x\n", win->wattr);
