@@ -274,6 +274,19 @@ pub fn init() {
     }
 }
 
+/// Set the window size of the boot console's pty (pair 0).
+///
+/// The pty driver cannot see the framebuffer, and the console device stops
+/// answering for the real geometry once the kernel hands the display over --
+/// after that its fallback (24x80) is all anyone can copy. So the kernel
+/// calls this while the console is still attached, and every program that
+/// reads the size from its terminal sees the screen it is on.
+pub fn set_boot_winsize(ws: Winsize) {
+    if let Some(slave) = get_slave(0) {
+        slave.set_winsize(ws);
+    }
+}
+
 pub fn allocate() -> DriverResult<(Arc<PtyMaster>, Arc<PtySlave>)> {
     PTY_MANAGER.lock().as_mut().unwrap().allocate()
 }

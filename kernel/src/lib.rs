@@ -135,6 +135,9 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
 
     // ---- character devices (PTY) --------------------------------------------
     drivers::pty::init();
+    // The boot pty gets the real screen geometry while the console can still
+    // answer for it; the pty driver itself cannot see the framebuffer.
+    crate::drivers::pty::set_boot_winsize(crate::console::winsize());
 
     // ---- persistent filesystem (ext2) ---------------------------------------
     // RAMFS FIRST. The session root is the unpacked rootfs module, and it
