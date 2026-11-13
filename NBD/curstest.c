@@ -55,7 +55,9 @@ int main(void)
 		    "booted with the disk mounted over /, so applying writes\n"
 		    "it to disk.\n\n"
 		    "Nothing is written until you choose Apply.");
-		bsddialog_msgbox(&conf, text, 15, 60);
+		int mret = bsddialog_msgbox(&conf, text, 15, 60);
+		fprintf(stderr, "STAGE msgbox ret=%d err=%s\n", mret,
+		    mret == BSDDIALOG_ERROR ? bsddialog_geterror() : "-");
 	}
 	fprintf(stderr, "STAGE msgbox-done\n");
 	napms(400);
