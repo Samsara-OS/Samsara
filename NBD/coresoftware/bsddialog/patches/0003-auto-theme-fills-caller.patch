@@ -1,0 +1,38 @@
+diff --git a/lib/theme_file.c b/lib/theme_file.c
+index b47a2b1..ace5d58 100644
+--- a/lib/theme_file.c
++++ b/lib/theme_file.c
+@@ -306,6 +306,14 @@ int bsddialog_load_theme(const char *file, struct bsddialog_theme *loaded)
+ 	return (BSDDIALOG_OK);
+ }
+ 
++/*
++ * Samsara: fill *theme, not only the global. bsddialog_init() copies the
++ * struct this function receives over the global theme, so leaving it
++ * untouched (as set_default_theme does) splatters stack garbage over the
++ * theme: background characters, margins and colours all become random
++ * memory, and with a garbage screen colour's low byte the screen blanks
++ * are drawn as arbitrary characters.
++ */
+ int bsddialog_get_auto_theme(struct bsddialog_theme *theme)
+ {
+ 	char *env, path[PATH_MAX];
+@@ -326,12 +334,14 @@ int bsddialog_get_auto_theme(struct bsddialog_theme *theme)
+ 	/* $NO_COLOR */
+ 	env = getenv("NO_COLOR");
+ 	if (env != NULL && env[0] != '\0')
+-		return(bsddialog_set_default_theme(BSDDIALOG_THEME_BLACKWHITE));
++		return (bsddialog_get_default_theme(
++		    BSDDIALOG_THEME_BLACKWHITE, theme));
+ 
+ 	/* Default theme */
+ 	if (bsddialog_hascolors())
+-		return (bsddialog_set_default_theme(BSDDIALOG_THEME_FLAT));
++		return (bsddialog_get_default_theme(BSDDIALOG_THEME_FLAT,
++		    theme));
+ 	else
+-		return (bsddialog_set_default_theme(
+-		    BSDDIALOG_THEME_BLACKWHITE));
++		return (bsddialog_get_default_theme(BSDDIALOG_THEME_BLACKWHITE,
++		    theme));
+ }
