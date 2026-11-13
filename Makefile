@@ -180,10 +180,10 @@ target/user-mkpasswd.elf: NBD/mkpasswd.c build/anchor.c | $(MLIBC_LIB)/libc.a bu
 # TUI layer drops characters (see NBD/curstest.c). Revert with the TEMP
 # wiring in NBD/init.c when the TUI renders.
 target/user-curstest.elf: NBD/curstest.c build/anchor.c \
-        $(MLIBC_LIB)/libcurses.a $(MLIBC_LIB)/libterminfo.a \
-        | $(MLIBC_LIB)/libc.a build/.mlibc.stamp build/.netbsd-curses.stamp
+        $(MLIBC_LIB)/libbsddialog.a $(MLIBC_LIB)/libcurses.a $(MLIBC_LIB)/libterminfo.a \
+        | $(MLIBC_LIB)/libc.a build/.mlibc.stamp build/.bsddialog.stamp
 	$(MLIBC_CC) -isystem $(SYSROOT_USR)/include -isystem $(MLIBC_HDRS) -o $@ \
-	    NBD/curstest.c build/anchor.c \
+	    NBD/curstest.c build/anchor.c $(MLIBC_LIB)/libbsddialog.a \
 	    -Wl,--start-group $(MLIBC_LIB)/libcurses.a $(MLIBC_LIB)/libterminfo.a -Wl,--end-group \
 	    $(MLIBC_LIB)/crt1.o $(MLIBC_LIB)/libc.a $(MLIBC_LINK)
 
