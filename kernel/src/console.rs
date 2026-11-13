@@ -9,8 +9,12 @@ use crate::sync::Spinlock;
 const GLYPH_W: usize = 8;
 const GLYPH_H: usize = 8;
 const FONT_SCALE_X: usize = 1;
-const FONT_SCALE_Y: usize = 1;
-const LINE_GAP: usize = 4;
+// Cells are 8x16, the same geometry the terminal emulator draws once it
+// takes the display: a doubled glyph fills the cell with no gap line. A
+// console geometry that disagreed with the emulator's made every program
+// that reads the size from its terminal centre against the wrong screen.
+const FONT_SCALE_Y: usize = 2;
+const LINE_GAP: usize = 0;
 const GLYPH_OFFSET_Y: usize = LINE_GAP / 2;
 pub const FONT_W: usize = GLYPH_W * FONT_SCALE_X;
 pub const FONT_H: usize = GLYPH_H * FONT_SCALE_Y + LINE_GAP;
