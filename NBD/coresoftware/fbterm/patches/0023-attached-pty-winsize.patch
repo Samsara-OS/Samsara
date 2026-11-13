@@ -1,0 +1,19 @@
+diff --git a/src/lib/shell.cpp b/src/lib/shell.cpp
+index c0bd6f1..6fdbdd7 100644
+--- a/src/lib/shell.cpp
++++ b/src/lib/shell.cpp
+@@ -95,6 +95,14 @@ void Shell::createShellProcess(s8 **command)
+ 	if (attach >= 0) {
+ 		setFd(attach);
+ 		setCodec("UTF-8", localCodec());
++		/* Samsara: size the attached pty to the real screen. The
++		 * console pty this program was handed has a window size of
++		 * nobody's choosing, and programs read the size from the
++		 * terminal: curses centred its dialogs against a fraction of
++		 * this screen because the pty said whatever the driver
++		 * defaults to. A forked shell's pty is sized just below; the
++		 * attached one is entitled to the same answer. */
++		resize(screen->cols(), screen->rows());
+ 		return;
+ 	}
+ 

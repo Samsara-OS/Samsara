@@ -1,0 +1,30 @@
+diff --git a/lib/lib_util.c b/lib/lib_util.c
+index f042a28..3953d64 100644
+--- a/lib/lib_util.c
++++ b/lib/lib_util.c
+@@ -1197,6 +1197,25 @@ print_textpad(struct bsddialog_conf *conf, WINDOW *pad, const char *text)
+ 	getmaxyx(pad, rows, cols);
+ 	tablen = (conf->text.tablen == 0) ? TABSIZE : (int)conf->text.tablen;
+ 
++	/* Samsara: grow the pad to the text's line count before printing
++	 * into it. The pad starts one row tall and used to be grown line
++	 * by line while the text was being written into it, and a resize
++	 * that arrives mid-print is a bad neighbour to the window's own
++	 * contents: growing to the full height first means the printing
++	 * loop below never has to resize under its own ink. */
++	{
++		int needed = 1;
++		wchar_t *p = wtext;
++		while ((p = wcschr(p, L'\n')) != NULL) {
++			needed++;
++			p++;
++		}
++		if (needed > rows) {
++			rows = needed;
++			wresize(pad, rows, cols);
++		}
++	}
++
+ 	i = j = x = y = 0;
+ 	loop = true;
+ 	while (loop) {
