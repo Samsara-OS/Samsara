@@ -372,18 +372,22 @@ int main(void)
 	bsddialog_backtitle(&conf, "Samsara Installer");
 
 	// TEMP-DEBUG: the screen-size ground truth, painted into the first
-	// dialog so a screenshot reports it: the raw pty answer and the
-	// numbers curses is using for layout.
+	// dialog so a screenshot reports it: the raw pty answer, the curses
+	// globals, and the real stdscr geometry bsddialog lays out against.
 	{
 		struct winsize ws;
 		int ioctl_ok = ioctl(0, TIOCGWINSZ, &ws);
-		char head[128];
+		char head[160];
 		if (ioctl_ok == 0)
-			snprintf(head, sizeof(head), "ws=%ux%u curses=%dx%d\n\n",
-			    ws.ws_row, ws.ws_col, LINES, COLS);
+			snprintf(head, sizeof(head),
+			    "ws=%ux%u curses=%dx%d stdscr=%dx%d\n\n",
+			    ws.ws_row, ws.ws_col, LINES, COLS,
+			    getmaxy(stdscr), getmaxx(stdscr));
 		else
-			snprintf(head, sizeof(head), "ws errno=%d curses=%dx%d\n\n",
-			    errno, LINES, COLS);
+			snprintf(head, sizeof(head),
+			    "ws errno=%d curses=%dx%d stdscr=%dx%d\n\n",
+			    errno, LINES, COLS,
+			    getmaxy(stdscr), getmaxx(stdscr));
 		char text[1024];
 		snprintf(text, sizeof(text),
 		    "%s"
