@@ -19,6 +19,8 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <signal.h>
+#include <sys/ioctl.h>
+#include <termios.h>
 #include <unistd.h>
 
 // mlibc's own `environ`, which it points straight at the kernel's envp rather
@@ -316,6 +318,26 @@ static void on_sigwinch(int sig) {
     sigwinch_pending = 1;
 }
 
+// The console pty is born with the driver's default window size, and the
+// real geometry lives with the console device, which knows the framebuffer.
+// Programs read the size from their terminal: curses centred its dialogs
+// against a fraction of the screen when the pty said 24x80 and the display
+// was 48x128. Copy the console's answer onto the pty before anything that
+// asks runs, and fbterm's own resize later only confirms it.
+static void size_console_pty(void) {
+    int c = open("/dev/console", O_RDONLY);
+    if (c < 0) {
+        fprintf(stderr, "init: /dev/console: %s\n", strerror(errno));
+        return;
+    }
+    struct winsize ws;
+    if (ioctl(c, TIOCGWINSZ, &ws) == 0)
+        ioctl(0, TIOCSWINSZ, &ws);
+    else
+        fprintf(stderr, "init: console winsize: %s\n", strerror(errno));
+    close(c);
+}
+
 static void start_fbterm(void) {
     pid_t pid = fork();
     if (pid < 0) {
@@ -452,6 +474,9 @@ static void supervise(void) {
 int main(void) {
     // The configuration first: everything below writes or starts what it names.
     read_config(CONF_PATH);
+
+    // The real screen size onto the console pty, before any program asks.
+    size_console_pty();
 
     // The setup gate, before anything writes: the installer's marker on the
     // disk is what separates an unconfigured machine from a set-up one.
