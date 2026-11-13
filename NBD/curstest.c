@@ -44,7 +44,19 @@ int main(void)
 	fprintf(stderr, "STAGE backtitle-done\n");
 	napms(800);
 
-	bsddialog_msgbox(&conf, "PROBE-MSGBOX-TEXT", 0, 0);
+	{
+		char text[1024];
+		snprintf(text, sizeof(text),
+		    "ws=48x128 curses=48x128 stdscr=48x128\n\n"
+		    "Welcome to the Samsara installer.\n\n"
+		    "This is a first boot on an unconfigured disk. Name the\n"
+		    "account you will log in with, set its password, and set\n"
+		    "the keyboard layout and message of the day. The machine\n"
+		    "booted with the disk mounted over /, so applying writes\n"
+		    "it to disk.\n\n"
+		    "Nothing is written until you choose Apply.");
+		bsddialog_msgbox(&conf, text, 15, 60);
+	}
 	fprintf(stderr, "STAGE msgbox-done\n");
 	napms(400);
 
