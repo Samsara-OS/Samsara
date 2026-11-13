@@ -1,8 +1,19 @@
 diff --git a/src/lib/shell.cpp b/src/lib/shell.cpp
-index c0bd6f1..6fdbdd7 100644
+index c0bd6f1..e3a0600 100644
 --- a/src/lib/shell.cpp
 +++ b/src/lib/shell.cpp
-@@ -95,6 +95,14 @@ void Shell::createShellProcess(s8 **command)
+@@ -31,6 +31,10 @@
+ #include <sys/ioctl.h>
+ #include <sys/wait.h>
+ #include "shell.h"
++#include "../screen.h"
++
++// Same shorthand fbshell.cpp uses; here for the attach path below.
++#define screen (Screen::instance())
+ #include "../fbconfig.h"
+ 
+ void waitChildProcessExit(s32 pid)
+@@ -95,6 +99,14 @@ void Shell::createShellProcess(s8 **command)
  	if (attach >= 0) {
  		setFd(attach);
  		setCodec("UTF-8", localCodec());
