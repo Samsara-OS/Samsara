@@ -35,6 +35,9 @@ int main(void)
 	conf.clear = true;
 
 	bsddialog_get_theme(&t);
+	fprintf(stderr, "STAGE dims LINES=%d COLS=%d stdscr=%dx%d shadow=%ux%u\n",
+	    LINES, COLS, getmaxy(stdscr), getmaxx(stdscr), t.shadow.x,
+	    t.shadow.y);
 	t.screen.color = bsddialog_color(BSDDIALOG_CYAN, BSDDIALOG_BLUE, 0);
 	t.dialog.color = bsddialog_color(BSDDIALOG_BLACK, BSDDIALOG_WHITE, 0);
 	bsddialog_set_theme(&t);
