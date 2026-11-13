@@ -383,7 +383,7 @@ static void supervise(void) {
     // exactly like the getty below -- same fds, same console pty -- so the
     // dialogs draw on fbterm just as the prompt does. When it is done, the
     // loop falls through to the getty chain for the rest of the boot.
-    const char* first_program = setup_mode ? "/bin/curstest" : NULL;
+    const char* first_program = setup_mode ? "/bin/installer" : NULL;
 
     for (;;) {
         if (fbterm_dead) {

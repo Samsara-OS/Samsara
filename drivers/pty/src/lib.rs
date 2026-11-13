@@ -349,11 +349,6 @@ impl PtyMaster {
             }
         }
         drop(output);
-        // TEMP-DEBUG: ground truth on what the terminal (fbterm) takes.
-        if n > 0 {
-            let m = core::cmp::min(n, 256);
-            driver_common::kdebug!("ptym: read {}B first{:?}", n, &buf[..m]);
-        }
         // Whatever was just taken is room a blocked writer can use.
         if n > 0 {
             self.write_waiters.wake_all();
@@ -476,16 +471,6 @@ impl PtySlave {
     pub fn write(&self, buf: &[u8]) -> usize {
         if self.closed.load(Ordering::Acquire) {
             return 0;
-        }
-        // TEMP-DEBUG: ground truth on what the program on the slave sends.
-        {
-            let n = core::cmp::min(buf.len(), 256);
-            driver_common::kdebug!(
-                "ptys: write {}B first{:?} last{:?}",
-                buf.len(),
-                &buf[..n],
-                &buf[buf.len().saturating_sub(8)..]
-            );
         }
         // XON/XOFF: hold output while stopped, but keep accepting it so the
         // data is not lost -- `TCXONC(TCOON)` replays it to the master.

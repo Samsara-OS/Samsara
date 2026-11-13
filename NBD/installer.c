@@ -26,11 +26,6 @@
 #include <bsddialog.h>
 #include <bsddialog_theme.h>
 
-// TEMP-DEBUG: ground truth on the screen size, painted into the dialog.
-#include <termios.h>
-#include <sys/ioctl.h>
-#include <curses.h>
-
 // The alphabet crypt(3)'s base64 encoding uses, and therefore the only
 // characters a salt may contain. (The same table mkpasswd carries; the two
 // programs hash the same field of the same file.)
@@ -371,26 +366,9 @@ int main(void)
 	// dialog that follows, none of which reach row 0.
 	bsddialog_backtitle(&conf, "Samsara Installer");
 
-	// TEMP-DEBUG: the screen-size ground truth, painted into the first
-	// dialog so a screenshot reports it: the raw pty answer, the curses
-	// globals, and the real stdscr geometry bsddialog lays out against.
 	{
-		struct winsize ws;
-		int ioctl_ok = ioctl(0, TIOCGWINSZ, &ws);
-		char head[160];
-		if (ioctl_ok == 0)
-			snprintf(head, sizeof(head),
-			    "ws=%ux%u curses=%dx%d stdscr=%dx%d\n\n",
-			    ws.ws_row, ws.ws_col, LINES, COLS,
-			    getmaxy(stdscr), getmaxx(stdscr));
-		else
-			snprintf(head, sizeof(head),
-			    "ws errno=%d curses=%dx%d stdscr=%dx%d\n\n",
-			    errno, LINES, COLS,
-			    getmaxy(stdscr), getmaxx(stdscr));
 		char text[1024];
 		snprintf(text, sizeof(text),
-		    "%s"
 		    "Welcome to the Samsara installer.\n\n"
 		    "This is a first boot on an unconfigured disk. Name the\n"
 		    "account you will log in with, set its password, and set\n"
