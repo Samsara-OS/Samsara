@@ -375,7 +375,7 @@ int main(void)
 		    "the keyboard layout and message of the day. The machine\n"
 		    "booted with the disk mounted over /, so applying writes\n"
 		    "it to disk.\n\n"
-		    "Nothing is written until you choose Apply.", head);
+		    "Nothing is written until you choose Apply.");
 		int mret = bsddialog_msgbox(&conf, text, 15, 60);
 		if (mret == BSDDIALOG_ERROR)
 			fprintf(stderr, "installer: msgbox: %s\n",
