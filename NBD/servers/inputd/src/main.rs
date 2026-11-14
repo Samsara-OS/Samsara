@@ -402,7 +402,7 @@ pub extern "C" fn _start() -> ! {
                     }
                     if clen > 0 {
                         // TEMP-DEBUG: what inputd forwards.
-                        println!("[inputd] fwd {:?}", core::str::from_utf8(&chars[..clen]).map(|s| s.to_string()).unwrap_or(format!("{:?}", &chars[..clen])));
+                        println!("[inputd] fwd {:?}", &chars[..clen]);
                         let mut out = MsgFrame::new();
                         out.set_payload(&chars[..clen]);
                         match ipc::send(EP_CONSOLED, &out) {
