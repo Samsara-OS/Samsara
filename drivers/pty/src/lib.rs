@@ -363,11 +363,6 @@ impl PtyMaster {
 
         // Note: output being stopped does *not* stop input.
 
-        // TEMP-DEBUG: ground truth on the keyboard path into the pty.
-        if buf.len() <= 8 {
-            driver_common::kdebug!("ptym: write {}B {:?}", buf.len(), buf);
-        }
-
         let mut echo = alloc::vec::Vec::new();
         let mut signal = None;
         {
@@ -476,14 +471,6 @@ impl PtySlave {
     pub fn write(&self, buf: &[u8]) -> usize {
         if self.closed.load(Ordering::Acquire) {
             return 0;
-        }
-        // TEMP-DEBUG: ground truth on what the program on the slave sends.
-        if buf.len() > 0 {
-            driver_common::kdebug!(
-                "ptys: write {}B first{:?}",
-                buf.len(),
-                &buf[..core::cmp::min(buf.len(), 12)]
-            );
         }
         // XON/XOFF: hold output while stopped, but keep accepting it so the
         // data is not lost -- `TCXONC(TCOON)` replays it to the master.

@@ -1,0 +1,49 @@
+Cursor keys that match what Samsara actually sends.
+
+Upstream's xterm entries put the cursor keys in "application mode"
+(\EOA/\EOB/...), entered by keypad_xmit (smkx). That is right for a real
+xterm, but wrong here. On this system the arrow sequences are produced by
+inputd's keyboard decoder -- always \E[A..\E[D, in both keypad modes,
+whatever the terminal has been told -- and fbterm implements neither DECCKM
+nor smkx, so the mode switch is noise that a non-emulating terminal then
+has to swallow. With the application-mode strings in the description,
+curses waits for \EOB while the program reads \E[B: the escape, the bracket
+and the letter arrive as three unknown keys (bsddialog menus read each of
+them as ESC/other and exit or no-op instead of moving the selection).
+
+Two edits to terminfo/terminfo, both of which only the entries compiled
+into libterminfo (xterm and xterm-256color) reach:
+
+  * xterm+app carries the cursor keys every xterm variant uses: state them
+    in the form the machine sends, normal mode.
+  * xterm-basic drops smkx/rmkx, so keypad() emits nothing. A terminal
+    with no keypad modes wants no keypad escapes.
+
+--- a/terminfo/terminfo
++++ b/terminfo/terminfo
+@@ -4188,9 +4188,9 @@ xterm+pcfkeys|fragment for PC-style fkeys,
+ #
+ xterm+app|fragment with cursor keys in application mode,
+-	kcub1=\EOD, kcud1=\EOB, kcuf1=\EOC, kcuu1=\EOA, kend=\EOF,
+-	khome=\EOH,
++	kcub1=\E[D, kcud1=\E[B, kcuf1=\E[C, kcuu1=\E[A, kend=\E[F,
++	khome=\E[H,
+ #
+ # The "PC-style" modifier scheme was introduced in xterm patch #94 (1999/3/27)
+ # and revised in xterm patch #167 (2002/8/24).  Some other terminal emulators
+@@ -4334,7 +4334,7 @@ xterm-basic|modern xterm terminal emulator - common,
+ 	ritm=\E[23m, rmacs=\E(B, rmam=\E[?7l, rmcup=\E[?1049l,
+-	rmir=\E[4l, rmkx=\E[?1l\E>, rmm=\E[?1034l, rmso=\E[27m,
++	rmir=\E[4l, rmm=\E[?1034l, rmso=\E[27m,
+ 	rmul=\E[24m, rs1=\Ec, rs2=\E[!p\E[?3;4l\E[4l\E>, sc=\E7,
+ 	setab=\E[4%p1%dm, setaf=\E[3%p1%dm,
+ 	setb=\E[4%?%p1%{1}%=%t4%e%p1%{3}%=%t6%e%p1%{4}%=%t1%e%p1%{6}
+@@ -4344,7 +4344,7 @@ xterm-basic|modern xterm terminal emulator - common,
+ 	sgr=%?%p9%t\E(0%e\E(B%;\E[0%?%p6%t;1%;%?%p5%t;2%;%?%p2%t;4%;
+ 	    %?%p1%p3%|%t;7%;%?%p4%t;5%;%?%p7%t;8%;m,
+ 	sgr0=\E(B\E[m, sitm=\E[3m, smacs=\E(0, smam=\E[?7h,
+-	smcup=\E[?1049h, smir=\E[4h, smkx=\E[?1h\E=,
++	smcup=\E[?1049h, smir=\E[4h,
+ 	smm=\E[?1034h, smso=\E[7m, smul=\E[4m, tbc=\E[3g,
+ 	vpa=\E[%i%p1%dd, E3=\E[3J, use=ansi+pp, use=xterm+kbs,
+ 	use=vt100+enq,
