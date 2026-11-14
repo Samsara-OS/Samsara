@@ -477,6 +477,14 @@ impl PtySlave {
         if self.closed.load(Ordering::Acquire) {
             return 0;
         }
+        // TEMP-DEBUG: ground truth on what the program on the slave sends.
+        if buf.len() > 0 {
+            driver_common::kdebug!(
+                "ptys: write {}B first{:?}",
+                buf.len(),
+                &buf[..core::cmp::min(buf.len(), 12)]
+            );
+        }
         // XON/XOFF: hold output while stopped, but keep accepting it so the
         // data is not lost -- `TCXONC(TCOON)` replays it to the master.
         if self.ldisc.lock().output_stopped() {
