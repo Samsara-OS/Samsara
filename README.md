@@ -62,6 +62,7 @@ Harsh Nikarsa (Author & Founder. The current copyright holder)<br>
 Michael flick (Co Maintainer & Co Founder. One of the deciding factor's behind each future. port. and update Samsara gets)<br>
 David Dull (Core Contributor. Helped alot in early versions of Samsara)<br>
 
+
 [![Made by Human](https://madebyhuman.iamjarl.com/badges/made-black.svg)](https://madebyhuman.iamjarl.com)
 </div>
 

@@ -363,6 +363,11 @@ impl PtyMaster {
 
         // Note: output being stopped does *not* stop input.
 
+        // TEMP-DEBUG: ground truth on the keyboard path into the pty.
+        if buf.len() <= 8 {
+            driver_common::kdebug!("ptym: write {}B {:?}", buf.len(), buf);
+        }
+
         let mut echo = alloc::vec::Vec::new();
         let mut signal = None;
         {

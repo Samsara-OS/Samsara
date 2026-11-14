@@ -401,6 +401,8 @@ pub extern "C" fn _start() -> ! {
                         off += 2 + len;
                     }
                     if clen > 0 {
+                        // TEMP-DEBUG: what inputd forwards.
+                        driver_common::kdebug!("inputd: fwd {:?}", &chars[..clen]);
                         let mut out = MsgFrame::new();
                         out.set_payload(&chars[..clen]);
                         match ipc::send(EP_CONSOLED, &out) {
