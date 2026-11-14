@@ -144,13 +144,15 @@ static const char *ask_account(char *user_out, size_t user_len)
 	int ret = bsddialog_form(&conf, "New account", 11, 50, 3, 3,
 	    fields, &focus);
 	// TEMP-DEBUG: which validation branch runs after the form.
-	fprintf(stderr, "installer: dbg form ret=%d user=[%s] first0=%d match=%d\n",
-	    ret, user, (int)first[0], strcmp(first, second));
+	{ FILE *df = fopen("/tmp/dbg.txt", "a"); if (df) { fprintf(df,
+	    "form ret=%d user=[%s] first0=%d match=%d\n", ret, user,
+	    (int)first[0], strcmp(first, second)); fclose(df); } }
 	if (ret != BSDDIALOG_OK)
 		return NULL;
 
 	if (!name_ok(user)) {
-		fprintf(stderr, "installer: dbg branch: name_ok failed\n");
+		{ FILE *df = fopen("/tmp/dbg.txt", "a"); if (df) { fprintf(df,
+		    "branch: name_ok failed\n"); fclose(df); } }
 		bsddialog_msgbox(&conf,
 		    "The username is empty or has a character that is not\n"
 		    "a letter, digit, underscore, or hyphen -- nothing changed.",
