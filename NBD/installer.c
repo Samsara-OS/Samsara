@@ -17,6 +17,7 @@
 
 #include <crypt.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -143,20 +144,21 @@ static const char *ask_account(char *user_out, size_t user_len)
 
 	int ret = bsddialog_form(&conf, "New account", 11, 50, 3, 3,
 	    fields, &focus);
-	// TEMP-DEBUG: which validation branch runs after the form.
+	// TEMP-DEBUG: which validation branch runs after the form. Direct to
+	// the console: if even this does not show, the write path itself is
+	// the suspect.
 	{ char dbg[160]; int dn = snprintf(dbg, sizeof(dbg),
-	    "form ret=%d user=[%s] first0=%d match=%d\n", ret, user,
-	    (int)first[0], strcmp(first, second));
-	  FILE *df = fopen("/tmp/dbg.txt", "w");
-	  if (df) { fwrite(dbg, 1, (size_t)dn, df); fclose(df); }
-	  else { df = fopen("/dbg-err.txt", "w"); if (df) { fprintf(df,
-	      "fopen /tmp/dbg.txt failed: %s\n", strerror(errno)); fclose(df); } } }
+	    "\ninstaller: dbg form ret=%d user=[%s] first0=%d match=%d\n", ret,
+	    user, (int)first[0], strcmp(first, second));
+	  int cfd = open("/dev/console", O_WRONLY);
+	  if (cfd >= 0) { ssize_t ig = write(cfd, dbg, (size_t)dn); (void)ig; close(cfd); } }
 	if (ret != BSDDIALOG_OK)
 		return NULL;
 
 	if (!name_ok(user)) {
-		{ FILE *df = fopen("/tmp/dbg.txt", "a"); if (df) { fprintf(df,
-		    "branch: name_ok failed\n"); fclose(df); } }
+		{ int cfd = open("/dev/console", O_WRONLY); if (cfd >= 0) {
+		    ssize_t ig = write(cfd, "\ninstaller: dbg branch name_ok failed\n", 38);
+		    (void)ig; close(cfd); } }
 		bsddialog_msgbox(&conf,
 		    "The username is empty or has a character that is not\n"
 		    "a letter, digit, underscore, or hyphen -- nothing changed.",
