@@ -190,12 +190,6 @@ static int login_once(void)
 		return -1;
 
 	pw = getpwnam(user);
-	// TEMP-DEBUG: which step of the verification fails.
-	if (!pw)
-		fprintf(stderr, "getty: dbg getpwnam(%s) failed: %s\n", user, strerror(errno));
-	else
-		fprintf(stderr, "getty: dbg pw=%s uid=%u passlen=%zu hash=[%.20s]\n",
-		    pw->pw_name, (unsigned)pw->pw_uid, strlen(pw->pw_passwd), pw->pw_passwd);
 
 	/* Name the account in the password prompt. */
 	if (pw) {
@@ -222,12 +216,6 @@ static int login_once(void)
 	}
 
 	hash = crypt(password, pw->pw_passwd);
-	// TEMP-DEBUG
-	if (!hash)
-		fprintf(stderr, "getty: dbg crypt failed: %s\n", strerror(errno));
-	else
-		fprintf(stderr, "getty: dbg inlen=%zu cryptlen=%zu cmp=%d crypt=[%.20s]\n",
-		    strlen(password), strlen(hash), strcmp(hash, pw->pw_passwd), hash);
 
 	/* Compare the whole string, and after zeroing the password buffer. A partial
 	 * or early-returning compare leaks how much of a guess was correct. */
@@ -260,19 +248,6 @@ static int login_once(void)
 
 int main(int argc, char **argv)
 {
-	// TEMP-DEBUG: what is actually in the passwd file.
-	{
-		FILE *f = fopen("/etc/passwd", "r");
-		if (!f)
-			fprintf(stderr, "getty: dbg open /etc/passwd: %s\n", strerror(errno));
-		else {
-			char l[512];
-			while (fgets(l, sizeof l, f))
-				fprintf(stderr, "getty: dbg pwfile: %s", l);
-			fclose(f);
-		}
-	}
-
 	/* A getty that dies on a signal leaves a terminal nobody owns. */
 	signal(SIGHUP, SIG_IGN);
 	signal(SIGINT, SIG_IGN);

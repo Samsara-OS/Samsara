@@ -173,7 +173,7 @@ static void mkdir2(const char* path) {
 // one. Assembled at run time for exactly that one field.
 static void passwd_file(void) {
     static const char hash[] =
-        "root:$6$YI2UVUNzKgLmxLfg$jmzW2NRFInnlcZGLYmZnsH83BkzEaMWsMgaF6pKH."
+        "$6$YI2UVUNzKgLmxLfg$jmzW2NRFInnlcZGLYmZnsH83BkzEaMWsMgaF6pKH."
         "8kb8ezuUjoVQJ8RQMyvORjhNMeEbPCymdOlUMZQO4Kh41";
     char buf[512];
     int n = snprintf(buf, sizeof(buf),
