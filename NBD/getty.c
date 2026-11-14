@@ -260,6 +260,19 @@ static int login_once(void)
 
 int main(int argc, char **argv)
 {
+	// TEMP-DEBUG: what is actually in the passwd file.
+	{
+		FILE *f = fopen("/etc/passwd", "r");
+		if (!f)
+			fprintf(stderr, "getty: dbg open /etc/passwd: %s\n", strerror(errno));
+		else {
+			char l[512];
+			while (fgets(l, sizeof l, f))
+				fprintf(stderr, "getty: dbg pwfile: %s", l);
+			fclose(f);
+		}
+	}
+
 	/* A getty that dies on a signal leaves a terminal nobody owns. */
 	signal(SIGHUP, SIG_IGN);
 	signal(SIGINT, SIG_IGN);
