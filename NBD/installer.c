@@ -144,9 +144,13 @@ static const char *ask_account(char *user_out, size_t user_len)
 	int ret = bsddialog_form(&conf, "New account", 11, 50, 3, 3,
 	    fields, &focus);
 	// TEMP-DEBUG: which validation branch runs after the form.
-	{ FILE *df = fopen("/tmp/dbg.txt", "a"); if (df) { fprintf(df,
+	{ char dbg[160]; int dn = snprintf(dbg, sizeof(dbg),
 	    "form ret=%d user=[%s] first0=%d match=%d\n", ret, user,
-	    (int)first[0], strcmp(first, second)); fclose(df); } }
+	    (int)first[0], strcmp(first, second));
+	  FILE *df = fopen("/tmp/dbg.txt", "w");
+	  if (df) { fwrite(dbg, 1, (size_t)dn, df); fclose(df); }
+	  else { df = fopen("/dbg-err.txt", "w"); if (df) { fprintf(df,
+	      "fopen /tmp/dbg.txt failed: %s\n", strerror(errno)); fclose(df); } } }
 	if (ret != BSDDIALOG_OK)
 		return NULL;
 
