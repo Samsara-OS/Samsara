@@ -163,6 +163,26 @@ static void export_env(const struct passwd *pw)
 		setenv("SHELL", pw->pw_shell, 1);
 	if (!getenv("TERM"))
 		setenv("TERM", "linux", 1);
+
+	/* The prompt, named here rather than left to bash's default. The default
+	 * is "\s-\v\$ " -- "bash-5.3# " -- which spends its characters on the
+	 * shell's own name and version and none on where you are. This one says
+	 * who and where: the account in bold green, the host in bold cyan, the
+	 * working directory in bold blue, and the prompt character -- which is
+	 * bash's own "\$": "#" for uid 0, "$" for everyone else -- in bold
+	 * magenta. The \[ \] pairs mark the escape sequences as zero-width so
+	 * bash does not count their bytes against the line length when it wraps
+	 * an edited command line.
+	 *
+	 * It is exported rather than written to a profile file because this
+	 * shell is started by execve(2) with the environment as given: an
+	 * exported PS1 here reaches the shell no matter which binary
+	 * pw_shell names, and nothing has to be sourced first.
+	 */
+	setenv("PS1",
+	    "\\[\\e[1;32m\\]\\u\\[\\e[0m\\]@\\[\\e[1;36m\\]\\h\\[\\e[0m\\]"
+	    ":\\[\\e[1;34m\\]\\w\\[\\e[0m\\]\\[\\e[1;35m\\]\\$\\[\\e[0m\\] ",
+	    1);
 }
 
 /* One login attempt. Returns the shell's exit status, or -1 to ask again. */
