@@ -134,4 +134,4 @@ endif()
 # dereferences a wild address a kilobyte below zero. Nothing in the program is
 # wrong, the loader is right about what the header says, and the kernel log shows
 # a correctly loaded image -- so it reads as a libc bug rather than a link flag.
-set(CMAKE_EXE_LINKER_FLAGS_INIT "-ffreestanding -nostdlib -static-pie -fuse-ld=lld -Wl,--image-base=0x110000 -Wl,--defsym=syscall=__do_syscall4 -Wl,--build-id=none ${FF_SYSROOT}/usr/lib/x86_64-pc-samsara/crt1.o ${FF_SYSROOT}/usr/lib/x86_64-pc-samsara/libc.a ${FF_SYSROOT}/usr/lib/x86_64-pc-samsara/libm.a ${FF_SYSROOT}/usr/lib/x86_64-pc-samsara/libdl.a ${FF_SYSROOT}/usr/lib/x86_64-pc-samsara/libpthread.a ${FF_DSO_ANCHOR}")
+set(CMAKE_EXE_LINKER_FLAGS_INIT "-L${FF_SYSROOT}/usr/lib/x86_64-pc-samsara -ffreestanding -nostdlib -static-pie -fuse-ld=lld -Wl,--image-base=0x110000 -Wl,--defsym=syscall=__do_syscall4 -Wl,--build-id=none ${FF_SYSROOT}/usr/lib/x86_64-pc-samsara/crt1.o ${FF_SYSROOT}/usr/lib/x86_64-pc-samsara/libc.a ${FF_SYSROOT}/usr/lib/x86_64-pc-samsara/libm.a ${FF_SYSROOT}/usr/lib/x86_64-pc-samsara/libdl.a ${FF_SYSROOT}/usr/lib/x86_64-pc-samsara/libpthread.a ${FF_DSO_ANCHOR}")
