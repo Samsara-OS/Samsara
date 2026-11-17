@@ -188,7 +188,11 @@ cmake --build "$FASTFETCH_BUILD"
 
 # --- 5. Install ------------------------------------------------------------------
 mkdir -p "$TARGET"
-cp "$FASTFETCH_BUILD/fastfetch" "$TARGET/fastfetch.elf"
+# The image ships as user-fastfetch.elf: the rootfs packer (tools/gen-rootfs.py)
+# stages every target/user-*.elf into /bin/<name>, and the port's documented
+# output (above) is /bin/fastfetch. A bare fastfetch.elf here would never be
+# packed and the installed system would have no fastfetch to run.
+cp "$FASTFETCH_BUILD/fastfetch" "$TARGET/user-fastfetch.elf"
 
 # The configuration comes with the binary. config.jsonc in this directory is
 # the source of truth; it is named target/fastfetch-config.jsonc so that
@@ -199,6 +203,6 @@ cp "$FASTFETCH_BUILD/fastfetch" "$TARGET/fastfetch.elf"
 cp "$PORT/config.jsonc" "$TARGET/fastfetch-config.jsonc"
 
 say "done; pinned ${POINT_OF_TRUTH} at $FASTFETCH_SRC"
-ls -l "$TARGET/fastfetch.elf" | sed 's/^/  /'
+ls -l "$TARGET/user-fastfetch.elf" | sed 's/^/  /'
 say "reproducibility fingerprint:"
-sha256sum "$TARGET/fastfetch.elf" | sed 's/^/  /'
+sha256sum "$TARGET/user-fastfetch.elf" | sed 's/^/  /'
