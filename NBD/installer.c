@@ -144,6 +144,21 @@ static const char *ask_account(char *user_out, size_t user_len)
 
 	int ret = bsddialog_form(&conf, "New account", 11, 50, 3, 3,
 	    fields, &focus);
+	// The form's answers are not the buffers pointed at by fields[].value:
+	// on OK bsddialog replaces each .value with its own allocated string
+	// (see bsddialog(3): the caller frees it). Copy the answers into this
+	// function's buffers and release bsddialog's before anything potentially reads them.
+	if (ret == BSDDIALOG_OK) {
+		snprintf(user, sizeof(user), "%s",
+		    fields[0].value ? fields[0].value : "");
+		snprintf(first, sizeof(first), "%s",
+		    fields[1].value ? fields[1].value : "");
+		snprintf(second, sizeof(second), "%s",
+		    fields[2].value ? fields[2].value : "");
+		free(fields[0].value);
+		free(fields[1].value);
+		free(fields[2].value);
+	}
 	// TEMP-DEBUG: which validation branch runs after the form. Direct to
 	// the console: if even this does not show, the write path itself is
 	// the suspect.
@@ -263,6 +278,13 @@ static const char *ask_motd(void)
 
 	int ret = bsddialog_form(&conf, "Message of the day", 7, 50, 1, 1,
 	    &field, &focus);
+	// Same contract as ask_account: on OK the field's .value is bsddialog's
+	// own allocated string, not this function's buffer.
+	if (ret == BSDDIALOG_OK) {
+		snprintf(text, sizeof(text), "%s",
+		    field.value ? field.value : "");
+		free(field.value);
+	}
 	if (ret != BSDDIALOG_OK || text[0] == '\0')
 		return NULL;
 	text[sizeof(text) - 2] = '\0';
