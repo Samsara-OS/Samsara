@@ -498,6 +498,14 @@ CONFIG_FEATURE_LS_SORTFILES=y
 CONFIG_FEATURE_LS_TIMESTAMPS=y
 CONFIG_FEATURE_LS_USERNAME=y
 CONFIG_FEATURE_LS_COLOR=y
+# Color on by default, not behind --color. FEATURE_LS_COLOR above only makes
+# the --color option exist; every invocation still has to spell it out, which
+# means the one ls everyone types -- plain `ls` -- is the one that stays grey.
+# IS_DEFAULT is what turns the plain invocation colored: show_color starts
+# set, and `--color=none` still turns it off for a run that wants plain text.
+# Output to a non-terminal is left uncolored: the check is isatty, the same
+# way upstream decides it, so pipes and redirections stay clean.
+CONFIG_FEATURE_LS_COLOR_IS_DEFAULT=y
 CONFIG_FEATURE_LS_RECURSIVE=y
 CONFIG_FEATURE_LS_WIDTH=y
 CONFIG_FEATURE_LS_FOLLOWLINKS=n
