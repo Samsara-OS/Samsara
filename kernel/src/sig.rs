@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! Signal numbers, per-process signal state and the delivery machinery.
+//! signal numbers, per-process signal state and the delivery machinery.
 
 use alloc::collections::BTreeMap;
 
 use crate::sync::Spinlock;
 use crate::task::TaskId;
 
-// Signal numbers
+// signal numbers
 
 pub const SIGHUP: u32 = 1;
 pub const SIGINT: u32 = 2;
@@ -49,7 +49,7 @@ const VALID_MASK: u64 = (1u64 << 32) - 2;
 const STOP_PENDINGS: u64 =
     (1u64 << SIGSTOP) | (1u64 << SIGTSTP) | (1u64 << SIGTTIN) | (1u64 << SIGTTOU);
 
-// ABI structs and constants shared with user space (see `kernel/src/abi/mod.rs`)
+// abi structs and constants shared with user space (see `kernel/src/abi/mod.rs`)
 
 pub const SIG_DFL: usize = 0;
 pub const SIG_IGN: usize = 1;
@@ -67,7 +67,8 @@ pub const SIG_BLOCK: u64 = 0;
 pub const SIG_UNBLOCK: u64 = 1;
 pub const SIG_SETMASK: u64 = 2;
 
-/// A signal action installed by `sigaction`. Layout must match the `SigAction`
+/// a signal action installed by `sigaction`; layout must match the user-side
+/// `SigAction`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SigAction {
@@ -84,7 +85,8 @@ const DEFAULT_ACTION: SigAction = SigAction {
     sa_mask: 0,
 };
 
-/// Alternate signal stack descriptor (mirrors `StackBuf` in `rt`). Offsets are
+/// alternate signal stack descriptor (mirrors `StackBuf` in `rt`); offsets
+/// are fixed.
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(missing_docs)]
@@ -94,7 +96,8 @@ pub struct AltStack {
     pub ss_flags: u32,
 }
 
-/// The trap frame the `syscall` stub builds on the kernel stack. Offsets are
+/// the trap frame the `syscall` stub builds on the kernel stack; offsets are
+/// fixed.
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(missing_docs)]
@@ -125,7 +128,7 @@ const TRAP_FRAME_SIZE: usize = core::mem::size_of::<TrapFrame>();
 
 const SIGFRAME_MAGIC: u64 = u64::from_le_bytes(*b"SAMS_SIG");
 
-/// One delivered signal's saved state, written to the recipient's stack.
+/// one delivered signal's saved state, written to the recipient's stack.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SigFrame {
@@ -177,7 +180,7 @@ fn disposition(st: &SigState, sig: u32) -> Disposition {
     }
 }
 
-// Per-process signal state
+// per-process signal state
 
 #[derive(Clone)]
 struct SigState {
@@ -280,7 +283,7 @@ pub fn defer_pending() {
     }
 }
 
-// Lifecycle
+// lifecycle
 
 pub fn seed(task: usize) {
     STATES.lock().insert(task, default_state());
@@ -330,7 +333,7 @@ pub fn kill(pid: u64, sig: u32) -> i64 {
         return crate::abi::errno::ESRCH;
     }
 
-    // Permission gate. Zombies retain no credential state, so (documented
+    // permission gate. zombies retain no credential state, so (documented
     // simplification) signaling one succeeds as long as it exists.
     if alive {
         let sender_cred = crate::cred::get(sender);
@@ -351,16 +354,16 @@ pub fn kill(pid: u64, sig: u32) -> i64 {
         let st = map.entry(pid as usize).or_insert_with(default_state);
         st.pending |= 1u64 << sig;
         if sig == SIGCONT {
-            // A continue clears the (dropped) stop pendings.
+            // a continue clears the (dropped) stop pendings.
             st.pending &= !STOP_PENDINGS;
         }
         let disp = disposition(st, sig);
         if matches!(disp, Disposition::Ignore | Disposition::Stop) {
-            // Accepted-and-dropped: never even stays pending.
+            // accepted-and-dropped: never even stays pending.
             st.pending &= !(1u64 << sig);
         }
-        // Immediate termination only when the signal is unblocked *and* has no
-        // handler: a blocked or caught signal must pend until it is due.
+        // immediate termination only when the signal is unblocked *and* has
+        // no handler: a blocked or caught signal must pend until it is due.
         let deliverable = (st.blocked & (1u64 << sig)) == 0;
         kill_now = deliverable && disp == Disposition::Default;
         wake = actionable(st) != 0;
@@ -399,7 +402,7 @@ pub fn sigaction(
         let st = s.entry(task).or_insert_with(default_state);
         st.actions[idx] = *a;
         if a.sa_handler == SIG_IGN {
-            // POSIX: ignoring a signal discards its pending occurrences.
+            // posix: ignoring a signal discards its pending occurrences.
             st.pending &= !(1u64 << sig);
         }
     }
@@ -450,8 +453,8 @@ pub fn sigsuspend(mask: u64) -> i64 {
         if deliverable_now() {
             break;
         }
-        // Parked until `kill` wakes us (a deliverable signal makes a blocked
-        // task wakable). Re-check after every wake.
+        // parked until `kill` wakes us (a deliverable signal makes a blocked
+        // task wakable). re-check after every wake.
         crate::task::sched::block_current();
     }
     {
@@ -507,13 +510,14 @@ pub fn sigreturn() -> i64 {
     if sf.magic != SIGFRAME_MAGIC {
         return crate::abi::errno::EINVAL;
     }
-    // Overwrite the current (trampoline) trap frame with the saved context;
+    // overwrite the current (trampoline) trap frame with the saved context.
     let kframe =
         crate::task::sched::current_kstack_top() - crate::task::context::SYSCALL_FRAME_SIZE;
     unsafe {
         core::ptr::copy_nonoverlapping(sf.ucontext.as_ptr(), kframe as *mut u8, TRAP_FRAME_SIZE);
     }
-    // Hand the restored `rax` back to the syscall stub: it stashes the syscall
+    // hand the restored `rax` back to the syscall stub: it stashes the
+    // syscall result in the original-rax slot.
     let saved_rax = u64::from_le_bytes(sf.ucontext[..8].try_into().unwrap());
     {
         let mut s = STATES.lock();
@@ -528,7 +532,7 @@ pub fn sigreturn() -> i64 {
     saved_rax as i64
 }
 
-// Delivery
+// delivery
 
 fn region_mapped(addr: usize, len: usize) -> bool {
     if len == 0 {
@@ -596,7 +600,8 @@ fn deliver(st: &mut SigState, frame: &mut TrapFrame, sig: u32, handler: usize) -
     st.blocked = handler_mask;
     st.frame_base = Some(fbase);
 
-    // Layout is the Linux rt_sigframe shape, and the shape is not cosmetic:
+    // layout is the linux rt_sigframe shape, and the shape is not cosmetic:
+    // the rt stub reads these offsets.
     let saved: &[u8] = unsafe { core::slice::from_raw_parts(frame as *const TrapFrame as *const u8, TRAP_FRAME_SIZE) };
     unsafe {
         let f = fbase as *mut SigFrame;
@@ -609,7 +614,8 @@ fn deliver(st: &mut SigState, frame: &mut TrapFrame, sig: u32, handler: usize) -
         core::ptr::copy_nonoverlapping(saved.as_ptr(), uc, TRAP_FRAME_SIZE);
         *((fbase - 8) as *mut u64) = action.sa_restorer as u64;
     }
-    // Land in the handler: rdi = signal number, rsp = 8 below the frame with
+    // land in the handler: rdi = signal number, rsp = 8 below the frame with
+    // the restorer in the first slot.
     frame.rax = 0;
     frame.rdi = sig as u64;
     frame.rip = handler as u64;
@@ -637,8 +643,8 @@ pub unsafe extern "C" fn samsara_post_syscall(frame: *mut TrapFrame) -> i64 {
         None => return unsafe { (*frame).rax as i64 },
     };
     let mut st = STATES.lock().get(&cur).cloned().unwrap_or_else(default_state);
-    // The interrupted (or completed) syscall is over: "deferred" signals from
-    // an SA_RESTART retry are deliverable again.
+    // the interrupted (or completed) syscall is over: "deferred" signals
+    // from an SA_RESTART retry are deliverable again.
     st.deferred = 0;
 
     loop {
@@ -650,7 +656,7 @@ pub unsafe extern "C" fn samsara_post_syscall(frame: *mut TrapFrame) -> i64 {
         let bit = 1u64 << sig;
         match disposition(&st, sig) {
             Disposition::Default => {
-                // Fatal default: the process dies here (never returns).
+                // fatal default: the process dies here (never returns).
                 let status = 128 + sig as i32;
                 crate::log::kinfo!(
                     "sig: pid {} killed by sig {} (status {})",
@@ -665,7 +671,7 @@ pub unsafe extern "C" fn samsara_post_syscall(frame: *mut TrapFrame) -> i64 {
             }
             Disposition::Handler(addr) => {
                 if st.frame_base.is_some() {
-                    // A handler is already in flight: nest nothing; deliver
+                    // a handler is already in flight: nest nothing; deliver
                     // after its `sigreturn`.
                     break;
                 }
@@ -673,7 +679,7 @@ pub unsafe extern "C" fn samsara_post_syscall(frame: *mut TrapFrame) -> i64 {
                 if deliver(&mut st, unsafe { &mut *frame }, sig, addr) {
                     break;
                 }
-                // No stack: the bit was cleared, so the signal is dropped.
+                // no stack: the bit was cleared, so the signal is dropped.
             }
         }
     }

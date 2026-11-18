@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! Kernel synchronization primitives.
+//! kernel synchronization primitives.
 
 use core::arch::asm;
 use core::cell::UnsafeCell;
@@ -12,10 +12,10 @@ use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 pub use core::sync::atomic::AtomicU64;
 pub use core::sync::atomic::AtomicUsize;
 
-/// Re-export of [`AtomicBool`] used by early boot code before locking exists.
+/// [`AtomicBool`] re-export for early boot code before locking exists.
 pub type SpinAtomicFlag = AtomicBool;
 
-/// Disable interrupts, returning whether they were enabled beforehand.
+/// disable interrupts, returning whether they were on.
 fn irq_disable() -> bool {
     let flags: u64;
     unsafe {
@@ -25,8 +25,7 @@ fn irq_disable() -> bool {
     flags & (1 << 9) != 0
 }
 
-/// Re-enable interrupts if (and only if) they were on when [`irq_disable`]
-/// ran.
+/// re-enable interrupts only if they were on at [`irq_disable`] time.
 fn irq_enable(was_enabled: bool) {
     if was_enabled {
         unsafe {
@@ -35,19 +34,19 @@ fn irq_enable(was_enabled: bool) {
     }
 }
 
-/// A mutual exclusion primitive built on an atomic test-and-set spin loop.
+/// spinlock: atomic test-and-set, irq-safe.
 pub struct Spinlock<T> {
     locked: AtomicBool,
     data: UnsafeCell<T>,
 }
 
-// SAFETY: access is serialized through the atomic flag; T is only reachable
+// safety: access is serialized by the atomic flag; T is only reachable
 // behind a guard that holds exclusive access for the lock lifetime.
 unsafe impl<T: Send> Sync for Spinlock<T> {}
 unsafe impl<T: Send> Send for Spinlock<T> {}
 
 impl<T> Spinlock<T> {
-    /// Create a spinlock holding `value`.
+    /// new spinlock holding `value`.
     pub const fn new(value: T) -> Self {
         Self {
             locked: AtomicBool::new(false),
@@ -55,7 +54,7 @@ impl<T> Spinlock<T> {
         }
     }
 
-    /// Acquire the lock, spinning until it becomes available.
+    /// acquire, spinning, irqs off.
     pub fn lock(&self) -> SpinlockGuard<'_, T> {
         let if_was_set = irq_disable();
         while self
@@ -72,7 +71,7 @@ impl<T> Spinlock<T> {
         }
     }
 
-    /// Acquire the lock if it is currently free.
+    /// acquire only if currently free.
     pub fn try_lock(&self) -> Option<SpinlockGuard<'_, T>> {
         let if_was_set = irq_disable();
         if self
@@ -91,13 +90,13 @@ impl<T> Spinlock<T> {
         }
     }
 
-    /// True if some CPU currently holds the lock.
+    /// true if some cpu holds the lock.
     pub fn is_locked(&self) -> bool {
         self.locked.load(Ordering::Relaxed)
     }
 }
 
-/// RAII guard released when dropped.
+/// raii guard, released on drop.
 pub struct SpinlockGuard<'a, T> {
     lock: &'a Spinlock<T>,
     if_was_set: bool,
@@ -107,14 +106,14 @@ pub struct SpinlockGuard<'a, T> {
 impl<T> core::ops::Deref for SpinlockGuard<'_, T> {
     type Target = T;
     fn deref(&self) -> &T {
-        // SAFETY: guard holds exclusive access to the inner value.
+        // safety: guard holds exclusive access to the inner value.
         unsafe { &*self.lock.data.get() }
     }
 }
 
 impl<T> core::ops::DerefMut for SpinlockGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        // SAFETY: guard holds exclusive access to the inner value.
+        // safety: guard holds exclusive access to the inner value.
         unsafe { &mut *self.lock.data.get() }
     }
 }
@@ -127,14 +126,14 @@ impl<T: fmt::Debug> fmt::Debug for SpinlockGuard<'_, T> {
 
 impl<T> Drop for SpinlockGuard<'_, T> {
     fn drop(&mut self) {
-        // Release the flag before relifting IF: an interrupt that fires while
-        // the lock is still held would re-enter the owner spinning forever.
+        // clear the flag before re-enabling irqs: an irq firing while the
+        // lock is still held would re-enter the owner spinning forever.
         self.lock.locked.store(false, Ordering::Release);
         irq_enable(self.if_was_set);
     }
 }
 
-/// A write-once cell usable in static context (no lazy initialization).
+/// write-once cell usable in statics.
 pub struct OnceCell<T> {
     state: AtomicU8,
     value: UnsafeCell<core::mem::MaybeUninit<T>>,
@@ -146,7 +145,7 @@ const ONCE_READY: u8 = 1;
 unsafe impl<T: Send + Sync> Sync for OnceCell<T> {}
 
 impl<T> OnceCell<T> {
-    /// Create an empty cell.
+    /// empty cell.
     pub const fn new() -> Self {
         Self {
             state: AtomicU8::new(ONCE_UNSET),
@@ -154,7 +153,7 @@ impl<T> OnceCell<T> {
         }
     }
 
-    /// Store `value`, returning `Err(value)` if it was already initialized.
+    /// set `value`; err(value) if already initialized.
     pub fn set(&self, value: T) -> Result<(), T> {
         match self.state.compare_exchange(
             ONCE_UNSET,
@@ -163,7 +162,7 @@ impl<T> OnceCell<T> {
             Ordering::Acquire,
         ) {
             Ok(_) => {
-                // SAFETY: state transition guarantees exclusive init rights.
+                // safety: state transition gives exclusive init rights.
                 unsafe {
                     (*self.value.get()).write(value);
                 }
@@ -173,10 +172,10 @@ impl<T> OnceCell<T> {
         }
     }
 
-    /// Borrow the stored value, or `None` until initialization completes.
+    /// stored value, or `None` until init.
     pub fn get(&self) -> Option<&T> {
         if self.state.load(Ordering::Acquire) == ONCE_READY {
-            // SAFETY: value was written exactly once before READY became visible.
+            // safety: written exactly once before ready became visible.
             Some(unsafe { (*self.value.get()).assume_init_ref() })
         } else {
             None

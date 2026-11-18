@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! Wall-clock time from the MC146818 real-time clock.
+//! wall-clock time from the mc146818 real-time clock.
 
 use core::sync::atomic::{AtomicI64, Ordering};
 
@@ -30,18 +30,18 @@ use core::sync::atomic::AtomicBool;
 
 fn read_reg(reg: u8) -> u8 {
     let flags: usize;
-    // SAFETY: CPL 0. Interrupts are off for the whole select-then-read pair.
+    // safety: cpl 0, interrupts off for the whole select-then-read pair.
     unsafe {
         core::arch::asm!("pushfq; pop {0}; cli", out(reg) flags, options(nomem));
     }
-    // SAFETY: port I/O to the CMOS pair at CPL 0.
+    // safety: port i/o to the cmos pair at cpl 0.
     let v = unsafe {
         crate::io::outb(CMOS_INDEX, reg);
         crate::io::inb(CMOS_DATA)
     };
-    // Restore IF only if it was set on entry.
+    // restore the interrupt flag only if it was set on entry.
     if flags & (1 << 9) != 0 {
-        // SAFETY: re-enabling interrupts that were on before the access.
+        // safety: re-enabling interrupts that were on before the access.
         unsafe { core::arch::asm!("sti", options(nomem, nostack)) };
     }
     v
@@ -49,17 +49,17 @@ fn read_reg(reg: u8) -> u8 {
 
 fn write_reg(reg: u8, data: u8) {
     let flags: usize;
-    // SAFETY: as `read_reg`.
+    // safety: as `read_reg`.
     unsafe {
         core::arch::asm!("pushfq; pop {0}; cli", out(reg) flags, options(nomem));
     }
-    // SAFETY: as `read_reg`.
+    // safety: as `read_reg`.
     unsafe {
         crate::io::outb(CMOS_INDEX, reg);
         crate::io::outb(CMOS_DATA, data);
     }
     if flags & (1 << 9) != 0 {
-        // SAFETY: as `read_reg`.
+        // safety: as `read_reg`.
         unsafe { core::arch::asm!("sti", options(nomem, nostack)) };
     }
 }
@@ -68,7 +68,7 @@ fn decode(raw: u8, binary: bool) -> u64 {
     if binary {
         raw as u64
     } else {
-        // BCD: low nibble is the units digit, high nibble the tens.
+        // bcd: low nibble is the units digit, high nibble the tens.
         let hi = (raw >> 4) as u64;
         let lo = (raw & 0xF) as u64;
         if hi > 9 || lo > 9 {
@@ -99,7 +99,7 @@ fn decode_epoch(
             return None;
         }
     } else {
-        // 12-hour mode: bit 7 of the hours register is the PM flag and the low
+        // 12-hour mode: bit 7 of the hours register is the pm flag.
         let pm = hour & 0x80 != 0;
         hour &= 0x7F;
         if !(1..=12).contains(&hour) {
@@ -111,7 +111,7 @@ fn decode_epoch(
         return None;
     }
 
-    // Two-digit year plus century.
+    // two-digit year plus century.
     let cent_raw = raw.cent;
     let century_known = cent_raw != 0 && cent_raw != 0xFF;
     let century = if century_known {
@@ -120,14 +120,14 @@ fn decode_epoch(
         (year2 / 100) * 100
     };
     let full_year = century * 100 + (year2 % 100);
-    // A century register that disagrees wildly with the year register (a real
-    // failure mode on a dying battery) would land the date centuries away.
+    // a dying battery can make the century register disagree wildly with
+    // the year register, landing the date centuries away; reject those.
     if century_known && (century < 19 || century > 21) {
         return None;
     }
     if full_year < 1970 && !century_known {
-        // No century register and a year below 70: the 20th century is the only
-        // reading that makes this a plausible present-day clock.
+        // no century register and a year below 70: the 20th century is the
+        // only reading that makes this a plausible present-day clock.
         let y = full_year + 100;
         if y < 1970 || y > 2099 {
             return None;
@@ -138,7 +138,7 @@ fn decode_epoch(
 }
 
 fn finish(year: i64, mon: i64, day: i64, hour: i64, min: i64, sec: i64) -> Option<i64> {
-    // Reject days that do not exist.
+    // reject days that do not exist.
     let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
     let mdays = [
         31,
@@ -158,7 +158,7 @@ fn finish(year: i64, mon: i64, day: i64, hour: i64, min: i64, sec: i64) -> Optio
         return None;
     }
     let days = days_from_civil(year, mon, day);
-    // The RTC keeps UTC.
+    // the rtc keeps utc.
     Some(days * 86400 + hour * 3600 + min * 60 + sec)
 }
 
@@ -175,7 +175,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400; // [0, 399]
-    let mp = (m + 9) % 12; // March = 0
+    let mp = (m + 9) % 12; // march = 0
     let doy = (153 * mp + 2) / 5 + d - 1; // [0, 365]
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
     era * 146097 + doe - 719468
@@ -185,7 +185,7 @@ pub fn read_epoch() -> Option<i64> {
     let status_a = read_reg(REG_STATUS_A);
     let status_b = read_reg(REG_STATUS_B);
 
-    // Read the calendar twice and keep the first pair that agrees.
+    // read until two consecutive snapshots agree (update races).
     let mut last: Option<RawTime> = None;
     for _ in 0..4 {
         let snap = RawTime {
@@ -207,13 +207,13 @@ pub fn read_epoch() -> Option<i64> {
     }
     let raw = last?;
 
-    // Status D bit 7 means "the contents are valid".
+    // status d bit 7 means "the contents are valid".
     let valid = read_reg(REG_STATUS_D) & 0x80 != 0;
 
-    // Try the mode the status registers advertise, then the alternatives.
+    // try the mode the status registers advertise, then the alternatives.
     let advertised = (status_a & A_DATA_BINARY != 0, status_b & B_24_HOUR != 0);
     let mut order = [advertised, (true, true), (true, false), (false, true), (false, false)];
-    // Move the advertised pair to the front (it already is) and drop duplicates.
+    // the advertised pair is already first; drop duplicates.
     let mut seen = 0u8;
     let mut trials: [(bool, bool); 4] = [(false, false); 4];
     for (b, h) in order.iter() {
@@ -239,7 +239,7 @@ pub fn epoch_secs() -> i64 {
         EPOCH_SECS.store(v, Ordering::Relaxed);
         VALID.store(true, Ordering::Release);
     } else if !VALID.load(Ordering::Acquire) {
-        // No reading yet and none available.
+        // no reading yet and none available.
         return 0;
     }
     EPOCH_SECS.load(Ordering::Relaxed)
@@ -282,8 +282,8 @@ pub fn epoch_millis() -> i64 {
     if !VALID.load(Ordering::Acquire) {
         return 0;
     }
-    // Millisecond resolution is more than the RTC has. Adding uptime would give
-    // a number that looks precise and is not; whole seconds is the truth.
+    // millisecond resolution is more than the rtc has. adding uptime would
+    // give a number that looks precise and is not; whole seconds is the truth.
     EPOCH_SECS.load(Ordering::Relaxed).saturating_mul(1000)
 }
 
@@ -292,7 +292,7 @@ pub fn is_valid() -> bool {
 }
 
 pub fn set_epoch(secs: i64) {
-    // Inverse of `days_from_civil`, plus the time of day.
+    // inverse of `days_from_civil`, plus the time of day.
     let days = secs.div_euclid(86400);
     let rem = secs.rem_euclid(86400);
     let (y, m, d) = civil_from_days(days);
@@ -309,7 +309,8 @@ pub fn set_epoch(secs: i64) {
         }
     };
 
-    // Status A bit 7 is the "update-inhibit" flag: setting it stops the chip
+    // status a bit 7 is the update-inhibit flag: stops the chip from
+    // updating registers mid-write.
     write_reg(REG_STATUS_A, status_a | A_UPDATE_INHIBIT);
     write_reg(REG_YEAR, enc(y % 100));
     write_reg(REG_CENTURY, enc((y / 100) % 100));
@@ -320,7 +321,7 @@ pub fn set_epoch(secs: i64) {
     write_reg(REG_SECONDS, enc(ss));
     write_reg(REG_STATUS_A, status_a);
 
-    // Adopt it immediately rather than waiting for the next read.
+    // adopt it immediately rather than waiting for the next read.
     EPOCH_SECS.store(secs, Ordering::Relaxed);
     VALID.store(true, Ordering::Release);
 }

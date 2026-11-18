@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! Pipes: kernel-mediated byte streams between processes.
+//! pipes: kernel-mediated byte streams between processes.
 
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
@@ -12,11 +12,11 @@ use crate::sync::Spinlock;
 use crate::task::TaskId;
 use driver_common::{FsError, NodeKind, Vnode, VnodeRef};
 
-/// Maximum size below which a single write is atomic (cannot interleave with
+/// max size below which a single write is atomic (posix pipe_buf).
 pub const PIPE_BUF: usize = 4096;
 pub const PIPE_CAPACITY: usize = 64 * 1024;
 
-/// Mask for the ring-index arithmetic; `PIPE_CAPACITY` must stay a power of
+/// ring-index mask; `PIPE_CAPACITY` must stay a power of two.
 const RING_MASK: usize = PIPE_CAPACITY - 1;
 
 struct Inner {
@@ -36,7 +36,7 @@ impl Inner {
         PIPE_CAPACITY - self.len
     }
 
-    /// Copy `bytes` into the ring at the tail; caller must have room.
+    /// copy `bytes` into the ring at the tail; caller must have room.
     fn push(&mut self, bytes: &[u8]) {
         for &b in bytes {
             self.buf[(self.head + self.len) & RING_MASK] = b;
@@ -95,7 +95,7 @@ pub fn create() -> (VnodeRef, VnodeRef) {
     (read, write)
 }
 
-/// Drain the waiters that must wake for one pipe state transition into a
+/// collect the waiters to wake for one pipe state transition into one batch.
 fn wake_batch(one: &mut VecDeque<TaskId>, all: &mut VecDeque<TaskId>) -> Vec<TaskId> {
     let mut batch = Vec::new();
     if let Some(w) = one.pop_front() {
@@ -115,13 +115,13 @@ impl Vnode for PipeEnd {
             return Err(FsError::BadDescriptor);
         }
         loop {
-            // Decide under the lock, park outside it (mirrors the IPC
+            // decide under the lock, park outside it (mirrors the ipc
             // recv_wait pattern: a wake re-checks the state that caused it).
             let (n, woke, parked) = {
                 let mut g = self.core.state.lock();
                 if g.len > 0 {
                     let n = g.pop_into(buf);
-                    // Room freed: wake a blocked writer and every write poller.
+                    // room freed: wake a blocked writer and every write poller.
                     let woke = {
                         let Inner {
                             write_waiters,
@@ -132,7 +132,7 @@ impl Vnode for PipeEnd {
                     };
                     (n, woke, false)
                 } else if g.writers == 0 {
-                    // All writer ends gone and nothing left to drain: EOF.
+                    // all writer ends gone and nothing left to drain: eof.
                     return Ok(0);
                 } else {
                     if let Some(cur) = crate::task::sched::current_task_id() {
@@ -145,7 +145,7 @@ impl Vnode for PipeEnd {
                 crate::task::sched::wake(w);
             }
             if parked {
-                // A deliverable catchable/fatal signal interrupts the block
+                // a deliverable catchable/fatal signal interrupts the block.
                 if crate::sig::deliverable_now() {
                     {
                         let mut g = self.core.state.lock();
@@ -175,7 +175,7 @@ impl Vnode for PipeEnd {
                 }
                 let space = g.space();
                 if space == 0 || (atomic && space < buf.len()) {
-                    // Not enough room for a whole atomic write: park for space.
+                    // not enough room for a whole atomic write: park for space.
                     if let Some(cur) = crate::task::sched::current_task_id() {
                         g.write_waiters.push_back(cur);
                     }
@@ -187,7 +187,7 @@ impl Vnode for PipeEnd {
                         space.min(buf.len())
                     };
                     g.push(&buf[..take]);
-                    // Data arrived: wake a blocked reader and every read poller.
+                    // data arrived: wake a blocked reader and every read poller.
                     let woke = {
                         let Inner {
                             read_waiters,
@@ -228,8 +228,8 @@ impl Vnode for PipeEnd {
                     r |= driver_common::POLLIN;
                 }
                 if g.writers == 0 {
-                    // EOF: a read returns `0` immediately, so this is POLLIN
-                    // plus a hangup notification.
+                    // eof: a read returns 0 immediately, so pollin plus
+                    // a hangup notification.
                     r |= driver_common::POLLIN | driver_common::POLLHUP;
                 }
                 r
@@ -237,7 +237,7 @@ impl Vnode for PipeEnd {
             EndRole::Writer => {
                 let mut r = 0;
                 if g.readers == 0 {
-                    // Writing would fail with EPIPE immediately.
+                    // writing would fail with epipe immediately.
                     r |= driver_common::POLLERR;
                 } else if g.space() > 0 {
                     r |= driver_common::POLLOUT;
@@ -254,7 +254,7 @@ impl Vnode for PipeEnd {
         let mut g = self.core.state.lock();
         match self.role {
             EndRole::Reader => {
-                // A read end is never writable, so `want_write` contributes
+                // a read end is never writable, so `want_write` contributes
                 // nothing here -- and saying otherwise is exactly the bug.
                 if want_read && (g.len > 0 || g.writers == 0) {
                     return true;
@@ -265,8 +265,8 @@ impl Vnode for PipeEnd {
                 false
             }
             EndRole::Writer => {
-                // A write end is never readable: reads on it are not a thing a
-                // pipe offers, so `want_read` registers nothing.
+                // a write end is never readable: reads are not a thing a pipe
+                // offers, so `want_read` registers nothing.
                 if want_write && (g.readers == 0 || g.space() > 0) {
                     return true;
                 }
@@ -300,8 +300,8 @@ impl Vnode for PipeEnd {
                 EndRole::Reader => {
                     g.readers = g.readers.saturating_sub(1);
                     if g.readers == 0 {
-                        // Last reader gone: writers observe EPIPE, write pollers
-                        // observe the same error readiness.
+                        // last reader gone: writers observe epipe, write
+                        // pollers the same error readiness.
                         let mut waiters: Vec<TaskId> = g.write_waiters.drain(..).collect();
                         waiters.extend(g.write_pollers.drain(..));
                         waiters
@@ -312,8 +312,8 @@ impl Vnode for PipeEnd {
                 EndRole::Writer => {
                     g.writers = g.writers.saturating_sub(1);
                     if g.writers == 0 {
-                        // Last writer gone: readers observe EOF, read pollers
-                        // observe the same EOF readiness.
+                        // last writer gone: readers observe eof, read pollers
+                        // the same eof readiness.
                         let mut waiters: Vec<TaskId> = g.read_waiters.drain(..).collect();
                         waiters.extend(g.read_pollers.drain(..));
                         waiters

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! Bochs VBE (DISPI) linear framebuffer driver.
+//! bochs VBE (DISPI) linear framebuffer driver.
 
 use crate::framebuffer;
 use crate::io::pci;
@@ -41,12 +41,12 @@ fn reg_read(index: u16) -> u16 {
 }
 
 fn set_mode(width: u16, height: u16, bpp: u16) {
-    // A disable first resets the resolution/bpp latches.
+    // a disable first resets the resolution/bpp latches
     reg_write(REG_ENABLE, DISABLED);
     reg_write(REG_XRES, width);
     reg_write(REG_YRES, height);
     reg_write(REG_BPP, bpp);
-    // The visible resolution does not define the scanline stride.
+    // the visible resolution does not define the scanline stride
     reg_write(REG_VIRT_WIDTH, width);
     reg_write(REG_VIRT_HEIGHT, height);
     reg_write(REG_X_OFFSET, 0);
@@ -69,7 +69,7 @@ pub fn init() {
         return;
     }
 
-    // Confirm a DISPI adapter actually answers at the legacy ports.
+    // confirm a DISPI adapter actually answers at the legacy ports
     reg_write(REG_ID, 0);
     let id = reg_read(REG_ID);
     if !(0xB0C0..=0xB0C5).contains(&id) {
@@ -100,8 +100,8 @@ pub fn init() {
         return;
     }
 
-    // Use the adapter's read-back virtual width rather than assuming the
-    // visible row is tightly packed.
+    // use the adapter's read-back virtual width rather than assuming the
+    // visible row is tightly packed
     if framebuffer::init_mode_with_pitch(lfb as usize, width, height, pitch, bpp) {
         crate::log::kinfo!(
             "bochsfb: stdvga switched to {}x{} @{}bpp (pitch {}, lfb {:#x})",
@@ -115,16 +115,15 @@ pub fn init() {
     }
 }
 
-/// The fbdev scanout geometry as it came up: virtual width in pixels and the
-/// visible height, captured at init. DRM's scanout programming replaces the
-/// virtual window for its objects and this is what it restores.
+/// fbdev scanout geometry as booted: virtual width + visible height,
+/// captured at init. DRM replaces the virtual window for its objects and
+/// this is what it restores
 static BOOT: crate::sync::OnceCell<(usize, usize)> = crate::sync::OnceCell::new();
 
-/// Point the scanout at an arbitrary window: the virtual width defines the
-/// scanline stride the controller reads (so it must be the framebuffer's
-/// pitch in pixels), the virtual height covers the object's start row plus
-/// its height, and y_off is the scan start row. The visible geometry (xres/
-/// yres/bpp) is left as-is.
+/// point the scanout at an arbitrary window: virtual width is the scanline
+/// stride the controller reads (so it must be the fb pitch in pixels),
+/// virtual height covers the object's start row + height, y_off is the
+/// start row. xres/yres/bpp left alone
 pub fn scanout_program(virt_width_px: u16, virt_height: u16, y_off_rows: u16) {
     reg_write(REG_VIRT_WIDTH, virt_width_px);
     reg_write(REG_VIRT_HEIGHT, virt_height);
@@ -132,8 +131,8 @@ pub fn scanout_program(virt_width_px: u16, virt_height: u16, y_off_rows: u16) {
     reg_write(REG_Y_OFFSET, y_off_rows);
 }
 
-/// Back to the fbdev arrangement: the boot virtual geometry, offsets zero,
-/// i.e. the console framebuffer is the scanout again.
+/// back to the fbdev arrangement: boot virtual geometry, offsets zero —
+/// the console framebuffer scans out again
 pub fn scanout_restore() {
     if let Some((w, h)) = BOOT.get().copied() {
         scanout_program(w as u16, h as u16, 0);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! Process credentials: real/effective/saved/filesystem uid+gid, supplementary
+//! process credentials: real/effective/saved/filesystem uid+gid, supplementary groups.
 
 use crate::sync::Spinlock;
 use alloc::collections::BTreeMap;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! Linear framebuffer driver.
+//! linear framebuffer driver.
 
 use crate::memory::{pmm, vmm};
 use crate::multiboot2::FramebufferInfo;
@@ -46,7 +46,7 @@ impl PixelFormat {
         let scaled = if size >= 8 {
             v
         } else {
-            // Round to nearest so mid-tones don't systematically darken.
+            // round to nearest so mid-tones don't systematically darken.
             (v * mask + 127) / 255
         };
         (scaled & mask) << pos
@@ -66,7 +66,7 @@ pub struct Framebuffer {
     pitch: usize,
     width: usize,
     height: usize,
-    /// Native pixel layout of the display.
+    /// native pixel layout of the display.
     format: PixelFormat,
     map_len: usize,
     palette: [u32; 16],
@@ -104,7 +104,7 @@ pub fn is_console_terminal(pid: usize) -> bool {
     named != 0 && named == pid
 }
 
-// Who is drawing on the framebuffer, and display hand-off.
+// who is drawing on the framebuffer, and display hand-off.
 static FB_TAKER: crate::sync::Spinlock<Option<usize>> = crate::sync::Spinlock::new(None);
 
 pub fn fb_taker_take(pid: usize) {
@@ -139,8 +139,8 @@ pub fn fb_taker_release(pid: usize) {
         crate::log::kdebug!("framebuffer: released by pid {}", pid);
         *g = None;
     }
-    // Out from under the record before signalling, so a handler that draws
-    // and asks for the taker reads "display free", not "about to be free".
+    // clear the record before signalling, so a handler that draws and asks
+    // for the taker reads "display free", not "about to be free".
     let tenant = crate::user::CONSOLE_TENANT.load(core::sync::atomic::Ordering::Relaxed);
     if tenant != 0 && tenant != pid {
         crate::sig::kill(tenant as u64, crate::sig::SIGWINCH);
@@ -152,7 +152,7 @@ pub fn init(info: Option<&FramebufferInfo>) -> bool {
         crate::log::kdebug!("framebuffer: no mode provided by the bootloader");
         return false;
     };
-    // Only linear direct-RGB modes with 24 or 32 bits per pixel are handled.
+    // only linear direct-rgb modes with 24 or 32 bits per pixel are handled.
     if info.fb_type != 1 || (info.bpp != 24 && info.bpp != 32) {
         crate::log::kwarn!("framebuffer: unsupported mode type {} bpp {}", info.fb_type, info.bpp);
         return false;
@@ -230,7 +230,7 @@ fn install(phys: usize, width: usize, height: usize, pitch: usize, format: Pixel
     };
     let base_page = phys & !(pmm::FRAME_SIZE - 1);
     let offset = phys - base_page;
-    // Refuse rather than install a mode that cannot be described.
+    // refuse rather than install a mode that cannot be described.
     if offset != 0 {
         crate::log::kwarn!("framebuffer: {:#x} is not page aligned", phys);
         return false;
@@ -241,7 +241,7 @@ fn install(phys: usize, width: usize, height: usize, pitch: usize, format: Pixel
         FRAMEBUFFER_VIRT,
         base_page,
         frames,
-        // A framebuffer is MMIO, not normal RAM.
+        // a framebuffer is mmio, not normal ram.
         vmm::PRESENT | vmm::WRITABLE | vmm::NO_EXECUTE | vmm::CACHE_DISABLE | vmm::WRITE_THROUGH,
     );
 
@@ -267,7 +267,7 @@ fn install(phys: usize, width: usize, height: usize, pitch: usize, format: Pixel
         crate::log::kwarn!("framebuffer: initialized twice");
         return false;
     }
-    // Authorize user-space MMIO mapping of the same range so a ring-3
+    // authorize user-space mmio mapping of the same range so a ring-3
     // compositor/terminal can drive the display directly via `MAP_PHYS`.
     crate::memory::user_map::register_device_region(
         base_page as u64,
@@ -393,7 +393,7 @@ impl Framebuffer {
         let row_bytes = self.pitch;
         let moved_rows = self.height - lines;
         let base = self.base as *mut u8;
-        // Framebuffer memory is MMIO.
+        // framebuffer memory is mmio.
         unsafe {
             for row in 0..moved_rows {
                 let dst = base.add(row * row_bytes);

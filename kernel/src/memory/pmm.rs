@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! Physical memory management: a bitmap frame allocator seeded from the
-//! Multiboot2 memory map.
+//! physical memory management: bitmap frame allocator seeded from the
+//! multiboot2 memory map
 
 use super::{MemRegion, RegionKind, MAX_MANAGED_PHYS};
 use crate::sync::{OnceCell, Spinlock};
@@ -62,7 +62,7 @@ impl FrameAllocator {
         if count > total {
             return None;
         }
-        // One rotation-invariant pass over the bitmap, starting at the
+        // one rotation-invariant pass over the bitmap, from the hint
         'search: for skip in 0..total {
             let base = (self.hint + skip) % total;
             if base + count > total {
@@ -89,7 +89,7 @@ impl FrameAllocator {
         debug_assert!(self.test(index), "double free of frame {:#x}", phys);
         self.clear(index);
         self.used_frames -= 1;
-        // A freed frame is the most attractive place for the next search to
+        // a freed frame is the most attractive place for the next search
         if index < self.hint {
             self.hint = index;
         }
@@ -99,7 +99,7 @@ impl FrameAllocator {
 static PMM: OnceCell<Spinlock<FrameAllocator>> = OnceCell::new();
 
 pub fn init(regions: &[MemRegion], kernel_start: usize, kernel_end: usize) {
-    // Clamp every usable region to what the current physical map addresses.
+    // clamp every usable region to what the physical map addresses
     let mut usable: [(u64, u64); 16] = [(0, 0); 16];
     let mut usable_count = 0usize;
     let mut total_bytes = 0u64;
@@ -128,7 +128,7 @@ pub fn init(regions: &[MemRegion], kernel_start: usize, kernel_end: usize) {
     );
     let bitmap_size = total_frames.div_ceil(8);
 
-    // Place the bitmap just past the kernel image inside a usable region.
+    // place the bitmap just past the kernel image inside a usable region
     let mut bitmap_phys = None;
     let candidate = ((kernel_end + FRAME_SIZE - 1) / FRAME_SIZE * FRAME_SIZE) as u64;
     for &(start, end) in &usable[..usable_count] {
@@ -142,7 +142,7 @@ pub fn init(regions: &[MemRegion], kernel_start: usize, kernel_end: usize) {
     }
     let bitmap_phys = bitmap_phys.unwrap();
 
-    // Zero the bitmap and hand ownership to the global allocator.
+    // zero the bitmap and hand ownership to the global allocator
     let bitmap_slice = unsafe {
         let ptr = super::phys_to_virt(bitmap_phys) as *mut u8;
         core::ptr::write_bytes(ptr, 0, bitmap_size);
@@ -160,14 +160,14 @@ pub fn init(regions: &[MemRegion], kernel_start: usize, kernel_end: usize) {
         panic!("pmm initialized twice");
     }
 
-    // Reserve the kernel image and the bitmap itself.
+    // reserve the kernel image and the bitmap itself
     {
         let mut guard = lock();
-        // First MiB: IVT/BDA/EBDA and loader remnants — never hand out.
+        // first MiB: IVT/BDA/EBDA and loader remnants — never hand out
         guard.mark_range(0, 0x100000);
         guard.mark_range(kernel_start, kernel_end - kernel_start);
         guard.mark_range(bitmap_phys, bitmap_size);
-        // The bootloader's Multiboot2 modules: the root filesystem archive
+        // the bootloader's multiboot2 modules: the root filesystem archive
         for module in super::boot_modules().iter().flatten() {
             guard.mark_range(module.start as usize, module.length as usize);
             crate::log::kdebug!(

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! TSC (Time Stamp Counter) based high-resolution clock.
+//! TSC (time stamp counter) based high-resolution clock.
 
 use crate::io::{hpet, inb, io_wait, outb};
 use core::arch::asm;
@@ -13,7 +13,7 @@ static TSC_HZ: AtomicU64 = AtomicU64::new(0);
 pub fn rdtsc() -> u64 {
     let lo: u32;
     let hi: u32;
-    // SAFETY: rdtsc has no memory or register side effects beyond eax/edx.
+    // SAFETY: rdtsc has no memory or register side effects beyond eax/edx
     unsafe {
         asm!("lfence", "rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack));
     }
@@ -52,8 +52,8 @@ fn calibrate_via_hpet() -> Option<u64> {
     if !hpet::available() {
         return None;
     }
-    // The counter must be free-running: any real HPET moves within a few
-    // hundred microseconds of enabling.
+    // the counter must be free-running: any real HPET moves within a few
+    // hundred microseconds of enabling
     let probe_a = hpet::counter();
     let spin = rdtsc();
     while rdtsc() - spin < 200_000 {}
@@ -66,14 +66,14 @@ fn calibrate_via_hpet() -> Option<u64> {
     let period_fs = hpet::period_fs();
     let target_ticks = (HPET_WINDOW_FS / period_fs).max(1) as u64;
 
-    // Measure several independent windows and keep the median.
+    // measure several independent windows, keep the median
     let mut samples: [u128; HPET_SAMPLES] = [0; HPET_SAMPLES];
     let mut n = 0usize;
     for _ in 0..HPET_SAMPLES {
         let h0 = hpet::counter();
         let t0 = rdtsc();
         let mut hend = hpet::counter();
-        // Safety net: never spin more than ~100M counter reads.
+        // safety net: never spin more than ~100M counter reads
         let mut guard = 0u32;
         while hend - h0 < target_ticks && guard < 100_000_000 {
             hend = hpet::counter();
@@ -84,7 +84,7 @@ fn calibrate_via_hpet() -> Option<u64> {
         if elapsed_fs == 0 {
             continue;
         }
-        // tsc_delta / elapsed_seconds, keeping the multiply in u128.
+        // tsc_delta / elapsed_seconds, multiply kept in u128
         let hz = (t1 - t0) as u128 * 1_000_000_000_000_000 / elapsed_fs;
         if plausible(hz) {
             samples[n] = hz;
@@ -96,7 +96,7 @@ fn calibrate_via_hpet() -> Option<u64> {
     }
     let ordered = &mut samples[..n];
     ordered.sort_unstable();
-    // Median: an even sample count averages the middle pair.
+    // median: an even sample count averages the middle pair
     let best = if n % 2 == 1 {
         ordered[n / 2]
     } else {
@@ -111,8 +111,8 @@ fn calibrate_via_hpet() -> Option<u64> {
 
 fn read_pit_latch() -> u16 {
     outb(0x43, 0x00); // channel 0, counter latch command
-    // `pit::init` and `pic::init` both follow every `outb` to these ports with
-    // `io_wait()`, so the device has settled before the data port is read.
+    // pit::init and pic::init follow every outb to these ports with
+    // io_wait(), so the device has settled before the data port is read
     io_wait();
     let lo = inb(0x40);
     let hi = inb(0x40);
@@ -140,7 +140,7 @@ fn calibrate_via_pit() -> Option<u64> {
     outb(0x40, (PIT_CAL_RELOAD >> 8) as u8);
     io_wait();
 
-    // One period is ~0.86 ms and `wait_reload` notices the wrap by polling, so
+    // one period is ~0.86 ms; wait_reload notices the wrap by polling
     let t0 = wait_reload()?;
     let t_end = (1..=PIT_CAL_PERIODS).try_fold(t0, |t, _| wait_reload().map(|n| n.max(t)))?;
     let delta = t_end - t0;
@@ -160,7 +160,7 @@ fn calibrate_via_pit() -> Option<u64> {
     Some(hz as u64)
 }
 
-/// Calibrate the TSC. Must run after the HPET is up (for the primary path)
+/// calibrate the TSC; must run after the HPET is up (primary path)
 pub fn init() {
     let hz = calibrate_via_hpet().or_else(calibrate_via_pit);
     match hz {

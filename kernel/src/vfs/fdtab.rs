@@ -10,26 +10,25 @@ use alloc::collections::BTreeMap;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-/// The task whose descriptor table `task` uses.
+/// the task whose descriptor table task uses.
 fn key(task: usize) -> usize {
     crate::task::sched::fdtab_key(task)
 }
 
 static TABLES: Spinlock<BTreeMap<usize, Box<FdTable>>> = Spinlock::new(BTreeMap::new());
 
-/// Install `node` for `task`; returns the new descriptor number.
+/// install node for task; returns the new fd number.
 pub fn install(task: usize, node: VnodeRef) -> usize {
     install_with(task, node, super::O_RDWR)
 }
 
-/// Install `node` for `task` with an explicit access mode (`O_*`), otherwise
-/// like [`install`].
+/// install node for task with an explicit access mode (o_*).
 pub fn install_with(task: usize, node: VnodeRef, access: u32) -> usize {
     install_full(task, node, access, 0)
 }
 
-/// Install `node` for `task` with an access mode and a set of status flags
-/// (see `O_*`) — the pair `open` derives from its `flags` argument.
+/// install node for task with access mode + status flags, the pair `open`
+/// derives from its flags argument.
 pub fn install_full(task: usize, node: VnodeRef, access: u32, status: u32) -> usize {
     let mut tables = TABLES.lock();
     let fd = tables
@@ -40,7 +39,7 @@ pub fn install_full(task: usize, node: VnodeRef, access: u32, status: u32) -> us
     fd
 }
 
-/// Install `node` for `task` with `FD_CLOEXEC` set on the new descriptor.
+/// install node for task, optionally setting fd_cloexec.
 pub fn install_full_cloexec(
     task: usize,
     node: VnodeRef,
@@ -57,7 +56,7 @@ pub fn install_full_cloexec(
     fd
 }
 
-/// Whether `task`'s descriptor `fd` has `FD_CLOEXEC` set.
+/// whether task's fd has fd_cloexec set.
 pub fn fd_cloexec(task: usize, fd: usize) -> Result<bool, FsError> {
     let tables = TABLES.lock();
     let h = tables.get(&key(task)).ok_or(FsError::BadDescriptor)?;
@@ -68,7 +67,7 @@ pub fn fd_cloexec(task: usize, fd: usize) -> Result<bool, FsError> {
         .ok_or(FsError::BadDescriptor)
 }
 
-/// Set or clear `FD_CLOEXEC` on `task`'s descriptor `fd`.
+/// set or clear fd_cloexec on task's fd.
 pub fn set_fd_cloexec(task: usize, fd: usize, cloexec: bool) -> Result<(), FsError> {
     let mut tables = TABLES.lock();
     let h = tables
@@ -79,7 +78,7 @@ pub fn set_fd_cloexec(task: usize, fd: usize, cloexec: bool) -> Result<(), FsErr
     Ok(())
 }
 
-/// Close every `FD_CLOEXEC` descriptor of `task`, for `execve`.
+/// close every fd_cloexec descriptor of task, for execve.
 pub fn close_cloexec(task: usize) {
     let mut tables = TABLES.lock();
     let Some(table) = tables.get_mut(&key(task)) else {
@@ -100,7 +99,7 @@ pub fn close_cloexec(task: usize) {
     }
 }
 
-/// Install a socket for `task`, recording the endpoint handle beside the node.
+/// install a socket for task, recording the endpoint handle beside the node.
 pub fn install_socket(
     task: usize,
     node: VnodeRef,
@@ -110,7 +109,7 @@ pub fn install_socket(
     install_socket_cloexec(task, node, status, socket, false)
 }
 
-/// As [`install_socket`], with `FD_CLOEXEC` set on the new descriptor.
+/// as install_socket, with fd_cloexec set on the new descriptor.
 pub fn install_socket_cloexec(
     task: usize,
     node: VnodeRef,
@@ -127,7 +126,7 @@ pub fn install_socket_cloexec(
     fd
 }
 
-/// The socket endpoint behind `task`'s descriptor `fd`.
+/// the socket endpoint behind task's fd.
 pub fn socket_of(task: usize, fd: usize) -> Result<crate::socket::SocketHandle, FsError> {
     let mut tables = TABLES.lock();
     let h = tables
@@ -137,7 +136,7 @@ pub fn socket_of(task: usize, fd: usize) -> Result<crate::socket::SocketHandle, 
     h.socket.clone().ok_or(FsError::NotASocket)
 }
 
-/// Whether `task`'s descriptor `fd` has `O_NONBLOCK` set.
+/// whether task's fd has o_nonblock set.
 pub fn fd_nonblock(task: usize, fd: usize) -> Result<bool, FsError> {
     let mut tables = TABLES.lock();
     let h = tables
@@ -147,15 +146,15 @@ pub fn fd_nonblock(task: usize, fd: usize) -> Result<bool, FsError> {
     Ok(h.status & super::O_NONBLOCK != 0)
 }
 
-/// The vnode behind `task`'s descriptor `fd`.
+/// the vnode behind task's fd.
 pub fn node_of(task: usize, fd: usize) -> Result<VnodeRef, FsError> {
     let tables = TABLES.lock();
     let h = tables.get(&key(task)).ok_or(FsError::BadDescriptor)?;
     h.get(fd)
 }
-/// Move `task`'s descriptor `fd` to `offset`, per `lseek(2)`'s `whence`.
+/// lseek on task's fd.
 pub fn seek(task: usize, fd: usize, offset: i64, whence: u32) -> Result<u64, FsError> {
-    // `lseek`'s three bases. Anything else is a caller bug.
+    // lseek's three bases; anything else is a caller bug.
     const SEEK_SET: u32 = 0;
     const SEEK_CUR: u32 = 1;
     const SEEK_END: u32 = 2;
@@ -176,8 +175,8 @@ pub fn seek(task: usize, fd: usize, offset: i64, whence: u32) -> Result<u64, FsE
         SEEK_END => h.node.file_size() as i64,
         _ => return Err(FsError::Invalid),
     };
-    // Compute in i128 so a hostile `offset` near i64::MAX cannot wrap through
-    // a negative intermediate and slip past the bounds check.
+    // i128 math so a hostile offset near i64::max cannot wrap through a
+    // negative intermediate and slip past the bounds check.
     let target = base as i128 + offset as i128;
     if target < 0 {
         return Err(FsError::Invalid);
@@ -187,23 +186,23 @@ pub fn seek(task: usize, fd: usize, offset: i64, whence: u32) -> Result<u64, FsE
     Ok(target)
 }
 
-/// Duplicate `task`'s descriptor `oldfd` into the lowest free slot.
+/// dup task's oldfd into the lowest free slot.
 pub fn dup(task: usize, oldfd: usize) -> Result<usize, FsError> {
     let mut tables = TABLES.lock();
     let table = tables.get_mut(&key(task)).ok_or(FsError::BadDescriptor)?;
     let mut handle = table.description(oldfd)?;
-    // `dup` and `dup2` clear `FD_CLOEXEC` on the new descriptor, and only on the
+    // dup clears fd_cloexec on the new descriptor, and only on it.
     handle.cloexec = false;
     Ok(table.install_description(handle))
 }
 
-/// As [`dup`], but onto the lowest free descriptor at or above `floor`, for
+/// dup onto the lowest free fd at or above floor (fcntl fdup).
 pub fn dup_at_least(task: usize, oldfd: usize, floor: usize) -> Result<usize, FsError> {
     let mut tables = TABLES.lock();
     let table = tables.get_mut(&key(task)).ok_or(FsError::BadDescriptor)?;
     let mut handle = table.description(oldfd)?;
     handle.cloexec = false;
-    // Bounded so a caller cannot make this walk the whole descriptor space.
+    // bounded so a caller cannot walk the whole fd space.
     const MAX_SCAN: usize = 4096;
     let mut candidate = floor;
     while candidate < floor.saturating_add(MAX_SCAN) {
@@ -215,11 +214,11 @@ pub fn dup_at_least(task: usize, oldfd: usize, floor: usize) -> Result<usize, Fs
     Err(FsError::BadDescriptor)
 }
 
-/// As [`dup`], but into a specific slot, for `dup2(2)`.
+/// dup into a specific slot, for dup2(2).
 pub fn dup2(task: usize, oldfd: usize, newfd: usize) -> Result<usize, FsError> {
     if oldfd == newfd {
-        // Still a validity check, so dup2 on a bad descriptor is EBADF rather
-        // than a silent success.
+        // still a validity check: dup2 on a bad descriptor is ebadf, not a
+        // silent success.
         let mut tables = TABLES.lock();
         let table = tables.get(&key(task)).ok_or(FsError::BadDescriptor)?;
         table.description(oldfd)?;
@@ -229,7 +228,7 @@ pub fn dup2(task: usize, oldfd: usize, newfd: usize) -> Result<usize, FsError> {
     let table = tables.get_mut(&key(task)).ok_or(FsError::BadDescriptor)?;
     let mut handle = table.description(oldfd)?;
     handle.cloexec = false;
-    // Replaces whatever was in the slot, and closes it.
+    // displaces whatever was in the slot and closes it.
     let displaced = table.replace_at(newfd, handle);
     if let Some(old) = displaced {
         old.node.on_close();
@@ -237,7 +236,7 @@ pub fn dup2(task: usize, oldfd: usize, newfd: usize) -> Result<usize, FsError> {
     Ok(newfd)
 }
 
-/// Current status flags of `task`'s descriptor (`F_GETFL`).
+/// status flags of task's fd (f_getfl).
 pub fn fd_status(task: usize, fd: usize) -> Result<u32, FsError> {
     let mut tables = TABLES.lock();
     tables
@@ -247,7 +246,7 @@ pub fn fd_status(task: usize, fd: usize) -> Result<u32, FsError> {
         .ok_or(FsError::BadDescriptor)
 }
 
-/// Replace the status flags of `task`'s descriptor (`F_SETFL`).
+/// replace the status flags of task's fd (f_setfl).
 pub fn set_fd_status(task: usize, fd: usize, status: u32) -> Result<(), FsError> {
     let mut tables = TABLES.lock();
     let h = tables
@@ -258,7 +257,7 @@ pub fn set_fd_status(task: usize, fd: usize, status: u32) -> Result<(), FsError>
     Ok(())
 }
 
-/// The three values `F_GETFL` reports: access mode plus status flags.
+/// access mode plus status flags of task's fd.
 pub fn fd_flags(task: usize, fd: usize) -> Result<(u32, u32), FsError> {
     let mut tables = TABLES.lock();
     let h = tables
@@ -268,7 +267,7 @@ pub fn fd_flags(task: usize, fd: usize) -> Result<(u32, u32), FsError> {
     Ok((h.access, h.status))
 }
 
-/// Look up the vnode behind `task`'s descriptor.
+/// the vnode behind task's fd.
 pub fn get(task: usize, fd: usize) -> Result<VnodeRef, FsError> {
     TABLES
         .lock()
@@ -277,8 +276,7 @@ pub fn get(task: usize, fd: usize) -> Result<VnodeRef, FsError> {
         .ok_or(FsError::BadDescriptor)
 }
 
-/// Look up the vnode and its open access mode for `task`'s descriptor.
-/// The `poll` syscall uses this to mask readiness by the open mode.
+/// the vnode plus its open access mode; poll masks readiness by it.
 pub fn get_with_access(task: usize, fd: usize) -> Result<(VnodeRef, u32), FsError> {
     TABLES
         .lock()
@@ -287,8 +285,7 @@ pub fn get_with_access(task: usize, fd: usize) -> Result<(VnodeRef, u32), FsErro
         .ok_or(FsError::BadDescriptor)
 }
 
-/// Close `task`'s descriptor, notifying the vnode that one fewer open file
-/// description references it (pipes use this for EOF/`EPIPE` wakeups).
+/// close task's fd; on_close feeds the vnode pipe eof/epipe wakeups.
 pub fn close(task: usize, fd: usize) -> Result<VnodeRef, FsError> {
     let node = match TABLES.lock().get_mut(&key(task)) {
         Some(t) => t.close(fd),
@@ -298,7 +295,7 @@ pub fn close(task: usize, fd: usize) -> Result<VnodeRef, FsError> {
     Ok(node)
 }
 
-/// Offset-aware read through `task`'s descriptor.
+/// offset-aware read through task's fd.
 pub fn read(task: usize, fd: usize, buf: &mut [u8]) -> Result<usize, FsError> {
     let (node, offset, access, status) = {
         let mut tables = TABLES.lock();
@@ -314,19 +311,19 @@ pub fn read(task: usize, fd: usize, buf: &mut [u8]) -> Result<usize, FsError> {
     if buf.is_empty() {
         return Ok(0);
     }
-    // A terminal is the one node where "no input yet" is a normal state rather
-    // than an error, so `read_at` must not be entered blind. The fd-driven
-    // nodes (`!waits_in_io`, see the trait) share this shape for the same
-    // reason plus one more: `O_NONBLOCK` and the signal state are fd facts a
-    // `Vnode` never sees, so the wait belongs here.
+    // terminals are the one node where "no input yet" is a normal state,
+    // not an error, so read_at must not be entered blind. the fd-driven
+    // nodes (!waits_in_io, see the trait) share the shape for the same
+    // reason plus one more: o_nonblock and the signal state are fd facts a
+    // vnode never sees, so the wait belongs here.
     let n = if node.is_terminal() || !node.waits_in_io() {
         wait_readable(task, &node, status)?;
         loop {
             match node.read_at(offset, buf) {
-                // Lost the race with another reader of the same description:
-                // restart the wait in blocking mode rather than report
-                // `EAGAIN` out of nowhere. Nonblocking fds get `WouldBlock`
-                // from `wait_readable` first and feed `EAGAIN` honestly.
+                // another reader of the same description won the race:
+                // restart the wait in blocking mode rather than report eagain
+                // out of nowhere. nonblocking fds got wouldblock from
+                // wait_readable first, so eagain there is honest.
                 Ok(n) => break n,
                 Err(FsError::WouldBlock) if status & super::O_NONBLOCK == 0 => continue,
                 Err(e) => return Err(e),
@@ -344,7 +341,7 @@ pub fn read(task: usize, fd: usize, buf: &mut [u8]) -> Result<usize, FsError> {
     Ok(n)
 }
 
-/// Block until `node` reports readable, or return `EAGAIN` when the descriptor
+/// block until node reports readable, or wouldblock if o_nonblock.
 fn wait_readable(task: usize, node: &VnodeRef, status: u32) -> Result<(), FsError> {
     loop {
         if node.readable_now() {
@@ -360,11 +357,11 @@ fn wait_readable(task: usize, node: &VnodeRef, status: u32) -> Result<(), FsErro
                 return Err(FsError::Interrupted);
             }
         }
-        // `poll_park` re-checks readiness under the device's own lock and
+        // poll_park re-checks readiness under the device's own lock.
         if node.poll_park(task, driver_common::POLLIN) {
             continue;
         }
-        // Nothing registered and nothing ready would spin forever, so a device
+        // nothing registered and nothing ready would spin forever.
         if crate::task::sched::current_task_id().is_none() {
             return Err(FsError::WouldBlock);
         }
@@ -372,10 +369,9 @@ fn wait_readable(task: usize, node: &VnodeRef, status: u32) -> Result<(), FsErro
     }
 }
 
-/// Block until `node` reports writable, or return `EAGAIN` when the
-/// descriptor is `O_NONBLOCK`. The fd-driven mirror of [`wait_readable`]; a
-/// write readiness protocol needs the same loop: re-check under the device's
-/// own lock via `poll_park`, honour signals, park only when registered.
+/// block until node reports writable, or wouldblock if o_nonblock. fd-driven
+/// mirror of wait_readable: re-check via poll_park, honour signals, park only
+/// when registered.
 fn wait_writable(task: usize, node: &VnodeRef, status: u32) -> Result<(), FsError> {
     loop {
         if node.writable_now() {
@@ -400,7 +396,7 @@ fn wait_writable(task: usize, node: &VnodeRef, status: u32) -> Result<(), FsErro
         crate::task::sched::block_until(None);
     }
 }
-/// Offset-aware write through `task`'s descriptor.
+/// offset-aware write through task's fd.
 pub fn write(task: usize, fd: usize, buf: &[u8]) -> Result<usize, FsError> {
     let (node, offset, access, status) = {
         let mut tables = TABLES.lock();
@@ -419,11 +415,10 @@ pub fn write(task: usize, fd: usize, buf: &[u8]) -> Result<usize, FsError> {
         return Err(FsError::BadDescriptor);
     }
     let n = if !node.waits_in_io() {
-        // An fd-driven node (see `Vnode::waits_in_io`) never blocks inside
-        // write_at: the space wait happens here, honouring the fd's
-        // `O_NONBLOCK`. `WouldBlock` after a granted wait is the race with
-        // another writer of the same description -- restart the wait rather
-        // than report `EAGAIN` out of nowhere.
+        // fd-driven nodes (see waits_in_io) never block inside write_at: the
+        // space wait happens here, honouring o_nonblock. wouldblock after a
+        // granted wait is a race with another writer of the same description:
+        // restart the wait rather than eagain out of nowhere.
         loop {
             wait_writable(task, &node, status)?;
             match node.write_at(offset, buf) {
@@ -444,7 +439,7 @@ pub fn write(task: usize, fd: usize, buf: &[u8]) -> Result<usize, FsError> {
     Ok(n)
 }
 
-/// `pwrite(2)`'s engine: write through `fd` at an explicit offset without
+/// pwrite: write through fd at an explicit offset, no cursor.
 pub fn write_offset(task: usize, fd: usize, buf: &[u8], offset: i64) -> Result<usize, FsError> {
     if offset < 0 {
         return Err(FsError::Invalid);
@@ -456,7 +451,7 @@ pub fn write_offset(task: usize, fd: usize, buf: &[u8], offset: i64) -> Result<u
     node.write_at(offset as u64, buf)
 }
 
-/// `pread(2)`'s engine: the read-side mirror of [`write_offset`].
+/// pread: read-side mirror of write_offset.
 pub fn read_offset(task: usize, fd: usize, buf: &mut [u8], offset: i64) -> Result<usize, FsError> {
     if offset < 0 {
         return Err(FsError::Invalid);

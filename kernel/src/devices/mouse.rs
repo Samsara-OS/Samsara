@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! PS/2 mouse driver (controller port 2, the "auxiliary" channel).
+//! ps2 mouse driver (controller port 2, the "auxiliary" channel).
 
 use alloc::vec::Vec;
 
@@ -22,7 +22,7 @@ mod cmd {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Absent,
-    /// Base protocol, three bytes per packet, three buttons.
+    /// base protocol: 3 bytes per packet, 3 buttons
     Ps2,
     Wheel,
 }
@@ -104,7 +104,7 @@ fn set_sample_rate(rate: u8) -> bool {
     }
     let ok = send_expecting(rate, ps2::RESP_ACK);
     if !ok {
-        // 100 is in the range every device is required to accept.
+        // 100 is in the range every device must accept
         write_device(100);
         let _ = ps2::read_data_timeout();
     }
@@ -126,7 +126,7 @@ fn magic_knock() -> bool {
 
 fn identify() -> Vec<u8> {
     let mut ids = Vec::new();
-    // Sent and acknowledged by hand rather than through `command`, because that
+    // sent and acked by hand rather than through `command`
     ps2::send_to_second_port(cmd::IDENTIFY);
     if !matches!(ps2::read_data_timeout(), Some(ps2::RESP_ACK)) {
         drain();
@@ -134,7 +134,7 @@ fn identify() -> Vec<u8> {
     }
     let mut guard = 16;
     while guard > 0 {
-        // A short quiet period between reads rather than none: a device that
+        // short quiet period between reads rather than none
         let mut ticks = 2_000u32;
         while ticks > 0 && !ps2::status_has_output() {
             ticks -= 1;
@@ -172,8 +172,8 @@ fn reset_device() -> bool {
         drain();
         return false;
     }
-    // 0xAA is a completed self-test. The identifier that follows is collected
-    // and dropped: `identify` asks again, properly, below.
+    // 0xAA = self-test passed; the id bytes after it are dropped,
+    // `identify` asks again properly below
     let bat = ps2::read_data_timeout();
     drain();
     matches!(bat, Some(RESP_BAT_OK))
@@ -194,17 +194,17 @@ fn probe_once() -> Option<Kind> {
     ps2::enable_second_port();
     drain();
 
-    // Reporting off first.
+    // reporting off first
     let _ = command(cmd::DISABLE_REPORTING);
     drain();
 
-    // The reset comes before anything else is asked.
+    // reset before anything else
     if !reset_device() {
         return None;
     }
 
-    // Set defaults before the knock: it puts the sample rate back to whatever
-    // the device chooses, so asking for one before this would be undone.
+    // defaults before the knock: set-defaults resets the sample rate the
+    // knock is about to change
     if !command(cmd::SET_DEFAULTS) {
         return None;
     }
@@ -214,9 +214,9 @@ fn probe_once() -> Option<Kind> {
 
     let knock = magic_knock();
 
-    // Whatever the device says it is *now* is what decides the packet length.
+    // identity after the knock decides the packet length
     let after = identify();
-    // The knock is a request and its acceptance means only that the device took
+    // knock acceptance only means the device took it
     crate::log::kdebug!(
         "mouse: knock taken={knock}, now identifies as {:?}",
         after
@@ -234,15 +234,15 @@ fn probe_once() -> Option<Kind> {
         s.pkt_len = 0;
     }
 
-    // 100 reports a second. A device that would not take it keeps whatever rate
-    // it had, which is not a failure of the driver.
+    // 100 reports a second; a device that rejects it keeps its own rate,
+    // which is not a driver failure
     let _ = set_sample_rate(100);
 
     if !command(cmd::ENABLE_REPORTING) {
         return None;
     }
 
-    // Ask once more, and if the device does not answer then nothing has been
+    // toggle reporting off/on once more; a device that won't answer is unusable
     if !command(cmd::DISABLE_REPORTING) || !command(cmd::ENABLE_REPORTING) {
         return None;
     }
@@ -291,7 +291,7 @@ pub(crate) fn irq_handler() {
     while ps2::status_has_output() && ps2::status_is_aux() {
         feed(inb(DATA_PORT));
         STATE.lock().irqs += 1;
-        // A reader parked on the input device is waiting for exactly this.
+        // wakes readers parked on the input device
         crate::devices::input::notify_driver_input();
     }
 }
@@ -300,7 +300,7 @@ fn feed(b: u8) {
     let (pkt, size, overflow, buttons, wheel) = {
         let mut s = STATE.lock();
 
-        // The first byte of a packet always has bit 3 set, and nothing else in
+        // first byte always has bit 3 set; use it to resync the stream
         if s.pkt_len == 0 && b & 0x08 == 0 {
             return;
         }
@@ -315,8 +315,7 @@ fn feed(b: u8) {
         let size = s.pkt_size;
         s.pkt_len = 0;
         s.buttons = pkt[0] & 0x07;
-        // Bits 3 and 4 of the fourth byte are buttons 4 and 5; the wheel
-        // occupies the top two nibbles.
+        // byte 4: bits 3-4 are buttons 4-5, the wheel is the top nibble
         if size == 4 {
             s.buttons |= (pkt[3] & 0x03) << 3;
             s.wheel = pkt[3] & 0xF0;
@@ -335,10 +334,10 @@ fn feed(b: u8) {
     if overflow {
         return;
     }
-    // Nine-bit two's complement: the low eight bits plus a sign carried in the
+    // nine-bit two's complement: low 8 bits plus a sign bit in byte 0
     let dx = sign_extend(pkt[1], pkt[0] & 0x10 != 0);
     let dy = -sign_extend(pkt[2], pkt[0] & 0x20 != 0);
-    // The wheel is four bits of two's complement in the top nibble of the
+    // wheel: 4-bit two's complement in the top nibble
     let wheel = ((wheel >> 4) & 0x0F) as i8;
     let wheel = if wheel >= 8 { wheel - 16 } else { wheel };
     let _ = size;
@@ -370,7 +369,7 @@ pub struct MouseDevice;
 
 impl driver_common::CharDevice for MouseDevice {
     fn read(&self, buf: &mut [u8]) -> usize {
-        // Whole records only, for the same reason the keyboard does it: a
+        // whole records only, same as the keyboard
         STATE.lock().queue.try_read_records(buf, RECORD_LEN)
     }
 

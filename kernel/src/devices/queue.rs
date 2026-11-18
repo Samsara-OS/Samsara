@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! Bounded byte queues with scheduler-integrated blocking reads.
+//! bounded byte queues with scheduler-integrated blocking reads
 
 use crate::sync::Spinlock;
 use alloc::vec::Vec;

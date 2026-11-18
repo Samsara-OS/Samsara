@@ -8,56 +8,56 @@ pub mod startup;
 
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
-/// Largest CPU count the kernel's static tables cover.
+/// largest cpu count the static tables cover.
 pub const MAX_CPUS: usize = 8;
 
-/// Sentinel APIC id for a table slot no CPU occupies.
+/// sentinel apic id for an empty table slot.
 pub const APIC_ID_UNSET: u8 = 0xFF;
 
-/// APIC id per CPU index, `APIC_ID_UNSET` when free. Slot 0 is always the
-/// boot processor: every existing kernel structure assumes it.
+/// apic id per cpu index, APIC_ID_UNSET when free. slot 0 is always the
+/// boot processor; every kernel structure assumes it.
 static APIC_IDS: [AtomicU8; MAX_CPUS] = {
     #[allow(clippy::declare_interior_mutable_const)]
     const UNSET: AtomicU8 = AtomicU8::new(APIC_ID_UNSET);
     [UNSET; MAX_CPUS]
 };
 
-/// Total CPUs known to the kernel, BSP included.
+/// total cpus known, bsp included.
 static CPU_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-/// Index by APIC id, `None` for an id the table does not know.
+/// index by apic id; none for an unknown id.
 pub fn index_of(apic_id: u8) -> Option<usize> {
     (0..MAX_CPUS).find(|&i| APIC_IDS[i].load(Ordering::Acquire) == apic_id)
 }
 
-/// APIC id of CPU `index`.
+/// apic id of cpu index.
 pub fn apic_id(index: usize) -> u8 {
     APIC_IDS[index].load(Ordering::Acquire)
 }
 
-/// Number of CPUs, BSP included.
+/// number of cpus, bsp included.
 pub fn cpu_count() -> usize {
     CPU_COUNT.load(Ordering::Acquire)
 }
 
-/// Whether CPU `index` has run its `ap_entry` to completion.
+/// whether cpu index came up through ap_entry.
 pub fn online(index: usize) -> bool {
     index < MAX_CPUS && startup::online(index)
 }
 
-/// Index of the scheduler slot physically executing this code.
+/// scheduler slot of the cpu physically running this code.
 pub fn this_cpu() -> usize {
     let id = crate::interrupts::apic::local_id();
     index_of(id).unwrap_or(0)
 }
 
-/// Kick CPU `index` with a resched IPI (no posted job — just "look again").
+/// kick cpu index with a bare resched ipi (no posted job).
 pub fn kick(index: usize) {
     crate::interrupts::apic::send_ipi(apic_id(index), crate::smp::ipi::RESCHED_VECTOR as u32);
 }
 
-/// Bring up SMP. Called once from `kmain`, after the IDT, LAPIC and GDT are
-/// live and the VMM owns CR3: the world every AP lands in.
+/// bring up smp, once from kmain. the idt, lapic and gdt must be live and
+/// the vmm must own cr3 first: that's the world every ap lands in.
 pub fn init(info: &crate::multiboot2::BootInfo) {
     let mut entries = [APIC_ID_UNSET; MAX_CPUS];
     let found = acpi::processor_list(info.rsdp, &mut entries);
@@ -68,7 +68,7 @@ pub fn init(info: &crate::multiboot2::BootInfo) {
 
     let bsp_id = crate::interrupts::apic::local_id();
 
-    // Slot 0 is the boot processor; the rest keep MADT order.
+    // slot 0 is the boot processor; the rest keep madt order.
     let mut count = 0usize;
     APIC_IDS[0].store(bsp_id, Ordering::Release);
     count += 1;
@@ -109,7 +109,7 @@ pub fn init(info: &crate::multiboot2::BootInfo) {
         }
     }
     crate::log::kinfo!(
-        // Say how many cores actually came up: a MADT with silent APs does
+        // report what actually came up: a madt can list silent aps.
         "smp: {} cpus online ({} ap{}, bsp apic id {})",
         1 + woke,
         woke,
@@ -125,7 +125,7 @@ pub fn init(info: &crate::multiboot2::BootInfo) {
 mod acpi {
     use super::MAX_CPUS;
 
-    /// Read a physical byte / u32 through the higher-half physical map.
+    /// everything acpi names sits below 4 gib.
     const PHYS_CEIL: usize = 0x1_0000_0000; // 4 GiB
 
     #[inline]
@@ -143,12 +143,12 @@ mod acpi {
         unsafe { core::ptr::read_volatile(crate::memory::phys_to_virt(p) as *const u64) }
     }
 
-    /// 4-byte little-endian signature of a table header.
+    /// 4-byte signature of a table header.
     fn sig_at(p: usize) -> [u8; 4] {
         [byte(p), byte(p + 1), byte(p + 2), byte(p + 3)]
     }
 
-    /// Standard ACPI table checksum: the bytes sum to zero mod 256.
+    /// acpi checksum: the bytes sum to zero mod 256.
     fn checksum_ok(table: usize, len: usize) -> bool {
         if len == 0 || len > 0x10_0000 {
             return false;
@@ -160,18 +160,18 @@ mod acpi {
         sum == 0
     }
 
-    /// Table length field (offset 4 of every ACPI SDT).
+    /// table length field, offset 4 of every acpi sdt.
     fn table_len(table: usize) -> usize {
         u32_at(table + 4) as usize
     }
 
-    /// CPUs (enabled APIC ids) named by the MADT found via `rsdp`.
+    /// enabled apic ids named by the madt found via rsdp.
     pub fn processor_list(rsdp: u64, out: &mut [u8; MAX_CPUS]) -> usize {
-        // Every structure ACPI firmware names sits in the low megabytes and
+        // every structure acpi firmware names sits below 4 gib.
         if rsdp == 0 || rsdp as usize >= PHYS_CEIL {
             return 0;
         }
-        // The RSDP signature is 8 bytes ("RSD PTR " incl. the space).
+        // the rsdp signature is 8 bytes, "RSD PTR " incl. the space.
         let mut sig = [0u8; 8];
         for (i, b) in sig.iter_mut().enumerate() {
             *b = byte(rsdp as usize + i);
@@ -181,7 +181,7 @@ mod acpi {
             return 0;
         }
         let revision = byte(rsdp as usize + 15);
-        // rev 1: 20 bytes, checksum at 10.
+        // rev 1: 20 bytes; rev 2: 36.
         let span = if revision >= 2 { 36usize } else { 20usize };
         if !checksum_ok(rsdp as usize, span) {
             crate::log::kdebug!("smp: rsdp rev {} checksum failed", revision);
@@ -211,7 +211,7 @@ mod acpi {
             return 0;
         }
 
-        // Child pointer scan. RSDT children are 32-bit pointers, XSDT 64-bit.
+        // child scan: rsdt children are 32-bit pointers, xsdt 64-bit.
         let total = table_len(root);
         let w = if wide { 8usize } else { 4usize };
         let mut madt = 0usize;
@@ -240,8 +240,7 @@ mod acpi {
             return 0;
         }
 
-        // MADT body: entries start at 44 (36-byte header + local APIC
-        // address u32 + placement flags u32).
+        // madt entries start at 44: 36-byte header + apic addr u32 + flags u32.
         let madt_len = table_len(madt);
         let mut found = 0usize;
         let mut off = 44usize;
@@ -249,9 +248,9 @@ mod acpi {
             let etype = byte(madt + off);
             let elen = byte(madt + off + 1) as usize;
             if elen < 2 {
-                break; // malformed; stop rather than resynchronize by hope
+                break; // malformed; stop rather than resync by hope
             }
-            // Type 0, Processor Local APIC: [<2 hdr>][uid@2][id@3][flags@4]
+            // type 0, processor local apic: [<2 hdr>][uid@2][id@3][flags@4]
             if etype == 0 && elen >= 8 {
                 let apic_id = byte(madt + off + 3);
                 let flags = u32_at(madt + off + 4);
@@ -260,7 +259,7 @@ mod acpi {
                     found += 1;
                 }
             }
-            // Type 9, x2APIC: [<2 hdr>][uid@2..6][id@6..10][flags@10..14]
+            // type 9, x2apic: [<2 hdr>][uid@2..6][id@6..10][flags@10..14]
             if etype == 9 && elen >= 16 {
                 let apic_id = byte(madt + off + 6);
                 let flags = u32_at(madt + off + 10);

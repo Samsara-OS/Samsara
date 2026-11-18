@@ -6,12 +6,12 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-/// Reschedule vector, free in the 0xF0..0xFF local-APIC reserved range.
+/// resched vector, in the 0xf0..0xff local-apic reserved range.
 pub const RESCHED_VECTOR: u8 = 0xFB;
-/// TLB shootdown vector.
+/// tlb shootdown vector.
 pub const SHOOTDOWN_VECTOR: u8 = 0xFC;
 
-/// Same layout as the IDT's `InterruptFrame`: the register set every
+/// same layout as the idt's interrupt frame.
 #[repr(C)]
 pub(crate) struct InterruptFrame {
     _rip: usize,
@@ -21,11 +21,11 @@ pub(crate) struct InterruptFrame {
     _ss: usize,
 }
 
-/// One posted job: function + argument, cleared by the CPU when it runs.
+/// one posted job: fn + arg, cleared by the cpu when it runs.
 struct Job {
     function: AtomicU64,
     argument: AtomicU64,
-    /// Bumped by the target CPU after the job returns; the sender's proof.
+    /// bumped by the target cpu after the job returns; the sender's proof.
     done: AtomicUsize,
 }
 
@@ -42,15 +42,15 @@ static JOBS: [Job; crate::smp::MAX_CPUS] = [
 
 // -- shootdown mailbox -------------------------------------------------------
 
-/// Shared one-slot mailbox: the shootdown vector posts the page then fires
+/// shared one-slot mailbox: the shootdown posts the page then fires the ipi.
 static PAGE: AtomicU64 = AtomicU64::new(0);
 static ACKS: AtomicUsize = AtomicUsize::new(0);
 
-/// Function shape a posted job runs as: one word argument, no return; the
-/// caller learns of completion via the ack counter, not the call itself.
+/// posted-job shape: one word arg, no return; completion comes via the ack
+/// counter, not the call itself.
 pub type JobFn = unsafe extern "C" fn(usize);
 
-/// Post `f(arg)` to CPU `index` and kick it with a resched IPI.
+/// post f(arg) to cpu index and kick it with a resched ipi.
 pub fn post_job(index: usize, f: JobFn, arg: usize) -> bool {
     let Some(job) = JOBS.get(index) else {
         return false;
@@ -59,7 +59,7 @@ pub fn post_job(index: usize, f: JobFn, arg: usize) -> bool {
     job.argument.store(arg as u64, Ordering::Release);
     job.function.store(f as usize as u64, Ordering::Release);
     crate::interrupts::apic::send_ipi(crate::smp::apic_id(index), RESCHED_VECTOR as u32);
-    // A spin-count bound only measures machine speed: a fresh AP (or a cold
+    // tsc-bounded wait: a fresh ap may not answer in time.
     let deadline =
         crate::io::tsc::rdtsc() + 100 * (crate::io::tsc::hz() / 1000).max(1);
     while crate::io::tsc::rdtsc() < deadline {
@@ -72,7 +72,7 @@ pub fn post_job(index: usize, f: JobFn, arg: usize) -> bool {
     false
 }
 
-/// Ask every online AP to `invlpg` one page; returns when all acked (or
+/// ask every online ap to invlpg one page; false if some never ack.
 pub fn tlb_shootdown(page: usize) -> bool {
     let mut all = true;
     for idx in 0..crate::smp::cpu_count() {
@@ -103,10 +103,9 @@ pub fn tlb_shootdown(page: usize) -> bool {
 
 // -- handlers, registered by `idt::init` -------------------------------------
 
-/// Resched / posted-job handler.
+/// resched / posted-job handler.
 pub extern "x86-interrupt" fn resched_ipi(_frame: InterruptFrame) {
-    // Which slot answers by physique: the local APIC ids its handler is
-    // running on is exactly what the table indexed by.
+    // slot index comes from the local apic id we're running on.
     let cpu = crate::smp::index_of(crate::interrupts::apic::local_id());
     if let Some(idx) = cpu {
         let job = &JOBS[idx];
@@ -114,8 +113,8 @@ pub extern "x86-interrupt" fn resched_ipi(_frame: InterruptFrame) {
         if f != 0 {
             let arg = job.argument.swap(0, Ordering::Acquire);
             let f: JobFn = unsafe { core::mem::transmute(f) };
-            // The job runs *before* the ack, so the ack is proof, not a
-            // promise that something started.
+            // the job runs before the ack, so an ack is proof, not a promise
+            // that something merely started.
             unsafe { f(arg as usize) };
         }
         job.done.fetch_add(1, Ordering::AcqRel);
@@ -123,7 +122,7 @@ pub extern "x86-interrupt" fn resched_ipi(_frame: InterruptFrame) {
     crate::interrupts::apic::end_of_interrupt();
 }
 
-/// TLB shootdown handler: invalidate the posted page if any, ack, EOI.
+/// shootdown handler: invlpg the posted page if any, ack, eoi.
 pub extern "x86-interrupt" fn shootdown_ipi(_frame: InterruptFrame) {
     let page = PAGE.swap(0, Ordering::Acquire);
     if page != 0 {
@@ -140,7 +139,7 @@ pub extern "x86-interrupt" fn shootdown_ipi(_frame: InterruptFrame) {
 
 static CONTENDED: crate::sync::Spinlock<u64> = crate::sync::Spinlock::new(0);
 
-/// Test job: bump a spinlock-guarded counter `iters` times.
+/// test job: bump a spinlock-guarded counter iters times.
 unsafe extern "C" fn bump_job(iters: usize) {
     for _ in 0..iters {
         let mut guard = CONTENDED.lock();
@@ -149,7 +148,7 @@ unsafe extern "C" fn bump_job(iters: usize) {
     }
 }
 
-/// Cross-core checks, run at the tail of `smp::init` on the BSP.
+/// cross-core checks, run at the tail of smp::init on the bsp.
 pub fn self_test() {
     let count = crate::smp::cpu_count();
     let mut ap: Option<usize> = None;
@@ -161,7 +160,7 @@ pub fn self_test() {
     }
     let Some(ap) = ap else { return };
 
-    // 1.
+    // contended lock test
     const ITERS: u64 = 10_000;
     crate::log::kinfo!("smp: contended lock test ({} iters/core)", ITERS);
     let started = *CONTENDED.lock();
@@ -181,16 +180,15 @@ pub fn self_test() {
     }
     crate::log::kinfo!("smp: contended lock test ok ({} increments)", total - started);
 
-    // 2.
+    // shootdown round-trip
     let page = (&TEST_PAGE as *const u8 as usize) & !0xFFF;
     if tlb_shootdown(page) {
         crate::log::kinfo!("smp: shootdown round-trip ok");
     }
 }
 
-/// Kernel data page used as the shootdown's flush target.
+/// kernel page used as the shootdown's flush target.
 static TEST_PAGE: [u8; 8] = [0; 8];
 
-// Keep the shared kernel-frame size shape validated by the same type the
-// IDT uses: a size drift here is a bug the IRQ path would expose first.
+// frame size must match the idt's; a drift there bites the irq path first.
 const _: () = assert!(core::mem::size_of::<InterruptFrame>() == 40);

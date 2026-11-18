@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! 16550 UART driver for the COM1 debug serial port (0x3F8).
+//! 16550 uart driver for the COM1 debug serial port (0x3F8).
 
 use super::{inb, io_wait, outb};
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! Global Descriptor Table and Task State Segment.
+//! global descriptor table and task state segment.
 
 use crate::sync::OnceCell;
 
@@ -77,7 +77,7 @@ impl TaskStateSegment {
     }
 }
 
-// IST stack 0: double fault / NMI safety net.
+// IST stacks: [0] double fault / NMI safety net, [1] general
 static mut IST_STACKS: [[u8; 16384]; 2] = [[0; 16384]; 2];
 
 static mut TSS: TaskStateSegment = TaskStateSegment::new();
@@ -102,7 +102,7 @@ pub fn init() {
 
         let tss_addr = (&raw const TSS).addr();
         GDT_AREA[5] = Entry::system(tss_addr, size_of::<TaskStateSegment>() - 1);
-        // Upper half of the 16-byte TSS descriptor: base[63:32], rest zero.
+        // upper half of the 16-byte TSS descriptor: base[63:32], rest zero
         GDT_AREA[6] = Entry(((tss_addr as u64) >> 32) & 0xFFFF_FFFF);
         GDT_AREA[7] = Entry::NULL;
 
@@ -136,16 +136,16 @@ pub fn init() {
             core::arch::asm!("ltr [{tptr}]", tptr = in(reg) &tss_sel);
         }
 
-        // CR0/CR4 feature bits that user space depends on.
+        // cr0/cr4 feature bits user space depends on
         let cr0: u64;
         core::arch::asm!("mov {}, cr0", out(reg) cr0);
-        // Clear EM (bit 2), set MP (bit 1).
+        // clear EM (bit 2), set MP (bit 1)
         let cr0 = (cr0 & !(1u64 << 2)) | (1u64 << 1);
         core::arch::asm!("mov cr0, {}", in(reg) cr0);
 
         let cr4: u64;
         core::arch::asm!("mov {}, cr4", out(reg) cr4);
-        // OSFXSR | OSXMMEXCPT.
+        // OSFXSR | OSXMMEXCPT
         let cr4 = cr4 | (1 << 9) | (1 << 10);
         core::arch::asm!("mov cr4, {}", in(reg) cr4);
     }
@@ -153,7 +153,7 @@ pub fn init() {
 }
 
 pub fn tss_addr() -> &'static TaskStateSegment {
-    // SAFETY: single-threaded bring-up; TSS is never mutated after init.
+    // SAFETY: single-threaded bring-up; the TSS is never mutated after init
     unsafe { &*(&raw const TSS) }
 }
 
@@ -162,8 +162,8 @@ pub fn current_ist0() -> usize {
 }
 
 pub fn set_rsp0(rsp0: usize) {
-    // SAFETY: per-cpu selection as above; the write is a plain ring-0 field
-    // update the scheduler performs once per switch, interrupts off.
+    // SAFETY: per-cpu selection as above; a plain ring-0 field write the
+    // scheduler does once per switch, interrupts off
     unsafe {
         let cpu = crate::smp::this_cpu();
         let tss: *mut TaskStateSegment = if cpu == 0 {
@@ -176,7 +176,7 @@ pub fn set_rsp0(rsp0: usize) {
 }
 
 pub fn set_io_bitmap(allowed: &[u8; 128]) {
-    // SAFETY: the scheduler calls this between switching away and resuming a
+    // SAFETY: scheduler-only; called while the target task is not running
     unsafe {
         let cpu = crate::smp::this_cpu();
         let tss: *mut TaskStateSegment = if cpu == 0 {
@@ -188,7 +188,7 @@ pub fn set_io_bitmap(allowed: &[u8; 128]) {
     }
 }
 
-/// Fill a per-CPU GDT with the same selector layout `init` loads, naming the
+/// per-CPU GDT with the same selector layout `init` loads
 pub(crate) fn build_cpu_gdt(gdt_area: &mut [u64; 8], tss_addr: usize) {
     gdt_area[0] = Entry::NULL.0;
     gdt_area[1] = Entry::KERNEL_CODE.0;
@@ -197,7 +197,7 @@ pub(crate) fn build_cpu_gdt(gdt_area: &mut [u64; 8], tss_addr: usize) {
     gdt_area[4] = Entry::USER_CODE.0;
     let sys = Entry::system(tss_addr, size_of::<TaskStateSegment>() - 1);
     gdt_area[5] = sys.0;
-    // Upper half of the 16-byte TSS descriptor: base[63:32], rest zero.
+    // upper half of the 16-byte TSS descriptor: base[63:32], rest zero
     gdt_area[6] = ((tss_addr as u64) >> 32) & 0xFFFF_FFFF;
     gdt_area[7] = Entry::NULL.0;
 }

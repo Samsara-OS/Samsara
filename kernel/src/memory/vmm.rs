@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! Virtual memory manager: x86-64 four-level page tables.
+//! virtual memory manager: x86-64 four-level page tables.
 
 use super::pmm;
 use crate::sync::{OnceCell, Spinlock};
@@ -77,9 +77,9 @@ impl AddressSpace {
         debug_assert_eq!(phys & 0xFFF, 0);
 
         let pt = match self.leaf_mut(virt) {
-            // SAFETY: CPL 0, and the address space is the caller's own.
+            // SAFETY: CPL 0, and the address space is the caller's own
             Some(pt) => pt,
-            // Not mapped.
+            // not mapped
             None => return,
         };
         let index = (virt >> 12) & 0x1FF;
@@ -125,7 +125,8 @@ impl AddressSpace {
         let pt_index = (virt >> 12) & 0x1FF;
 
         let pml4 = &mut *(super::phys_to_virt(self.root_phys) as *mut Table);
-        // Intermediate descriptors must carry the user bit too, or user-mode
+        // intermediate descriptors must carry the user bit too, or user-mode
+        // access to the leaf faults
         let mid = PRESENT | WRITABLE | if flags & USER_ACCESSIBLE != 0 { USER_ACCESSIBLE } else { 0 };
         if pml4.0[pml4_index] & PRESENT == 0 {
             let f = pmm::alloc_frame().expect("pmm exhausted for PDPT");
@@ -146,7 +147,7 @@ impl AddressSpace {
         }
         let pt = Self::table_at(pd.0[pd_index]);
         assert_eq!(pt.0[pt_index] & PRESENT, 0, "remap of {:#x}", virt);
-        // The leaf entry reflects the caller's flags: NX is honoured only if
+        // the leaf entry reflects the caller's flags: NX honoured only when
         pt.0[pt_index] = (phys as u64) | flags | PRESENT;
     }
 
@@ -281,7 +282,7 @@ impl AddressSpace {
                 }
                 let gb_base = (i << 39) | (j << 30);
                 if e2 & HUGE_PAGE != 0 {
-                    // 1 GiB page: split into 4 KiB frames.
+                    // 1 GiB page: split into 4 KiB frames
                     let phys_base = (e2 as usize) & 0x000F_FFFF_C000_0000;
                     let flags = e2 & (0xFFF | (1 << 63));
                     for k in 0..(1 << 18) {
@@ -296,7 +297,7 @@ impl AddressSpace {
                     }
                     let mb_base = gb_base | (k << 21);
                     if e3 & HUGE_PAGE != 0 {
-                        // 2 MiB page: split into 4 KiB frames.
+                        // 2 MiB page: split into 4 KiB frames
                         let phys_base = (e3 as usize) & 0x000F_FFFF_FFE0_0000;
                         let flags = e3 & (0xFFF | (1 << 63));
                         for m in 0..512 {
@@ -452,7 +453,7 @@ pub fn map_range(virt: usize, size: usize, flags: u64) {
     let pages = size.div_ceil(pmm::FRAME_SIZE);
     for i in 0..pages {
         let frame = pmm::alloc_frame().expect("pmm exhausted while mapping range");
-        // SAFETY: range is reserved exclusively by the caller.
+        // SAFETY: range reserved exclusively by the caller
         unsafe {
             guard.map_page(virt + i * pmm::FRAME_SIZE, frame, flags);
         }
@@ -464,8 +465,8 @@ pub fn map_physical(virt: usize, phys: usize, frames: usize, flags: u64) {
         Some(l) => l.lock(),
         None => panic!("vmm used before initialization"),
     };
-    // SAFETY: the caller guarantees the range is unmapped and the physical
-    // pages are valid to expose at the requested permission level.
+    // SAFETY: caller guarantees the range is unmapped and the physical pages
+    // are valid to expose at the requested permission level
     unsafe {
         guard.map_contiguous(virt, phys, frames, flags);
     }

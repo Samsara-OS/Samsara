@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! Kernel heap: a first-fit linked-list allocator implementing
+//! kernel heap: first-fit linked-list allocator over GlobalAlloc.
 //!
-//! The heap's virtual region is mapped on demand: alloc calls that find no
-//! free chunk map another block of the region through the VMM, which frames
-//! come from the PMM. Unmapped region address space is reserved only at the
-//! page-table level and costs nothing until used, so the heap ceiling is the
-//! physical memory the PMM manages, not a constant typed here.
+//! the heap's virtual region is mapped on demand: an alloc that finds no free
+//! chunk maps another block through the VMM, whose frames come from the PMM.
+//! unmapped address space is reserved only at the page-table level and costs
+//! nothing until used, so the heap ceiling is the physical memory the PMM
+//! manages, not a constant typed here.
 
 use super::vmm;
 use crate::sync::{OnceCell, Spinlock};
@@ -17,22 +17,21 @@ use core::ptr::null_mut;
 const HDR: usize = 32;
 const OFF_SLOT: usize = 8;
 const MIN_SPLIT: usize = 64;
-// Fresh heap memory is mapped in blocks of this size; a request larger than
-// the block maps exactly what it needs instead.
+// fresh heap memory is mapped in blocks of this size; a bigger request maps
+// exactly what it needs instead
 const MAP_BLOCK: usize = 2 * 1024 * 1024;
 
 struct HeapAllocator {
     free_head: usize,
-    // Heap address space above mapped_end is reserved but not present; any
-    // access would fault, so every byte the allocator hands out is first
-    // brought under map_block.
+    // above mapped_end is reserved but not present — any access faults, so
+    // every byte the allocator hands out is first brought under map_block
     mapped_end: usize,
     total_bytes: usize,
     used_bytes: usize,
 }
 
 // SAFETY: all state is confined behind the owning spinlock; raw pointers
-// never escape critical sections.
+// never escape critical sections
 unsafe impl Send for HeapAllocator {}
 
 #[inline]
@@ -84,8 +83,8 @@ impl HeapAllocator {
 
             while cur != 0 {
                 let body_start = cur + HDR;
-                // Place the user pointer so it is aligned to `align`, leaving room
-                // for the 8-byte back-offset slot directly in front of it.
+                // place the user pointer aligned to `align`, leaving room for
+                // the 8-byte back-offset slot directly in front of it
                 let user = (body_start + OFF_SLOT + align - 1) & !(align - 1);
                 let padding = user - body_start;
                 let body = chunk_total(cur) - HDR;
@@ -94,14 +93,14 @@ impl HeapAllocator {
                 if body >= required {
                     let remainder = body - required;
                     if remainder >= HDR + MIN_SPLIT {
-                        // Split: the tail becomes its own free chunk.
+                        // split: the tail becomes its own free chunk
                         let tail = user + size;
                         set_total(tail, remainder);
                         set_next(tail, next_of(cur));
                         set_next(cur, tail);
                         set_total(cur, HDR + padding + size);
                     }
-                    // Unlink.
+                    // unlink
                     if prev == 0 {
                         self.free_head = next_of(cur);
                     } else {
@@ -116,20 +115,19 @@ impl HeapAllocator {
                 cur = next_of(cur);
             }
 
-            // No free chunk fits: the region is what it is until another block
-            // of it is mapped in; if the region itself is exhausted the
-            // allocation fails the way every GlobalAlloc reports OOM.
+            // no chunk fits: map another block; if the region itself is
+            // exhausted, fail the way every GlobalAlloc reports OOM
             if !self.map_block(size, align) {
                 return null_mut();
             }
-            // Rescan from the head: the fresh block satisfies the request, and
-            // first-fit over the address-ordered list is the rule everywhere.
+            // rescan from the head; first-fit over the address-ordered list
+            // is the rule everywhere
         }
     }
 
-    // Map another block of the heap region into [.. mapped_end). `size` and
-    // `align` are the pending request; the block always carries a header, the
-    // worst-case padding, and a splittable tail for it.
+    // map another block of the heap region into [.. mapped_end). `size` and
+    // `align` are the pending request; the block always carries a header,
+    // the worst-case padding, and a splittable tail for it
     unsafe fn map_block(&mut self, size: usize, align: usize) -> bool {
         let gran = align.max(MAP_BLOCK);
         let region_end = super::HEAP_VIRT_BASE + super::HEAP_SIZE;
@@ -169,7 +167,7 @@ impl HeapAllocator {
         let total = chunk_total(chunk);
         self.used_bytes = self.used_bytes.saturating_sub(total);
 
-        // Address-ordered insertion.
+        // address-ordered insertion
         if self.free_head == 0 || self.free_head > chunk {
             set_next(chunk, self.free_head);
             self.free_head = chunk;
@@ -182,7 +180,7 @@ impl HeapAllocator {
             set_next(cur, chunk);
         }
 
-        // Coalesce with successor, then with predecessor.
+        // coalesce with successor, then predecessor
         let succ = next_of(chunk);
         if succ != 0 && chunk + total == succ {
             set_total(chunk, total + chunk_total(succ));

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
-//! The root filesystem image, unpacked at boot.
+//! the root filesystem image, unpacked at boot.
 
 use crate::log;
 use crate::multiboot2::{BootInfo, BootModule};
@@ -9,7 +9,7 @@ pub const ROOTFS_LABEL: &str = "rootfs";
 
 const BLOCK: usize = 512;
 
-// Fixed offsets inside a POSIX ustar header block.
+// fixed offsets in a posix ustar header block.
 const OFF_NAME: usize = 0;
 const LEN_NAME: usize = 100;
 const OFF_SIZE: usize = 124; // ustar: uid@108, gid@116, size@124, mtime@136
@@ -50,11 +50,11 @@ pub fn unpack_module(module: &BootModule) -> Result<usize, &'static str> {
 
     while offset + BLOCK <= module.length as usize {
         let block = phys_slice(module.start, offset, BLOCK)?;
-        // Two zero blocks: the archive's end marker.
+        // two zero blocks: end of archive.
         if block.iter().all(|&b| b == 0) {
             break;
         }
-        // The checksum field is the header's own bytes with that field read as
+        // checksum: header bytes with that field read as spaces.
         let stored = parse_octal(&block[OFF_CHKSUM..OFF_CHKSUM + 8]).unwrap_or(u64::MAX);
         let mut sum: u64 = 0;
         for (i, &b) in block.iter().enumerate() {
@@ -76,7 +76,7 @@ pub fn unpack_module(module: &BootModule) -> Result<usize, &'static str> {
         let typeflag = block[OFF_TYPEFLAG];
 
         match typeflag {
-            // regular file ('0' or the historical NUL: GNU tar writes \0 for
+            // regular file ('0' or the historical NUL, as gnu tar writes)
             b'0' | 0 => {
                 let data = if size > 0 {
                     phys_slice(module.start, offset + BLOCK, size)?
@@ -104,13 +104,13 @@ pub fn unpack_module(module: &BootModule) -> Result<usize, &'static str> {
                     Err(e) => log::kwarn!("bootfs: could not create {}: {:?}", path, e),
                 }
             }
-            // Everything else (links, devices, pax headers) is a format the
+            // links, devices, pax headers: not our format, skip.
             other => {
                 log::kwarn!("bootfs: {} entry type {:?} skipped: {}", name, other, name);
             }
         }
 
-        // Headers and data move in 512-byte units; a size rounds up.
+        // headers and data move in 512-byte units; size rounds up.
         offset += BLOCK + size.div_ceil(BLOCK) * BLOCK;
     }
 
@@ -120,7 +120,7 @@ pub fn unpack_module(module: &BootModule) -> Result<usize, &'static str> {
 fn phys_slice(start: u64, offset: usize, len: usize) -> Result<&'static [u8], &'static str> {
     let base = crate::memory::phys_to_virt(start as usize);
     let addr = base + offset;
-    // phys_to_virt on a bad address is a page fault, which the module addresses
+    // bad address here page faults; module addresses come from the bootloader.
     Ok(unsafe { core::slice::from_raw_parts(addr as *const u8, len) })
 }
 

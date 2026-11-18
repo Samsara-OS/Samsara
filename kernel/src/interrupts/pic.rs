@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! Legacy 8259 Programmable Interrupt Controller pair.
+//! legacy 8259 programmable interrupt controller pair.
 
 use crate::io::{io_wait, outb};
 

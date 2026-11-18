@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! Raw x86 I/O port access and small device drivers.
+//! raw x86 I/O port access and small device drivers.
 
 pub mod uart;
 pub mod pci;

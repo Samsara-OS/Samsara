@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! User-space memory grants.
+//! user-space memory grants.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-// `mprotect(2)` protection bits.
+// mprotect(2) protection bits
 const PROT_NONE: u32 = 0;
 const PROT_READ: u32 = 1;
 const PROT_WRITE: u32 = 2;
@@ -21,7 +21,7 @@ use pmm::FRAME_SIZE;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrantKind {
     Anon,
-    /// Hardware device MMIO exposed through a kernel-registered range.
+    /// hardware device MMIO exposed through a kernel-registered range
     Device,
     Dma,
     Shared,
@@ -32,7 +32,7 @@ pub struct Mapping {
     kind: GrantKind,
     phys_base: usize,
     frames: usize,
-    /// Task id that established this grant (lets `SHM_DESTROY` find the
+    /// task id that established this grant (lets `SHM_DESTROY` find it)
     owner: u64,
     handle: u64,
 }
@@ -47,7 +47,7 @@ static NEXT_ANON_VA: AtomicUsize = AtomicUsize::new(0x0000_4000_0000);
 
 static MAPPINGS: Spinlock<BTreeMap<usize, Mapping>> = Spinlock::new(BTreeMap::new());
 
-/// Physical ranges the kernel authorizes for MMIO mapping: `(start, size)`.
+/// physical ranges the kernel authorizes for MMIO mapping: `(start, size)`
 static DEVICE_REGIONS: Spinlock<Vec<(u64, u64)>> = Spinlock::new(Vec::new());
 
 pub fn register_device_region(start: u64, size: u64) {
@@ -83,7 +83,7 @@ fn discard_range(va: usize, frames: usize) -> Result<(), i64> {
     let end = va + frames * FRAME_SIZE;
     let as_root = crate::task::sched::current_as_root().ok_or(crate::abi::errno::EPERM)?;
 
-    // Everything that overlaps *in this address space*, collected first: the table
+    // overlapping grants of this address space, collected up front
     let me = cur_id();
     let overlapping: Vec<(usize, Mapping)> = MAPPINGS
         .lock()
@@ -102,18 +102,19 @@ fn discard_range(va: usize, frames: usize) -> Result<(), i64> {
         let cut_lo = if va > gva { va } else { gva };
         let cut_hi = if end < gend { end } else { gend };
 
-        // The overlapping frames, unmap then free.
+        // overlapping frames: unmap, then free
         let first = (cut_lo - gva) / FRAME_SIZE;
         let last = (cut_hi - gva) / FRAME_SIZE;
         for i in first..last {
             let a = gva + i * FRAME_SIZE;
-            // SAFETY: these frames are this process's, named by a grant that is
+            // SAFETY: these frames are this process's, named by its grant
             unsafe {
                 aspace.unmap_page(a);
                 vmm::invlpg(a);
             }
         }
-        // A device window is a hardware range, not RAM: giving its frames back to
+        // a device window is hardware, not RAM; its frames never go back to
+        // the PMM
         if m.kind != GrantKind::Device && m.kind != GrantKind::Dma {
             for i in first..last {
                 pmm::free_frame(m.phys_base + i * FRAME_SIZE);
@@ -122,8 +123,8 @@ fn discard_range(va: usize, frames: usize) -> Result<(), i64> {
 
         take(gva);
 
-        // Whatever survives becomes its own grant, so a mapping that was larger
-        // than the fixed region keeps working on both sides of the hole.
+        // survivors become their own grants, so a mapping larger than the cut
+        // keeps working on both sides of the hole
         if cut_lo > gva {
             let kept = (cut_lo - gva) / FRAME_SIZE;
             record(gva, m.phys_base, kept, m.kind, m.owner, m.handle);
@@ -141,7 +142,7 @@ fn discard_range(va: usize, frames: usize) -> Result<(), i64> {
         }
     }
 
-    // Whatever is still present in the range was never a grant.
+    // whatever is still present in the range was never a grant
     let mut present: Vec<usize> = Vec::new();
     aspace.for_each_user_leaf(&mut |a: usize, _phys: usize, _flags: u64| {
         if va <= a && a < end {
@@ -149,8 +150,8 @@ fn discard_range(va: usize, frames: usize) -> Result<(), i64> {
         }
     });
     for a in present {
-        // SAFETY: the page is mapped in this process's page table at an address
-        // the caller has just been given the right to overwrite.
+        // SAFETY: the page is mapped in this process's page table at an
+        // address the caller just got the right to overwrite
         unsafe {
             aspace.unmap_page(a);
             vmm::invlpg(a);
@@ -163,8 +164,8 @@ pub fn map_anon_at(frames: usize, va: usize) -> Result<usize, i64> {
     if frames == 0 {
         return Err(crate::abi::errno::EINVAL);
     }
-    // A half-page address is a caller mistake, and rounding it down would map
-    // memory the caller never asked for -- possibly over something it holds.
+    // a misaligned address is a caller mistake; rounding down could map
+    // memory it never asked for
     if va % FRAME_SIZE != 0 {
         return Err(crate::abi::errno::EINVAL);
     }
@@ -179,10 +180,10 @@ pub fn map_anon_at(frames: usize, va: usize) -> Result<usize, i64> {
     let mut phys_base = 0usize;
     for i in 0..frames {
         let Some(phys) = pmm::alloc_frame() else {
-            // Undo what was already placed.
+            // undo what was already placed
             for j in 0..i {
                 let a = va + j * FRAME_SIZE;
-                // SAFETY: unmapping pages this call just mapped.
+                // SAFETY: unmapping pages this call just mapped
                 unsafe {
                     aspace.unmap_page(a);
                     vmm::invlpg(a);
@@ -197,7 +198,7 @@ pub fn map_anon_at(frames: usize, va: usize) -> Result<usize, i64> {
         if i == 0 {
             phys_base = phys;
         }
-        // Zero the fresh frame before it becomes reachable.
+        // zero the fresh frame before it becomes reachable
         unsafe {
             core::ptr::write_bytes(phys_to_virt(phys) as *mut u8, 0, FRAME_SIZE);
             aspace.map_page(va + i * FRAME_SIZE, phys, flags);
@@ -258,7 +259,7 @@ pub fn map_anon(frames: usize) -> Option<usize> {
         if i == 0 {
             phys_base = phys;
         }
-        // Zero the fresh frame before it becomes reachable.
+        // zero the fresh frame before it becomes reachable
         unsafe {
             core::ptr::write_bytes(phys_to_virt(phys) as *mut u8, 0, FRAME_SIZE);
             aspace.map_page(va + i * FRAME_SIZE, phys, flags);
@@ -266,9 +267,7 @@ pub fn map_anon(frames: usize) -> Option<usize> {
         }
     }
     record(va, phys_base, frames, GrantKind::Anon, cur_id(), 0);
-    // The task name turns a bare bump line into an audit trail: when a user
-    // process floods memory or dies right after its last bump, the name is
-    // what ties the allocations to a suspect.
+    // the task name turns a bare bump line into an audit trail
     crate::log::kdebug!(
         "umem: anon {} frames at {:#x} (task \"{}\")",
         frames,
@@ -292,7 +291,7 @@ pub fn unmap_anon(va: usize, size: usize) -> Result<usize, i64> {
     if m.owner != cur_id() {
         return Err(crate::abi::errno::EPERM);
     }
-    // Only the exact mapping may be removed.
+    // only the exact mapping may be removed
     if size != m.frames * FRAME_SIZE {
         return Err(crate::abi::errno::EINVAL);
     }
@@ -304,14 +303,14 @@ pub fn unmap_anon(va: usize, size: usize) -> Result<usize, i64> {
     for i in 0..m.frames {
         let a = va + i * FRAME_SIZE;
         // SAFETY: these are the frames this process mapped and is now giving
-        // back; the VA range was recorded by `map_anon` for this owner.
+        // back; the VA range was recorded by `map_anon` for this owner
         unsafe {
             aspace.unmap_page(a);
             vmm::invlpg(a);
         }
     }
-    // Recycle the frames only after they are unreachable, so a stray access
-    // during the window faults rather than reading somebody else's page.
+    // recycle only after unreachable, so a stray access during the window
+    // faults instead of reading someone else's page
     for i in 0..m.frames {
         pmm::free_frame(m.phys_base + i * FRAME_SIZE);
     }
@@ -333,13 +332,13 @@ pub fn protect_anon(va: usize, size: usize, prot: u32) -> Result<(), i64> {
     if size != m.frames * FRAME_SIZE {
         return Err(crate::abi::errno::EINVAL);
     }
-    // Reject a request the kernel cannot express rather than silently rounding
+    // reject flags the kernel can't express rather than silently rounding
     let known = PROT_READ | PROT_WRITE | PROT_EXEC;
     if prot & !known != 0 {
         return Err(crate::abi::errno::EINVAL);
     }
-    // An inaccessible mapping has no flags, so a `PROT_NONE` page cannot be
-    // represented by clearing bits alone -- it needs the user bit gone too.
+    // PROT_NONE can't be done by clearing bits alone — it needs the user bit
+    // gone too, which isn't expressible here
     if prot == 0 {
         return Err(crate::abi::errno::ENOSYS);
     }
@@ -358,7 +357,7 @@ pub fn protect_anon(va: usize, size: usize, prot: u32) -> Result<(), i64> {
     for i in 0..m.frames {
         let a = va + i * FRAME_SIZE;
         // SAFETY: the range belongs to this process and `m.phys_base` is the
-        // base of exactly `m.frames` frames recorded at `map_anon` time.
+        // base of exactly `m.frames` frames recorded at map_anon time
         unsafe {
             aspace.remap_page(a, m.phys_base + i * FRAME_SIZE, flags);
             vmm::invlpg(a);
@@ -367,7 +366,7 @@ pub fn protect_anon(va: usize, size: usize, prot: u32) -> Result<(), i64> {
     Ok(())
 }
 
-/// Map an authorized device-Memory range into the current process (MMIO for
+/// map an authorized device-MMIO range into the current process
 pub fn map_phys(phys: u64, frames: usize, flags: u64) -> Option<usize> {
     if frames == 0 || !device_range_authorized(phys, frames) {
         return None;
@@ -375,8 +374,8 @@ pub fn map_phys(phys: u64, frames: usize, flags: u64) -> Option<usize> {
     let as_root = crate::task::sched::current_as_root()?;
     let mut aspace = vmm::AddressSpace::from_root(as_root);
     let va = alloc_va(frames)?;
-    // SAFETY: the range is registered device memory, never kernel RAM, and
-    // the destination VA is freshly reserved.
+    // SAFETY: registered device memory, never kernel RAM; the destination VA
+    // is freshly reserved
     unsafe {
         aspace.map_contiguous(va, phys as usize, frames, flags | vmm::USER_ACCESSIBLE);
         for i in 0..frames {
@@ -396,7 +395,7 @@ pub fn dma_alloc(frames: usize) -> Option<usize> {
     let va = alloc_va(frames)?;
     let flags = vmm::USER_ACCESSIBLE | vmm::WRITABLE | vmm::NO_EXECUTE;
     let mut aspace = vmm::AddressSpace::from_root(as_root);
-    // SAFETY: DMA frames are dedicated to this process; VA is freshly chosen.
+    // SAFETY: DMA frames are dedicated to this process; the VA is freshly chosen
     unsafe {
         aspace.map_contiguous(va, phys, frames, flags);
         for i in 0..frames {
@@ -421,7 +420,7 @@ pub fn dma_free(va: usize, frames: usize) -> Result<(), ()> {
         crate::task::sched::current_as_root().ok_or(())?,
     );
     for i in 0..frames {
-        // SAFETY: mapping is owned by this grant; TLB flushed below.
+        // SAFETY: mapping owned by this grant; TLB flushed below
         let phys = unsafe { aspace.unmap_page(va + i * FRAME_SIZE) };
         if let Some(p) = phys {
             pmm::free_frame(p);
@@ -431,7 +430,7 @@ pub fn dma_free(va: usize, frames: usize) -> Result<(), ()> {
     Ok(())
 }
 
-// Shared memory (SHM_CREATE / SHM_MAP / SHM_DESTROY)
+// shared memory (SHM_CREATE / SHM_MAP / SHM_DESTROY)
 
 const MAX_SHM_FRAMES: usize = 1 << 16;
 const MAX_SHM_REGIONS: usize = 256;
@@ -484,7 +483,7 @@ fn shm_map_pages(handle: u64, phys: &[usize]) -> Option<usize> {
     let va = alloc_va(phys.len())?;
     let flags = vmm::USER_ACCESSIBLE | vmm::WRITABLE | vmm::NO_EXECUTE;
     // SAFETY: the frames belong to the region and the VAs are freshly
-    // reserved; each page is flushed after mapping.
+    // reserved; each page is flushed after mapping
     unsafe {
         for (i, &p) in phys.iter().enumerate() {
             aspace.map_page(va + i * FRAME_SIZE, p, flags);
@@ -500,7 +499,7 @@ fn shm_unmap_own(handle: u64) -> Result<usize, i64> {
     if owner == 0 {
         return Err(crate::abi::errno::EPERM);
     }
-    // A process may legitimately map a region several times (e.g.
+    // a process may map a region several times; unmap them all
     let vms: Vec<(usize, usize)> = {
         let g = MAPPINGS.lock();
         g.iter()
@@ -516,7 +515,7 @@ fn shm_unmap_own(handle: u64) -> Result<usize, i64> {
     let as_root = crate::task::sched::current_as_root().ok_or(crate::abi::errno::EPERM)?;
     let mut aspace = vmm::AddressSpace::from_root(as_root);
     for (va, frames) in &vms {
-        // SAFETY: mappings are recorded as ours; TLB flushed after each page.
+        // SAFETY: mappings recorded as ours; TLB flushed after each page
         unsafe {
             for i in 0..*frames {
                 aspace.unmap_page(va + i * FRAME_SIZE);
@@ -603,7 +602,7 @@ pub fn shm_map(handle: u64) -> Result<usize, i64> {
     };
     let va = shm_map_pages(handle, &phys).ok_or(crate::abi::errno::ENOMEM)?;
     {
-        // A peer cannot be destroying the region mid-syscall: destruction only
+        // no race with shm_destroy: destruction takes this same lock
         let mut g = SHM_REGIONS.lock();
         if let Some(r) = g.get_mut(slot).and_then(|s| s.as_mut()) {
             r.refs += 1;
@@ -624,13 +623,13 @@ pub fn shm_destroy(handle: u64) -> Result<(), i64> {
     Ok(())
 }
 
-// Address-space cloning / teardown (fork, exec, exit)
+// address-space cloning / teardown (fork, exec, exit)
 
 /// SysV shared memory (`shmget` / `shmat` / `shmdt` / `shmctl(IPC_RMID)`),
 /// layered on the region store the fork-inheritance grants and the
-/// SHM_CREATE/SHM_MAP/SHM_DESTROY syscalls already use. A SysV segment is an
-/// anonymous `SharedRegion` addressed by its handle, plus a key-row for
-/// `shmget`'s find-or-create semantics.
+/// SHM_CREATE/SHM_MAP/SHM_DESTROY syscalls already use: an anonymous
+/// `SharedRegion` addressed by its handle, plus a key-row for shmget's
+/// find-or-create semantics
 const SYSV_MAX_SEGS: usize = 128;
 
 struct SysVSeg {
@@ -646,9 +645,8 @@ fn sysv_frames(size: u64) -> usize {
     (((size + FRAME_SIZE as u64 - 1) / FRAME_SIZE as u64) as usize).max(1)
 }
 
-// SAFETY-shared with `shm_destroy`: the region's frames are handed back only
-// from the one place (freed here directly, or through `shm_release_n` when the
-// last attach detaches), so a segment cannot be freed twice.
+// frames go back through exactly one path (freed here directly, or through
+// `shm_release_n` on last detach), so a segment cannot be freed twice
 fn sysv_create(key: i64, size: u64) -> Result<u64, i64> {
     let frames = sysv_frames(size);
     if frames > MAX_SHM_FRAMES {
@@ -669,9 +667,8 @@ fn sysv_create(key: i64, size: u64) -> Result<u64, i64> {
         phys,
         refs: 0,
     }));
-    // An IPC_PRIVATE segment is registered under its own id: the X server's
-    // MIT-SHM attach resolves a client segment exactly this way, with
-    // `shmget(client_shmid, 0, 0)` (see the comment at the top).
+    // IPC_PRIVATE segments register under their own id: the X server's
+    // MIT-SHM attach resolves a client segment via shmget(shmid, 0, 0)
     SYSV_SEGS.lock().push(SysVSeg {
         key: if key == 0 { handle as i64 } else { key },
         handle,
@@ -695,8 +692,8 @@ pub fn sysv_shmget(key: i64, size: u64, flags: u64) -> Result<u64, i64> {
         });
         if let Some((handle, seg_size, removed)) = found {
             if removed {
-                // Removed segments stay allocated only while they are still
-                // attached; they are unreachable by key, like Linux.
+                // removed segments stay allocated only while still attached;
+                // unreachable by key, like linux
                 return Err(crate::abi::errno::ENOENT);
             }
             if size != 0 && size > seg_size {
@@ -714,9 +711,8 @@ pub fn sysv_shmget(key: i64, size: u64, flags: u64) -> Result<u64, i64> {
     sysv_create(key, size)
 }
 
-/// Attach: map the segment's frames into the calling address space and return
-/// the virtual base. The kernel chooses the address (an `addr != 0` attach is
-/// refused, not silently mis-mapped).
+/// attach: map the segment's frames and return the virtual base. the kernel
+/// picks the address; a nonzero `addr` is refused, not mis-mapped
 pub fn sysv_shmat(handle: u64, addr: u64) -> Result<usize, i64> {
     if cur_id() == 0 {
         return Err(crate::abi::errno::EINVAL);
@@ -727,8 +723,8 @@ pub fn sysv_shmat(handle: u64, addr: u64) -> Result<usize, i64> {
     shm_map(handle)
 }
 
-/// Detach: drop the caller's mapping at `va`, and free the segment if it was
-/// `IPC_RMID`-removed while this was the last attach.
+/// detach: drop the caller's mapping at `va`; free the segment if it was
+/// RMID-removed and this was the last attach
 pub fn sysv_shmdt(va: usize) -> Result<(), i64> {
     let owner = cur_id();
     if owner == 0 {
@@ -746,7 +742,7 @@ pub fn sysv_shmdt(va: usize) -> Result<(), i64> {
     };
     let as_root = crate::task::sched::current_as_root().ok_or(crate::abi::errno::EPERM)?;
     let mut aspace = vmm::AddressSpace::from_root(as_root);
-    // SAFETY: the mapping is recorded as ours.
+    // SAFETY: the mapping is recorded as ours
     unsafe {
         for i in 0..frames {
             aspace.unmap_page(va + i * FRAME_SIZE);
@@ -758,8 +754,8 @@ pub fn sysv_shmdt(va: usize) -> Result<(), i64> {
     Ok(())
 }
 
-/// `shmctl(IPC_RMID)`: mark the segment for destruction; frames go away when
-/// the last attached mapping detaches (or right away if none is attached).
+/// shmctl(IPC_RMID): mark the segment for destruction; frames go away when
+/// the last attached mapping detaches, or right away if none is attached
 pub fn sysv_shmctl_rmid(handle: u64) -> Result<(), i64> {
     if cur_id() == 0 {
         return Err(crate::abi::errno::EINVAL);
@@ -788,7 +784,7 @@ pub fn sysv_shmctl_rmid(handle: u64) -> Result<(), i64> {
         r.refs == 0
     };
     if attached {
-        // No one is mapped: free now, the same way a last-detach would.
+        // no one mapped: free now, same as a last-detach
         shm_release_n(handle, 0);
     }
     Ok(())
@@ -809,8 +805,8 @@ fn active_shared_map() -> BTreeMap<usize, usize> {
 
 pub fn clone_user_as(parent_root: usize) -> Result<usize, i64> {
     let shared = active_shared_map();
-    // Which region each shared *frame* belongs to, so the child's new mapping
-    // sets can be refcounted exactly (see `shm_retain`).
+    // which region each shared frame belongs to, so the child's new mapping
+    // sets refcount exactly (see `shm_retain`)
     let shm_owner = shm_phys_to_handle();
     let mut child = vmm::AddressSpace::new();
     child.clone_kernel_half(vmm::kernel_root());
@@ -824,9 +820,9 @@ pub fn clone_user_as(parent_root: usize) -> Result<usize, i64> {
         }
         let flags = flags | vmm::PRESENT;
         if let Some(sp) = shared.get(&va) {
-            // SAFETY: shared physical frame; freshly built child tables.
+            // SAFETY: shared physical frame; freshly built child tables
             unsafe { child.map_page(va, *sp, flags) };
-            // One new mapping set per region the child inherits — retain once
+            // one new mapping set per inherited region — retain once
             if let Some(h) = shm_owner.get(&phys) {
                 if !retained.contains(h) {
                     retained.push(*h);
@@ -842,8 +838,8 @@ pub fn clone_user_as(parent_root: usize) -> Result<usize, i64> {
                 return;
             }
         };
-        // SAFETY: both aliases are mapped in the kernel half; frame sizes
-        // match, so the iterative copy is exact.
+        // SAFETY: both aliases live in the kernel half; frame sizes match, so
+        // the iterative copy is exact
         unsafe {
             core::ptr::copy_nonoverlapping(
                 phys_to_virt(phys) as *const u8,
@@ -854,10 +850,10 @@ pub fn clone_user_as(parent_root: usize) -> Result<usize, i64> {
         }
     });
     if !ok {
-        // Abandon whatever was built: return the frames to the PMM.
+        // abandon what was built: frames back to the PMM
         destroy_user_as(child.root());
         crate::log::kwarn!("clone_user_as: out of frames cloning a user address space");
-        // ENOMEM, not ENOSYS.
+        // ENOMEM, not ENOSYS
         return Err(crate::abi::errno::ENOMEM);
     }
     Ok(child.root())
@@ -904,7 +900,7 @@ fn teardown_user_space(root: usize, drop_root: bool) {
     let mut shared_leaf_vas: BTreeSet<usize> = BTreeSet::new();
     space.for_each_user_leaf(&mut |va, phys, _flags| {
         if shared.contains(&phys) {
-            // Shared leaves are released through their region refcount below,
+            // shared leaves release through their region refcount below, not here
             shared_leaf_vas.insert(va);
             return;
         }
@@ -915,7 +911,7 @@ fn teardown_user_space(root: usize, drop_root: bool) {
     } else {
         space.for_each_user_table_keep_root(&mut |table_phys| pmm::free_frame(table_phys));
     }
-    // Release exactly one mapping set per region per VA this address space
+    // release exactly one mapping set per region per VA this address space held
     let mut sets: BTreeMap<u64, u32> = BTreeMap::new();
     for (&vb, m) in MAPPINGS.lock().iter() {
         if matches!(m.kind, GrantKind::Shared) && shared_leaf_vas.contains(&vb) {

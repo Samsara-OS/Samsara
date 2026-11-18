@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! i8042 PS/2 controller driver.
+//! i8042 ps/2 controller driver.
 
 use crate::io::{inb, io_wait, outb};
 
@@ -13,7 +13,7 @@ const STATUS_OUTPUT_FULL: u8 = 1 << 0;
 const STATUS_INPUT_FULL: u8 = 1 << 1;
 const STATUS_AUX_DATA: u8 = 1 << 5;
 
-// Controller commands.
+// controller commands
 const CMD_READ_CONFIG: u8 = 0x20;
 const CMD_WRITE_CONFIG: u8 = 0x60;
 const CMD_DISABLE_FIRST: u8 = 0xAD;
@@ -21,7 +21,7 @@ const CMD_ENABLE_FIRST: u8 = 0xAE;
 const CMD_TEST_CONTROLLER: u8 = 0xAA;
 const CMD_TEST_FIRST_PORT: u8 = 0xAB;
 
-// Device commands (written to DATA with the target port enabled).
+// device commands (to DATA, with the target port enabled)
 const DEV_RESET: u8 = 0xFF;
 const DEV_IDENTIFY: u8 = 0xF2;
 const DEV_SCANCODE_SET: u8 = 0xF0;
@@ -64,7 +64,7 @@ fn wait_read_timeout() -> Option<u8> {
             return None;
         }
         guard -= 1;
-        // Waiting rather than spinning.
+        // paced with io_wait, not a hard spin
         io_wait();
     }
     Some(inb(DATA_PORT))
@@ -136,25 +136,24 @@ pub fn flush_input() {
 pub fn init() -> Detected {
     flush_output();
 
-    // Disable both ports so configuration changes are race-free.
+    // disable both ports so config changes are race-free
     send_command(CMD_DISABLE_FIRST);
-    // (Second-port disable is 0xA7 on dual-channel controllers; sending it
-    // harmlessly does nothing when absent.)
+    // (0xA7 would disable the second port; a harmless no-op when absent)
 
-    // Configure: interrupts off + clocks disabled during setup, translation
-    // ON so keyboards emit scancode set 1 even if they default to set 2.
+    // irqs off + clocks disabled during setup; translation on so set-2
+    // keyboards still emit set 1
     let mut cfg = read_config();
     cfg &= !(0b0000_0011); // no IRQs yet
     cfg |= 0b0100_0000; // bit6: translate to set 1
     cfg |= 0b0011_0000; // bits4-5: clock lines disabled while probing
     write_config(cfg);
 
-    // Controller self-test.
+    // controller self-test
     send_command(CMD_TEST_CONTROLLER);
     let ctrl_ok = wait_read_timeout() == Some(RESP_SELF_TEST_OK);
     crate::log::kdebug!("ps2: controller self-test {}", if ctrl_ok { "ok" } else { "FAILED" });
 
-    // First port interface test.
+    // first port interface test
     send_command(CMD_TEST_FIRST_PORT);
     let port_ok = wait_read_timeout() == Some(RESP_PORT_OK);
     crate::log::kdebug!(
@@ -162,16 +161,16 @@ pub fn init() -> Detected {
         if port_ok { "ok" } else { "FAILED" }
     );
 
-    // Re-enable clocks, still without IRQs until drivers are ready.
+    // clocks back on; irqs stay off until drivers are ready
     let mut cfg = read_config();
     cfg &= !0b0011_0000;
     write_config(cfg);
     send_command(CMD_ENABLE_FIRST);
 
-    // Probe devices.
+    // probe devices
     let keyboard = probe_keyboard();
 
-    // Some controllers answer the final enable command only after our last
+    // some controllers dribble output after the enable; flush it
     for _ in 0..3 {
         io_wait();
         flush_output();
@@ -184,20 +183,20 @@ pub fn init() -> Detected {
 }
 
 fn probe_keyboard() -> bool {
-    // Reset then identify. QEMU's i8042 answers BAT + typical IDs.
+    // reset then identify; QEMU's i8042 answers BAT + typical ids
     flush_output();
     if !device_command_first(DEV_RESET) && !status_has_output() {
         crate::log::kwarn!("ps2: keyboard reset got no ACK");
         return false;
     }
-    // Expect BAT pass (0xAA) possibly followed by ID bytes.
+    // expect BAT pass (0xAA), maybe id bytes after
     let bat = read_data();
     if bat != Some(RESP_BAT_OK) {
         crate::log::kwarn!("ps2: keyboard BAT failed ({:?})", bat);
         return false;
     }
 
-    // Request scancode set 1 explicitly (translation also covers it).
+    // ask for scancode set 1 explicitly (translation covers it anyway)
     if device_command_first(DEV_SCANCODE_SET)
         && {
             wait_write();
@@ -205,11 +204,11 @@ fn probe_keyboard() -> bool {
             true
         }
     {
-        // Consume the ACK for the parameter byte if present.
+        // eat the ack for the parameter byte if present
         let _ = wait_read_timeout();
     }
 
-    // Identification is best-effort; many devices NACK it after a reset.
+    // identification is best-effort; many devices nack it after a reset
     if device_command_first(DEV_IDENTIFY) {
         let id0 = read_data();
         crate::log::kdebug!("ps2: keyboard id {:?}", id0);

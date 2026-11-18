@@ -5,44 +5,43 @@
 
 use core::arch::global_asm;
 
-/// Number of 8-byte words a saved context occupies on the stack:
-/// 6 callee-saved registers plus the return address into the trampoline.
+/// words a saved context occupies on the stack: 6 callee-saved registers
+/// plus the return address into the trampoline.
 const CTX_WORDS: usize = 7;
 
-/// The entry point a brand-new thread resumes at (via `ret`) after its first
+/// trampolines a brand-new thread resumes into via ret.
 extern "C" {
     fn kernel_thread_trampoline();
     fn user_entry_trampoline();
     fn fork_return_trampoline();
 }
 
-/// `IA32_FS_BASE`, the MSR holding the x86-64 thread pointer (`%fs:0`).
+/// ia32_fs_base, the msr behind %fs:0.
 pub const MSR_FS_BASE: u32 = 0xc000_0100;
 
-/// Read the thread pointer the CPU is currently using.
+/// read the thread pointer the cpu is currently using.
 #[inline]
 pub fn read_fs_base() -> usize {
     let lo: u32;
     let hi: u32;
-    // SAFETY: `rdmsr` is unconditional at CPL 0; `0xc000_0100` is architecturally
-    // `IA32_FS_BASE` on any x86-64 part.
+    // safety: rdmsr is unconditional at cpl 0; 0xc000_0100 is ia32_fs_base
+    // on any x86-64 part.
     unsafe {
         core::arch::asm!("rdmsr", in("ecx") MSR_FS_BASE, out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
     }
     ((hi as usize) << 32) | lo as usize
 }
 
-/// Install `base` as the CPU's thread pointer.
+/// install base as the cpu's thread pointer.
 #[inline]
 pub unsafe fn write_fs_base(base: usize) {
-    // SAFETY: caller guarantees CPL 0.
+    // safety: caller guarantees cpl 0.
     unsafe {
         core::arch::asm!("wrmsr", in("ecx") MSR_FS_BASE, in("eax") base as u32, in("edx") (base >> 32) as u32, options(nomem, nostack, preserves_flags));
     }
 }
 
-/// Saved outgoing stack pointer for a thread, to be resumed next time it is
-/// switched back to.
+/// saved outgoing rsp for a thread, resumed the next time it's switched to.
 pub type SavedRsp = usize;
 
 global_asm!(
@@ -71,10 +70,10 @@ global_asm!(
 );
 
 /// # Safety
-/// Called only from the scheduler with interrupts disabled.
+/// scheduler only, with interrupts disabled.
 #[inline]
 pub unsafe fn switch_raw(prev_rsp_out: *mut SavedRsp, next_rsp: SavedRsp) {
-    // SAFETY: mirrors the `switch_raw` assembly contract above.
+    // safety: mirrors the switch_raw assembly contract above.
     unsafe {
         core::arch::asm!(
             "call switch_raw",
@@ -103,10 +102,10 @@ global_asm!(
     ".size switch_to_thread, . - switch_to_thread",
 );
 
-/// Jump to `next_rsp` without saving the current context (used when the
+/// jump to next_rsp without saving the current context (dying threads).
 #[inline]
 pub unsafe fn switch_to_thread(next_rsp: SavedRsp) {
-    // SAFETY: caller guarantees the outgoing thread never resumes.
+    // safety: caller guarantees the outgoing thread never resumes.
     unsafe {
         core::arch::asm!(
             "call switch_to_thread",
@@ -121,12 +120,12 @@ global_asm!(
     ".align 16",
     ".globl kernel_thread_trampoline",
     ".type kernel_thread_trampoline, @function",
-    // Entered by `switch_to_thread`'s `ret` with rdi = arg, rax = entry fn,
+    // entered by switch_to_thread's ret: rdi = arg, rax = entry fn.
     "kernel_thread_trampoline:",
     "pop rdi",
     "pop rax",
     "call rax",
-    // If the thread function ever returns, park this CPU forever.
+    // if the thread fn ever returns, park this cpu forever.
     "1:",
     "cli",
     "hlt",
@@ -134,7 +133,7 @@ global_asm!(
     ".size kernel_thread_trampoline, . - kernel_thread_trampoline",
 );
 
-/// Build an initial saved-rsp for a brand-new thread whose kernel stack ends
+/// initial saved-rsp for a new kernel thread whose stack ends at stack_end.
 pub fn initial_saved_rsp(stack_end: usize, entry: fn(usize), arg: usize) -> usize {
     let words = CTX_WORDS + 2;
     let sp = stack_end - words * 8;
@@ -155,28 +154,28 @@ global_asm!(
     ".align 16",
     ".globl user_entry_trampoline",
     ".type user_entry_trampoline, @function",
-    // Resumed by switch_raw for a thread that has never run: hand control to
+    // resumed by switch_raw for a never-run thread: hand control to
     // ring 3 via an iretq frame built on this thread's kernel stack.
     "user_entry_trampoline:",
-    // On arrival here rsp points at this thread's staged first-run frame:
+    // on arrival rsp points at this thread's staged first-run frame:
     "mov rax, [rsp]",                // user rip
     "mov rbx, [rsp + 8]",            // user rsp
     "mov rdx, [rsp + 16]",           // cs
     "mov rcx, [rsp + 24]",           // ss
-    "mov r11, [rsp + 32]",           // IA32_FS_BASE for this image
-    // Establish ring-3 data segments before dropping to CPL 3.
+    "mov r11, [rsp + 32]",           // fs base for this image
+    // ring-3 data segments before dropping to cpl 3.
     "mov ds, rcx",
     "mov es, rcx",
     "mov fs, rcx",
     "mov gs, rcx",
-    // Build the whole iretq frame first.
+    // build the whole iretq frame first.
     "push rcx",                      // ss
     "push rbx",                      // user rsp
     "push qword ptr 0x202",          // rflags: IF | reserved bit 1
     "push rdx",                      // cs
     "push rax",                      // rip
-    // Load IA32_FS_BASE while still at CPL 0.
-    "mov ecx, 0xc0000100",           // IA32_FS_BASE
+    // load fs base while still at cpl 0.
+    "mov ecx, 0xc0000100",           // ia32_fs_base
     "mov rax, r11",
     "mov rdx, rax",
     "shr rdx, 32",
@@ -190,8 +189,8 @@ global_asm!(
     ".globl user_entry_trampoline_noif",
     ".type user_entry_trampoline_noif, @function",
     "user_entry_trampoline_noif:",
-    // Same staged frame as `user_entry_trampoline`; only the initial rflags
-    // value (below) differs.
+    // same staged frame as user_entry_trampoline; only the rflags value
+    // differs.
     "mov rax, [rsp]",
     "mov rbx, [rsp + 8]",
     "mov rdx, [rsp + 16]",
@@ -201,7 +200,7 @@ global_asm!(
     "mov es, rcx",
     "mov fs, rcx",
     "mov gs, rcx",
-    // Frame first, then the FS base: see the comment in user_entry_trampoline.
+    // frame first, then fs base: see user_entry_trampoline.
     "push rcx",
     "push rbx",
     "push qword ptr 0x2",
@@ -216,22 +215,22 @@ global_asm!(
     ".size user_entry_trampoline_noif, . - user_entry_trampoline_noif",
 );
 
-/// Ring-3 code selector (with RPL bits).
+/// ring-3 code selector, with rpl bits.
 static USER_CS_VALUE: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(crate::interrupts::gdt::USER_CODE as usize | 3);
-/// Ring-3 data selector (with RPL bits).
+/// ring-3 data selector, with rpl bits.
 static USER_SS_VALUE: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(crate::interrupts::gdt::USER_DATA as usize | 3);
 
-/// Build an initial saved-rsp for a brand-new *user* thread. The fabricated
-/// context resumes into [`user_entry_trampoline`], which transfers to ring 3.
+/// initial saved-rsp for a new user thread: the fabricated context resumes
+/// into user_entry_trampoline, which drops to ring 3.
 pub fn initial_user_saved_rsp(
     stack_end: usize,
     entry: usize,
     stack_top: usize,
     fs_base: usize,
 ) -> usize {
-    // Frame above the context, low to high: rip, user rsp, cs, ss, fs base.
+    // frame above the context, low to high: rip, user rsp, cs, ss, fs base.
     let words = CTX_WORDS + 5;
     let sp = stack_end - words * 8;
     unsafe {
@@ -248,20 +247,20 @@ pub fn initial_user_saved_rsp(
 
 // Forked processes
 
-/// Size in bytes of the ring-0 syscall trap frame built by `syscall_entry`
+/// bytes in the ring-0 syscall trap frame syscall_entry builds.
 pub const SYSCALL_FRAME_SIZE: usize = 20 * 8;
 
-/// Where the ring-3 stack pointer sits inside a syscall frame, in words from the
+/// where the ring-3 rsp sits in a syscall frame, in words from its start.
 pub const USER_RSP_SLOT: usize = 18;
 
-/// The child resumes by replaying `syscall_entry`'s frame-restore tail.
+/// the child resumes by replaying syscall_entry's frame-restore tail.
 global_asm!(
     ".section .text",
     ".align 16",
     ".globl fork_return_trampoline",
     ".type fork_return_trampoline, @function",
     "fork_return_trampoline:",
-    // rsp already points at this child's own copy of the parent's syscall
+    // rsp points at this child's own copy of the parent's syscall frame.
     "pop rax",       // result: 0 in the child
     "pop rcx",
     "pop rdx",
@@ -278,24 +277,24 @@ global_asm!(
     "pop rbp",
     "add rsp, 8",    // discard syscall nr
     "pop rcx",       // user rip: the syscall's own return address
-    // Used to subtract 2 here, to resume *at* the `syscall` instruction itself.
+    // once subtracted 2 here, to resume *at* the syscall instruction itself.
     "add rsp, 8",    // discard user cs placeholder
     "pop r11",       // user rflags
-    "pop rsp",       // back to the user stack (word 18; see USER_RSP_SLOT)
+    "pop rsp",       // back to the user stack (word 18, see USER_RSP_SLOT)
     "sysretq",
     ".size fork_return_trampoline, . - fork_return_trampoline",
 );
 
-/// Build an initial saved-rsp for a freshly forked child thread.
+/// initial saved-rsp for a freshly forked child thread.
 pub fn initial_fork_saved_rsp(stack_end: usize) -> usize {
-    // One word less than `initial_saved_rsp` reserves, because the space above
+    // registers the trampoline pops (6 saved regs + return address).
     const SAVED_REGS: usize = 6;
-    // (sp - frame) layout, low to high:
+    // syscall frame + popped regs, above sp.
     const STACKED: usize = SAVED_REGS * 8 + 8;
-    // The trampoline needs `CTX_WORDS * 8` of space above `sp` for the six
+    // the trampoline works its way up from here.
     let sp = stack_end - SYSCALL_FRAME_SIZE - STACKED;
     unsafe {
-        // The return address sits at the top of the popped-register area.
+        // the return address sits at the top of the popped-register area.
         (sp as *mut usize)
             .add(SAVED_REGS)
             .write(fork_return_trampoline as *const () as usize);

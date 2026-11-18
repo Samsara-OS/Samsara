@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! Interrupt Descriptor Table with full exception coverage.
+//! interrupt descriptor table with full exception coverage.
 
 use crate::sync::OnceCell;
 use core::arch::asm;
@@ -44,8 +44,7 @@ static mut IDT: Idt = Idt([Entry::MISSING; ENTRY_COUNT]);
 static LOADED: OnceCell<()> = OnceCell::new();
 
 extern "x86-interrupt" fn unexpected_vector(frame: InterruptFrame) {
-    // The vector number is not in the frame, so identify it the way the
-    // hardware does: ask the local APIC what it had pending and in service.
+    // the vector isn't in the frame; ask the APIC what was pending/in service
     crate::log::kerror!(
         "#GP rip={:#x} rsp={:#x} cs={:#x} -- unexpected vector, IDT gate missing?",
         frame.rip,
@@ -58,7 +57,7 @@ extern "x86-interrupt" fn unexpected_vector(frame: InterruptFrame) {
 }
 
 fn install_default_gates() {
-    // The loop bound is `ENTRY_COUNT`, not `ENTRY_COUNT as u8`.
+    // loop bound is ENTRY_COUNT, not ENTRY_COUNT as u8
     for v in 0..ENTRY_COUNT {
         set_entry_ist(v as u8, unexpected_vector as usize, 0);
     }
@@ -68,9 +67,8 @@ fn set_entry(vector: u8, handler: usize) {
     set_entry_ist(vector, handler, 1);
 }
 
-/// Like `set_entry`, but callable from ring 3 (type_attr 0xEE = 32-bit
-/// interrupt gate with DPL 3). Linux does the same for int3/int4 so user
-/// breakpoints and `into` raise signals instead of #GP.
+/// set_entry with a DPL-3 gate (0xEE), callable from ring 3; like linux's
+/// int3/int4 so user breakpoints and `into` signal instead of #GP
 fn set_entry_user(vector: u8, handler: usize) {
     unsafe {
         let e = &mut IDT.0[vector as usize];
@@ -133,10 +131,9 @@ extern "x86-interrupt" fn debug_trap(_: InterruptFrame) {
 }
 extern "x86-interrupt" fn breakpoint(f: InterruptFrame) {
     if user_ring(&f) {
-        // GLib's G_BREAKPOINT() executes int3 in userland; with the DPL-3
-        // gate this arrives as #BP instead of #GP. Standard SIGTRAP
-        // disposition applies (g_log_abort's default fate; caught SIGTRAP is
-        // hard-terminated rather than resumed).
+        // glib's G_BREAKPOINT() runs int3 in userland; through the DPL-3 gate
+        // this is #BP, not #GP. standard SIGTRAP disposition applies
+        // (caught SIGTRAP is hard-terminated, not resumed)
         crate::log::kerror!("#BP in ring 3 rip={:#x} rsp={:#x}; SIGTRAP", f.rip, f.rsp);
         user_fault(&f, "", crate::sig::SIGTRAP);
     }
@@ -155,10 +152,7 @@ extern "x86-interrupt" fn bound_range(f: InterruptFrame) {
     die("bound range exceeded (#BR)", 0);
 }
 extern "x86-interrupt" fn invalid_opcode(f: InterruptFrame) {
-    // The faulting instruction pointer is the only clue about what executed
-    // something illegal; without it a #UD from ring 3 is unactionable. The
-    // current task joins it: every user task has its own address space, so a
-    // bare rip like the #PF dump gives is ambiguous across processes.
+    // rip + task name: a bare rip is ambiguous across user address spaces
     let who = crate::task::sched::current_name();
     crate::log::kerror!("#UD in \"{}\" rip={:#x} rsp={:#x}", who, f.rip, f.rsp);
     if user_ring(&f) {
@@ -191,9 +185,8 @@ extern "x86-interrupt" fn stack_fault(f: InterruptFrame, error: u64) {
 }
 extern "x86-interrupt" fn general_protection(f: InterruptFrame, error: u64) {
     if user_ring(&f) {
-        // A userland int3 hitting a ring-0 gate (err = IDT bit set) lands
-        // here on kernels without DPL-3 trap gates; deliver SIGSEGV like
-        // Linux (SI_KERNEL) rather than panicking the whole machine.
+        // a userland int3 hitting a ring-0 gate (err = IDT bit set) lands
+        // here without DPL-3 gates; SIGSEGV like linux instead of panic
         crate::log::kerror!(
             "#GP in ring 3 rip={:#x} err={:#x} rsp={:#x}; SIGSEGV",
             f.rip,
@@ -210,7 +203,7 @@ extern "x86-interrupt" fn general_protection(f: InterruptFrame, error: u64) {
         f.rsp,
         f.rsp % 16,
     );
-    // Which stack are we on?
+    // which stack are we on?
     crate::log::kerror!(
         "    rsp={:#x} cs={:#x} on_ist0={} ist0={:#x}",
         f.rsp,
@@ -218,7 +211,7 @@ extern "x86-interrupt" fn general_protection(f: InterruptFrame, error: u64) {
         f.rsp >= super::gdt::current_ist0(),
         super::gdt::current_ist0(),
     );
-    // Panic-state: a sign-extended vector in the error code means an
+    // panic-state diagnostics: dump APIC/IOAPIC state before dying
     super::apic::diag_dump_vectors();
     super::ioapic::diag_dump_redirs();
     die("general protection fault (#GP)", error);
@@ -249,7 +242,7 @@ extern "x86-interrupt" fn page_fault(frame: InterruptFrame, error: u64) {
     let cr2: usize;
     unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack)) };
     raw_diag(b"PF", cr2, error as usize, frame.rip);
-    // Full register dump, written straight into the static.
+    // full register dump, straight into the static
     let dst = (&raw mut REG_DUMP) as *mut [usize; 15] as usize;
     unsafe {
         asm!(
@@ -277,7 +270,7 @@ extern "x86-interrupt" fn page_fault(frame: InterruptFrame, error: u64) {
         frame.rip, cr2, error, frame.rsp,
         unsafe{REG_DUMP[0]}, unsafe{REG_DUMP[1]}, unsafe{REG_DUMP[2]}, unsafe{REG_DUMP[3]},
     );
-    // Context dump.
+    // context dump
     crate::log::kerror!(
         "    name={} cr3={:#x} want={:#x} rbp={:#x} r15={:#x} r14={:#x}",
         crate::task::sched::current_name(),
@@ -288,7 +281,7 @@ extern "x86-interrupt" fn page_fault(frame: InterruptFrame, error: u64) {
         },
         unsafe{REG_DUMP[6]}, unsafe{REG_DUMP[13]}, unsafe{REG_DUMP[12]},
     );
-    // Trap-frame forensics.
+    // trap-frame forensics
     let ktop = crate::task::sched::current_kstack_top();
     let kframe = ktop - crate::task::context::SYSCALL_FRAME_SIZE;
     unsafe {
@@ -301,7 +294,7 @@ extern "x86-interrupt" fn page_fault(frame: InterruptFrame, error: u64) {
             "#PF trap-frame: nr={} rip={:#x} rsp={:#x} cs={:#x} rflags={:#x} kframe={:#x} curr={:#x}",
             nr, frip, frsp, fcs, frflags, ktop, crate::task::sched::current_kstack_top()
         );
-        // Named register slots of the frame the stub will pop, so a frame
+        // named slots of the frame the syscall stub will pop
         let slots = [
             ("rax", 0u64), ("rbx", 96), ("nr", 112), ("rip", 120),
             ("cs", 128), ("rflags", 136), ("rsp", 144), ("ss", 152),
@@ -311,7 +304,7 @@ extern "x86-interrupt" fn page_fault(frame: InterruptFrame, error: u64) {
             crate::log::kerror!("#PF frame[{}] = {:#x}", name, v);
         }
     }
-    // Kernel stack walk-down: 24 quadwords below the faulting rsp.
+    // stack walk-down: 24 quadwords below the faulting rsp
     unsafe {
         let mut base = frame.rsp & !7;
         for i in 0..24 {
@@ -329,7 +322,8 @@ fn handle_user_fault(frame: InterruptFrame, cr2: usize, error: u64) {
     if error & PF_USER == 0 {
         return;
     }
-    // The scheduler's own context has no user address space, and neither does a
+    // the scheduler context has no user address space, nor does a task
+    // without one — bail out either way
     let task = match crate::task::sched::current_task_id() {
         Some(t) => t,
         None => return,
@@ -350,8 +344,8 @@ fn handle_user_fault(frame: InterruptFrame, cr2: usize, error: u64) {
         error
     );
 
-    // Default disposition terminates here, inside `kill`. A caught or blocked
-    // SIGSEGV returns, and then this has to finish the job.
+    // default disposition terminates inside kill; a caught or blocked SIGSEGV
+    // returns, and this finishes the job below
     let _ = crate::sig::kill(task.0 as u64, crate::sig::SIGSEGV);
 
     crate::log::kerror!(
@@ -371,7 +365,7 @@ fn read_cr3() -> usize {
 static mut REG_DUMP: [usize; 15] = [0; 15];
 
 extern "x86-interrupt" fn timer(_frame: InterruptFrame) {
-    // EOI first: the scheduler may switch away mid-handler and the
+    // EOI first: the scheduler may switch away mid-handler
     unsafe {
         core::arch::asm!("cli", options(nostack));
     }
@@ -388,7 +382,7 @@ extern "x86-interrupt" fn lapic_error(_: InterruptFrame) {
     super::apic::clear_error();
 }
 
-// --- generic driver IRQ routing -----------------------------------------
+// generic driver IRQ routing
 
 pub type IrqFn = fn();
 
@@ -405,22 +399,22 @@ pub fn route_irq(irq: u8, f: IrqFn) {
 
 fn dispatch_irq(irq: usize) {
     use core::sync::atomic::Ordering;
-    // EOI before the bottom half: handlers may block/switch.
+    // EOI before the bottom half: handlers may block/switch
     super::eoi(irq as u8);
-    // On the microkernel IRQ-as-IPC path, a bound line belongs to the
+    // IRQ-as-IPC: a bound line belongs to its endpoint
     if IRQ_BINDINGS[irq].load(Ordering::Acquire) != 0 {
         deliver_bound_irq(irq);
         return;
     }
     let f = IRQ_ROUTES[irq].load(Ordering::Acquire);
     if f != 0 {
-        // SAFETY: only set via route_irq with a valid `fn()` pointer.
+    // SAFETY: only set via route_irq with a valid `fn()` pointer
         let g: IrqFn = unsafe { core::mem::transmute(f) };
         g();
     }
 }
 
-// --- IRQ-as-IPC ----------------------------------------------------------
+// IRQ-as-IPC
 
 static IRQ_BINDINGS: [core::sync::atomic::AtomicU64; 16] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 16];
@@ -432,11 +426,11 @@ pub fn bind_irq(irq: u8, ep: crate::ipc::EndpointId) -> Result<(), ()> {
     }
     let prev = IRQ_BINDINGS[irq as usize].swap(ep, Ordering::AcqRel);
     if prev != 0 {
-        // Someone else held it; restore and refuse.
+        // someone else held it; restore and refuse
         IRQ_BINDINGS[irq as usize].store(prev, Ordering::Release);
         return Err(());
     }
-    // The PS/2 probe can leave a stray byte in the i8042 output buffer whose
+    // the ps2 probe can leave a stray byte in the i8042 output buffer; flush it
     if irq == 1 {
         crate::devices::ps2::flush_input();
     }
@@ -525,14 +519,14 @@ fn die(name: &str, error: u64) -> ! {
     panic!("{} (error={:#x})", name, error)
 }
 
-/// Was this fault taken from ring 3?
+/// was this fault taken from ring 3?
 fn user_ring(f: &InterruptFrame) -> bool {
     f.cs & 3 == 3
 }
 
-/// The ring-3 end of a CPU fault: explain, deliver `sig` to the user task,
-/// and never resume the faulting code (the default disposition terminates
-/// inside `kill`; a caught or blocked signal is hard-terminated below).
+/// ring-3 end of a CPU fault: explain, deliver `sig` to the user task, and
+/// never resume (default disposition terminates inside `kill`; a caught or
+/// blocked signal is hard-terminated below)
 fn user_fault(f: &InterruptFrame, name: &str, sig: u32) -> ! {
     let task = match crate::task::sched::current_task_id() {
         Some(t) if t.0 != crate::task::sched::SCHEDULER_ID => t,
@@ -564,13 +558,13 @@ fn user_fault(f: &InterruptFrame, name: &str, sig: u32) -> ! {
 pub fn init() {
     assert!(LOADED.get().is_none(), "IDT initialized twice");
 
-    // Fill every vector first, so no interrupt can ever find the table
-    // undefined. The specific gates below overwrite the ones that matter.
+    // fill every vector first so no interrupt finds the table undefined;
+    // specific gates below overwrite the ones that matter
     install_default_gates();
 
     set_entry(0, divide_error as usize);
     set_entry(1, debug_trap as usize);
-    // int3/int4 are user-callable on Linux (G_BREAKPOINT, into) — DPL 3 gates.
+    // int3/int4 are user-callable on linux (G_BREAKPOINT, into) — DPL 3 gates
     set_entry_user(3, breakpoint as usize);
     set_entry_user(4, overflow as usize);
     set_entry(5, bound_range as usize);
@@ -588,12 +582,11 @@ pub fn init() {
     set_entry(21, control_protection as usize);
     set_entry(30, security as usize);
 
-    // Local APIC support vectors (Vectors 0xFE/0xFF) — always installed,
-    // harmless while the PIC-only path keeps them masked.
+    // lapic support vectors 0xFE/0xFF; harmless while masked
     set_entry_ist(0xFE, lapic_error as usize, 0);
     set_entry_ist(0xFF, spurious as usize, 0);
 
-    // Inter-processor vectors (0xF0..0xFF local-APIC reserved range).
+    // inter-processor vectors (0xF0..0xFF lapic reserved range)
     set_entry_ist(crate::smp::ipi::RESCHED_VECTOR, crate::smp::ipi::resched_ipi as usize, 0);
     set_entry_ist(
         crate::smp::ipi::SHOOTDOWN_VECTOR,
@@ -601,11 +594,11 @@ pub fn init() {
         0,
     );
 
-    // Hardware IRQ vectors live at 0x20.. after the PIC remap.
+    // hardware IRQ vectors at 0x20+, after the PIC remap
     set_entry_ist(32 + 0, timer as usize, 0);
 
-    // Generic routable stubs for every driver IRQ line; endpoints bind to
-    // these at runtime via `bind_irq`.
+    // routable stubs for every driver IRQ line; endpoints bind at runtime
+    // via `bind_irq`
     set_entry_ist(32 + 1, irq1_router as usize, 0);
     set_entry_ist(32 + 3, irq3_router as usize, 0);
     set_entry_ist(32 + 4, irq4_router as usize, 0);

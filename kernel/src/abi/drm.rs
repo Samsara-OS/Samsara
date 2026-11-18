@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 //
-//! The DRM UAPI: Linux's `drm.h` and `drm_mode.h` ioctl command table and
+//! the drm uapi: linux's `drm.h` and `drm_mode.h` ioctl command table and
 //! argument structures, byte-for-byte.
 //!
-//! Each command is composed the way the userland headers compose them -- the
+//! each command is composed the way the userland headers compose them: the
 //! same `_IOC` direction bits, the `'d'` type, the command number, and the
-//! size of the matching structure. Every structure's Rust layout is asserted
-//! to the size its C counterpart has on x86_64, so the command word computed
+//! size of the matching structure. every structure's rust layout is asserted
+//! to the size its c counterpart has on x86_64, so the command word computed
 //! here is provably the one userland sends.
 
 use core::mem::size_of;
 
-/// The `'d'` of `DRM_IOCTL_BASE`.
+/// the `'d'` of `DRM_IOCTL_BASE`.
 pub const IOCTL_BASE: u32 = 0x64;
 
 pub const DIR_NONE: u32 = 0;
@@ -20,7 +20,7 @@ pub const DIR_WRITE: u32 = 1;
 pub const DIR_READ: u32 = 2;
 pub const DIR_READ_WRITE: u32 = 3;
 
-/// Linux's `_IOC(dir, type, nr, size)` for the x86_64 encoding: direction in
+/// linux's `_IOC(dir, type, nr, size)` for the x86_64 encoding: direction in
 /// the top two bits, a 14-bit size next, then the 8-bit type and number.
 #[inline(always)]
 pub const fn ioc(dir: u32, nr: u32, size: u32) -> u32 {
@@ -42,7 +42,7 @@ pub const CLIENT_CAP_ATOMIC: u64 = 3;
 
 // drm_mode.h: connector, encoder and pixel-format ids, mode flags, event ids.
 
-/// `DRM_MODE_CONNECTOR_VIRTUAL` -- the QEMU stdvga sink is a virtual one.
+/// `DRM_MODE_CONNECTOR_VIRTUAL` -- the qemu stdvga sink is a virtual one.
 pub const CONNECTOR_VIRTUAL: u32 = 15;
 /// `DRM_MODE_ENCODER_VIRTUAL`.
 pub const ENCODER_VIRTUAL: u32 = 5;
@@ -70,8 +70,8 @@ pub const MODE_FLAG_NVSYNC: u32 = 1 << 3;
 pub const EVENT_VBLANK: u32 = 0x01;
 pub const EVENT_FLIP_COMPLETE: u32 = 0x02;
 
-// Arguments: repr(C) layouts matching the C structures on x86_64, padding
-// where C leaves it implicit.
+// arguments: repr(C) layouts matching the c structures on x86_64, padding
+// where c leaves it implicit.
 
 // struct drm_version -- sizeof 64 on x86_64.
 #[repr(C)]
@@ -330,7 +330,7 @@ pub struct DrmModeCrtcPageFlip {
 }
 const _: () = assert!(size_of::<DrmModeCrtcPageFlip>() == 24);
 
-// The ioctl table.
+// the ioctl table.
 
 pub const IOCTL_VERSION: u32 = ioc(DIR_READ_WRITE, 0x00, size_of::<DrmVersion>() as u32);
 pub const IOCTL_GET_UNIQUE: u32 = ioc(DIR_READ_WRITE, 0x01, size_of::<DrmUnique>() as u32);

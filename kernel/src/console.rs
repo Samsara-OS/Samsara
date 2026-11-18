@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! Text console rendered on the linear framebuffer.
+//! text console rendered on the linear framebuffer.
 
 use crate::framebuffer;
 use crate::sync::Spinlock;
@@ -9,10 +9,10 @@ use crate::sync::Spinlock;
 const GLYPH_W: usize = 8;
 const GLYPH_H: usize = 8;
 const FONT_SCALE_X: usize = 1;
-// Cells are 8x16, the same geometry the terminal emulator draws once it
-// takes the display: a doubled glyph fills the cell with no gap line. A
-// console geometry that disagreed with the emulator's made every program
-// that reads the size from its terminal centre against the wrong screen.
+// cells are 8x16, the same geometry the terminal emulator draws once it
+// takes the display: a doubled glyph fills the cell with no gap line. a
+// console geometry that disagreed with the emulator's mis-centred every
+// program that sizes from its terminal.
 const FONT_SCALE_Y: usize = 2;
 const LINE_GAP: usize = 0;
 const GLYPH_OFFSET_Y: usize = LINE_GAP / 2;
@@ -191,7 +191,7 @@ impl Console {
     fn apply_sgr(&mut self) {
         let Some(fb) = Self::fb() else { return };
 
-        // Split the captured parameter bytes into values; absent entries
+        // split the captured parameter bytes into values; absent entries
         // (e.g. `\x1b[1;;31m`) read as zero, and an empty `\x1b[m` resets.
         let mut params: [i32; 32] = [0; 32];
         let mut n = 0;
@@ -283,8 +283,8 @@ impl Console {
         let glyph = FONT[(if ch < 0x80 { ch } else { b'?' }) as usize];
         for (ry, &row_bits) in glyph.iter().enumerate() {
             for cx in 0..GLYPH_W {
-                // The CP437 rows are little-endian bitmaps: bit 0 is the left
-                // edge, drawn here with `1 << cx`.
+                // the cp437 rows are little-endian bitmaps: bit 0 is the
+                // left edge, drawn here with `1 << cx`.
                 if row_bits & (1 << cx) != 0 {
                     fb.fill_rect(
                         x0 + cx * FONT_SCALE_X,
@@ -334,7 +334,7 @@ impl Console {
 
     fn write_byte(&mut self, byte: u8) {
         match self.ansi.state {
-            // After ESC: expect the `[` of a CSI sequence.
+            // after esc: expect the `[` of a csi sequence.
             1 => {
                 if byte == b'[' {
                     self.ansi.state = 2;
@@ -344,7 +344,7 @@ impl Console {
                 }
                 return;
             }
-            // CSI: collect parameter bytes, then act on the final byte.
+            // csi: collect parameter bytes, then act on the final byte.
             2 => {
                 if (0x30..=0x3F).contains(&byte) {
                     if self.ansi.len < self.ansi.buf.len() {
@@ -480,7 +480,7 @@ pub fn write(bytes: &[u8]) {
             con.write(bytes);
             con.cursor_cell();
         }
-        // Detached.
+        // detached.
         None => {
             drop(guard);
             crate::io::uart::write(bytes);
@@ -514,5 +514,5 @@ pub fn detach() {
     *CONSOLE.lock() = None;
 }
 
-/// Final safety net for the panic path: best-effort, lock-free.
+/// final safety net for the panic path: best-effort, lock-free.
 pub fn freeze_output() {}

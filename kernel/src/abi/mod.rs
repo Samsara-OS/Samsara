@@ -48,11 +48,11 @@ pub mod errno {
     pub const ENXIO: i64 = -6;
     pub const ENAMETOOLONG: i64 = -36;
 
-    // Socket errors, matching `driver_common::FsError`.
+    // socket errnos, matching driver_common::FsError
     pub const ENOTSOCK: i64 = -88;
     pub const EDESTADDRREQ: i64 = -89;
     pub const EMSGSIZE: i64 = -90;
-    /// Protocol does not match the socket type (POSIX `EPROTOTYPE`).
+    /// posix EPROTOTYPE
     pub const EPROTOTYPE: i64 = -91;
     pub const EOPNOTSUPP: i64 = -95;
     pub const EAFNOSUPPORT: i64 = -97;
@@ -64,7 +64,7 @@ pub mod errno {
     pub const EINPROGRESS: i64 = -115;
 }
 
-/// Stable system call numbers. Never renumber; only append.
+/// syscall numbers. never renumber; only append.
 pub mod nr {
     pub const DEBUG_WRITE: u64 = 0;
     pub const YIELD: u64 = 1;
@@ -86,7 +86,7 @@ pub mod nr {
     pub const IRQ_BIND: u64 = 17;
     pub const IRQ_UNBIND: u64 = 18;
     pub const MAP_ANON: u64 = 19;
-    /// Map a physical device-memory range into this process (MMIO for drivers).
+    /// map device memory into this process (mmio for drivers).
     pub const MAP_PHYS: u64 = 20;
     pub const DMA_ALLOC: u64 = 21;
     pub const DMA_FREE: u64 = 22;
@@ -100,9 +100,8 @@ pub mod nr {
     pub const SHMAT: u64 = 204;
     pub const SHMDT: u64 = 205;
     pub const SHMCTL_R: u64 = 206;
-    /// `eventfd(2)` (Linux's `EVENTFD2`, flags form; the bare `eventfd` form
-    /// needs no separate number). The file returned talks `read`/`write`/`poll`
-    /// of exactly eight little-endian bytes; see kernel/src/eventfd.rs.
+    /// `eventfd(2)`: the fd talks read/write/poll of exactly eight
+    /// little-endian bytes; see kernel/src/eventfd.rs.
     pub const EVENTFD2: u64 = 207;
     pub const WAITPID: u64 = 25;
     pub const PIPE: u64 = 26;
@@ -173,18 +172,18 @@ pub mod nr {
     pub const SYMLINK: u64 = 91;
     pub const READLINK: u64 = 92;
     pub const LSTAT: u64 = 93;
-    /// `execve(2)`: `(path, path_len, argv) -> never` on success.
+    /// `execve(2)`: (path, path_len, argv) -> never on success.
     pub const EXECVE: u64 = 94;
     pub const DUPFD: u64 = 95;
     pub const RMDIR: u64 = 96;
     pub const RENAME: u64 = 97;
     pub const LINK: u64 = 98;
 
-    // ---- sockets ------------------------------------------------------------
+    // ---- sockets ----
 
-    /// Create a socket: `(domain, type, protocol) -> fd`.
+    /// create a socket: (domain, type, protocol) -> fd.
     pub const SOCKET: u64 = 99;
-    /// Create a connected pair: `(domain, type, protocol, fds: ptr<[i32; 2]>) -> 0`.
+    /// connected pair: (domain, type, protocol, fds: ptr<[i32; 2]>) -> 0.
     pub const SOCKETPAIR: u64 = 100;
     pub const BIND: u64 = 101;
     pub const LISTEN: u64 = 102;
@@ -210,7 +209,7 @@ pub mod nr {
     pub const EXPERIMENTAL_BASE: u64 = 0x8000_0000_0000_0000;
 }
 
-/// Maximum stable syscall number reserved by the ABI.
+/// highest stable syscall number.
 pub const NR_MAX: usize = 4096;
 
 #[repr(C)]
@@ -219,7 +218,7 @@ pub struct MsgFrame {
     pub tag: u32,
     pub from: u32,
     pub call_id: u64,
-    /// Twelve argument words; protocol-defined meaning.
+    /// twelve arg words, meaning defined by protocol.
     pub args: [u64; 12],
     pub data_len: u32,
     pub kind: u32,
@@ -293,7 +292,7 @@ unsafe extern "C" fn samsara_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: u6
 pub const KERNEL_VERSION_STRING: &[u8] =
     b"Samsara/Nutcracker 0.1.0; (C) 2026 Harsh Nikarsa; GPLv3+\n";
 
-// Default syscall implementations
+// default syscall implementations
 
 fn validate_range(ptr: usize, len: usize) -> usize {
     if len == 0 {
@@ -344,7 +343,7 @@ fn sys_kernel_version(buf: u64, len: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64
 
 fn sys_gethostname(buf: u64, len: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     const NAME: &[u8] = b"localhost";
-    // Linux truncates rather than failing when the buffer is too small, and
+    // like linux: truncate rather than fail when the buffer is small.
     let want = if len == 0 {
         0
     } else {
@@ -365,7 +364,7 @@ fn sys_gethostname(buf: u64, len: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -
 }
 
 fn sys_exit(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> ! {
-    // A thread returning from its entry point arrives here, and it is a thread
+    // a thread returning from its entry point lands here.
     if let Ok(cur) = current_task() {
         if crate::task::sched::is_thread(cur) {
             crate::task::sched::exit_current(0);
@@ -392,7 +391,7 @@ pub fn register_defaults() {
     register(nr::PIPE, sys_pipe);
     register(nr::EVENTFD2, sys_eventfd2);
 
-    // File metadata + credentials / permissions surface.
+    // file metadata + credentials surface.
     register(nr::STAT, sys_stat);
     register(nr::CHMOD, sys_chmod);
     register(nr::CHOWN, sys_chown);
@@ -405,7 +404,6 @@ pub fn register_defaults() {
     register(nr::GETRESGID, sys_getresgid);
     register(nr::GETGROUPS, sys_getgroups);
     register(nr::SETGROUPS, sys_setgroups);
-    // The credential getters.
     register(nr::GETUID, sys_getuid);
     register(nr::GETEUID, sys_geteuid);
     register(nr::GETGID, sys_getgid);
@@ -422,7 +420,7 @@ pub fn register_defaults() {
     register(nr::SETFSGID, sys_setfsgid);
     register(nr::UMASK, sys_umask);
 
-    // Signal surface.
+    // signals.
     register(nr::NANOSLEEP, sys_nanosleep);
     register(nr::SIGACTION, sys_sigaction);
     register(nr::SIGPROCMASK, sys_sigprocmask);
@@ -432,7 +430,7 @@ pub fn register_defaults() {
     register(nr::SIGPENDING, sys_sigpending);
     register(nr::GET_PID, sys_get_pid);
 
-    // Microkernel surface: IPC, processes, interrupts and memory grants.
+    // microkernel surface: ipc, processes, irq, memory grants.
     register(nr::IPC_SEND, sys_ipc_send);
     register(nr::IPC_RECV, sys_ipc_recv);
     register(nr::IPC_REPLY, sys_ipc_reply);
@@ -524,7 +522,7 @@ pub fn register_defaults() {
     unsafe {
         arm_syscall_cpu(0);
     }
-    // Counted from the table rather than written down, because a hand-maintained
+    // counted from the table so it can't drift.
     let registered = unsafe {
         SYSCALL_TABLE
             .iter()
@@ -537,17 +535,18 @@ pub fn register_defaults() {
     );
 }
 
-// File descriptor syscall implementations
+// file descriptor syscalls
 
-/// # Safety
+/// safety: the returned slice is borrowed user memory; use it within the
+/// syscall, never store it.
 unsafe fn user_bytes(buf: u64, len: u64) -> Option<&'static mut [u8]> {
     let len = len.min(1 << 20) as usize;
-    // A zero-length buffer is a real case -- `ioctl(fd, TIOCSCTTY, 0)` and
+    // a zero-length buffer is real: `ioctl(fd, TIOCSCTTY, 0)`.
     if len == 0 {
         return Some(&mut []);
     }
     let ptr = buf as usize;
-    // Validate every page in range through the current address space.
+    // validate every page of the range in the current address space.
     let first = ptr & !0xFFF;
     let last = (ptr + len - 1) & !0xFFF;
     for page in (first..=last).step_by(0x1000) {
@@ -688,11 +687,11 @@ fn sys_open(path: u64, path_len: u64, flags: u64, mode: u64, _a5: u64, _a6: u64)
     };
     let cred = crate::cred::get(task);
 
-    // Resolve (the final component is *not* access-checked by the resolver).
-    // Relative paths resolve against the calling process's working directory.
+    // resolve (the final component is *not* access-checked by the resolver).
+    // relative paths resolve against the calling process's working directory.
     let abs = task_abs_path(path_str);
 
-    // The pty multiplexer allocates on open, so it is intercepted before the
+    // the pty multiplexer allocates on open, so it is intercepted before the
     // ordinary path walk: there is no node to resolve to a terminal.
     if abs == "/dev/ptmx" {
         return match open_ptmx(task, accmode, flags & crate::vfs::F_SETFL_MASK, flags & crate::vfs::O_CLOEXEC != 0) {
@@ -701,12 +700,13 @@ fn sys_open(path: u64, path_len: u64, flags: u64, mode: u64, _a5: u64, _a6: u64)
         };
     }
 
-    // `/dev/tty` names the calling session's controlling terminal, so which node
+    // `/dev/tty` names the calling session's controlling terminal, resolved
+    // per caller.
     if abs == "/dev/tty" {
         return open_ctty(task, accmode, flags & crate::vfs::F_SETFL_MASK, flags & crate::vfs::O_CLOEXEC != 0);
     }
 
-    // Whether `O_CREAT` just made this file, which decides what `O_EXCL` means
+    // whether `O_CREAT` just made this file, which decides what `O_EXCL` means.
     let mut just_created = false;
 
     let node = match crate::vfs::resolve_checked(&abs, &cred) {
@@ -739,7 +739,7 @@ fn sys_open(path: u64, path_len: u64, flags: u64, mode: u64, _a5: u64, _a6: u64)
         return crate::abi::errno::EEXIST;
     }
 
-    // Check the requested access modes against the resolved file.
+    // check the requested access modes against the resolved file.
     let can_r = accmode != crate::vfs::O_WRONLY
         && crate::cred::may_access(&cred, node.uid(), node.gid(), node.mode(), crate::cred::Access::Read);
     let can_w = accmode != crate::vfs::O_RDONLY
@@ -780,7 +780,7 @@ fn acquire_controlling_tty(task: usize, node: &crate::vfs::VnodeRef) {
 
 fn open_ctty(task: usize, accmode: u32, status: u32, cloexec: bool) -> i64 {
     let sid = crate::task::sched::current_sid();
-    // The session's own terminal first, then the descriptor fallback.
+    // the session's own terminal first, then the descriptor fallback.
     let node = match crate::drivers::pty::controlling_tty(sid) {
         Some(slave) => crate::vfs::devfs::anonymous(alloc::sync::Arc::new(
             crate::drivers::pty::PtySlaveDevice::new(slave),
@@ -808,7 +808,7 @@ fn open_ptmx(task: usize, accmode: u32, status: u32, cloexec: bool) -> Option<i6
     let (master, index) = crate::drivers::pty::open_ptmx()?;
     let name = alloc::format!("{}", index);
     let slave = crate::drivers::pty::slave_of(&master);
-    // Published as `/dev/pts/<n>`, which is the path `ptsname(3)` reports.
+    // published as `/dev/pts/<n>`, which is the path `ptsname(3)` reports.
     if crate::vfs::devfs::register_in_dir(
         "pts",
         &name,
@@ -833,7 +833,7 @@ fn read_iov(ptr: u64) -> Option<(u64, u64)> {
 }
 
 fn sys_readv(fd: u64, iov: u64, iovcnt: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    // Bounded so a caller cannot make this walk the whole descriptor space, and
+    // bounded so a caller cannot make this walk the whole descriptor space.
     const MAX_IOV: u64 = 1024;
     if iovcnt > MAX_IOV {
         return errno::EINVAL;
@@ -842,8 +842,8 @@ fn sys_readv(fd: u64, iov: u64, iovcnt: u64, _a4: u64, _a5: u64, _a6: u64) -> i6
         Ok(t) => t,
         Err(e) => return e,
     };
-    // Decoded first, so a bad descriptor is not discovered halfway through and
-    // the buffers of the first few are consumed with nothing to show for it.
+    // decoded first, so a bad descriptor is not discovered halfway through
+    // and the buffers of the first few consumed with nothing to show for it.
     let mut vecs: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
     for i in 0..iovcnt {
         match read_iov(iov + i * 16) {
@@ -857,7 +857,7 @@ fn sys_readv(fd: u64, iov: u64, iovcnt: u64, _a4: u64, _a5: u64, _a6: u64) -> i6
         if len == 0 {
             continue;
         }
-        // One page at a time: a segment larger than a megabyte is read in
+        // one page at a time: a segment larger than a megabyte is read in pieces.
         let mut done = 0u64;
         while done < len {
             let chunk = (len - done).min(1 << 20);
@@ -879,14 +879,14 @@ fn sys_readv(fd: u64, iov: u64, iovcnt: u64, _a4: u64, _a5: u64, _a6: u64) -> i6
                 }
             };
             if n == 0 {
-                // End of file. What has been read is the answer; the rest of the
-                // vector is left alone, exactly as `read` would.
+                // end of file: what has been read is the answer; the rest of
+                // the vector is left alone, exactly as `read` would.
                 return total as i64;
             }
             total += n as u64;
             done += n as u64;
             if (n as u64) < chunk {
-                // A short read means there is nothing more right now.
+                // a short read means there is nothing more right now.
                 return total as i64;
             }
         }
@@ -1001,7 +1001,7 @@ fn sys_write(fd: u64, buf: u64, len: u64, _a3: u64, _a4: u64, _a5: u64) -> i64 {
         Some(m) => m,
         None => return crate::abi::errno::EINVAL,
     };
-    // Nothing here loops on a short count, and for a terminal that is correct:
+    // nothing here loops on a short count, and for a terminal that is correct.
     loop {
         match crate::vfs::fdtab::write(task, fd as usize, mem) {
             Ok(n) => return n as i64,
@@ -1022,10 +1022,10 @@ pub mod framebuffer_ioctl {
 
     pub const FBIOGET_VSCREENINFO: u32 = 0x4600;
 
-    // The two blocks below are handed to programs compiled against a real
+    // size asserts against the real fbdev structs:
     const _FB_FIX_LEN: () = assert!(core::mem::size_of::<FbFixScreeninfo>() == 80);
     const _FB_VAR_LEN: () = assert!(core::mem::size_of::<FbVarScreeninfo>() == 160);
-    // And the offsets that the offset-based arithmetic in the fbdev video
+    // and the offsets the fbdev video driver's arithmetic relies on:
     const _: () = assert!(core::mem::offset_of!(FbFixScreeninfo, smem_start) == 16);
     const _: () = assert!(core::mem::offset_of!(FbFixScreeninfo, smem_len) == 24);
     const _: () = assert!(core::mem::offset_of!(FbFixScreeninfo, type_) == 28);
@@ -1080,7 +1080,7 @@ pub mod framebuffer_ioctl {
         pub activate: u32,
         pub height: u32,
         pub width: u32,
-        /// Acceleration flags. Zero: no hardware acceleration.
+        /// accel flags; zero means none.
         pub accel_flags: u32,
         pub pixclock: u32,
         pub left_margin: u32,
@@ -1109,9 +1109,9 @@ pub mod framebuffer_ioctl {
         pub ypanstep: u16,
         pub ywrapstep: u16,
         pub line_length: u32,
-        /// Physical base of an MMIO region. Zero: this is memory, not registers.
+        /// mmio base; zero when it is memory, not registers.
         pub mmio_start: usize,
-        /// Length of the MMIO region. Zero: none.
+        /// mmio length; zero means none.
         pub mmio_len: u32,
         pub accel: u32,
         pub capabilities: u16,
@@ -1122,13 +1122,13 @@ pub mod framebuffer_ioctl {
         pub fn from_geometry(g: &FbGeometry) -> Self {
             FbFixScreeninfo {
                 id: [0; 16],
-                // The physical base, page-aligned by construction.
+                // page-aligned by construction.
                 smem_start: g.phys,
                 smem_len: g.map_len as u32,
                 type_: FB_TYPE_PACKED_PIXELS,
                 type_aux: 0,
                 visual: FB_VISUAL_TRUECOLOR,
-                // Zero on all three, and that is the true answer rather than a
+                // no panning support.
                 xpanstep: 0,
                 ypanstep: 0,
                 ywrapstep: 0,
@@ -1144,7 +1144,7 @@ pub mod framebuffer_ioctl {
 
     impl FbVarScreeninfo {
         pub fn from_geometry(g: &FbGeometry) -> Self {
-            // The virtual resolution equals the visible one: there is no
+            // virtual == visible: no double buffering.
             FbVarScreeninfo {
                 xres: g.width as u32,
                 yres: g.height as u32,
@@ -1153,7 +1153,7 @@ pub mod framebuffer_ioctl {
                 xoffset: 0,
                 yoffset: 0,
                 bits_per_pixel: g.bpp as u32,
-                // The colour channel placement is not optional.
+                // channel layout comes from the mode.
                 red: FbBitfield {
                     offset: g.red_pos as u32,
                     length: g.red_size as u32,
@@ -1169,7 +1169,7 @@ pub mod framebuffer_ioctl {
                     length: g.blue_size as u32,
                     msb_right: 0,
                 },
-                // Zeroed is correct for every remaining field: no greyscale
+                // the rest zero: no greyscale, no margins, no accel.
                 ..Default::default()
             }
         }
@@ -1199,7 +1199,7 @@ pub(crate) mod uapi_ioctl {
     pub const TIOCSPTLCK: u32 = 0x40045431;
 }
 
-/// Return the ABI argument size for an ioctl request.
+/// argument size in bytes for an ioctl request.
 fn ioctl_arg_len(cmd: u32) -> Option<usize> {
     use uapi_ioctl::*;
     use framebuffer_ioctl::*;
@@ -1211,30 +1211,28 @@ fn ioctl_arg_len(cmd: u32) -> Option<usize> {
             Some(termios)
         }
         TIOCGWINSZ | TIOCSWINSZ => Some(core::mem::size_of::<crate::drivers::pty::Winsize>()),
-        // These all take or return a single `int`/`pid_t`.
+        // these all take or return a single int/pid_t.
         TIOCGPGRP | TIOCSPGRP | TIOCGSID | FIONREAD | TCXONC | TCFLSH | TIOCGPTN => Some(4),
-        // `TIOCSPTLCK` unlocks a pty slave so it can be opened.
+        // tiocsptlck unlocks the pty slave.
         TIOCSPTLCK => Some(4),
         TCSBRK => Some(4),
-        // `TIOCSCTTY` is the one request whose argument is a *pointer* rather than
+        // tiocsctty: the one request whose arg is a pointer, not a value.
         TIOCSCTTY => Some(0),
         FBIOGET_VSCREENINFO | FBIOPUT_VSCREENINFO | FBIOPAN_DISPLAY => {
             Some(core::mem::size_of::<FbVarScreeninfo>())
         }
         FBIOGET_FSCREENINFO => Some(core::mem::size_of::<FbFixScreeninfo>()),
         FBIOGET_FBTAKER => Some(8),
-        // lwipd's one device probe, `_IO('N','i')` (see `vfs::nic`): eight
+        // nic probe, `_IO('N','i')` (see vfs::nic): eight bytes.
         NIC_GET_INFO => Some(8),
-        // DRM, type 'd': these words carry their argument size in the
-        // command itself (see `abi::drm`), so the size is read back out of
-        // it, bounded like every other copy length.
+        // drm, type 'd': the command carries its own size (see abi::drm),
+        // read back out and bounded like every other copy length.
         _ if cmd >> IOC_TYPE_SHIFT & IOC_TYPE_MASK == DRM_IOCTL_TYPE => Some(
             ((cmd >> IOC_SIZE_SHIFT) & IOC_SIZE_MASK).min(4096) as usize,
         ),
-        // Linux input devices, `_IO*('E', ...)`.
+        // evdev, `_IO*('E', ...)`.
         _ if cmd >> IOC_TYPE_SHIFT & IOC_TYPE_MASK == EVDEV_IOCTL_TYPE => {
-            // Bounded like every other length here, and for the same reason: this
-            // is how many bytes get copied between the caller and the driver.
+            // copy length, bounded like everything else here.
             Some(((cmd >> IOC_SIZE_SHIFT) & IOC_SIZE_MASK).min(4096) as usize)
         }
         _ => None,
@@ -1285,18 +1283,17 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64, _a4: u64, _a5: u64, _a6: u64) -> i
         Some(len) => len,
         None => return errno::ENOTTY,
     };
-    // Some requests carry their argument *in* the word rather than behind it.
+    // some requests carry their argument in the word itself.
     if ioctl_arg_is_value(cmd) {
         return dispatch_value_ioctl(task, fd, cmd, arg);
     }
-    // Stash the raw argument for `TIOCSCTTY`, the one request that takes a
+    // stash the raw arg for tiocsctty, the pointer-valued request.
     IOCTL_ARG.store(arg, core::sync::atomic::Ordering::Relaxed);
     let user = match unsafe { user_bytes(arg, len as u64) } {
         Some(user) => user,
         None => return errno::EINVAL,
     };
-    // Drivers operate only on a bounded kernel-side copy; this prevents a
-    // driver from retaining or racing a userspace pointer.
+    // drivers see only a bounded kernel-side copy, never a user pointer.
     let mut data = alloc::vec::Vec::from(&*user);
     let node = match crate::vfs::fdtab::get(task, fd as usize) {
         Ok(node) => node,
@@ -1335,26 +1332,20 @@ fn sys_pipe(pair: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 
     0
 }
 
-/// `eventfd2(initval, flags)`: one wakeup counter behind an fd readable and
-/// writable in both directions, the object Linux event loops use (`g_wakeup`,
-/// galera-style thread pools, signalfd replacements). The counter, blocking
-/// and semaphore semantics are Linux's; see kernel/src/eventfd.rs.
+/// `eventfd2(initval, flags)`: linux's eventfd counter behind an fd; the
+/// counter, blocking and semaphore semantics live in kernel/src/eventfd.rs.
 ///
-/// The flag bits are Linux's too (`<sys/eventfd.h>`), and deliberately so:
-/// they *are* the `open(2)` bits the names pretend to be -- `EFD_NONBLOCK` is
-/// literally `O_NONBLOCK` and `EFD_CLOEXEC` literally `O_CLOEXEC` -- so the
-/// fd status lands here bit-for-bit and the masquerading bits come through.
+/// the flag bits are deliberately linux's open(2) bits: EFD_NONBLOCK is
+/// O_NONBLOCK and EFD_CLOEXEC is O_CLOEXEC, so fd status lands bit-for-bit.
 fn sys_eventfd2(initval: u64, flags: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     const EFD_SEMAPHORE: u64 = 1;
-    // `EFD_NONBLOCK` == `O_NONBLOCK` and `EFD_CLOEXEC` == `O_CLOEXEC`.
+    // EFD_NONBLOCK == O_NONBLOCK, EFD_CLOEXEC == O_CLOEXEC.
     const EFD_NONBLOCK: u64 = 0x800;
     const EFD_CLOEXEC: u64 = 0x80000;
     if (flags & !(EFD_SEMAPHORE | EFD_NONBLOCK | EFD_CLOEXEC)) != 0 {
         return errno::EINVAL;
     }
-    // A caller asking for a counter the file could never take (a write of
-    // `u64::MAX` is EINVAL) would park on a readiness that never arrives:
-    // refuse at creation, like Linux does.
+    // a counter above EVENTFD_MAX can never become readable; refuse up front, like linux.
     if initval > crate::eventfd::EVENTFD_MAX {
         return errno::EINVAL;
     }
@@ -1392,14 +1383,14 @@ fn sys_poll(fds: u64, nfds: u64, timeout_ms: u64, _a4: u64, _a5: u64, _a6: u64) 
         Ok(t) => t,
         Err(e) => return e,
     };
-    // `timeout_ms` is interpreted as signed: -1 = wait indefinitely.
+    // timeout_ms is signed: -1 waits forever.
     let tmo = timeout_ms as i64;
     let n = nfds as usize;
     if n > MAX_POLLFDS {
         return crate::abi::errno::EINVAL;
     }
 
-    // No descriptors: never ready; honor the timeout as a plain sleep.
+    // no fds: never ready, the timeout is a plain sleep.
     if n == 0 {
         if tmo < 0 {
             loop {
@@ -1426,8 +1417,7 @@ fn sys_poll(fds: u64, nfds: u64, timeout_ms: u64, _a4: u64, _a5: u64, _a6: u64) 
         None => return crate::abi::errno::EINVAL,
     };
 
-    // Kernel-side snapshot; `revents` starts zeroed so nothing stale is ever
-    // reported back to the caller.
+    // kernel-side snapshot; revents zeroed so nothing stale leaks out.
     let mut polls: alloc::vec::Vec<PollFd> = alloc::vec::Vec::with_capacity(n);
     let pfsize = core::mem::size_of::<PollFd>();
     for i in 0..n {
@@ -1441,8 +1431,7 @@ fn sys_poll(fds: u64, nfds: u64, timeout_ms: u64, _a4: u64, _a5: u64, _a6: u64) 
 
     let ret = wait_on_polls(task, &mut polls, tmo);
 
-    // Write the results back before reporting the count, so a caller that sees
-    // a non-zero return always finds revents populated.
+    // write revents back before returning, so a non-zero return implies populated revents.
     for (i, p) in polls.iter().enumerate() {
         let off = i * pfsize + 6;
         mem[off..off + 2].copy_from_slice(&p.revents.to_ne_bytes());
@@ -1459,12 +1448,11 @@ fn wait_on_polls(task: usize, polls: &mut alloc::vec::Vec<PollFd>, tmo: i64) -> 
         None
     };
 
-    // Consecutive rounds in which a node claimed to be ready while parking.
+    // rounds in which a node claimed ready while parking.
     let mut spins = 0u32;
 
     loop {
-        // A deliverable signal interrupts the wait (`EINTR`), or restarts it
-        // transparently when every deliverable handler asked for `SA_RESTART`.
+        // deliverable signal: EINTR, or transparent restart under SA_RESTART.
         if crate::sig::deliverable_now() {
             if crate::sig::should_restart() {
                 crate::sig::defer_pending();
@@ -1473,8 +1461,7 @@ fn wait_on_polls(task: usize, polls: &mut alloc::vec::Vec<PollFd>, tmo: i64) -> 
             }
         }
 
-        // Snapshot the target vnodes so a descriptor closed mid-poll is stable
-        // across the whole iteration.
+        // snapshot the vnodes so a fd closed mid-poll is stable per iteration.
         let mut nodes: alloc::vec::Vec<Option<(crate::vfs::VnodeRef, u32)>> =
             alloc::vec::Vec::with_capacity(n);
         for p in polls.iter() {
@@ -1485,8 +1472,8 @@ fn wait_on_polls(task: usize, polls: &mut alloc::vec::Vec<PollFd>, tmo: i64) -> 
             nodes.push(crate::vfs::fdtab::get_with_access(task, p.fd as usize).ok());
         }
 
-        // Compute readiness; `POLLNVAL` for bad descriptors, and a descriptor
-        // opened without read/write access can never satisfy the masked side.
+        // readiness: POLLNVAL for bad fds, and a fd opened without the
+        // matching access can never fire that side.
         let mut ready = 0usize;
         for (i, p) in polls.iter_mut().enumerate() {
             let rev = match &nodes[i] {
@@ -1494,7 +1481,7 @@ fn wait_on_polls(task: usize, polls: &mut alloc::vec::Vec<PollFd>, tmo: i64) -> 
                 Some((node, access)) => {
                     let full = node.poll_events(p.events);
                     let mut r = full & p.events;
-                    // EOF / error are always reported, requested or not.
+                    // EOF/error are always reported, wanted or not.
                     r |= full & (driver_common::POLLHUP | driver_common::POLLERR);
                     if *access == crate::vfs::O_WRONLY {
                         r &= !driver_common::POLLIN;
@@ -1522,7 +1509,7 @@ fn wait_on_polls(task: usize, polls: &mut alloc::vec::Vec<PollFd>, tmo: i64) -> 
             }
         }
 
-        // Park on every pollable that is still not ready.
+        // park on every still-unready pollable.
         let mut became = false;
         for (i, slot) in nodes.iter().enumerate() {
             if polls[i].fd < 0 {
@@ -1535,8 +1522,7 @@ fn wait_on_polls(task: usize, polls: &mut alloc::vec::Vec<PollFd>, tmo: i64) -> 
             }
         }
         if became {
-            // A node reported ready while parking: drop the registrations we
-            // just made and re-probe from the top.
+            // a node said ready while parking: cancel the registrations and re-probe.
             for slot in &nodes {
                 if let Some((node, _)) = slot {
                     node.poll_cancel(task);
@@ -1546,7 +1532,7 @@ fn wait_on_polls(task: usize, polls: &mut alloc::vec::Vec<PollFd>, tmo: i64) -> 
             if spins < POLL_MAX_SPINS {
                 continue;
             }
-            // The node keeps reporting ready while parking, and the probe keeps
+            // spin limit reached: park on the registrations and let the wake deliver.
             for (i, slot) in nodes.iter().enumerate() {
                 if polls[i].fd < 0 {
                     continue;
@@ -1568,12 +1554,12 @@ fn wait_on_polls(task: usize, polls: &mut alloc::vec::Vec<PollFd>, tmo: i64) -> 
         }
         spins = 0;
 
-        // Block until a registered waiter fires or the timeout deadline passes.
+        // block until a waiter fires or the deadline passes.
         crate::task::sched::clear_timeout();
         crate::task::sched::block_until(deadline);
         crate::task::sched::clear_timeout();
 
-        // Drop our registrations; the loop re-probes readiness from scratch.
+        // drop the registrations; the loop re-probes from scratch.
         for slot in &nodes {
             if let Some((node, _)) = slot {
                 node.poll_cancel(task);
@@ -1582,7 +1568,7 @@ fn wait_on_polls(task: usize, polls: &mut alloc::vec::Vec<PollFd>, tmo: i64) -> 
     }
 }
 
-// Stat / permission / credential syscalls
+// stat / permission / credential syscalls
 
 #[repr(C)]
 struct AbiStat {
@@ -1654,8 +1640,8 @@ fn sys_device_mmap(fd: u64, offset: u64, len: u64, prot: u64, _a5: u64, _a6: u64
     if len == 0 {
         return errno::EINVAL;
     }
-    // Linux's PROT_* bits, unmodified, so a program computing them from its own
-    // <sys/mman.h> agrees with us.
+    // linux's PROT_* bits, unmodified, so a program computing them from its
+    // own <sys/mman.h> agrees with us.
     const PROT_READ: u64 = 1;
     const PROT_WRITE: u64 = 2;
     const PROT_EXEC: u64 = 4;
@@ -1666,19 +1652,19 @@ fn sys_device_mmap(fd: u64, offset: u64, len: u64, prot: u64, _a5: u64, _a6: u64
         Ok(n) => n,
         Err(e) => return e.into(),
     };
-    // Only a node that declares a physical range can be mapped this way;
-    // `mmap_phys_for` lets an offset-keyed device (DRM's GEM objects) answer
+    // only a node that declares a physical range can be mapped this way;
+    // `mmap_phys_for` lets an offset-keyed device (drm's gem objects) answer
     // per object, while the plain range devices take the default.
     let (base_phys, base_len) = match node.mmap_phys_for(task as usize, offset) {
         Some(r) => r,
         None => return errno::ENODEV,
     };
-    // Reject a request that runs off the end of the device rather than
+    // reject a request that runs off the end of the device rather than wrapping.
     let end = match offset.checked_add(len) {
         Some(e) if e <= base_len => e,
         _ => return errno::EINVAL,
     };
-    // Map a device range as uncached and write-through.
+    // map a device range as uncached and write-through.
     let mut flags = crate::memory::vmm::USER_ACCESSIBLE
         | crate::memory::vmm::NO_EXECUTE
         | crate::memory::vmm::CACHE_DISABLE
@@ -1687,9 +1673,10 @@ fn sys_device_mmap(fd: u64, offset: u64, len: u64, prot: u64, _a5: u64, _a6: u64
         flags |= crate::memory::vmm::WRITABLE;
     }
     // `map_phys` takes a frame count; round up so the final partial frame is
+    // covered.
     let frames = (len as usize).div_ceil(crate::memory::pmm::FRAME_SIZE);
 
-    // The framebuffer is the one device whose map is a claim on the display.
+    // the framebuffer is the one device whose map is a claim on the display.
     if let Ok(fbnode) = crate::vfs::resolve("/dev/fb0") {
         if alloc::sync::Arc::ptr_eq(&node, &fbnode) {
             crate::framebuffer::fb_taker_take(task);
@@ -1720,7 +1707,7 @@ fn sys_getrandom(buf: u64, len: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> 
     if len == 0 {
         return 0;
     }
-    // Bound the request.
+    // bound the request.
     const MAX_RANDOM: u64 = 1 << 20;
     if len > MAX_RANDOM {
         return errno::EINVAL;
@@ -1729,7 +1716,8 @@ fn sys_getrandom(buf: u64, len: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> 
         Some(m) => m,
         None => return errno::EFAULT,
     };
-    // Any entropy instruction can report failure transiently; `fill` retries and
+    // any entropy instruction can report failure transiently; `fill` retries
+    // and reports false.
     if !crate::entropy::fill(mem) {
         return errno::ENOSYS;
     }
@@ -1737,7 +1725,7 @@ fn sys_getrandom(buf: u64, len: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> 
 }
 
 fn sys_fstat(fd: u64, out: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    // Log the layout once.
+    // log the layout once.
     static ONCE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     if !ONCE.swap(true, core::sync::atomic::Ordering::Relaxed) {
         crate::log::kdebug!(
@@ -1751,7 +1739,7 @@ fn sys_fstat(fd: u64, out: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
         Ok(t) => t,
         Err(e) => return e,
     };
-    // Look the descriptor up rather than resolving a path: this is the whole
+    // by fd, not by path: that is what fstat means.
     let node = match crate::vfs::fdtab::node_of(task, fd as usize) {
         Ok(n) => n,
         Err(e) => return e.into(),
@@ -1761,8 +1749,7 @@ fn sys_fstat(fd: u64, out: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
         Some(m) => m,
         None => return errno::EINVAL,
     };
-    // SAFETY: `AbiStatEx` is `repr(C)` with no padding holes the compiler
-    // chose (every gap is explicit), and `mem` is exactly its size.
+    // safety: repr(C) with every gap explicit, and mem is exactly its size.
     unsafe {
         core::ptr::write_unaligned(
             mem.as_mut_ptr() as *mut AbiStatEx,
@@ -1809,7 +1796,7 @@ fn stat_impl(path: u64, path_len: u64, out: u64, follow_final: bool) -> i64 {
     if unsafe { user_bytes(out, sz as u64) }.is_none() {
         return errno::EINVAL;
     }
-    // SAFETY: [out, out+sz) was validated by `user_bytes` above.
+    // safety: [out, out+sz) validated by user_bytes above.
     unsafe {
         core::ptr::copy_nonoverlapping(&st as *const AbiStat as *const u8, out as *mut u8, sz);
     }
@@ -1836,17 +1823,15 @@ fn sys_symlink(
         Ok(s) => s,
         Err(e) => return e,
     };
-    // Both arguments are counted, so an embedded NUL is a caller bug rather than
+    // both arguments are counted, so an embedded NUL is a caller bug.
     if target_str.contains('\0') || link_path.contains('\0') {
         return errno::EINVAL;
     }
     if target_str.is_empty() {
-        // A link to nowhere is a mistake, and an invisible one: every later
-        // operation on it fails with ENOENT pointing at a path nobody wrote.
+        // an empty target breaks invisibly later; EINVAL now.
         return errno::EINVAL;
     }
-    // A path component longer than the kernel can name is ENAMETOOLONG, which is
-    // the one error that tells a caller what to change.
+    // ENAMETOOLONG: the one error that says what to change.
     const NAME_MAX: usize = 255;
     if link_path.split('/').any(|c| c.len() > NAME_MAX) {
         return errno::ENAMETOOLONG;
@@ -1873,15 +1858,14 @@ fn sys_readlink(path: u64, path_len: u64, buf: u64, buflen: u64, _a5: u64, _a6: 
     }
     let cred = crate::cred::get(task);
     let abs = task_abs_path(&path_str);
-    // No-follow: readlink describes the link.
+    // no-follow: readlink describes the link itself.
     let node = match crate::vfs::resolve_checked_nofollow(&abs, &cred) {
         Ok(n) => n,
         Err(e) => return e.into(),
     };
     let target = match node.symlink_target() {
         Some(t) => t,
-        // Not a link. EINVAL, not ENOENT: the file is right there, the request is
-        // what does not apply to it.
+        // not a link: EINVAL, not ENOENT -- the file is there, the request does not apply.
         None => return errno::EINVAL,
     };
     // ERANGE rather than a truncated copy.
@@ -1892,7 +1876,7 @@ fn sys_readlink(path: u64, path_len: u64, buf: u64, buflen: u64, _a5: u64, _a6: 
         Some(b) => b,
         None => return errno::EFAULT,
     };
-    // SAFETY: [buf, buf+target.len()) was validated by `user_bytes` above.
+    // SAFETY: [buf, buf+target.len()) validated by user_bytes above.
     unsafe {
         core::ptr::copy_nonoverlapping(target.as_ptr(), dst.as_mut_ptr(), target.len());
     }
@@ -1913,12 +1897,12 @@ fn sys_chmod(path: u64, path_len: u64, mode: u64, _a4: u64, _a5: u64, _a6: u64) 
         Ok(n) => n,
         Err(e) => return e.into(),
     };
-    // Only the owner (or a privileged process) may chmod.
+    // only the owner (or root) may chmod.
     if cred.fsuid != node.uid() && !cred.is_privileged() {
         return errno::EPERM;
     }
     let mut m = (mode as u32) & driver_common::S_PERM_MASK;
-    // Unprivileged chmod clears the setuid/setgid bits.
+    // unprivileged chmod clears setuid/setgid.
     if !cred.is_privileged() {
         m &= !(driver_common::S_ISUID | driver_common::S_ISGID);
     }
@@ -1949,8 +1933,7 @@ fn sys_chown(path: u64, path_len: u64, uid: u64, gid: u64, _a5: u64, _a6: u64) -
     let priv_ = cred.is_privileged();
     let owner = cred.fsuid == node.uid();
 
-    // Changing the owner requires privilege; the owner may change the group
-    // only to a group the caller belongs to.
+    // chown of the owner needs privilege; the owner may chgrp only to a group they belong to.
     if uid_changed && !priv_ {
         return errno::EPERM;
     }
@@ -1965,7 +1948,7 @@ fn sys_chown(path: u64, path_len: u64, uid: u64, gid: u64, _a5: u64, _a6: u64) -
     if let Err(e) = node.set_owner(target_uid, target_gid) {
         return e.into();
     }
-    // Ownership changes clear the setuid/setgid bits for unprivileged callers.
+    // ownership change clears setuid/setgid for unprivileged callers.
     if !priv_ {
         let _ = node.set_mode(node.mode() & !(driver_common::S_ISUID | driver_common::S_ISGID));
     }
@@ -2196,14 +2179,14 @@ fn sys_umask(mask: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64
     crate::cred::set_umask(task, mask as u32) as i64
 }
 
-// Signal syscalls
+// signal syscalls
 
-/// # Safety
+/// safety: ptr must be a user buffer; validated inside, read unaligned.
 unsafe fn read_sigaction(ptr: u64, out: &mut crate::sig::SigAction) -> bool {
     let sz = core::mem::size_of::<crate::sig::SigAction>() as u64;
     match unsafe { user_bytes(ptr, sz) } {
         Some(buf) => {
-            // SAFETY: buffer is validated, `out` is `u64`-aligned kernel stack.
+            // safety: buffer validated; out is kernel stack.
             unsafe {
                 *out = (buf.as_ptr() as *const crate::sig::SigAction).read_unaligned();
             }
@@ -2213,12 +2196,12 @@ unsafe fn read_sigaction(ptr: u64, out: &mut crate::sig::SigAction) -> bool {
     }
 }
 
-/// # Safety
+/// safety: ptr must be a user buffer; validated inside, written unaligned.
 unsafe fn write_sigaction(ptr: u64, a: &crate::sig::SigAction) -> bool {
     let sz = core::mem::size_of::<crate::sig::SigAction>() as u64;
     match unsafe { user_bytes(ptr, sz) } {
         Some(buf) => {
-            // SAFETY: buffer is validated, `a` is a kernel-owned struct.
+            // safety: buffer validated; a is kernel-owned.
             unsafe {
                 (buf.as_mut_ptr() as *mut crate::sig::SigAction).write_unaligned(*a);
             }
@@ -2228,7 +2211,7 @@ unsafe fn write_sigaction(ptr: u64, a: &crate::sig::SigAction) -> bool {
     }
 }
 
-/// # Safety
+/// safety: ptr must be a user buffer; validated inside.
 unsafe fn read_u64(ptr: u64, out: &mut u64) -> bool {
     match unsafe { user_bytes(ptr, 8) } {
         Some(buf) => {
@@ -2240,7 +2223,7 @@ unsafe fn read_u64(ptr: u64, out: &mut u64) -> bool {
     }
 }
 
-/// # Safety
+/// safety: ptr must be a user buffer; validated inside.
 unsafe fn write_u64(ptr: u64, v: u64) -> bool {
     match unsafe { user_bytes(ptr, 8) } {
         Some(buf) => {
@@ -2252,10 +2235,10 @@ unsafe fn write_u64(ptr: u64, v: u64) -> bool {
 }
 
 fn sys_nanosleep(ms: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    // 100 Hz timer tick = 10 ms.
+    // 100 Hz tick = 10 ms.
     let ticks = ms.saturating_add(9) / 10;
     if crate::task::sched::sleep_ticks_interruptible(ticks) {
-        errno::EINTR // never restarted (POSIX)
+        errno::EINTR // never restarted (posix)
     } else {
         0
     }
@@ -2274,12 +2257,11 @@ fn sys_sigaction(sig: u64, act: u64, oldact: u64, _a4: u64, _a5: u64, _a6: u64) 
         Err(e) => return e,
     };
     if sig == 0 {
-        // Signal 0 is the POSIX existence probe: "may I signal this?". It is
-        // not a signal that can be installed, so `EINVAL` is the honest answer.
+        // signal 0 is the existence probe, not installable: EINVAL.
         return errno::EINVAL;
     }
     if sig > crate::sig::SIG_MAX as u64 {
-        // A signal number this kernel does not implement -- glibc's `SIGCANCEL`
+        // signal numbers the kernel does not have (glibc's SIGCANCEL and friends): ENOSYS.
         return errno::ENOSYS;
     }
     let mut a = crate::sig::SigAction {
@@ -2411,7 +2393,7 @@ fn sys_sigreturn(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> 
     crate::sig::sigreturn()
 }
 
-// IPC / process syscalls (the microkernel surface)
+// ipc / process syscalls (the microkernel surface)
 
 fn read_msg_frame(ptr: u64) -> Result<Box<MsgFrame>, i64> {
     let sz = core::mem::size_of::<MsgFrame>();
@@ -2419,8 +2401,7 @@ fn read_msg_frame(ptr: u64) -> Result<Box<MsgFrame>, i64> {
         return Err(errno::EINVAL);
     }
     let m = Box::new(MsgFrame::new());
-    // SAFETY: the whole range [ptr, ptr+sz) is validated above, and `m` is a
-    // kernel-owned buffer we may write freely.
+    // safety: [ptr, ptr+sz) validated above; m is kernel-owned.
     unsafe {
         core::ptr::copy_nonoverlapping(ptr as *const u8, (&*m as *const MsgFrame) as *mut u8, sz);
     }
@@ -2432,7 +2413,7 @@ fn write_msg_frame(ptr: u64, f: &MsgFrame) -> Result<(), i64> {
     if validate_range(ptr as usize, sz) < sz {
         return Err(errno::EINVAL);
     }
-    // SAFETY: the whole range is validated above.
+    // safety: the whole range is validated above.
     unsafe {
         core::ptr::copy_nonoverlapping(f as *const MsgFrame as *const u8, ptr as *mut u8, sz);
     }
@@ -2502,7 +2483,7 @@ fn sys_ipc_recv(frame: u64, nonblock: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u6
         Some(e) => e,
         None => return errno::EPERM,
     };
-    // Non-blocking, when asked: take a message if there is one, say there is not
+    // nonblocking, when asked: take it or say EAGAIN.
     if nonblock != 0 {
         return match crate::ipc::try_recv(ep) {
             Some(msg) => {
@@ -2515,7 +2496,7 @@ fn sys_ipc_recv(frame: u64, nonblock: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u6
             None => errno::EAGAIN,
         };
     }
-    // Block until a message is delivered to this endpoint.
+    // block until a message arrives on this endpoint.
     loop {
         match crate::ipc::recv_wait(ep) {
             crate::ipc::RecvWait::Message(msg) => {
@@ -2554,7 +2535,7 @@ fn sys_ipc_call(dst: u64, frame: u64, reply: u64, _a4: u64, _a5: u64, _a6: u64) 
             return e.to_abi();
         }
     }
-    // Wait for the matching Reply; requeue anything else we wake up for.
+    // wait for the matching reply; requeue anything else woken with us.
     loop {
         match crate::ipc::recv_wait(ep) {
             crate::ipc::RecvWait::Message(msg) => {
@@ -2588,7 +2569,7 @@ fn sys_get_epid(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i
 }
 
 fn sys_proc_exit(code: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    // With the name *and* the id.
+    // with the name and the id.
     crate::log::kinfo!(
         "proc: {} pid {} exiting (status {})",
         crate::task::sched::current_name(),
@@ -2613,8 +2594,7 @@ fn sys_clone(
     tls: u64,
     _a6: u64,
 ) -> i64 {
-    // Linux's `CLONE_*` bits. Only the ones this kernel can honour are named;
-    // everything else in the argument is refused below.
+    // linux's CLONE_* bits; only the honoured ones named, the rest refused below.
     const CLONE_THREAD: u64 = 0x0001_0000;
     const CLONE_SETTLS: u64 = 0x0008_0000;
     const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
@@ -2629,13 +2609,12 @@ fn sys_clone(
         | CLONE_PARENT_SETTID
         | CLONE_CHILD_CLEARTID;
     if flags & !known != 0 {
-        // Named rather than refused with a bare errno, because the first caller
-        // to arrive here wants to know *which* thing this kernel will not do.
+        // logged, not just refused: the caller wants to know which flag.
         crate::log::kwarn!("clone: refused unsupported flags {:#x}", flags & !known);
         return errno::EINVAL;
     }
 
-    // A stack the caller did not supply is a real request for the parent copy,
+    // no child stack given: refused.
     if child_stack == 0 {
         crate::log::kwarn!("clone: no child stack given");
         return errno::EINVAL;
@@ -2666,7 +2645,7 @@ fn sys_futex(
 
     let base_op = op & !(FUTEX_PRIVATE_FLAG | 0x7E0);
 
-    // Both directions need the word mapped, and it has to be a whole word
+    // both directions need the futex word mapped.
     if unsafe { user_bytes(uaddr, 4) }.is_none() {
         return errno::EFAULT;
     }
@@ -2677,25 +2656,22 @@ fn sys_futex(
 
     match base_op {
         FUTEX_WAIT => {
-            // Linux's check, and it is not optional: storing the value before
-            // parking avoids a lost wake. The word is 32 bits and the kernel
-            // ABI's `val` is the *sign-extended* register value (a negative
-            // futex word like a locked mutex with waiters arrives as
-            // 0xFFFF_FFFF_8000_000B); comparing the full 64-bit register
-            // against the zero-extended word would EAGAIN forever.
+            // linux's check, and it is not optional: re-checking before
+            // parking avoids a lost wake. the word is 32 bits but the ABI's
+            // val is a sign-extended register (a negative futex word arrives
+            // as 0xffff_ffff_8000_000b), so compare the word, not the register.
             let current =
                 unsafe { (crate::memory::phys_to_virt(phys) as *const u32).read_volatile() };
             if current != val as u32 {
                 return errno::EAGAIN;
             }
-            // Park rather than yield.
+            // park rather than yield.
             crate::task::sched::futex_wait(phys as u64);
             0
         }
         FUTEX_WAKE => {
             let n = crate::task::sched::futex_wake(phys as u64, val as i64);
-            // Linux returns the number woken, which for a one-waiter
-            // implementation is always 0 or 1.
+            // linux returns the count woken; 0 or 1 here.
             n as i64
         }
         _ => {
@@ -2722,14 +2698,14 @@ fn sys_execve(path: u64, path_len: u64, argv: u64, envp: u64, _a5: u64, _a6: u64
         return errno::EINVAL;
     }
     let args = unsafe { read_argv(argv) };
-    // An empty argv is not "no arguments", it is a program that cannot report its
+    // an empty argv is not "no arguments"; argc can never be zero.
     let args = if args.is_empty() {
         alloc::vec![task_abs_path(&path_str)]
     } else {
         args
     };
 
-    // The caller's environment, not this task's recorded one.
+    // the caller's envp; fall back to the recorded env.
     let env = if envp == 0 {
         crate::task::sched::task_env(task)
     } else {
@@ -2749,13 +2725,13 @@ fn sys_execve(path: u64, path_len: u64, argv: u64, envp: u64, _a5: u64, _a6: u64
             return e.into();
         }
     };
-    // A directory is a path that resolves and cannot be run.
+    // a directory resolves but cannot be run.
     if node.kind() == crate::vfs::NodeKind::Dir {
         crate::log::kdebug!("EXECD bg: {} is a directory", path_str);
         return errno::EACCES;
     }
 
-    // The whole file, then load from memory.
+    // read the whole file, then load from memory.
     let size = node.size_hint() as usize;
     if size == 0 {
         crate::log::kdebug!("EXECD bg: {} is empty", path_str);
@@ -2774,10 +2750,9 @@ fn sys_execve(path: u64, path_len: u64, argv: u64, envp: u64, _a5: u64, _a6: u64
     if image.is_empty() {
         return errno::ENOEXEC;
     }
-    // One line, after the read rather than before: the size the caller asked to
     crate::log::kdebug!("execve: {} -> {} bytes", path_str, image.len());
 
-    // Descriptors marked close-on-exec die here, and only once the new image is
+    // close-on-exec fds die here, only once the new image is loaded.
     crate::vfs::fdtab::close_cloexec(task);
 
     match crate::task::sched::exec_path_with_env(image, args, &path_str, env) {
@@ -2789,7 +2764,7 @@ fn sys_execve(path: u64, path_len: u64, argv: u64, envp: u64, _a5: u64, _a6: u64
 
 fn sys_waitpid(pid: u64, status_ptr: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     loop {
-        // A deliverable signal interrupts the wait (or restarts it).
+        // a deliverable signal interrupts (or restarts) the wait.
         if crate::sig::deliverable_now() {
             if crate::sig::should_restart() {
                 crate::sig::defer_pending();
@@ -2804,10 +2779,10 @@ fn sys_waitpid(pid: u64, status_ptr: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64
                     None => return errno::EINVAL,
                 };
                 bytes[..4].copy_from_slice(&(status).to_le_bytes());
-                // The reaped pid goes in the return register, not a bare success
+                // the reaped pid rides in the return register.
                 return child.0 as i64;
             }
-            // We were blocked; the child died while we slept. Retry to reap.
+            // blocked, then the child died: retry to reap.
             crate::task::sched::WaitResult::Wait => continue,
             crate::task::sched::WaitResult::Err(e) => return e,
         }
@@ -2830,7 +2805,8 @@ fn sys_get_env(buf: u64, cap: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i6
         Ok(t) => t,
         Err(e) => return e,
     };
-    // A process spawned before the environment existed (or one that inherited
+    // a process spawned before the environment existed (or one that
+    // inherited none) gets the default.
     let env = crate::task::sched::task_env(task);
     let env = if env.is_empty() {
         crate::user::default_env(&crate::task::sched::task_cwd(task))
@@ -2848,9 +2824,9 @@ fn sys_setpgid(pid: u64, pgid: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i
         Ok(t) => t,
         Err(e) => return e,
     };
-    // `pid == 0` addresses the caller, matching POSIX.
+    // pid == 0 means the caller itself, per posix.
     let target = if pid == 0 { task } else { pid as usize };
-    // `pgid == 0` means "use the target's pid", i.e. make it a group leader.
+    // pgid == 0 means "use the target's pid", i.e. make it a leader.
     let want = if pgid == 0 {
         target as u32
     } else {
@@ -2906,8 +2882,7 @@ fn sys_getsid(pid: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64
 }
 
 fn sys_set_fs_base(base: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    // IA32_FS_BASE. A zero base is legal (it means "no TCB"), so it is not
-    // rejected here; a libc that wants to tear a TCB down passes 0.
+    // IA32_FS_BASE. a zero base is legal ("no TCB"), not rejected.
     unsafe {
         core::arch::asm!("wrmsr", in("ecx") 0xc000_0100u32, in("eax") base as u32, in("edx") (base >> 32) as u32, options(nostack, preserves_flags));
     }
@@ -2931,7 +2906,7 @@ fn sys_chdir(path: u64, path_len: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -
     if node.kind() != crate::vfs::NodeKind::Dir {
         return errno::ENOTDIR;
     }
-    // Store the normalized absolute form (collapses `.`/`..` segments).
+    // store the normalized absolute form (collapses `.`/`..`).
     crate::task::sched::set_current_cwd(crate::vfs::normalize_abs(&abs));
     0
 }
@@ -2971,7 +2946,7 @@ fn sys_readdir(path: u64, path_len: u64, buf: u64, cap: u64, _a5: u64, _a6: u64)
         Ok(e) => e,
         Err(e) => return e.into(),
     };
-    // POSIX requires `.` and `..` in every directory listing, and plenty of
+    // posix wants `.` and `..` in every listing.
     entries.insert(0, (String::from(".."), crate::vfs::NodeKind::Dir));
     entries.insert(0, (String::from("."), crate::vfs::NodeKind::Dir));
     let need = entries.iter().map(|(n, _)| n.len() + 1).sum::<usize>();
@@ -3007,7 +2982,7 @@ fn sys_unlink(dirfd: u64, path: u64, path_len: u64, _a4: u64, _a5: u64, _a6: u64
         Ok(p) => p,
         Err(e) => return e,
     };
-    // A relative path is interpreted against `dirfd` when one is given, and
+    // dirfd-relative paths when given, AT_FDCWD otherwise.
     const AT_FDCWD: i64 = -100;
     let fd = dirfd as i64;
     if fd != AT_FDCWD && fd < 0 {
@@ -3015,7 +2990,7 @@ fn sys_unlink(dirfd: u64, path: u64, path_len: u64, _a4: u64, _a5: u64, _a6: u64
     }
     let cred = crate::cred::get(task);
     let abs = task_abs_path(&path);
-    // A directory may not be unlinked -- POSIX added `rmdir` for that, and this
+    // dirs are not unlinkable; rmdir exists for that.
     if let Ok(node) = crate::vfs::resolve_checked(&abs, &cred) {
         if node.kind() == crate::vfs::NodeKind::Dir {
             return errno::EISDIR;
@@ -3043,7 +3018,7 @@ fn sys_rmdir(dirfd: u64, path: u64, path_len: u64, _a4: u64, _a5: u64, _a6: u64)
     };
     let cred = crate::cred::get(task);
     let abs = task_abs_path(&path);
-    // `rmdir` on something that is not a directory is ENOTDIR, which is what
+    // rmdir on a non-dir is ENOTDIR.
     let node = match crate::vfs::resolve_checked(&abs, &cred) {
         Ok(n) => n,
         Err(e) => return e.into(),
@@ -3051,7 +3026,7 @@ fn sys_rmdir(dirfd: u64, path: u64, path_len: u64, _a4: u64, _a5: u64, _a6: u64)
     if node.kind() != crate::vfs::NodeKind::Dir {
         return errno::ENOTDIR;
     }
-    // A directory that still has entries is not removed.
+    // a non-empty directory is not removed.
     match node.list() {
         Ok(entries)
             if entries
@@ -3104,9 +3079,9 @@ fn sys_rename(
     }
 }
 
-// Socket syscalls
+// socket syscalls
 
-// Linux's values, so a program computing any of them from its own
+// linux's values, so a program computing them from its own headers agrees.
 const AF_UNIX: u64 = 1;
 const SOCK_STREAM: u64 = 1;
 const SOCK_NONBLOCK: u64 = 0o4000;
@@ -3138,7 +3113,7 @@ struct AbiSockAddr {
 
 impl AbiSockAddr {
     fn read(ptr: u64, addrlen: u64) -> Result<Self, i64> {
-        // Two bytes of family and nothing else is not an address.
+        // two bytes of family and nothing else is not an address.
         if addrlen < 2 {
             return Err(errno::EINVAL);
         }
@@ -3161,8 +3136,7 @@ impl AbiSockAddr {
         if raw.is_empty() {
             return Err(errno::EDESTADDRREQ);
         }
-        // Abstract namespace: the leading NUL is the marker, not part of the
-        // name.
+        // abstract namespace: the leading NUL is the marker, not part of the name.
         if raw[0] == 0 {
             if raw.len() == 1 {
                 return Err(errno::EDESTADDRREQ);
@@ -3195,8 +3169,7 @@ fn render_addr(addr: &crate::socket::SockAddr, buf: &mut [u8]) -> usize {
     let n = match addr {
         crate::socket::SockAddr::UnixPath(p) => {
             let bytes = p.as_bytes();
-            // One byte of the budget is the terminator, so a path of exactly
-            // SA_PATH_MAX bytes is truncated to fit rather than losing its NUL.
+            // one byte of the budget is the terminator; SA_PATH_MAX-byte paths truncate with their NUL kept.
             let n = bytes.len().min(SA_PATH_MAX - 1);
             buf[2..2 + n].copy_from_slice(&bytes[..n]);
             buf[2 + n] = 0;
@@ -3231,14 +3204,13 @@ fn sys_socket(domain: u64, ty: u64, _protocol: u64, _a4: u64, _a5: u64, _a6: u64
         Ok(t) => t,
         Err(e) => return e,
     };
-    // `type` carries flags in its upper bits, and they have to come off before it
-    // is compared: `SOCK_STREAM | SOCK_NONBLOCK` is not a socket type.
+    // type carries SOCK_* flags in the high bits; strip them before comparing.
     let base = ty & !(SOCK_NONBLOCK | SOCK_CLOEXEC);
     if domain != AF_UNIX {
         return errno::EAFNOSUPPORT;
     }
     if base != SOCK_STREAM {
-        // The family was understood; the type was not.
+        // family understood, type not.
         return errno::EPROTOTYPE;
     }
     let (node, core) = crate::socket::create();
@@ -3299,8 +3271,7 @@ fn sys_bind(fd: u64, addr: u64, addrlen: u64, _a4: u64, _a5: u64, _a6: u64) -> i
     let reuse = crate::socket::reuse_requested(&core);
 
     match &target {
-        // A filesystem name. The directory entry is the record, so the VFS
-        // publishes the node and this only tells the endpoint what it is called.
+        // filesystem name: the directory entry is the record; this only names the endpoint.
         crate::socket::SockAddr::UnixPath(path) => {
             if let Err(e) = crate::socket::bind_path(&core, target.clone()) {
                 return e.into();
@@ -3309,18 +3280,18 @@ fn sys_bind(fd: u64, addr: u64, addrlen: u64, _a4: u64, _a5: u64, _a6: u64) -> i
                 Ok(n) => n,
                 Err(e) => return e.into(),
             };
-            // Created the way `mknod` would create it, umask included.
+            // created the way mknod would, umask included.
             let cred = crate::cred::get(task);
             let mode = 0o777 & !crate::cred::umask_of(task);
             let _ = node.set_mode(mode);
             let _ = node.set_owner(cred.euid, cred.egid);
             if let Err(e) = crate::vfs::bind_checked(&task_abs_path(path), node, reuse, &cred) {
-                // The directory entry was not created, so the socket is not
+                // no directory entry was made, so the socket keeps no name.
                 crate::socket::unbind(&core);
                 return e.into();
             }
         }
-        // No filesystem entry exists for this, so the endpoint owns the name.
+        // no filesystem entry exists, so the endpoint owns the name.
         crate::socket::SockAddr::UnixAbstract(_) => {
             if let Err(e) = crate::socket::bind_abstract(&core, target.clone()) {
                 return e.into();
@@ -3339,7 +3310,7 @@ fn sys_listen(fd: u64, backlog: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> 
         Ok(c) => c,
         Err(e) => return e.into(),
     };
-    // A backlog is a hint about how many unaccepted connections to hold, not a
+    // a backlog is a hint, not a hard rule.
     let backlog = backlog.min(i32::MAX as u64) as i32;
     match crate::socket::listen(&core, backlog) {
         Ok(()) => 0,
@@ -3372,11 +3343,10 @@ fn sys_accept(fd: u64, addr: u64, addrlen: u64, flags: u64, _a5: u64, _a6: u64) 
         flags & SOCK_CLOEXEC != 0,
     );
 
-    // The peer's name is optional: `addr` is null when the caller does not want
-    // it, which is most callers.
+    // the peer's name is optional; null addr skips it.
     if addr != 0 {
         if let Err(e) = write_addr(addr, addrlen, &peer) {
-            // The descriptor is installed before the address is written, so a
+            // the fd is already installed; close it if the address write fails.
             let _ = crate::vfs::fdtab::close(task, new_fd);
             return e;
         }
@@ -3405,7 +3375,7 @@ fn sys_connect(fd: u64, addr: u64, addrlen: u64, _a4: u64, _a5: u64, _a6: u64) -
 
     let server = match &target {
         crate::socket::SockAddr::UnixPath(path) => {
-            // Resolved with the caller's credentials, so the search permission on
+            // resolved with the caller's credentials, so traversal permission is checked.
             let abs = task_abs_path(path);
             let node = match crate::vfs::resolve_checked(&abs, &cred) {
                 Ok(n) => n,
@@ -3414,7 +3384,7 @@ fn sys_connect(fd: u64, addr: u64, addrlen: u64, _a4: u64, _a5: u64, _a6: u64) -
             if node.kind() != crate::vfs::NodeKind::Socket {
                 return errno::ENOTSOCK;
             }
-            // Connecting is a write on the socket's own permissions, which is
+            // connecting counts as a write on the socket's own permissions.
             if !crate::cred::may_access(
                 &cred,
                 node.uid(),
@@ -3431,8 +3401,7 @@ fn sys_connect(fd: u64, addr: u64, addrlen: u64, _a4: u64, _a5: u64, _a6: u64) -
         }
         crate::socket::SockAddr::UnixAbstract(name) => match crate::socket::abstract_lookup(name) {
             Some(c) => c,
-            // Nothing is bound to the name, which is the peer's absence rather
-            // than a malformed address.
+            // nothing bound there: the peer is absent, not the address malformed.
             None => return errno::ECONNREFUSED,
         },
     };
@@ -3460,7 +3429,7 @@ fn sys_sendto(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, _addrlen: u64)
         Err(e) => return e.into(),
     };
     if len > (1 << 20) {
-        // No ring holds this, and a caller asking for it in one call is either
+        // no ring holds this much in one call.
         return errno::EMSGSIZE;
     }
     let src = match unsafe { user_bytes(buf, len) } {
@@ -3495,12 +3464,10 @@ fn sys_recvfrom(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, addrlen: u64
         Err(e) => return e,
     };
 
-    // The source of a stream connection is always the peer, and a caller that
-    // asked for it is entitled to it. A null `addr` skips the work.
+    // a stream's source is always the peer; null addr skips it.
     if addr != 0 {
         if let Ok(peer) = crate::socket::peername(&core) {
-            // Best effort: the bytes are already read, and refusing the whole
-            // call now would discard a transfer the caller has been given.
+            // best effort: the bytes are already read; failing now would waste them.
             let _ = write_addr(addr, addrlen, &peer);
         }
     }
@@ -3516,7 +3483,7 @@ struct MsgHdrIn {
     msg_flags: u32,
 }
 
-/// Byte offsets into `struct msghdr` for 64-bit little-endian, which is the
+/// byte offsets into `struct msghdr`, 64-bit little-endian.
 mod msghdr {
     pub const MSG_NAME: u64 = 0;
     pub const MSG_NAMELEN: u64 = 8;
@@ -3561,15 +3528,14 @@ fn sys_sendmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
         Ok(h) => h,
         Err(e) => return e,
     };
-    // A negative count is a caller that computed it wrong; zero is a legal
-    // message with no data, and is sent as such rather than refused.
+    // a negative iovlen is a caller bug; zero is a legal empty message.
     if hdr.msg_iovlen < 0 {
         return errno::EINVAL;
     }
     if hdr.msg_iovlen == 0 {
         return 0;
     }
-    // `MSG_NOSIGNAL` rides in the flags rather than the header, and matters for
+    // MSG_NOSIGNAL rides in the flags, not the header.
     let mut sent = 0usize;
     for i in 0..hdr.msg_iovlen as u64 {
         let ent = hdr.msg_iov + i * 16;
@@ -3579,8 +3545,7 @@ fn sys_sendmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
         let mut left = len;
         let mut at = base;
         while left > 0 {
-            // `user_bytes` caps a single mapping at a megabyte, so a large
-            // segment is sent in pieces rather than refused.
+            // user_bytes caps a mapping at a megabyte; large segments go in pieces.
             let chunk = left.min(1 << 20) as u64;
             let bytes = match unsafe { user_bytes(at, chunk) } {
                 Some(b) => b,
@@ -3598,7 +3563,7 @@ fn sys_sendmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
             at += n as u64;
             left -= n as u64;
             if (n as u64) < chunk {
-                // A short send means the socket is full.
+                // a short send means the socket is full.
                 return sent as i64;
             }
         }
@@ -3626,8 +3591,7 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
     if hdr.msg_iovlen < 0 {
         return errno::EINVAL;
     }
-    // The peer's name, written back before the data is read so that a caller
-    // asking for it has it even when the read ends at end-of-file.
+    // peer name written back before the data, so a caller has it even at EOF.
     if hdr.msg_name != 0 {
         if let Ok(peer) = crate::socket::peername(&core) {
             let _ = write_addr(hdr.msg_name, hdr.msg_namelen as u64, &peer);
@@ -3641,7 +3605,7 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
         };
         let mut left = len;
         let mut at = base;
-        // Only the first segment may block.
+        // only the first segment may block.
         let may_block = got == 0;
         while left > 0 {
             let chunk = left.min(1 << 20) as u64;
@@ -3654,13 +3618,13 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
                     &core,
                     bytes,
                     flags as u32,
-                    // A non-peeking read past the first segment must not park the
+                    // a non-peeking read past the first segment must not park.
                     if may_block { nonblock } else { true },
                 )
             }) {
                 Ok(n) => n,
                 Err(e) => {
-                    // `EAGAIN` partway through is a normal end of what is
+                    // EAGAIN partway through just ends the transfer.
                     if got > 0 && e == errno::EAGAIN {
                         return got as i64;
                     }
@@ -3678,7 +3642,7 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
             }
         }
         if flags as u32 & MSG_PEEK != 0 {
-            // Peeking past one segment would report the same bytes again.
+            // peeking past one segment would repeat the same bytes.
             return got as i64;
         }
     }
@@ -3691,7 +3655,7 @@ fn sys_getrlimit(resource: u64, rlim: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u6
     if rlim == 0 {
         return errno::EFAULT;
     }
-    // Linux's resource numbers.
+    // linux's resource numbers.
     const RLIMIT_NOFILE: u64 = 7;
     const RLIM_INFINITY: u64 = u64::MAX;
     let v = if resource == RLIMIT_NOFILE {
@@ -3699,7 +3663,7 @@ fn sys_getrlimit(resource: u64, rlim: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u6
     } else {
         RLIM_INFINITY
     };
-    // `struct rlimit` is two 64-bit words on this ABI.
+    // struct rlimit is two 64-bit words on this ABI.
     let bytes = match unsafe { user_bytes(rlim, 16) } {
         Some(b) => b,
         None => return errno::EFAULT,
@@ -3722,7 +3686,7 @@ fn sys_setrlimit(resource: u64, rlim: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u6
     cur.copy_from_slice(&bytes[..8]);
     max.copy_from_slice(&bytes[8..]);
     let (cur, max) = (u64::from_le_bytes(cur), u64::from_le_bytes(max));
-    // A soft limit above its own hard limit is meaningless, and Linux reports it
+    // a soft limit above its hard limit is EINVAL, like linux.
     if cur > max {
         return errno::EINVAL;
     }
@@ -3730,7 +3694,7 @@ fn sys_setrlimit(resource: u64, rlim: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u6
     if resource == RLIMIT_NOFILE && max > RLIMIT_NOFILE_CEILING {
         return errno::EPERM;
     }
-    // Accepted and remembered by the shape of the call rather than stored: the
+    // accepted and dropped: nothing stores it.
     0
 }
 
@@ -3804,7 +3768,7 @@ fn sys_getsockopt(fd: u64, level: u64, name: u64, val: u64, len: u64, _a6: u64) 
     if val == 0 {
         return errno::EFAULT;
     }
-    // `len` is a *pointer* to the caller's `socklen_t`, not the length itself.
+    // len points at the caller's socklen_t, it is not the length.
     let want = if len == 0 {
         1024
     } else {
@@ -3813,12 +3777,12 @@ fn sys_getsockopt(fd: u64, level: u64, name: u64, val: u64, len: u64, _a6: u64) 
             None => return errno::EFAULT,
         }
     };
-    // The kernel's own buffer is the ceiling.
+    // the kernel's own buffer is the ceiling.
     let want = want.min(1024);
     if want < 4 {
         return errno::EINVAL;
     }
-    // Staged in a kernel buffer and copied out afterwards, so the option is
+    // staged in a kernel buffer, copied out after the option settles.
     let mut buf = [0u8; 1024];
     let written = match crate::socket::getopt(&core, level as u32, name as u32, &mut buf[..want])
     {
@@ -3846,23 +3810,22 @@ fn sys_fcntl(fd: u64, request: u64, arg: u64, _a4: u64, _a5: u64, _a6: u64) -> i
     };
     const F_GETFL: u64 = 3;
     const F_SETFL: u64 = 4;
-    // Linux's `FD_CLOEXEC`, and `F_GETFD`/`F_SETFD` are the commands that read
-    // and write it.
+    // linux's FD_CLOEXEC; F_GETFD/F_SETFD read and write it.
     const FD_CLOEXEC: u32 = 1;
     const F_GETFD: u64 = 1;
     const F_SETFD: u64 = 2;
     match request {
-        // The access mode comes back too, because that is what `F_GETFL` means:
+        // the access mode comes back too, because that is what F_GETFL means.
         F_GETFL => match crate::vfs::fdtab::fd_flags(task, fd as usize) {
             Ok((access, status)) => (access | status) as i64,
             Err(e) => e.into(),
         },
-        // Only the bits in the mask are stored.
+        // only the bits in the mask are stored.
         F_SETFL => match crate::vfs::fdtab::set_fd_status(task, fd as usize, arg as u32) {
             Ok(()) => 0,
             Err(e) => e.into(),
         },
-        // The descriptor's own flags, which is where `FD_CLOEXEC` lives.
+        // the descriptor's own flags, where FD_CLOEXEC lives.
         F_GETFD => match crate::vfs::fdtab::fd_cloexec(task, fd as usize) {
             Ok(cloexec) => (if cloexec { FD_CLOEXEC } else { 0 }) as i64,
             Err(e) => e.into(),
@@ -3928,7 +3891,7 @@ fn sys_link(
         Ok(n) => n,
         Err(e) => return e.into(),
     };
-    // A hard link to a directory would create a second route into the tree and
+    // a hard link to a directory would create a second route into the tree: EPERM.
     if node.kind() == crate::vfs::NodeKind::Dir {
         return errno::EPERM;
     }
@@ -3961,7 +3924,7 @@ fn sys_pwrite(fd: u64, buf: u64, len: u64, offset: u64, _a5: u64, _a6: u64) -> i
         Some(m) => m,
         None => return crate::abi::errno::EINVAL,
     };
-    // `offset` is signed on the wire, two's complement for a negative value.
+    // offset is signed on the wire.
     match crate::vfs::fdtab::write_offset(task, fd as usize, mem, offset as i64) {
         Ok(n) => n as i64,
         Err(e) => e.into(),
@@ -3988,8 +3951,7 @@ fn sys_lseek(fd: u64, offset: u64, whence: u64, _a4: u64, _a5: u64, _a6: u64) ->
         Ok(t) => t,
         Err(e) => return e,
     };
-    // `offset` is signed on the wire; the caller passes the two's complement of
-    // a negative value, which arrives here as a large u64.
+    // offset is signed on the wire; negatives arrive as large u64.
     let offset = offset as i64;
     match crate::vfs::fdtab::seek(task, fd as usize, offset, whence as u32) {
         Ok(pos) => pos as i64,
@@ -3998,12 +3960,12 @@ fn sys_lseek(fd: u64, offset: u64, whence: u64, _a4: u64, _a5: u64, _a6: u64) ->
 }
 
 fn sys_clock_realtime_ms(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    // Read the RTC fresh on every call rather than serving a tick counter: the
+    // read the RTC fresh per call, not a tick counter.
     crate::rtc::epoch_millis()
 }
 
 fn sys_set_time(secs: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    // Setting the clock is privileged: an unprivileged process that could do it
+    // setting the clock is privileged.
     let task = match current_task() {
         Ok(t) => t,
         Err(e) => return e,
@@ -4026,7 +3988,7 @@ fn sys_mkdir(path: u64, path_len: u64, mode: u64, _a4: u64, _a5: u64, _a6: u64) 
     };
     let cred = crate::cred::get(task);
     let abs = task_abs_path(&path);
-    // mkdir fails when the target already exists (no recursive creation).
+    // mkdir fails when the target exists (no recursion).
     match crate::vfs::resolve_checked(&abs, &cred) {
         Ok(_) => return errno::EEXIST,
         Err(crate::vfs::FsError::NotFound) => {}
@@ -4122,7 +4084,7 @@ fn sys_shm_destroy(handle: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64
     }
 }
 
-/// SysV `shmget(key, size, flags)`. The key is signed like the ABI presents
+/// sysv `shmget(key, size, flags)`. the key is signed like the abi presents
 /// it (IPC_PRIVATE is 0; caller keys are positive).
 fn sys_shmget(key: u64, size: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     match crate::memory::user_map::sysv_shmget(key as i64, size, flags) {
@@ -4131,7 +4093,7 @@ fn sys_shmget(key: u64, size: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> 
     }
 }
 
-/// SysV `shmat(shmid, addr, shmflg)`. `addr` must be zero; the return is the
+/// sysv `shmat(shmid, addr, shmflg)`. `addr` must be zero; the return is the
 /// virtual base the segment was mapped at.
 fn sys_shmat(shmid: u64, addr: u64, _shmflg: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     match crate::memory::user_map::sysv_shmat(shmid, addr) {
@@ -4140,7 +4102,7 @@ fn sys_shmat(shmid: u64, addr: u64, _shmflg: u64, _a4: u64, _a5: u64, _a6: u64) 
     }
 }
 
-/// SysV `shmdt(shmaddr)`: the address is the base `shmat` returned.
+/// sysv `shmdt(shmaddr)`: the address is the base `shmat` returned.
 fn sys_shmdt(va: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     match crate::memory::user_map::sysv_shmdt(va as usize) {
         Ok(()) => 0,
@@ -4148,8 +4110,8 @@ fn sys_shmdt(va: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     }
 }
 
-/// SysV `shmctl(shmid, cmd, buf)`. Only `IPC_RMID` (0) is implemented: it is
-/// the one command MIT-SHM clients and the X server need. Other commands
+/// sysv `shmctl(shmid, cmd, buf)`. only `IPC_RMID` (0) is implemented: it is
+/// the one command MIT-SHM clients and the X server need. other commands
 /// return ENOSYS rather than accept a buf they will not fill.
 fn sys_shmctl_r(shmid: u64, cmd: u64, _buf: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     const IPC_RMID: u64 = 0;
@@ -4174,7 +4136,7 @@ fn sys_pselect6(
         Ok(t) => t,
         Err(e) => return e,
     };
-    // With a caller-supplied mask, `pselect` is `SIG_SETMASK`-swap, wait,
+    // with a caller mask, pselect is a SIG_SETMASK swap, wait, restore.
     let mut prev = 0u64;
     if sigmask != 0 {
         let mut want = 0u64;
@@ -4192,14 +4154,14 @@ fn sys_pselect6(
         }
     }
 
-    // One fd_set is 128 bytes of bitmap.
+    // one fd_set is 128 bytes of bitmap.
     const FD_SETSIZE: usize = 1024;
     if nfds as usize > FD_SETSIZE {
         return crate::abi::errno::EINVAL;
     }
     let setsz = FD_SETSIZE / 8;
 
-    // The three sets are read-only here; readiness is reported back by clearing
+    // the three sets are inputs; readiness is reported by clearing bits.
     let mut sets: [Option<alloc::vec::Vec<u8>>; 3] = [None, None, None];
     for (i, addr) in [rfds, wfds, efds].iter().enumerate() {
         if *addr == 0 {
@@ -4211,7 +4173,7 @@ fn sys_pselect6(
         }
     }
 
-    // Milliseconds, or -1 for an indefinite wait.
+    // milliseconds, or -1 for forever.
     let tmo: i64 = if timeout == 0 {
         -1
     } else {
@@ -4231,7 +4193,7 @@ fn sys_pselect6(
         ms.clamp(0, i64::from(u32::MAX)) as i64
     };
 
-    // Fold the three bitmaps into one pollfd array.
+    // fold the three bitmaps into one pollfd array.
     let mut polls: alloc::vec::Vec<PollFd> = alloc::vec::Vec::new();
     for fd in 0..nfds as usize {
         let mut events = 0u16;
@@ -4241,7 +4203,7 @@ fn sys_pselect6(
                     events |= match i {
                         0 => driver_common::POLLIN,
                         1 => driver_common::POLLOUT,
-                        _ => 0, // exceptional conditions: never requested
+                        _ => 0, // exceptional: never requested
                     };
                 }
             }
@@ -4257,7 +4219,7 @@ fn sys_pselect6(
 
     let ret = wait_on_polls(task, &mut polls, tmo);
 
-    // Whatever the wait said, the caller's mask goes back first: a mask is
+    // restore the caller's mask first, whatever the wait said.
     if sigmask != 0 {
         crate::sig::sigprocmask(task, crate::sig::SIG_SETMASK, Some(prev), None);
     }
@@ -4265,7 +4227,7 @@ fn sys_pselect6(
         return ret;
     }
 
-    // Report back by clearing every bit of every set, then setting the ones that
+    // report by clearing every set, then keeping the fired bits.
     for (i, set) in sets.iter_mut().enumerate() {
         let Some(bits) = set.as_mut() else { continue };
         let ready_on_this = match i {
@@ -4287,7 +4249,7 @@ fn sys_pselect6(
         }
         if let Some(bits) = set.as_ref() {
             let addr = [rfds, wfds, efds][i];
-            // SAFETY: `addr` and `setsz` were validated when the set was read
+            // safety: addr and setsz were validated when the set was read.
             if let Some(dst) = unsafe { user_bytes(addr, setsz as u64) } {
                 dst.copy_from_slice(bits.as_slice());
             }
@@ -4313,7 +4275,7 @@ fn sys_dupfd(oldfd: u64, floor: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> 
         Ok(t) => t,
         Err(e) => return e,
     };
-    // A floor this large cannot be a real request and would make the search walk
+    // a floor this large is not a real request and walks the table forever.
     if floor > 1 << 20 {
         return errno::EINVAL;
     }
@@ -4346,15 +4308,15 @@ fn sys_ttyname(fd: u64, buf: u64, len: u64, _a4: u64, _a5: u64, _a6: u64) -> i64
         Ok(n) => n,
         Err(e) => return e.into(),
     };
-    // Not a terminal.
+    // not a terminal.
     if !node.is_terminal() {
         return errno::ENOTTY;
     }
-    // A terminal that devfs did not publish -- reached through some other
+    // a terminal devfs never published.
     let Some(path) = crate::vfs::devfs::path_of(&node) else {
         return errno::ENOENT;
     };
-    // +1 for the NUL, which is part of the reported length.
+    // +1 for the NUL, which counts in the reported length.
     let needed = path.len() as u64 + 1;
     if needed > len {
         return errno::ERANGE;
@@ -4363,7 +4325,7 @@ fn sys_ttyname(fd: u64, buf: u64, len: u64, _a4: u64, _a5: u64, _a6: u64) -> i64
         return errno::EFAULT;
     }
     let dst = buf as *mut u8;
-    // SAFETY: validate_range above proved `needed` bytes at `buf` are both
+    // safety: validate_range proved the bytes at buf are mapped and writable.
     unsafe {
         core::ptr::copy_nonoverlapping(path.as_ptr(), dst, path.len());
         *dst.add(path.len()) = 0;
@@ -4395,7 +4357,7 @@ fn sys_fb_info(buf: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i6
         blue_pos: g.blue_pos as u32,
         blue_size: g.blue_size as u32,
     };
-    // SAFETY: `[buf, buf+size)` was validated as mapped user memory above.
+    // safety: [buf, buf+size) validated as mapped user memory above.
     unsafe {
         core::ptr::write_unaligned(buf as *mut FbInfo, info);
     }
@@ -4426,7 +4388,7 @@ fn sys_dma_free(va: u64, frames: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) ->
     }
 }
 
-// MSR setup + assembly entry stub
+// msr setup + assembly entry stub
 
 const MSR_EFER: u32 = 0xC000_0080;
 const EFER_SCE: u64 = 1 << 0;
@@ -4460,12 +4422,12 @@ pub(crate) unsafe fn arm_syscall_cpu(cpu: usize) {
     };
 
     let kcode_sel = super::interrupts::gdt::KERNEL_CODE as u64;
-    // SYSRET loads CS = STAR[63:48] + 16 and SS = STAR[63:48] + 8 (RPL forced
+    // SYSRET: CS = STAR[63:48]+16, SS = STAR[63:48]+8.
     let sysret_base = (super::interrupts::gdt::USER_DATA - 8) as u64 & 0xFFFF;
 
     let star = (sysret_base << 48) | (kcode_sel << 32);
 
-    // Read-modify-write EFER to set SCE without disturbing long mode bits.
+    // read-modify-write EFER to set SCE without disturbing long mode bits.
     let efer_lo: u32;
     let efer_hi: u32;
     asm!("rdmsr", in("ecx") MSR_EFER, out("eax") efer_lo, out("edx") efer_hi, options(nostack));
@@ -4480,7 +4442,7 @@ pub(crate) unsafe fn arm_syscall_cpu(cpu: usize) {
 
 core::arch::global_asm!(
     ".section .text",
-    // Per-CPU syscall entry.
+    // per-cpu syscall entry.
     ".globl syscall_entry_0",
     ".globl syscall_entry_1",
     ".globl syscall_entry_2",
@@ -4539,7 +4501,7 @@ core::arch::global_asm!(
     "push qword ptr [rip + {pcpu} + 120]",
     "jmp syscall_common",
     "syscall_common:",
-    // Entry state: rax = nr, rcx = user rip, r11 = user rflags.
+    // entry state: rax = nr, rcx = user rip, r11 = user rflags.
     "push r11",                              // user rflags
     "push qword ptr 0x18",                       // user cs placeholder
     "push rcx",                              // user rip
@@ -4567,11 +4529,11 @@ core::arch::global_asm!(
     "mov r9,  [rsp + 40]",                   // a5 = user r8
     "push qword ptr [rsp + 48]",                 // a6 = user r9
     "call {dispatch}",
-    // Post-`ret` rsp points at the 7th arg (a6); the original-rax slot is at
-    // [rsp + 8]. Stash the result there so the `pop rax` below returns it.
+    // after the ret, rsp points at a6; the original-rax slot is at [rsp+8].
+    // stash the result there so the pop rax below returns it.
     "mov [rsp + 8], rax",					// stash result in original-rax slot
     "add rsp, 8",							// drop 7th argument
-    // Signal delivery hook: give `samsara_post_syscall` the trap frame base
+    // signal delivery hook: hand samsara_post_syscall the trap frame base.
     "mov rdi, rsp",
     "call {post}",
     "mov [rsp], rax",
@@ -4601,5 +4563,4 @@ core::arch::global_asm!(
     post = sym samsara_post_syscall,
 );
 
-// (The multi-CPU stubs use per-CPU scratch slots in `crate::task::sched::PCPU`
-// instead of the single global this used to be.)
+// the multi-cpu stubs use per-cpu scratch slots in crate::task::sched::PCPU.

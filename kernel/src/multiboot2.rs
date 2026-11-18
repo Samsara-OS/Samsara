@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! Minimal, dependency-free Multiboot2 information structure parser.
+//! minimal multiboot2 info structure parser, dependency-free.
 
 use crate::memory::{MemRegion, RegionKind};
 
@@ -12,7 +12,7 @@ pub struct FramebufferInfo {
     pub width: u32,
     pub height: u32,
     pub bpp: u8,
-    /// Pixel layout: 0 = indexed, 1 = direct RGB, 2 = EGA text.
+    /// pixel layout: 0 = indexed, 1 = direct rgb, 2 = ega text.
     pub fb_type: u8,
     pub red_pos: u8,
     pub red_size: u8,
@@ -53,7 +53,7 @@ impl BootInfo {
 
 const MAX_REGIONS: usize = 32;
 
-// Multiboot2 tag types we understand.
+// multiboot2 tag types we understand.
 const TAG_END: u32 = 0;
 const TAG_CMDLINE: u32 = 1;
 const TAG_BOOTLOADER_NAME: u32 = 2;
@@ -63,7 +63,7 @@ const TAG_FRAMEBUFFER: u32 = 8;
 const TAG_RSDP_OLD: u32 = 14;
 const TAG_RSDP_NEW: u32 = 15;
 
-// Memory map entry types.
+// memory map entry types.
 const MMAP_AVAILABLE: u32 = 1;
 
 pub fn parse(mbi_phys: u64) -> BootInfo {
@@ -71,7 +71,7 @@ pub fn parse(mbi_phys: u64) -> BootInfo {
     let base = mbi_phys as usize;
     let total_size = unsafe { read_u32(base + 0) } as usize;
 
-    // Tags start 8 bytes in; each tag is 8-byte aligned.
+    // tags start 8 bytes in, 8-byte aligned.
     let mut offset = 8;
     while offset + 8 <= total_size {
         let tag_type = unsafe { read_u32(base + offset) };
@@ -87,7 +87,8 @@ pub fn parse(mbi_phys: u64) -> BootInfo {
                 }
             }
             TAG_MODULE => {
-                // The spec layout is header(8) | start(8) | end(8) | cmdline,
+                // spec layout: header(8) | start(8) | end(8) | cmdline str;
+                // some bootloaders write start/end as u32.
                 let (start, end, str_off) = if tag_size >= 32 {
                     (
                         unsafe { read_u64(base + offset + 8) },
@@ -150,7 +151,8 @@ pub fn parse(mbi_phys: u64) -> BootInfo {
                 }
             }
             TAG_RSDP_OLD | TAG_RSDP_NEW => {
-                // Layout per the MB2 spec: header(8) | RSDP physical
+                // mb2 spec: header(8) | rsdp physical addr; some tags carry
+                // the signature instead.
                 let word = unsafe { read_u64(base + offset + 8) };
                 const RSDP_SIG: u64 = 0x2052_5450_2044_5352; // b"RSD PTR "
                 let addr = if word == RSDP_SIG {
@@ -210,17 +212,17 @@ fn align_up(value: usize, align: usize) -> usize {
     (value + align - 1) & !(align - 1)
 }
 
-/// # Safety
+/// safety: addr must be a valid mapped mbi address.
 unsafe fn read_u8(addr: usize) -> u8 {
     core::ptr::read_volatile(crate::memory::phys_to_virt(addr) as *const u8)
 }
 
-/// # Safety
+/// safety: addr must be a valid mapped mbi address.
 unsafe fn read_u32(addr: usize) -> u32 {
     core::ptr::read_volatile(crate::memory::phys_to_virt(addr) as *const u32)
 }
 
-/// # Safety
+/// safety: addr must be a valid mapped mbi address.
 unsafe fn read_u64(addr: usize) -> u64 {
     core::ptr::read_volatile(crate::memory::phys_to_virt(addr) as *const u64)
 }

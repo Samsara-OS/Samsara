@@ -11,100 +11,86 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-/// Unique thread identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TaskId(pub usize);
 
-/// Lifecycle state of a thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
-    /// Currently executing on a CPU.
+    /// running on a cpu.
     Running,
-    /// In a scheduler run queue, waiting for the CPU.
+    /// queued, waiting for a cpu.
     Ready,
-    /// Waiting on I/O or a deadline; not scheduled until woken.
+    /// waiting on io or a deadline; not scheduled until woken.
     Blocked,
 }
 
 /// Size of each thread's dedicated kernel stack.
 pub const KSTACK_SIZE: usize = 32 * 1024;
 
-/// Everything the scheduler needs to know about one thread.
 pub struct Task {
-    /// Stable identifier.
     pub id: TaskId,
-    /// Human-readable name.
     pub name: String,
-    /// Current lifecycle state.
     pub state: State,
-    /// Set when [`crate::task::sched::wake`] runs before the target has parked
+    /// set when wake runs before the target has parked; consumed at park time.
     pub wake_pending: bool,
-    /// Whether the thread's parked context summary sits in `saved_rsp`:
+    /// true once the task's saved context is complete and publishable.
     pub parked: bool,
-    /// MLFQ priority level this thread queues at (0 = highest).
+    /// mlfq priority level this thread queues at (0 = highest).
     pub level: usize,
-    /// Ticks consumed of the current time slice.
+    /// ticks used of the current time slice.
     pub slice_used: usize,
-    /// Tick at which the thread was last enqueued (for aging).
+    /// tick the thread was last enqueued, for aging.
     pub enqueued_at: u64,
-    /// The thread's dedicated kernel stack.
     pub kstack: Box<[u8]>,
-    /// Stack pointer to resume at on the next switch (offset addressing into
-    /// `kstack`). Initialized to the fabricated trampoline context.
+    /// rsp to resume at on the next switch, into kstack. starts as the
+    /// fabricated trampoline context.
     pub saved_rsp: usize,
     #[allow(dead_code)]
-    /// Entry point invoked when the thread first runs (kernel threads only;
-    /// the staged frame carries it to the trampoline now).
+    /// entry fn for kernel threads; the staged frame carries it to the
+    /// trampoline now.
     pub entry: Option<(fn(usize), usize)>,
-    /// Whether the thread has executed at least once (its `saved_rsp` is a
-    /// live context rather than a fabricated first-run frame).
+    /// true once saved_rsp is a live context, not a fabricated first-run frame.
     pub started: bool,
-    /// Physical page-table root (CR3) for a user thread's address space.
+    /// cr3 of a user thread's address space.
     pub as_root: Option<usize>,
-    /// The thread's `IA32_FS_BASE`, saved and restored across every context
+    /// the thread's ia32_fs_base, switched on every context switch.
     pub fs_base: usize,
 
-    /// Where a `clone(2)` child begins, when it was given somewhere other than a
+    /// clone(2) child's stack, when given one.
     pub user_stack: Option<usize>,
 
-    /// Created by `clone(2)` rather than `fork`.
+    /// created by clone(2), not fork.
     pub is_thread: bool,
-    /// Ring-3 entry point and stack top (user threads only).
+    /// ring-3 entry point and stack top, user threads only.
     pub user: Option<UserState>,
-    /// IPC endpoint the process answers on (see [`crate::ipc`]).
+    /// ipc endpoint the process answers on.
     pub endpoint: crate::ipc::EndpointId,
-    /// Creator task, if any. Used to deliver exit status to `waitpid`.
+    /// creator task, if any; waitpid target.
     pub parent: Option<TaskId>,
-    /// Permitted I/O port bitmap (bit `p` set means port `p` is allowed for
-    /// ring-3 drivers; rolled into the TSS on every context switch).
+    /// io port bitmap, bit p = port p allowed for ring-3; rolled into the
+    /// tss on every context switch.
     pub io_allow: [u8; 128],
-    /// Process argument vector (argv), fixed at spawn/exec time and read back
-    /// through the `GET_ARGS` syscall. `fork` copies it; `exec` replaces it.
+    /// argv, fixed at spawn/exec time; fork copies it, exec replaces it.
     pub args: Vec<String>,
-    /// Process environment (envp), staged on the initial stack and read back
+    /// envp, staged on the initial user stack.
     pub env: Vec<String>,
-    /// Working directory as a normalized absolute path, used to resolve
-    /// relative paths in `open`/`stat`/`chdir` and friends.
+    /// cwd, normalized absolute; resolves relative open/stat/chdir paths.
     pub cwd: String,
     /// Process group id.
     pub pgid: u32,
     /// Session id.
     pub sid: u32,
-    /// Whether this task is a session leader (its `sid` equals its own pid).
+    /// session leader: sid equals its own pid.
     pub session_leader: bool,
 }
 
-/// Ring-3 execution state for a user thread.
 #[derive(Clone, Copy)]
 pub struct UserState {
-    /// Virtual address the thread starts executing at.
     pub entry: usize,
-    /// Top of the thread's user-mode stack.
     pub stack_top: usize,
 }
 
 impl Task {
-    /// Create a preemptive thread with its own kernel stack.
     pub fn new(id: TaskId, name: &str, entry: fn(usize), arg: usize) -> Self {
         let kstack = vec![0u8; KSTACK_SIZE].into_boxed_slice();
         let stack_end = kstack.as_ptr().addr() + KSTACK_SIZE;
@@ -139,8 +125,8 @@ impl Task {
         }
     }
 
-    /// Create a user thread: a fresh kernel stack fabricated to transfer to
-    /// ring 3 on first run, running in address space `as_root`.
+    /// user thread: fresh kernel stack fabricated to drop to ring 3 first
+    /// run, running in address space as_root.
     pub fn new_user(
         id: TaskId,
         name: &str,
@@ -185,7 +171,8 @@ impl Task {
         }
     }
 
-    /// Create a forked user thread: the scheduler copies the parent's ring-3
+    /// forked user thread: the scheduler stages a copy of the parent's
+    /// ring-3 syscall frame.
     pub fn new_forked(id: TaskId, name: &str, as_root: usize) -> Self {
         let kstack = vec![0u8; KSTACK_SIZE].into_boxed_slice();
         let stack_end = kstack.as_ptr().addr() + KSTACK_SIZE;
@@ -202,7 +189,7 @@ impl Task {
             kstack,
             saved_rsp,
             entry: None,
-            // Already true, and this is load-bearing rather than a detail.
+            // load-bearing: the fork child resumes straight into its trampoline.
             started: true,
             as_root: Some(as_root),
             fs_base: 0,
@@ -221,12 +208,12 @@ impl Task {
         }
     }
 
-    /// Top-of-stack address of the kernel stack (for TSS RSP0).
+    /// kernel stack top, for tss rsp0.
     pub fn kstack_top(&self) -> usize {
         self.kstack.as_ptr().addr() + self.kstack.len()
     }
 
-    /// Grant the process access to I/O ports `lo..=hi` (bitmap bit = allowed).
+    /// allow io ports lo..=hi (bitmap bit = allowed).
     pub fn grant_io_ports(&mut self, lo: u16, hi: u16) {
         for p in lo..=hi {
             let b = (p & 7) as u8;
@@ -234,7 +221,6 @@ impl Task {
         }
     }
 
-    /// Grant access to I/O port `p` only (single-port convenience).
     pub fn grant_io_port(&mut self, p: u16) {
         self.grant_io_ports(p, p);
     }

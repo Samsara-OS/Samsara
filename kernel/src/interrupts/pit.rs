@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! Intel 8253/8254 Programmable Interval Timer driver (channel 0).
+//! intel 8253/8254 programmable interval timer (channel 0).
 
 use crate::io::{outb, io_wait};
 

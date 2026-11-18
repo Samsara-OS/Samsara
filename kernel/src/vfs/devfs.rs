@@ -13,14 +13,13 @@ use driver_common::{BlockDevice, CharDevice, NetDevice};
 
 struct DevDir {
     devices: Spinlock<BTreeMap<String, VnodeRef>>,
-    /// Block devices, kept in a separate registry: a filesystem driver needs
+    /// block devices, separate registry: fs drivers mount from here.
     blocks: Spinlock<BTreeMap<String, Arc<dyn BlockDevice>>>,
-    /// Network interfaces, kept out of the block registry so filesystem
-    /// probes never mistake a NIC for a mount target.
+    /// nics, kept out of the block registry so fs probes never mistake a
+    /// nic for a mount target.
     nics: Spinlock<BTreeMap<String, Arc<dyn NetDevice>>>,
 }
 
-/// A vnode wrapping one registered character device.
 pub struct CharDeviceNode {
     dev: Arc<dyn CharDevice>,
 }
@@ -66,8 +65,7 @@ impl Vnode for CharDeviceNode {
         self.dev.has_data()
     }
 
-    /// Char devices accept output unconditionally; input readiness follows the
-    /// device's data availability.
+    /// writes always accepted; input readiness follows the device's data.
     fn poll_events(&self, _interest: u16) -> u16 {
         let mut r = driver_common::POLLOUT;
         if self.dev.has_data() {
@@ -77,7 +75,7 @@ impl Vnode for CharDeviceNode {
     }
 
     fn poll_park(&self, task: usize, interest: u16) -> bool {
-        // Delegate straight to the driver, and let it decide.
+        // delegate straight to the driver and let it decide.
         self.dev.park(task, interest)
     }
 
@@ -94,9 +92,9 @@ impl Vnode for CharDeviceNode {
     }
 }
 
-/// A directory node inside devfs, so paths can nest.
+/// a directory node inside devfs, so paths can nest.
 pub struct DevSubdir {
-    /// The name this directory is published under, owned rather than `&'static
+    /// the name this directory is published under, owned.
     name: String,
     children: Spinlock<BTreeMap<String, VnodeRef>>,
 }
@@ -110,12 +108,11 @@ impl DevSubdir {
         }
     }
 
-    /// Publish `dev` inside this directory under `name`.
     pub fn insert(&self, name: &str, dev: VnodeRef) {
         self.children.lock().insert(String::from(name), dev);
     }
 
-    /// The directory's own name, for diagnostics.
+    /// the directory's own name, for diagnostics.
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -150,16 +147,16 @@ impl Vnode for DevSubdir {
     }
 }
 
-/// The `/dev/fb0` node, backed by the active framebuffer.
+/// the /dev/fb0 node, backed by the active framebuffer.
 pub struct FbDevice;
 
-/// Copy a caller-supplied mode out of an ioctl argument buffer.
+/// copy a caller-supplied mode out of an ioctl argument buffer.
 fn read_var(data: &[u8]) -> crate::abi::framebuffer_ioctl::FbVarScreeninfo {
     use crate::abi::framebuffer_ioctl::FbVarScreeninfo;
     let n = core::mem::size_of::<FbVarScreeninfo>();
     let mut v = FbVarScreeninfo::default();
-    // Safety: `v` is a local `FbVarScreeninfo`, so it is aligned for one, and
-    // `data` is at least `n` long -- checked by the caller and again here.
+    // safety: v is a local, so it is aligned, and data is checked below to
+    // be at least n long.
     unsafe {
         core::ptr::copy_nonoverlapping(
             data.as_ptr(),
@@ -170,13 +167,13 @@ fn read_var(data: &[u8]) -> crate::abi::framebuffer_ioctl::FbVarScreeninfo {
     v
 }
 
-/// Whether a requested mode is the mode already running.
+/// whether a requested mode is the mode already running.
 fn var_is_current(
     req: &crate::abi::framebuffer_ioctl::FbVarScreeninfo,
     g: &crate::framebuffer::FbGeometry,
 ) -> bool {
     let cur = crate::abi::framebuffer_ioctl::FbVarScreeninfo::from_geometry(g);
-    // The transparent channel is reported as an empty bitfield.
+    // the transparent channel is reported as an empty bitfield.
     let transp_empty = |b: &crate::abi::framebuffer_ioctl::FbBitfield| {
         b.offset == 0 && b.length == 0 && b.msb_right == 0
     };
@@ -198,8 +195,7 @@ fn var_is_current(
         && req.transp.offset == cur.transp.offset
         && req.transp.length == cur.transp.length
         && req.nonstd == cur.nonstd
-        // A mode the caller believes it can panned is not this mode, and one it
-        // believes it can rotated is not this mode either.
+        // a pannable or rotatable-looking mode is not this mode.
         && req.xoffset == 0
         && req.yoffset == 0
         && req.rotate == cur.rotate
@@ -213,7 +209,7 @@ impl CharDevice for FbDevice {
         let Some(fb) = crate::framebuffer::get() else {
             return 0;
         };
-        // Report the geometry in the same fixed layout the kernel already hands
+        // geometry in the same fixed layout the kernel already hands out.
         let g = fb.geometry();
         let mut info = [0u8; 40];
         info[0..4].copy_from_slice(&(g.width as u32).to_ne_bytes());
@@ -232,7 +228,7 @@ impl CharDevice for FbDevice {
     }
 
     fn write(&self, _buf: &[u8]) -> usize {
-        // Pixel data must go through `mmap(2)`.
+        // pixel data must go through mmap(2).
         0
     }
 
@@ -242,11 +238,11 @@ impl CharDevice for FbDevice {
         if g.map_len == 0 {
             return None;
         }
-        // The visible window starts at the base of the mapped range -- the
+        // the visible window starts at the base of the mapped range.
         Some((g.phys as u64, g.map_len as u64))
     }
 
-    /// Answer the Linux framebuffer queries.
+    /// answer the linux framebuffer ioctl queries.
     fn ioctl(&self, cmd: u32, data: &mut [u8]) -> Result<(), FsError> {
         use crate::abi::framebuffer_ioctl::{
             FbFixScreeninfo, FbVarScreeninfo, FBIOGET_FBTAKER, FBIOGET_FSCREENINFO,
@@ -254,7 +250,7 @@ impl CharDevice for FbDevice {
         };
 
         let Some(fb) = crate::framebuffer::get() else {
-            // The node exists but there is no display behind it.
+            // the node exists but there is no display behind it.
             return Err(FsError::IoError);
         };
         let g = fb.geometry();
@@ -262,7 +258,8 @@ impl CharDevice for FbDevice {
 
         match cmd {
             FBIOGET_FBTAKER => {
-                // Two u32s, in one answer, and no separate "query whether the
+                // two u32s in one answer; no separate "is the terminal taken"
+                // query.
                 if data.len() < 8 {
                     return Err(FsError::Invalid);
                 }
@@ -279,7 +276,7 @@ impl CharDevice for FbDevice {
                 Ok(())
             }
             FBIOGET_VSCREENINFO => {
-                // Length-checked against the kernel's own struct, so a mismatch
+                // length-checked against the kernel's own struct.
                 let v = FbVarScreeninfo::from_geometry(&g);
                 let bytes = unsafe {
                     core::slice::from_raw_parts(
@@ -315,7 +312,8 @@ impl CharDevice for FbDevice {
                 if !var_is_current(&req, &g) {
                     return Err(FsError::Invalid);
                 }
-                // The request is echoed back rather than replaced with the
+                // the request is echoed back, not replaced with the canonical
+                // struct.
                 let out = unsafe {
                     core::slice::from_raw_parts(
                         &req as *const FbVarScreeninfo as *const u8,
@@ -330,7 +328,8 @@ impl CharDevice for FbDevice {
                     return Err(FsError::Invalid);
                 }
                 let req = read_var(data);
-                // The only pan the reported geometry admits is none: the virtual
+                // the only pan this geometry admits is none: no virtual
+                // screen.
                 if req.xoffset != 0 || req.yoffset != 0 {
                     return Err(FsError::Invalid);
                 }
@@ -346,7 +345,7 @@ impl CharDevice for FbDevice {
                 data[..var_len].copy_from_slice(out);
                 Ok(())
             }
-            // Not a request this device implements.
+            // not a request this device implements.
             _ => Err(FsError::NotSupported),
         }
     }
@@ -356,7 +355,6 @@ impl CharDevice for FbDevice {
     }
 }
 
-/// A vnode wrapping one registered block device.
 pub struct BlockDeviceNode {
     dev: Arc<dyn BlockDevice>,
 }
@@ -385,7 +383,7 @@ impl Vnode for BlockDeviceNode {
     }
 
     fn is_seekable(&self) -> bool {
-        // A block device is addressed by absolute offset, so repositioning is
+        // addressed by absolute offset, so repositioning is always fine.
         true
     }
 
@@ -438,7 +436,7 @@ impl Vnode for DevDir {
 
 static DEV_DIR: Spinlock<Option<Arc<DevDir>>> = Spinlock::new(None);
 
-/// Bring up devfs and return its root vnode.
+/// bring up devfs and return its root vnode.
 pub fn new_root() -> VnodeRef {
     let dir = Arc::new(DevDir {
         devices: Spinlock::new(BTreeMap::new()),
@@ -449,17 +447,17 @@ pub fn new_root() -> VnodeRef {
     dir
 }
 
-/// The system console, exposed as `/dev/console`.
+/// the system console, exposed as /dev/console.
 pub struct ConsoleDevice;
 
 impl CharDevice for ConsoleDevice {
     fn read(&self, _buf: &mut [u8]) -> usize {
-        // No input queue: the console is write-only for userspace.
+        // no input queue: the console is write-only for userspace.
         0
     }
 
     fn write(&self, buf: &[u8]) -> usize {
-        // Both halves of the console, which is what makes it *the* console: the
+        // both halves of the console, which is what makes it *the* console.
         crate::console::write(buf);
         for &b in buf {
             crate::io::uart::send(b);
@@ -472,16 +470,16 @@ impl CharDevice for ConsoleDevice {
     }
 
     fn ioctl(&self, cmd: u32, data: &mut [u8]) -> Result<(), FsError> {
-        // The console is a terminal, so it has to answer the terminal queries.
+        // a terminal, so it has to answer the terminal queries.
         use crate::drivers::pty::Termios;
         match cmd {
             0x5401 => copy_out(data, &Termios::default()), // TCGETS
             0x5413 => {
-                // TIOCGWINSZ: the framebuffer text mode has a fixed geometry.
+                // tiocgwinsz: the framebuffer text mode has a fixed geometry.
                 let ws = crate::console::winsize();
                 copy_out(data, &ws)
             }
-            // The console implements a handful of terminal queries and nothing
+            // a handful of terminal queries, nothing else.
             _ => Err(FsError::NotSupported),
         }
     }
@@ -498,19 +496,19 @@ impl CharDevice for ConsoleDevice {
 /// What one of the standard streams does with a byte.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StreamPolicy {
-    /// Reads return nothing; writes are accepted and discarded.
+    /// reads return nothing; writes accepted and discarded.
     Null,
-    /// Reads return a constant byte; writes are accepted and discarded.
+    /// reads return a constant byte; writes accepted and discarded.
     Const(u8),
-    /// Reads return `0xFF`; every write fails with `ENOSPC`.
+    /// reads return 0xff; every write fails with enospc.
     Full,
-    /// Reads return entropy and never fail; writes are refused.
+    /// reads return entropy and never fail; writes refused.
     Random,
-    /// Reads return entropy and never fail; writes are refused.
+    /// same as random.
     URandom,
 }
 
-/// `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`, `/dev/urandom`.
+/// the /dev/null, /dev/zero, /dev/full, /dev/random, /dev/urandom nodes.
 pub struct StandardStream {
     policy: StreamPolicy,
 }
@@ -518,13 +516,14 @@ pub struct StandardStream {
 impl CharDevice for StandardStream {
     fn read(&self, buf: &mut [u8]) -> usize {
         match self.policy {
-            // No bytes, and that is not an error: a shell asking `/dev/null`
+            // zero bytes, and that is not an error: a shell reading /dev/null
+            // expects exactly that.
             StreamPolicy::Null => 0,
             StreamPolicy::Const(byte) => {
                 buf.fill(byte);
                 buf.len()
             }
-            // `/dev/full` reads as 0xFF rather than as nothing.
+            // /dev/full reads as 0xff rather than as nothing.
             StreamPolicy::Full => {
                 buf.fill(0xFF);
                 buf.len()
@@ -540,17 +539,17 @@ impl CharDevice for StandardStream {
 
     fn write(&self, buf: &[u8]) -> usize {
         match self.policy {
-            // `ENOSPC` on every write, however small.
+            // enospc on every write, however small.
             StreamPolicy::Full => 0,
-            // A write to a source of randomness is refused, and refused by
+            // writes to a source of randomness are refused (enospc).
             StreamPolicy::Random | StreamPolicy::URandom => 0,
-            // Accepted and discarded, and the count reported back is the count
+            // accepted and discarded; report the full count back.
             StreamPolicy::Null | StreamPolicy::Const(_) => buf.len(),
         }
     }
 
     fn has_data(&self) -> bool {
-        // Only the entropy devices can have anything to say, and both of them
+        // only the entropy devices ever have anything to say.
         matches!(self.policy, StreamPolicy::Random | StreamPolicy::URandom)
     }
 
@@ -569,11 +568,11 @@ impl CharDevice for StandardStream {
     }
 }
 
-/// The entropy pool, seeded once from the clock and then advanced.
+/// the entropy pool, seeded once from the clock and then advanced.
 static POOL: Spinlock<u64> = Spinlock::new(0x9E37_79B9_7F4A_7C15);
 static POOL_SEEDED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// A hint that differs between boots, mixed into the seed.
+/// a hint that differs between boots, mixed into the seed.
 fn pool_entropy_hint() -> u64 {
     let secs = crate::rtc::epoch_secs() as u64;
     let ticks = crate::time::ticks();
@@ -587,8 +586,8 @@ fn pool_seed() -> u64 {
     }
     let mut p = *POOL.lock();
     p ^= pool_entropy_hint().wrapping_mul(0x2545_F491_4F6C_DD1D);
-    // One step of the generator before anything is handed out, so the first byte
-    // is not a function of the seed alone.
+    // one step of the generator before anything is handed out, so the first
+    // byte is not a function of the seed alone.
     p = p.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
     *POOL.lock() = p;
     p
@@ -596,7 +595,7 @@ fn pool_seed() -> u64 {
 
 fn pool_next() -> u64 {
     let mut p = pool_seed();
-    // xorshift64: three shifts and three exclusive-ors.
+    // xorshift64: three shifts, three xors.
     p ^= p << 13;
     p ^= p >> 7;
     p ^= p << 17;
@@ -604,7 +603,7 @@ fn pool_next() -> u64 {
     p
 }
 
-/// Register `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random` and
+/// register the five standard streams.
 pub fn register_standard_streams() {
     for policy in [
         StreamPolicy::Null,
@@ -624,7 +623,7 @@ pub fn register_standard_streams() {
     }
 }
 
-/// The `/dev/console` node, if the console device has been registered.
+/// the /dev/console node, if the console device has been registered.
 pub fn console_node() -> Result<VnodeRef, FsError> {
     let guard = DEV_DIR.lock();
     let dir = guard.as_ref().ok_or(FsError::NotFound)?;
@@ -632,20 +631,20 @@ pub fn console_node() -> Result<VnodeRef, FsError> {
     node.ok_or(FsError::NotFound)
 }
 
-/// Wrap `dev` in a vnode without publishing it under a name.
+/// wrap dev in a vnode without publishing it under a name.
 pub fn char_node(dev: Arc<dyn CharDevice>) -> VnodeRef {
     anonymous(dev)
 }
 
-/// Every published `/dev/...` path, paired with the node it resolves to.
+/// published /dev paths, paired with the node each resolves to.
 static NAMES: Spinlock<Vec<(String, VnodeRef)>> = Spinlock::new(Vec::new());
 
-/// Record that `node` is reachable at `path`.
+/// record that node is reachable at path.
 fn record(path: String, node: VnodeRef) {
     NAMES.lock().push((path, node));
 }
 
-/// The `/dev/...` path at which `target` is published, if it is.
+/// the /dev path target is published under, if any.
 pub fn path_of(target: &VnodeRef) -> Option<String> {
     NAMES
         .lock()
@@ -654,27 +653,27 @@ pub fn path_of(target: &VnodeRef) -> Option<String> {
         .map(|(path, _)| path.clone())
 }
 
-/// Register `node` inside `/dev/<dir>/<name>`, creating `dir` if needed.
+/// register node at /dev/<dir>/<name>, creating dir if needed.
 pub fn register_in_dir(dir: &str, name: &str, node: VnodeRef) -> Result<(), FsError> {
     let sub = subdir(dir);
     sub.insert(name, node.clone());
-    // The reverse index too, or `ttyname` cannot find the device.
+    // the reverse index too, or ttyname cannot find the device.
     record(alloc::format!("/dev/{}/{}", dir, name), node);
     Ok(())
 }
 
-/// Every devfs subdirectory, by the name it is published under.
+/// every devfs subdirectory, by the name it is published under.
 static SUBDIRS: Spinlock<BTreeMap<String, alloc::sync::Arc<DevSubdir>>> =
     Spinlock::new(BTreeMap::new());
 
-/// The named devfs subdirectory, created on first use and reused after.
+/// the named devfs subdirectory, created on first use and reused after.
 fn subdir(dir: &str) -> alloc::sync::Arc<DevSubdir> {
     if let Some(existing) = SUBDIRS.lock().get(dir) {
         return existing.clone();
     }
     let fresh = alloc::sync::Arc::new(DevSubdir::new(dir));
-    // Publish the path entry as well, so `/dev/<dir>` resolves for a program
-    // that lists the directory rather than one that already knows the name.
+    // publish the path entry as well, so /dev/<dir> resolves for a program
+    // that lists the directory rather than one that knows the name.
     if let Some(root) = DEV_DIR.lock().as_ref() {
         root.devices
             .lock()
@@ -686,7 +685,7 @@ fn subdir(dir: &str) -> alloc::sync::Arc<DevSubdir> {
     fresh
 }
 
-/// Publish an already-populated subdirectory at `/dev/<name>`.
+/// publish an already-populated subdirectory at /dev/<name>.
 pub fn register_subdir(name: &str, dir: Arc<DevSubdir>) -> Result<(), FsError> {
     let guard = DEV_DIR.lock();
     let root = guard.as_ref().ok_or(FsError::NotFound)?;
@@ -694,7 +693,7 @@ pub fn register_subdir(name: &str, dir: Arc<DevSubdir>) -> Result<(), FsError> {
     let node: VnodeRef = dir.clone();
     root.devices.lock().insert(String::from(name), node.clone());
     drop(guard);
-    // The directory itself is addressable by path, and so is every child
+    // the directory itself is addressable by path, and so is every child.
     SUBDIRS
         .lock()
         .insert(String::from(name), dir.clone());
@@ -705,25 +704,25 @@ pub fn register_subdir(name: &str, dir: Arc<DevSubdir>) -> Result<(), FsError> {
     Ok(())
 }
 
-/// Wrap `dev` in a vnode without publishing it under a name.
+/// wrap dev in an unpublished vnode.
 pub fn anonymous(dev: Arc<dyn CharDevice>) -> VnodeRef {
     Arc::new(CharDeviceNode { dev })
 }
 
-/// Copy `value` into an ioctl argument buffer.
+/// copy value into an ioctl argument buffer.
 fn copy_out<T: Copy>(data: &mut [u8], value: &T) -> Result<(), FsError> {
     let n = core::mem::size_of::<T>();
-    // The caller's buffer is the wrong size for this structure.
+    // the caller's buffer is the wrong size for this structure.
     if data.len() < n {
         return Err(FsError::Invalid);
     }
-    // SAFETY: the caller validated the length, and `T` is `Copy` with no
-    // padding requirements beyond its own size.
+    // safety: the length is checked, and t is copy with no padding quirks
+    // beyond its own size.
     unsafe { core::ptr::copy_nonoverlapping(value as *const T as *const u8, data.as_mut_ptr(), n) };
     Ok(())
 }
 
-/// Register a character device instance under `name`.
+/// register a character device instance under name.
 pub fn register(name: &str, dev: Arc<dyn CharDevice>) -> Result<(), FsError> {
     let guard = DEV_DIR.lock();
     let dir = guard.as_ref().ok_or(FsError::NotFound)?;
@@ -734,14 +733,14 @@ pub fn register(name: &str, dev: Arc<dyn CharDevice>) -> Result<(), FsError> {
     crate::log::kdebug!("devfs: registered /dev/{} ({})", name, dev.name());
     let node: VnodeRef = Arc::new(CharDeviceNode { dev });
     devs.insert(String::from(name), node.clone());
-    // Record after the insert succeeded, so the reverse index never names a
-    // path that resolve() would refuse.
+    // record only after the insert succeeded, so the reverse index never
+    // names a path resolve() would refuse.
     drop(devs);
     record(alloc::format!("/dev/{}", name), node);
     Ok(())
 }
 
-/// Register a block device instance under `name`.
+/// register a block device instance under name.
 pub fn register_block(name: &str, dev: Arc<dyn BlockDevice>) -> Result<(), FsError> {
     let guard = DEV_DIR.lock();
     let dir = guard.as_ref().ok_or(FsError::NotFound)?;
@@ -755,7 +754,7 @@ pub fn register_block(name: &str, dev: Arc<dyn BlockDevice>) -> Result<(), FsErr
     Ok(())
 }
 
-/// Register a network interface instance under `name`.
+/// register a network interface instance under name.
 pub fn register_nic(name: &str, dev: Arc<dyn NetDevice>) -> Result<(), FsError> {
     let guard = DEV_DIR.lock();
     let dir = guard.as_ref().ok_or(FsError::NotFound)?;
@@ -773,7 +772,7 @@ pub fn register_nic(name: &str, dev: Arc<dyn NetDevice>) -> Result<(), FsError> 
     Ok(())
 }
 
-/// Every registered network interface, with its `/dev` name.
+/// every registered network interface, with its /dev name.
 pub fn net_devices() -> Vec<(String, Arc<dyn NetDevice>)> {
     let guard = DEV_DIR.lock();
     let dir = match guard.as_ref() {
@@ -787,14 +786,14 @@ pub fn net_devices() -> Vec<(String, Arc<dyn NetDevice>)> {
         .collect()
 }
 
-/// Every registered block device, with its `/dev` name.
+/// every registered block device, with its /dev name.
 pub fn block_devices() -> Vec<(String, Arc<dyn BlockDevice>)> {
     let guard = DEV_DIR.lock();
     let dir = match guard.as_ref() {
         Some(d) => d,
         None => return Vec::new(),
     };
-    // A locked map guard must not dangle into the tail-expression position
+    // a locked map guard must not dangle in the tail-expression position.
     let blocks = dir.blocks.lock();
     blocks
         .iter()

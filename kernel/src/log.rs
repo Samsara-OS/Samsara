@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! Structured kernel logging with level filtering, timestamps and colors.
+//! structured kernel logging: level filtering, timestamps, colors.
 
 use core::fmt::{self, Write as _};
 use core::sync::atomic::{AtomicU8, Ordering};
@@ -91,7 +91,7 @@ pub fn log(level: Level, args: fmt::Arguments<'_>) {
     let sec = ms / 1000;
     let frac = ms % 1000;
 
-    // Format the caller's message into a bounded buffer.
+    // format the caller's message into a bounded buffer.
     let mut msg = [0u8; 384];
     let mut w = BufWriter { buf: &mut msg, pos: 0 };
     let _ = fmt::write(&mut w, args);
@@ -100,7 +100,7 @@ pub fn log(level: Level, args: fmt::Arguments<'_>) {
     let mut line = [0u8; 1024];
     let mut lw = BufWriter { buf: &mut line, pos: 0 };
 
-    // Timestamp: one truecolor escape per character, red fading to orange.
+    // timestamp: one truecolor escape per char, red fading to orange.
     let mut ts = [0u8; 24];
     let mut tw = BufWriter { buf: &mut ts, pos: 0 };
     let _ = fmt::write(&mut tw, format_args!("[{:>7}.{:03}]", sec, frac));
@@ -113,7 +113,7 @@ pub fn log(level: Level, args: fmt::Arguments<'_>) {
         );
     }
 
-    // Level tag and message in the level color, then a full reset.
+    // level tag and message in the level color, then reset.
     let _ = lw.write_str("\x1b[0m ");
     let _ = lw.write_str(level.ansi());
     let _ = lw.write_str(level.as_str());
@@ -129,7 +129,7 @@ pub fn log(level: Level, args: fmt::Arguments<'_>) {
     let _ = lw.write_str("\x1b[0m\n");
     let line_len = lw.pos;
 
-    // The console mirrors to the serial line when the framebuffer console
+    // mirror to serial when a framebuffer console is active.
     if crate::console::active() {
         crate::io::uart::write(&line[..line_len]);
     }

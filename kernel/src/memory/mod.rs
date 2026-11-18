@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! Memory management subsystem.
+//! memory management subsystem.
 
 pub mod heap;
 pub mod pmm;
@@ -17,18 +17,18 @@ pub const PHYSMAP_BASE: usize = 0xFFFFFFC000000000;
 
 pub const HEAP_VIRT_BASE: usize = 0xFFFF_FF00_0000_0000;
 
-// The heap region is mapped on demand (memory/heap.rs); this is its address
-// space reservation, and the device MMIO window begins behind it. Four GiB
-// matches the physmap window boot.s builds, so the heap can never want
-// address space the PMM cannot fill for it.
+// heap address-space reservation (mapped on demand, see memory/heap.rs);
+// the device MMIO window begins behind it. 4 GiB matches the physmap window
+// boot.s builds, so the heap never wants address space the PMM can't fill
 pub const HEAP_SIZE: usize = 4 * 1024 * 1024 * 1024;
 
-/// Base virtual address of the device MMIO window allocator.
+/// base virtual address of the device MMIO window allocator
 pub const DEVICE_MMIO_VIRT_BASE: usize = HEAP_VIRT_BASE + HEAP_SIZE;
 
 static DEVICE_MMIO_NEXT: AtomicUsize = AtomicUsize::new(DEVICE_MMIO_VIRT_BASE);
 
-/// Map a device MMIO region at `phys` (page-aligned) into the kernel address
+/// map a device MMIO region at `phys` (page-aligned) into the kernel
+/// address space; returns the adjusted virtual address
 pub fn map_device_mmio(phys: usize, size: usize) -> usize {
     let base_page = phys & !(pmm::FRAME_SIZE - 1);
     let offset = phys - base_page;
@@ -48,7 +48,7 @@ pub const MAX_MANAGED_PHYS: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB: the physmap 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegionKind {
     Usable,
-    /// In use by firmware / hardware / loader; never allocate.
+    /// in use by firmware / hardware / loader; never allocate
     Reserved,
 }
 
@@ -103,27 +103,27 @@ static mut BOOT_MODULES: [Option<crate::multiboot2::BootModule>; 8] = [None; 8];
 
 pub fn boot_modules() -> &'static [Option<crate::multiboot2::BootModule>; 8] {
     // SAFETY: written once in `init` (single-threaded boot, before any
-    // allocation), read-only from there on.
+    // allocation), read-only from there on
     unsafe { &*core::ptr::addr_of!(BOOT_MODULES) }
 }
 
 pub fn init(boot_info: &BootInfo) {
-    // SAFETY: boot initialization; no scheduler, no other writer.
+    // SAFETY: boot initialization; no scheduler, no other writer
     unsafe {
         BOOT_MODULES = boot_info.modules;
     }
 
-    // 1. Physical memory: bitmap frame allocator over usable regions.
+    // 1. physical memory: bitmap frame allocator over usable regions
     pmm::init(
         &boot_info.regions[..boot_info.region_count],
         kernel_phys_start(),
         kernel_phys_end(),
     );
 
-    // 2. Virtual memory: fresh page tables, identity map removed.
+    // 2. virtual memory: fresh page tables, identity map removed
     vmm::init();
 
-    // 3. Kernel heap on top of the VMM + PMM.
+    // 3. kernel heap on top of the VMM + PMM
     heap::init(HEAP_VIRT_BASE, HEAP_SIZE);
 
     crate::log::kinfo!(

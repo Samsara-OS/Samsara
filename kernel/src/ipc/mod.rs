@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! Inter-process communication — the heart of the microkernel.
+//! inter-process communication — the heart of the microkernel.
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
@@ -17,7 +17,8 @@ pub const EP_VFSD: EndpointId = 1;
 pub const EP_CONSOLED: EndpointId = 2;
 pub const EP_INPUTD: EndpointId = 3;
 pub const EP_DEMO: EndpointId = 4;
-/// Endpoint 5 was the window-manager compositor (`wmsrv`). The id stays
+/// endpoint 5 was the window-manager compositor (`wmsrv`); the id stays
+/// reserved
 pub const EP_RESERVED_WMSRV: EndpointId = 5;
 pub const EP_DYNAMIC_BASE: EndpointId = 6;
 
@@ -29,12 +30,12 @@ pub enum MsgKind {
     Call = 0,
     Reply = 1,
     Notify = 2,
-    /// Hardware interrupt delivered by the kernel to a bound endpoint.
+    /// hardware interrupt delivered by the kernel to a bound endpoint
     Irq = 3,
 }
 
 impl MsgKind {
-    /// Decode from the numeric wire representation.
+    /// decode from the numeric wire representation
     pub fn from_wire(v: u64) -> Option<MsgKind> {
         match v {
             0 => Some(MsgKind::Call),
@@ -53,12 +54,12 @@ pub struct Message {
     pub to: EndpointId,
     pub call_id: u64,
     pub tag: u32,
-    /// Fixed-size argument words; layout is the protocol's concern.
+    /// fixed-size argument words; layout is the protocol's concern
     pub args: [u64; 12],
     pub data: Vec<u8>,
 }
 
-/// Errors surfaced by the IPC syscalls (negated ABI errnos).
+/// errors surfaced by the IPC syscalls (negated ABI errnos)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IpcError {
     NoEndpoint,
@@ -67,7 +68,7 @@ pub enum IpcError {
 }
 
 impl IpcError {
-    /// Negated errno value returned over the syscall ABI.
+    /// negated errno value returned over the syscall ABI
     pub fn to_abi(self) -> i64 {
         match self {
             IpcError::NoEndpoint => crate::abi::errno::ENOENT,
@@ -86,7 +87,7 @@ static ENDPOINTS: Spinlock<BTreeMap<EndpointId, Endpoint>> = Spinlock::new(BTree
 
 static NEXT_EP: AtomicU64 = AtomicU64::new(EP_DYNAMIC_BASE);
 
-/// Allocate a fresh endpoint id (never reuses a well-known id).
+/// allocate a fresh endpoint id (never reuses a well-known id)
 fn alloc_ep_id() -> EndpointId {
     NEXT_EP.fetch_add(1, Ordering::Relaxed)
 }
@@ -157,8 +158,8 @@ pub fn recv_wait(ep: EndpointId) -> RecvWait {
             }
         }
         if parked {
-            // A deliverable signal interrupts the block. Drop our waiter slot
-            // so a later send cannot wake a stale queue entry.
+            // a deliverable signal interrupts the block; drop our waiter slot
+            // so a later send can't wake a stale queue entry
             if crate::sig::deliverable_now() {
                 let mut g = ENDPOINTS.lock();
                 if let Some(cur) = crate::task::sched::current_task_id() {
@@ -168,7 +169,7 @@ pub fn recv_wait(ep: EndpointId) -> RecvWait {
                 }
                 return RecvWait::Interrupted;
             }
-            // Park the current thread; a sender's wake() rechains it.
+            // park the current thread; a sender's wake() rechains it
             crate::task::sched::block_current();
         }
     }
@@ -199,7 +200,7 @@ pub fn requeue(msg: Message) {
     }
 }
 
-/// Deliver a hardware-IRQ message to a bound endpoint from interrupt context.
+/// deliver a hardware-IRQ message to a bound endpoint from interrupt context
 pub fn deliver_irq(ep: EndpointId, irq: u8) {
     let to_wake = {
         let mut g = match ENDPOINTS.try_lock() {
@@ -228,11 +229,11 @@ pub fn deliver_irq(ep: EndpointId, irq: u8) {
         if crate::task::sched::try_wake(t) {
             return;
         }
-        // The message is queued but the receiver was not re-scheduled: the
+        // the message is queued but the receiver was not re-scheduled
         if crate::task::sched::try_wake(t) {
             return;
         }
-        // Still not scheduled, so the task has not reached its blocked state
+        // still not scheduled: the task has not reached its blocked state yet
         crate::log::kdebug!(
             "irq{}: wake of task {} lost twice; re-queueing waiter on ep {}",
             irq,

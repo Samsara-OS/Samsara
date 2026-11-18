@@ -13,7 +13,7 @@ use crate::vfs::FsError;
 
 const INPUT_EVENT_SIZE: usize = 24;
 
-// --- linux/input-event-codes.h ---------------------------------------------
+// linux/input-event-codes.h
 
 const EV_SYN: u16 = 0x00;
 const EV_KEY: u16 = 0x01;
@@ -115,15 +115,15 @@ impl State {
 fn emit(source: Source, kind: u16, code: u16, value: i32) {
     let mut s = STATE.lock();
     let mut ev = [0u8; INPUT_EVENT_SIZE];
-    // The timestamp stays zero.
+    // timestamp stays zero
     ev[16..18].copy_from_slice(&kind.to_ne_bytes());
     ev[18..20].copy_from_slice(&code.to_ne_bytes());
     ev[20..24].copy_from_slice(&value.to_ne_bytes());
     let woken = {
         let ch = s.channel(source);
         ch.outbox.push_back(ev);
-        // Every waiter, not just one. See [`Channel::waiters`]: a task that is
-        // not in this list when its event arrives does not come back.
+        // wake every waiter: a task not registered here when its event
+        // arrives never gets woken
         core::mem::take(&mut ch.waiters)
     };
     if !woken.is_empty() {
@@ -135,11 +135,11 @@ fn emit(source: Source, kind: u16, code: u16, value: i32) {
 }
 
 pub fn notify_driver_input() {
-    // Convert before waking, not just wake.
+    // convert before waking, not just wake
     pump_keyboard();
     pump_mouse();
 
-    // Both channels are drained of their waiters.
+    // waiters drained from both channels
     let woken = {
         let mut s = STATE.lock();
         let mut v = core::mem::take(&mut s.mouse.waiters);
@@ -165,7 +165,7 @@ fn keycode_for(ch: u8, mods: u8) -> Option<u16> {
         0x09 => key::TAB,
         b'\r' | b'\n' => key::ENTER,
         b' ' => key::SPACE,
-        // `KEY_1`..`KEY_9` are consecutive, and `KEY_0` follows them.
+        // KEY_1..KEY_9 consecutive, KEY_0 right after
         b'1'..=b'9' => KEY_1 + (ch - b'1') as u16,
         b'0' => KEY_1 + 9,
         b'a'..=b'z' => letter(ch),
@@ -185,7 +185,7 @@ fn letter(ch: u8) -> u16 {
 
 fn punctuation(ch: u8, shift: bool) -> Option<u16> {
     Some(match (ch, shift) {
-        // Both `-` and `_` are the *same physical key*, and the shift state is
+        // `-` and `_` are the same physical key, so shift is ignored here
         (b'-', _) | (b'_', _) => KEY_MINUS,
         (b'=', _) | (b'+', _) => KEY_EQUAL,
         (b'[', _) | (b'{', _) => KEY_LEFTBRACE,
@@ -197,7 +197,7 @@ fn punctuation(ch: u8, shift: bool) -> Option<u16> {
         (b',', false) | (b'<', true) => KEY_COMMA,
         (b'.', false) | (b'>', true) => KEY_DOT,
         (b'/', false) | (b'?', true) => KEY_SLASH,
-        // A shifted digit is the *same* key as the digit: `!` is Shift+1, so it
+        // shifted punctuation maps to the digit key: `!` is Shift+1
         (b'!', _) => KEY_1,
         (b'@', _) => KEY_1 + 1,
         (b'#', _) => KEY_1 + 2,
@@ -233,8 +233,8 @@ fn set_modifier(code: u16, on: bool) {
 }
 
 fn pump_keyboard() {
-    // Room for several whole keystrokes. The size only bounds how many are taken
-    // per pass; the queue hands over one at a time so the size cannot split one.
+    // room for a few keystrokes; the queue never splits one, so this only
+    // bounds how many are taken per pass
     let mut chunk = [0u8; 32];
     loop {
         let n = crate::devices::keyboard::take_events(&mut chunk);
@@ -255,8 +255,7 @@ fn translate_keyboard(bytes: &[u8]) {
         return;
     }
 
-    // Modifiers are key events in their own right on evdev, so a program can
-    // track them without inferring them from other keys.
+    // evdev wants modifiers as key events of their own, not inferred
     set_modifier(key::LEFTSHIFT, mods & MOD_SHIFT != 0);
     set_modifier(key::LEFTCTRL, mods & MOD_CTRL != 0);
     set_modifier(key::LEFTALT, mods & MOD_ALT != 0);
@@ -264,7 +263,7 @@ fn translate_keyboard(bytes: &[u8]) {
 
     for &ch in &bytes[2..2 + len] {
         if let Some(code) = keycode_for(ch, mods) {
-            // Press and release together.
+            // press and release together
             emit(Source::Keyboard, EV_KEY, code, 1);
             emit(Source::Keyboard, EV_KEY, code, 0);
         }
@@ -273,8 +272,7 @@ fn translate_keyboard(bytes: &[u8]) {
 }
 
 fn pump_mouse() {
-    // A whole number of records, though the queue enforces that regardless: it
-    // will not hand out half of one.
+    // whole records; the queue enforces that anyway
     let mut chunk = [0u8; 30];
     loop {
         let n = crate::devices::mouse::take_events(&mut chunk);
@@ -296,8 +294,7 @@ fn translate_mouse(bytes: &[u8]) {
         let dx = i16::from_le_bytes([rec[2], rec[3]]);
         let dy = i16::from_le_bytes([rec[4], rec[5]]);
 
-        // evdev reports motion as relative axis events and then the button
-        // state, which is what a terminal's click handling expects.
+        // evdev order: motion axes first, then button state
         if dx != 0 {
             emit(Source::Mouse, EV_REL, REL_X, dx as i32);
         }
@@ -307,7 +304,7 @@ fn translate_mouse(bytes: &[u8]) {
         if wheel != 0 {
             emit(Source::Mouse, EV_REL, REL_WHEEL, i32::from(wheel));
         }
-        // Every button's state, not just the ones that changed: evdev readers
+        // full button state every time, not just the buttons that changed
         emit(Source::Mouse, EV_KEY, key::BTN_LEFT, i32::from(buttons & 1 != 0));
         emit(Source::Mouse, EV_KEY, key::BTN_RIGHT, i32::from(buttons & 2 != 0));
         emit(Source::Mouse, EV_KEY, key::BTN_MIDDLE, i32::from(buttons & 4 != 0));
@@ -319,17 +316,16 @@ fn translate_mouse(bytes: &[u8]) {
 
 
 fn device_has_data(source: Source) -> bool {
-    // The source queues are asked *before* this device's own lock is taken.
+    // source queues checked before this device's lock
     if source.driver_pending() {
         return true;
     }
-    // Checked as well as the source queues, so a reader polling without
-    // blocking still sees that something has already been converted.
+    // also the outbox, so nonblocking polls see already-converted events
     !STATE.lock().channel(source).outbox.is_empty()
 }
 
 fn device_park(source: Source, task: usize, interest: u16) -> bool {
-    // Same ordering rule as `has_data`: the source queues are asked with this
+    // same ordering as has_data: source queues before the lock
     if source.driver_pending() {
         return true;
     }
@@ -344,7 +340,7 @@ fn device_park(source: Source, task: usize, interest: u16) -> bool {
             ch.waiters.push(id);
         }
     }
-    // Re-check after registering, closing the lost-wakeup window: input
+    // recheck after registering to close the lost-wakeup window
     !source.driver_pending() && STATE.lock().channel(source).outbox.is_empty()
 }
 
@@ -376,14 +372,12 @@ pub struct InputDevice {
 
 impl CharDevice for InputDevice {
     fn read(&self, buf: &mut [u8]) -> usize {
-        // Convert before deciding the stream is empty, so a read never returns
-        // nothing just because the drivers have input the pump has not seen.
+        // pump first so a read doesn't come back empty while the driver has input
         self.source.pump();
 
         let mut s = STATE.lock();
         let mut n = 0;
-        // Whole events only. A partial `input_event` is worse than no event: the
-        // reader would parse a truncated struct and act on a garbage keycode.
+        // whole events only; a truncated input_event parses as a garbage keycode
         while n + INPUT_EVENT_SIZE <= buf.len() {
             match s.channel(self.source).outbox.pop_front() {
                 Some(ev) => {
@@ -401,7 +395,7 @@ impl CharDevice for InputDevice {
     }
 
     fn has_data(&self) -> bool {
-        // Drain the controller before answering.
+        // drain the controller before answering
         if !crate::interrupts::idt::irq_is_bound(12) {
             crate::devices::mouse::poll();
         }
@@ -422,8 +416,7 @@ impl CharDevice for InputDevice {
     }
 
     fn unpark(&self, task: usize) {
-        // One task's cancellation, not everyone's: another task may be parked on
-        // the same device and is entitled to stay there.
+        // only this task's cancellation; others may still be parked here
         STATE.lock().channel(self.source).waiters.retain(|t| t.0 != task);
     }
 
@@ -436,7 +429,7 @@ impl CharDevice for InputDevice {
     }
 }
 
-// --- evdev ioctls --------------------------------------------------------
+// evdev ioctls
 
 fn ioc_parts(cmd: u32) -> Option<(u32, u32, u32, u32)> {
     let dir = cmd >> 30;
@@ -455,13 +448,13 @@ fn evdev_ioctl(cmd: u32, data: &mut [u8], source: Source) -> Result<(), crate::v
     let Some((dir, _size, typ, nr)) = ioc_parts(cmd) else {
         return Err(FsError::Invalid);
     };
-    // `_IOC_READ` for both queries below: both copy state out of the driver.
+    // both queries are _IOC_READ: state copied out
     if dir != 2 || typ != b'E' as u32 {
         return Err(FsError::NotSupported);
     }
 
     match nr {
-        // `EVIOCGBIT(ev, len)`: which codes of event type `ev` this device can
+        // EVIOCGBIT(ev, len): which event codes the device can emit
         0x20..=0x3f => {
             let ev = nr - 0x20;
             let bits = ev_bits(ev as u16, source);
@@ -469,7 +462,7 @@ fn evdev_ioctl(cmd: u32, data: &mut [u8], source: Source) -> Result<(), crate::v
             data[..n].copy_from_slice(&bits[..n]);
             Ok(())
         }
-        // `EVIOCGVERSION` and `EVIOCGSW` are informational.
+        // EVIOCGVERSION/EVIOCGSW: informational only
         _ => Err(FsError::NotSupported),
     }
 }
@@ -490,7 +483,7 @@ fn ev_bits(ev: u16, source: Source) -> Vec<u8> {
     let bytes = ((count as usize / 8) + 1) * 8;
     let mut out = vec![0u8; bytes];
 
-    // Set the bits for the codes this device actually emits.
+    // bits for the codes the device actually emits
     let set = |out: &mut Vec<u8>, code: u16| {
         let byte = (code / 8) as usize;
         if byte < out.len() {
@@ -498,7 +491,7 @@ fn ev_bits(ev: u16, source: Source) -> Vec<u8> {
         }
     };
     match ev {
-        // Event types present.
+        // event types present
         0x00 => {
             let types: &[u16] = match source {
                 Source::Mouse => &[0x00, 0x01, 0x02, 0x04],
@@ -543,7 +536,7 @@ const KEY_CODES: &[u16] = &[
 
 pub fn register() -> Arc<crate::vfs::devfs::DevSubdir> {
     let dir = Arc::new(crate::vfs::devfs::DevSubdir::new("input"));
-    // `event0` is the mouse and `event1` the keyboard, matching the order the
+    // event0 is the mouse, event1 the keyboard
     let event0 = crate::vfs::devfs::char_node(Arc::new(InputDevice {
         source: Source::Mouse,
     }) as Arc<dyn CharDevice>);

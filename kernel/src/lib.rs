@@ -102,11 +102,11 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
     rtc::diag_dump();
     entropy::diag();
     let _ = vfs::mount("/dev", vfs::devfs::new_root());
-    // `/dev/fb0`, for programs that want the display as a device rather than
+    // `/dev/fb0`, for programs that want the display as a device.
     if framebuffer::active() {
         let _ = vfs::devfs::register("fb0", alloc::sync::Arc::new(vfs::devfs::FbDevice));
     }
-    // `/dev/dri/card0`, the DRM card: master/auth, GEM dumb buffers and KMS
+    // `/dev/dri/card0`, the drm card: master/auth, gem dumb buffers and kms
     // over the same stdvga aperture the fbdev scanout lives in.
     drm::init();
     let _ = vfs::mount("/proc", vfs::procfs::new_root());
@@ -115,7 +115,7 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
     // /dev/console backs the standard descriptors of kernel-started processes.
     vfs::devfs::register_standard_streams();
 
-    // It is registered after the devfs mount so a spawn can find it.
+    // it is registered after the devfs mount so a spawn can find it.
     let _ = vfs::devfs::register(
         "console",
         alloc::sync::Arc::new(vfs::devfs::ConsoleDevice) as alloc::sync::Arc<dyn driver_common::CharDevice>,
@@ -130,27 +130,24 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
     // ---- network devices (virtio-net) ---------------------------------------
     drivers::netd::init();
 
-    // Every registered NIC also becomes a character device (`/dev/eth0`, ...):
+    // every registered nic also becomes a character device (`/dev/eth0`, ...).
     vfs::nic::publish();
 
     // ---- character devices (PTY) --------------------------------------------
     drivers::pty::init();
-    // The boot pty gets the real screen geometry while the console can still
+    // the boot pty gets the real screen geometry while the console can still
     // answer for it; the pty driver itself cannot see the framebuffer.
     crate::drivers::pty::set_boot_winsize(crate::console::winsize());
 
     // ---- persistent filesystem (ext2) ---------------------------------------
-    // RAMFS FIRST. The session root is the unpacked rootfs module, and it
-    // stays the root: the disk's filesystems are detected (the NVMe and
-    // AHCI/SATA probes above ran to completion and registered their block
-    // devices) but mounted only when the boot command line names a disk
-    // root -- `root=ext2`. A mount at "/" *replaces* the base filesystem
-    // (vfs::MountTable), so the old unconditional mount put every write of
-    // every process on the disk the moment an ext2 signature was found on
-    // it. On hardware whose disk the operator did not prepare for a
-    // Samsara filesystem that is the wrong default in the direction of
-    // disaster, so the default is now the ramfs and the disk-root boot is
-    // grub.cfg's second menu entry.
+    // ramfs first: the session root is the unpacked rootfs module and stays
+    // the root; disk filesystems are detected (nvme/ahci probes above ran to
+    // completion and registered their block devices) but mounted only when
+    // the cmdline names `root=ext2`. a mount at "/" *replaces* the base
+    // filesystem, and the old unconditional mount put every write of every
+    // process on the disk the moment an ext2 signature was found -- the
+    // wrong default in the direction of disaster on unprepared hardware.
+    // ramfs is the default now; the disk-root boot is grub's second entry.
     match crate::bootargs::root(boot_info.command_line) {
         crate::bootargs::Root::Ext2 => {
             let candidates = crate::vfs::devfs::block_devices();
@@ -170,7 +167,7 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
     // ---- input drivers ------------------------------------------------------
     devices::init_input();
 
-    // Exercise the heap to prove the full stack works end-to-end.
+    // exercise the heap to prove the full stack works end-to-end.
     let mut probe = alloc::vec::Vec::<u64>::new();
     for i in 0..64u64 {
         probe.push(i * i);
@@ -187,8 +184,8 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
     // ---- scheduler takes over ----------------------------------------------
     crate::user::start_first_user();
     log::kinfo!("scheduler online; handing over CPU");
-    // No idle task exists anymore: this loop context IS the BSP's idle, and
-    // every AP parks the same way from `ap_entry` once its LAPIC is up.
+    // no idle task exists anymore: this loop context IS the bsp's idle, and
+    // every ap parks the same way from `ap_entry` once its lapic is up.
     task::sched::enter_scheduler();
 }
 
@@ -236,15 +233,15 @@ pub extern "Rust" fn tty_signal(pgid: u32, sig: u32) {
 
 #[no_mangle]
 pub extern "Rust" fn tty_check_pgrp(pgid: u64, tty_sid: u64) -> bool {
-    // A terminal may only be manipulated by a member of *its own* session, and
+    // a terminal may only be manipulated by a member of its own session.
     if tty_sid == 0 {
-        // The terminal has no session, so there is nothing to be a member of.
+        // the terminal has no session, so there is nothing to be a member of.
         return false;
     }
     if crate::task::sched::current_sid() != tty_sid as u32 {
         return false;
     }
-    // The target must be a live process group in the terminal's session.
+    // the target must be a live process group in the terminal's session.
     crate::task::sched::tasks_in_group(pgid as u32)
         .first()
         .map(|t| crate::task::sched::task_groups(*t).sid == tty_sid as u32)
@@ -261,9 +258,9 @@ pub extern "Rust" fn tty_check_sctty(want: u64) -> bool {
         Some(info) => info,
         None => return false,
     };
-    // A session id of 0 means the caller passed NULL: any of its own session will
+    // sid 0 means the caller passed null: any of its own session will do.
     if want != 0 {
-        // The pointer is only dereferenced here, and only after this comparison
+        // the pointer is only dereferenced here, after the null check.
         let Some(claimed) = (unsafe { crate::abi::user_read_u32(want) }) else {
             return false;
         };
@@ -271,12 +268,12 @@ pub extern "Rust" fn tty_check_sctty(want: u64) -> bool {
             return false;
         }
     }
-    // The caller's process group must be an orphan: nobody else in it.
+    // the caller's process group must be an orphan: nobody else in it.
     let members = crate::task::sched::tasks_in_group(pgid);
     if members.iter().any(|t| *t != cur.0) {
         return false;
     }
-    // A session leader may always take one; anyone else only if they have none.
+    // a session leader may always take one; anyone else only if they have none.
     if !leader && tty_session_attached(sid as u64) {
         return false;
     }
@@ -343,7 +340,7 @@ pub extern "Rust" fn phys_to_virt(phys: u64) -> u64 {
     crate::memory::phys_to_virt(phys as usize) as u64
 }
 
-/// Map an MMIO window uncached (see `memory::map_device_mmio`).
+/// map an mmio window uncached (see `memory::map_device_mmio`).
 #[no_mangle]
 pub extern "Rust" fn map_device_mmio(phys: u64, size: u64) -> Option<u64> {
     Some(crate::memory::map_device_mmio(phys as usize, size as usize) as u64)
@@ -367,8 +364,8 @@ pub extern "Rust" fn pci_write_config32(bus: u8, device: u8, function: u8, offse
 #[no_mangle]
 pub extern "Rust" fn pci_find_class(class_code: u16) -> alloc::vec::Vec<driver_common::PciDeviceInfo> {
     let bodies = crate::io::pci::pci_find_class(class_code);
-    // Decisive kernel-side logging (guaranteed serial): this is the exact bridge
-    // the AHCI storage driver uses to reach PCI.
+    // kernel-side logging (guaranteed serial): this is the exact bridge
+    // the ahci storage driver uses to reach pci.
     crate::log::kinfo!(
         "kern pci_find_class({:#06x}) -> {} device(s)",
         class_code,
@@ -442,8 +439,8 @@ pub extern "Rust" fn vfs_create(path: &str, kind: u8) -> Result<*mut (), i32> {
 
 #[no_mangle]
 pub extern "Rust" fn vfs_devfs_register(name: &str, dev: *mut ()) -> Result<(), i32> {
-    // SAFETY: `dev` must be a `Box<Arc<dyn CharDevice>>` produced by the driver
-    // via `Box::into_raw`. The box is consumed and the `Arc` adopted.
+    // safety: `dev` must be a `Box<Arc<dyn CharDevice>>` produced by the
+    // driver via `Box::into_raw`. the box is consumed, the `Arc` adopted.
     let boxed = unsafe { Box::from_raw(dev as *mut Arc<dyn CharDevice>) };
     crate::vfs::devfs::register(name, *boxed).map_err(|e| e.into())
 }
@@ -454,8 +451,8 @@ pub extern "Rust" fn vfs_devfs_register_in_dir(
     name: &str,
     dev: *mut (),
 ) -> Result<(), i32> {
-    // SAFETY: `dev` must be a `Box<Arc<dyn CharDevice>>` produced by the driver
-    // via `Box::into_raw`. The box is consumed and the `Arc` adopted.
+    // safety: `dev` must be a `Box<Arc<dyn CharDevice>>` produced by the
+    // driver via `Box::into_raw`. the box is consumed, the `Arc` adopted.
     let boxed = unsafe { Box::from_raw(dev as *mut Arc<dyn CharDevice>) };
     crate::vfs::devfs::register_in_dir(
         dir,
@@ -467,16 +464,16 @@ pub extern "Rust" fn vfs_devfs_register_in_dir(
 
 #[no_mangle]
 pub extern "Rust" fn vfs_devfs_register_block(name: &str, dev: *mut ()) -> Result<(), i32> {
-    // SAFETY: `dev` must be a `Box<Arc<dyn BlockDevice>>` produced by the driver
-    // via `Box::into_raw`. The box is consumed and the `Arc` adopted.
+    // safety: `dev` must be a `Box<Arc<dyn BlockDevice>>` produced by the
+    // driver via `Box::into_raw`. the box is consumed, the `Arc` adopted.
     let boxed = unsafe { Box::from_raw(dev as *mut Arc<dyn BlockDevice>) };
     crate::vfs::devfs::register_block(name, *boxed).map_err(|e| e.into())
 }
 
 #[no_mangle]
 pub extern "Rust" fn vfs_devfs_register_net(name: &str, dev: *mut ()) -> Result<(), i32> {
-    // SAFETY: `dev` must be a `Box<Arc<dyn NetDevice>>` produced by the driver
-    // via `Box::into_raw`. The box is consumed and the `Arc` adopted.
+    // safety: `dev` must be a `Box<Arc<dyn NetDevice>>` produced by the
+    // driver via `Box::into_raw`. the box is consumed, the `Arc` adopted.
     let boxed = unsafe { Box::from_raw(dev as *mut Arc<dyn NetDevice>) };
     crate::vfs::devfs::register_nic(name, *boxed).map_err(|e| e.into())
 }

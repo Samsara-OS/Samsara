@@ -36,19 +36,19 @@ fn base() -> *mut u32 {
 }
 
 fn select(index: u32) {
-    // SAFETY: `base` aliases the mapped, uncached IO-APIC window.
+    // SAFETY: base aliases the mapped, uncached IO-APIC window
     unsafe { ptr::write_volatile(base(), index) }
 }
 
 fn reg(index: u32) -> u32 {
     select(index);
-    // SAFETY: see `select`.
+    // SAFETY: see select
     unsafe { ptr::read_volatile(base().add(IOWIN_OFFSET / 4)) }
 }
 
 fn set_reg(index: u32, value: u32) {
     select(index);
-    // SAFETY: see `select`.
+    // SAFETY: see select
     unsafe { ptr::write_volatile(base().add(IOWIN_OFFSET / 4), value) }
 }
 
@@ -79,7 +79,7 @@ fn dest_id() -> u32 {
     (super::apic::local_id() as u32) << 24
 }
 
-/// Probe, map and mask the whole IO-APIC. Skipped entirely when the local
+/// probe, map and mask the whole IO-APIC; skipped entirely without a local
 pub fn init(lapic_ok: bool) {
     if !lapic_ok || ONLINE.load(Ordering::Relaxed) {
         return;
@@ -98,8 +98,8 @@ pub fn init(lapic_ok: bool) {
     let id = (reg(REG_IOAPICID) >> 24) & 0x0F;
     let dest = dest_id();
     for gsi in 0..=max_gsi as u32 {
-        // Fixed delivery mode (000), edge-triggered, active-high, target the
-        // BSP LAPIC in physical destination mode. Everything starts masked.
+        // fixed delivery, edge-triggered, active-high, physical destination
+        // mode aimed at the BSP LAPIC; everything starts masked
         set_redir_high(gsi, dest);
         set_redir_low(gsi, VECTOR_BASE + gsi | REDIR_MASKED);
     }

@@ -18,7 +18,7 @@ const PCI_CAP_ID_PCIE: u8 = 0x10;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
 pub enum PciClass {
-    /// Non-volatile memory controller (NVMe) mass-storage class.
+    /// non-volatile memory controller (NVMe) mass-storage class
     Nvme = 0x0108,
     Unknown = 0xFFFF,
 }
@@ -83,10 +83,10 @@ impl PciDevice {
         let offset = 0x10 + index * 4;
         let lo = self.read_config32(offset as u8);
         if lo & 0x1 != 0 {
-            // I/O-space BAR: ports, translated as-is.
+            // I/O-space BAR: ports, translated as-is
             ((lo & 0xFFFF_FFFC) as u64, false)
         } else if lo & 0x6 == 0x4 {
-            // 64-bit memory BAR: consume the adjacent config word.
+            // 64-bit memory BAR: consume the adjacent config word
             let hi = self.read_config32(offset as u8 + 4) as u64;
             ((hi << 32) | (lo & 0xFFFF_FFF0) as u64, true)
         } else {
@@ -119,15 +119,15 @@ impl PciDevice {
         }
         self.write_config32(offset as u8, 0xFFFF_FFFF);
         // 32-bit arithmetic: an unimplemented BAR (reads 0) must size to 0,
-        // and a u64 `!0` would hand back 2^64-ig bytes.
+        // and u64 `!0` would hand back 2^64-ish bytes
         let mask = self.read_config32(offset as u8) & !0xF;
         self.write_config32(offset as u8, original);
         (!mask).wrapping_add(1) as u32 as u64
     }
 
     fn find_capability(&mut self, cap_id: u8) -> Option<u8> {
-        // Same guard as `enumerate`'s walk: a device advertising a cyclic
-        // capability list would spin here forever.
+        // same guard as enumerate's walk: a cyclic capability list would
+        // spin here forever
         let mut cap_ptr = self.read_config8(0x34);
         let mut taken: [bool; 256] = [false; 256];
         while cap_ptr != 0 && cap_ptr != 0xFF && !taken[cap_ptr as usize] {
@@ -217,7 +217,7 @@ pub fn enumerate() -> Vec<PciDevice> {
                     pci_dev.bar[word] = addr;
                     pci_dev.bar_size[word] = pci_dev.bar_probe(word);
                     if spans_hi {
-                        // The next config word is this BAR's upper half; it
+                        // the next config word is this BAR's upper half
                         word += 1;
                         pci_dev.bar[word] = 0;
                         pci_dev.bar_size[word] = 0;
@@ -228,7 +228,8 @@ pub fn enumerate() -> Vec<PciDevice> {
                 pci_dev.irq_line = pci_dev.read_config8(0x3C);
                 pci_dev.irq_pin = pci_dev.read_config8(0x3D);
                 
-                // The capability walk is bounded twice: config space holds at
+                // capability walk bounded twice: config space holds at most
+                // 256 offsets, and the seen-set stops cycles
                 let mut cap_ptr = pci_dev.read_config8(0x34);
                 let mut cap_seen: [bool; 256] = [false; 256];
                 while cap_ptr != 0 && cap_ptr != 0xFF && !cap_seen[cap_ptr as usize] {

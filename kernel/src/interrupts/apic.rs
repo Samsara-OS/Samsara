@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! Local APIC driver.
+//! local APIC driver.
 
 use crate::memory;
 use crate::time;
@@ -10,14 +10,14 @@ use core::arch::asm;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-// --- IA32_APIC_BASE MSR ---------------------------------------------------
+// IA32_APIC_BASE MSR
 
 const MSR_APIC_BASE: u32 = 0x1B;
 const APIC_ENABLE: u64 = 1 << 11;
 const APIC_X2APIC: u64 = 1 << 10;
 const APIC_BASE_MASK: u64 = 0x0000_000F_FFFF_F000;
 
-// --- Local APIC register offsets ------------------------------------------
+// local APIC register offsets
 
 const REG_ID: usize = 0x20;
 const REG_VER: usize = 0x30;
@@ -65,18 +65,18 @@ fn base() -> *mut u32 {
 }
 
 fn read(offset: usize) -> u32 {
-    // SAFETY: `base` aliases the mapped, uncached LAPIC window.
+    // SAFETY: base aliases the mapped, uncached LAPIC window
     unsafe { ptr::read_volatile(base().add(offset / 4)) }
 }
 
 fn write(offset: usize, value: u32) {
-    // SAFETY: see `read`.
+    // SAFETY: see read
     unsafe { ptr::write_volatile(base().add(offset / 4), value) }
 }
 
 fn cpuid(leaf: u32) -> (u32, u32, u32, u32) {
     let (mut eax, mut ebx, mut ecx, mut edx): (u32, u32, u32, u32) = (0, 0, 0, 0);
-    // SAFETY: cpuid is side-effect free apart from its outputs.
+    // SAFETY: cpuid is side-effect free apart from its outputs
     unsafe {
         asm!(
             "xchg rbx, {tmp}",
@@ -96,7 +96,7 @@ fn cpuid(leaf: u32) -> (u32, u32, u32, u32) {
 fn rdmsr(msr: u32) -> u64 {
     let lo: u32;
     let hi: u32;
-    // SAFETY: rdmsr reads the requested model-specific register.
+    // SAFETY: rdmsr reads the requested model-specific register
     unsafe {
         asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nostack));
     }
@@ -104,7 +104,7 @@ fn rdmsr(msr: u32) -> u64 {
 }
 
 fn wrmsr(msr: u32, value: u64) {
-    // SAFETY: wrmsr writes the requested model-specific register.
+    // SAFETY: wrmsr writes the requested model-specific register
     unsafe {
         asm!(
             "wrmsr",
@@ -117,7 +117,7 @@ fn wrmsr(msr: u32, value: u64) {
 }
 
 fn enable_lapic() -> bool {
-    // CPUID.1:EDX bit 9 reports an on-chip APIC.
+    // cpuid.1:edx bit 9 = on-chip APIC
     let (_, _, _, edx) = cpuid(1);
     if edx & (1 << 9) == 0 {
         crate::log::kdebug!("apic: no local APIC reported by CPUID");
@@ -133,7 +133,7 @@ fn enable_lapic() -> bool {
             return false;
         }
     }
-    // Leave x2APIC mode disabled: Samsara uses the MMIO xAPIC interface.
+    // x2APIC stays off: samsara uses the MMIO xAPIC interface
     if msr & APIC_X2APIC != 0 {
         wrmsr(MSR_APIC_BASE, msr & !APIC_X2APIC);
         if rdmsr(MSR_APIC_BASE) & APIC_X2APIC != 0 {
@@ -150,16 +150,16 @@ fn enable_lapic() -> bool {
     let virt = memory::map_device_mmio(phys, 0x1000);
     APIC_VIRT.store(virt, Ordering::Release);
 
-    // A real APIC must answer with a sane version register.
+    // a real APIC answers with a sane version register
     let ver = read(REG_VER);
     if ver == 0 || ver == 0xFFFF_FFFF {
         crate::log::kdebug!("apic: bad version register {:#x}", ver);
         return false;
     }
 
-    // Software-enable with the spurious vector installed.
+    // software-enable, spurious vector installed
     write(REG_SVR, SPURIOUS_VECTOR | SVR_ENABLE);
-    // Mask every LVT source until the kernel explicitly arms them.
+    // mask every LVT until the kernel explicitly arms it
     write(REG_LVT_CMCI, LVT_MASKED);
     write(REG_LVT_TIMER, LVT_MASKED);
     write(REG_LVT_THERMAL, LVT_MASKED);
@@ -167,11 +167,11 @@ fn enable_lapic() -> bool {
     write(REG_LVT_LINT0, LVT_MASKED);
     write(REG_LVT_LINT1, LVT_MASKED);
     write(REG_LVT_ERROR, LVT_MASKED | ERROR_VECTOR);
-    // Flat logical-destination model (not used by the BSP, kept canonical).
+    // flat logical destination (unused by the BSP, kept canonical)
     write(REG_DFR, 0xFFFF_FFFF);
     write(REG_LDR, 0);
 
-    // Clear any stale error status.
+    // clear stale error status
     write(REG_ESR, 0);
     let _ = read(REG_ESR);
 
@@ -240,8 +240,7 @@ pub fn init() -> bool {
     };
     TIMER_BUS_HZ.store(bus_hz as usize, Ordering::Relaxed);
 
-    // Arm the periodic scheduler tick. Keep the initial count within 32 bits
-    // by picking a larger divider if a 1 count/second divisor would overflow.
+    // arm the periodic tick; bigger divider if the count overflows 32 bits
     let mut dcr = DCR_DIV1;
     let mut count = bus_hz / time::TIMER_HZ;
     if count > 0xFFFF_FFFF {
@@ -249,7 +248,7 @@ pub fn init() -> bool {
         count /= 16;
     }
     write(REG_TIMER_DCR, dcr);
-    // Periodic, vector 0x20 (the kernel's timer IRQ), unmasked.
+    // periodic, vector 0x20 (timer irq), unmasked
     write(REG_LVT_TIMER, 0x20 | LVT_TIMER_PERIODIC);
     write(REG_TIMER_ICR, count as u32);
 
@@ -278,8 +277,7 @@ pub fn ap_arm_timer() -> bool {
         count /= 16;
     }
     write(REG_TIMER_DCR, dcr);
-    // Periodic, vector 0x20 (the kernel's timer IRQ), unmasked — the exact
-    // LVT shape the BSP program wrote.
+    // same LVT shape the BSP wrote: periodic, vector 0x20, unmasked
     write(REG_LVT_TIMER, 0x20 | LVT_TIMER_PERIODIC);
     write(REG_TIMER_ICR, count as u32);
     true
@@ -288,7 +286,7 @@ pub fn ap_arm_timer() -> bool {
 pub fn send_ipi(target: u8, icr_low: u32) {
     write(REG_ICR_HI, (target as u32) << 24);
     write(REG_ICR_LO, icr_low);
-    // Delivery status is read-only in the register.
+    // delivery status is read-only; poll until the send completes
     while read(REG_ICR_LO) & (1 << 12) != 0 {
         core::hint::spin_loop();
     }
@@ -301,7 +299,7 @@ pub fn end_of_interrupt() {
 pub fn clear_error() {
     write(REG_ESR, 0);
     let _ = read(REG_ESR);
-    // The error status may have masked the LVT entry; re-arm it.
+    // error status may have masked the LVT entry; re-arm it
     write(REG_LVT_ERROR, LVT_MASKED | ERROR_VECTOR);
 }
 

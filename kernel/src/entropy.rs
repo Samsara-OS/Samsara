@@ -5,7 +5,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// Whether the CPU has a hardware entropy instruction we may use.
+/// hardware entropy source the cpu offers.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
     RdSeed,
@@ -19,8 +19,8 @@ static POOL: AtomicU64 = AtomicU64::new(0);
 static POOL_SEED: AtomicU64 = AtomicU64::new(0);
 
 fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
-    // SAFETY: `cpuid` is side-effect free apart from its outputs, and the
-    // intrinsic handles the `rbx` save/restore.
+    // safety: cpuid is side-effect free apart from its outputs, and the
+    // intrinsic handles the rbx save/restore.
     let r = unsafe { core::arch::x86_64::__cpuid_count(leaf, subleaf) };
     (r.eax, r.ebx, r.ecx, r.edx)
 }
@@ -35,7 +35,7 @@ fn source() -> Source {
             _ => Source::None,
         };
     }
-    // CPUID leaf 0 gives the highest supported leaf; asking for a leaf the CPU
+    // leaf 0 gives the highest supported leaf; asking beyond it is undefined.
     let (max_leaf, _, _, _) = cpuid(0, 0);
     let mut found = Source::None;
     if max_leaf >= 7 {
@@ -46,8 +46,8 @@ fn source() -> Source {
         }
     }
     if found == Source::None && max_leaf >= 1 {
-        // RDRAND: leaf 1, ECX bit 30. No health test of its own, so it is only
-        // used when RDSEED is absent.
+        // rdrand: leaf 1, ecx bit 30. no health test of its own, so only
+        // used when rdseed is absent.
         let (_, _, ecx, _) = cpuid(1, 0);
         if ecx & (1 << 30) != 0 {
             found = Source::RdRand;
@@ -76,7 +76,8 @@ fn draw() -> Option<u64> {
         Source::RdSeed => {
             let (lo, hi): (u64, u64);
             let ok: u32;
-            // SAFETY: `rdseed` writes its two destinations and sets the carry
+            // safety: rdseed writes its two destinations and sets carry on
+            // success.
             unsafe {
                 core::arch::asm!(
                     "rdseed {lo}",
@@ -97,7 +98,7 @@ fn draw() -> Option<u64> {
         Source::RdRand => {
             let v: u64;
             let ok: u32;
-            // SAFETY: as above, gated on CPUID reporting RDRAND.
+            // safety: as above, gated on cpuid reporting rdrand.
             unsafe {
                 core::arch::asm!(
                     "rdrand {v}",
@@ -122,7 +123,7 @@ fn jitter() -> u64 {
     static DRAWS: AtomicU64 = AtomicU64::new(0);
     let seq = DRAWS.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
 
-    // The pool, folded, decides how long to wait.
+    // the pool, folded, decides how long to wait.
     let mut x = POOL.load(Ordering::Relaxed) ^ seq;
     x ^= x >> 33;
     x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
@@ -131,11 +132,11 @@ fn jitter() -> u64 {
 
     let hpet0 = crate::io::hpet::counter();
     let tsc0 = crate::io::tsc::rdtsc();
-    // Busy-wait a bounded, variable number of times.
+    // busy-wait a bounded, variable number of times.
     let mut i = 0u64;
     let mut tsc1 = tsc0;
     while i < target || (tsc1.wrapping_sub(tsc0) & 0x3f) != 0 {
-        // SAFETY: `pause` is a hint with no architectural effect.
+        // safety: pause is a hint with no architectural effect.
         unsafe { core::arch::asm!("pause", options(nomem, nostack)) };
         tsc1 = crate::io::tsc::rdtsc();
         i += 1;
@@ -145,7 +146,7 @@ fn jitter() -> u64 {
     }
     let hpet1 = crate::io::hpet::counter();
 
-    // Mix the two counter *deltas* and the trip count.
+    // mix the two counter deltas and the trip count.
     let dh = hpet1.wrapping_sub(hpet0);
     let dt = tsc1.wrapping_sub(tsc0);
     let mut acc = seq
@@ -158,9 +159,9 @@ fn jitter() -> u64 {
     acc
 }
 
-/// SipHash-1-3 of `(seed, input)`, the mixing step for a hardware-free draw.
+/// siphash-1-3 of `(seed, input)`, the mixing step for a hardware-free draw.
 fn siphash13(seed: u64, input: u64) -> u64 {
-    // The constants and rounds are SipHash-1-3 from the reference
+    // constants and rounds are siphash-1-3 from the reference implementation.
     const K0: u64 = 0x736f_6d65_7073_6575;
     const K1: u64 = 0x646f_7261_6e64_6f6d;
     const K2: u64 = 0x6c79_6765_6e65_7261;
@@ -190,9 +191,9 @@ fn siphash13(seed: u64, input: u64) -> u64 {
         };
     }
 
-    round!(v0, v1, v2, v3); // one compression round: this is SipHash-1-3
+    round!(v0, v1, v2, v3); // one compression round: siphash-1-3
 
-    // Finalization: the last input block, then the domain-separated final mix.
+    // finalization: last input block, then the domain-separated final mix.
     v3 ^= input;
     round!(v0, v1, v2, v3);
     v0 ^= input;
@@ -211,15 +212,15 @@ pub fn fill(out: &mut [u8]) -> bool {
     if source() == Source::None {
         return false;
     }
-    // Seed the pool once from the first successful draw.
+    // seed the pool once from the first successful draw.
     if POOL_SEED.load(Ordering::Relaxed) == 0 {
         if let Some(v) = draw() {
             POOL_SEED.store(v | 1, Ordering::Release);
         }
     }
     for chunk in out.chunks_mut(8) {
-        // Retry: an entropy instruction is allowed to report failure, and a
-        // bounded number of attempts is the whole contract.
+        // an entropy instruction is allowed to report failure; bounded
+        // retries are the whole contract.
         let mut got = None;
         for _ in 0..64 {
             if let Some(v) = draw() {
@@ -230,8 +231,8 @@ pub fn fill(out: &mut [u8]) -> bool {
         let Some(v) = got else {
             return false;
         };
-        // Mix through the pool so a caller never sees a raw counter value and
-        // two requests in a row are not independent.
+        // mix through the pool so a caller never sees a raw counter value
+        // and two requests in a row are not independent.
         let mixed = siphash13(POOL_SEED.load(Ordering::Relaxed), v);
         POOL.store(mixed, Ordering::Relaxed);
         let bytes = mixed.to_le_bytes();

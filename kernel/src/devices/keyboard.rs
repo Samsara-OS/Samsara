@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! PS/2 keyboard driver: scancode set 1 decoding.
+//! ps2 keyboard driver: scancode set 1 decoding.
 
 use super::ps2::{self, DATA_PORT};
 use super::queue::ByteQueue;
@@ -45,7 +45,7 @@ const KEYMAP: &[(u8, u8)] = &[
     (b'0', b')'), // 0x0B
     (b'-', b'_'), // 0x0C
     (b'=', b'+'), // 0x0D
-    // 0x0E backspace, 0x0F tab handled specially; gap in map below via skip
+    // 0x0E backspace, 0x0F tab handled specially; map skips over them
     (b'q', b'Q'), // 0x10
     (b'w', b'W'),
     (b'e', b'E'),
@@ -97,7 +97,7 @@ fn map_key(make: u8) -> Option<(u8, u8)> {
 }
 
 fn sync_caps_led(on: bool) {
-    // LED command: ED <led bits>; caps is bit 2.
+    // led command: ED <bits>; caps is bit 2
     if ps2::device_command_first(0xED) {
         let mut guard = 50_000u32;
         while crate::io::inb(0x64) & 0x02 != 0 && guard > 0 {
@@ -120,7 +120,7 @@ fn handle_scancode(code: u8) {
     let is_break = code & 0x80 != 0;
     let make = code & 0x7F;
 
-    // Modifier transitions ------------------------------------------------
+    // modifier transitions
     match make {
         0x2A | 0x36 if !extended => {
             if is_break {
@@ -131,7 +131,7 @@ fn handle_scancode(code: u8) {
             return;
         }
         0x1D => {
-            // Left Ctrl plain, right Ctrl as E0 1D — both toggle CTRL.
+            // left ctrl plain, right ctrl as E0 1D; both toggle CTRL
             if is_break {
                 s.modifiers &= !mods::CTRL;
             } else {
@@ -140,7 +140,7 @@ fn handle_scancode(code: u8) {
             return;
         }
         0x38 => {
-            // Left Alt plain, right Alt (AltGr) as E0 38.
+            // left alt plain, right alt (altgr) as E0 38
             if is_break {
                 s.modifiers &= !mods::ALT;
             } else {
@@ -149,7 +149,7 @@ fn handle_scancode(code: u8) {
             return;
         }
         0x3A if !extended && !is_break => {
-            // CapsLock latches on make only.
+            // capslock latches on make only
             s.caps_led_on = !s.caps_led_on;
             let led_on = s.caps_led_on;
             if led_on {
@@ -213,11 +213,11 @@ fn handle_scancode(code: u8) {
 }
 
 pub(crate) fn irq_handler() {
-    // Only consume bytes that came from the first port.
+    // only bytes from the first port
     if ps2::status_has_output() && !ps2::status_is_aux() {
         let code = inb(DATA_PORT);
         handle_scancode(code);
-        // A reader parked on the input device is waiting for exactly this.
+        // wakes readers parked on the input device
         crate::devices::input::notify_driver_input();
     }
 }
@@ -239,20 +239,20 @@ pub fn init(available: bool) {
 }
 
 pub fn take_events(buf: &mut [u8]) -> usize {
-    // One keystroke at a time, and only whole ones.
+    // whole keystrokes only
     STATE.lock().inbox.try_read_variable(buf, 2)
 }
 
 pub fn has_pending() -> bool {
     let s = STATE.lock();
-    // Either copy.
+    // either copy
     s.queue.has_data() || s.inbox.has_data()
 }
 
 pub struct KbdDevice;
 
 impl driver_common::CharDevice for KbdDevice {
-    /// Whole keystrokes, never part of one.
+    /// whole keystrokes only
     fn read(&self, buf: &mut [u8]) -> usize {
         STATE.lock().queue.try_read_variable(buf, 2)
     }

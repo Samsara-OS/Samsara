@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! User-space process loader.
+//! user-space process loader.
 
 
 
@@ -9,27 +9,27 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-/// High end of the user stack region (we map downward from here).
+/// high end of the user stack region (mapped downward from here).
 pub const USER_STACK_END: usize = 0x0000_0080_0000_0000;
-/// Size of the user stack region.
+/// size of the user stack region.
 pub const USER_STACK_SIZE: usize = 1 * 1024 * 1024;
 
-/// Index into [`BOOT_PROGRAMS`] of the console server, which owns the master
-/// of pty pair 0 and turns keystrokes into the console stream.
+/// index into [`BOOT_PROGRAMS`] of the console server, which owns the master
+/// of pty pair 0.
 pub(crate) const BOOT_CONSOLED: usize = 0;
-/// Index of the input server, which feeds the console pty from the keyboard
-/// and mouse hardware.
+/// index of the input server, which feeds the console pty from keyboard
+/// and mouse.
 pub(crate) const BOOT_INPUTD: usize = 1;
-/// Index of `init`, which builds the rest of the filesystem and supervises
+/// index of `init`, which builds the rest of the filesystem and supervises boot.
 pub(crate) const BOOT_INIT: usize = 2;
 
-/// A program the kernel starts at boot, named by the path it is installed at.
+/// a program the kernel starts at boot, named by the path it is installed at.
 pub(crate) struct BootProgram {
-    /// Where the program lives in the root filesystem.
+    /// where the program lives in the rootfs.
     path: &'static str,
-    /// Endpoint pinned for boot servers (nothing else in the list has one).
+    /// endpoint pinned for boot servers (nothing else in the list has one).
     endpoint: Option<crate::ipc::EndpointId>,
-    /// Spawn with the root identity instead of the default user.
+    /// spawn as root instead of the default user.
     root: bool,
 }
 
@@ -52,13 +52,13 @@ pub(crate) const BOOT_PROGRAMS: [BootProgram; 3] = [
     },
 ];
 
-// fbterm, the terminal emulator, is no longer in this table, and neither is
+// fbterm is no longer in this table.
 
 
-/// Default search path for spawned programs.
+/// default search path for spawned programs.
 pub const DEFAULT_PATH: &str = "/bin:/usr/bin";
 
-/// The environment every newly spawned process starts with, before any
+/// the environment every newly spawned process starts with, before any overrides.
 pub fn default_env(cwd: &str) -> Vec<String> {
     vec![
         String::from("PATH=") + DEFAULT_PATH,
@@ -70,7 +70,7 @@ pub fn default_env(cwd: &str) -> Vec<String> {
     ]
 }
 
-/// The bytes of the program at `path`, read the way `execve` reads a program.
+/// the bytes of the program at `path`, read the way `execve` reads a program.
 fn read_program_image(path: &str) -> Result<alloc::vec::Vec<u8>, i64> {
     let node = crate::vfs::resolve(path).map_err(i64::from)?;
     if node.kind() == crate::vfs::NodeKind::Dir {
@@ -98,7 +98,7 @@ fn read_program_image(path: &str) -> Result<alloc::vec::Vec<u8>, i64> {
     Ok(image)
 }
 
-/// Build a fresh address space for boot program `index`: the file named by its
+/// build a fresh address space for boot program `index`.
 pub(crate) fn build_boot_image(
     index: usize,
     args: &[String],
@@ -111,7 +111,7 @@ pub(crate) fn build_boot_image(
     build_image_bytes(&image, p.path, args, env)
 }
 
-/// Build a fresh address space for an ELF image held in memory.
+/// build a fresh address space for an elf image held in memory.
 pub(crate) fn build_image_bytes(
     image: &[u8],
     name: &str,
@@ -131,12 +131,12 @@ pub(crate) fn build_image_bytes(
     Ok(loaded)
 }
 
-/// Spawn a program from the boot list. Returns its task id.
+/// spawn a program from the boot list; returns its task id.
 pub fn spawn_program(index: usize) -> Result<crate::task::TaskId, i32> {
     spawn_program_args(index, alloc::vec::Vec::new(), None)
 }
 
-/// Spawn a program as uid 0 rather than as the default session user.
+/// spawn a program as uid 0 rather than as the default session user.
 pub fn spawn_program_args_as_root(
     index: usize,
     args: Vec<String>,
@@ -149,7 +149,7 @@ pub fn spawn_program_args_as_root(
     Ok(task)
 }
 
-/// Spawn a program whose three standard descriptors are a terminal rather than
+/// spawn a program whose three standard descriptors are a terminal.
 pub fn spawn_program_on_terminal(
     index: usize,
     tty: crate::vfs::VnodeRef,
@@ -157,13 +157,13 @@ pub fn spawn_program_on_terminal(
     spawn_program_args(index, alloc::vec::Vec::new(), Some(tty))
 }
 
-/// Spawn boot program `index` (a [`BOOT_PROGRAMS`] row, named by its
+/// spawn boot program `index` (a [`BOOT_PROGRAMS`] row).
 pub fn spawn_program_args(
     index: usize,
     args: Vec<String>,
     stdio: Option<crate::vfs::VnodeRef>,
 ) -> Result<crate::task::TaskId, i32> {
-    // The env has to exist before the image is built, because it goes onto the
+    // the env has to exist before the image is built: it goes onto the stack.
     let (cwd, mut env) = match crate::task::sched::current_task_id() {
         Some(_) => (
             crate::task::sched::current_cwd(),
@@ -176,7 +176,7 @@ pub fn spawn_program_args(
     } else if let Some(pwd) = env.iter_mut().find(|e| e.starts_with("PWD=")) {
         *pwd = String::from("PWD=") + &cwd;
     }
-    // A process cannot have argc == 0; see `sched::with_program_name`.
+    // a process cannot have argc == 0; see `sched::with_program_name`.
     let args = if args.is_empty() {
         vec![String::from(BOOT_PROGRAMS[index].path)]
     } else {
@@ -184,7 +184,7 @@ pub fn spawn_program_args(
     };
     let loaded = build_boot_image(index, &args, &env).map_err(|e| e as i32)?;
     let p = &BOOT_PROGRAMS[index];
-    // Whether there is a parent decides the descriptor table, and it has to be
+    // whether there is a parent decides the descriptor table.
     let parent = crate::task::sched::current_task_id();
     let tid = crate::task::sched::spawn_user_ep(
         p.path,
@@ -198,30 +198,31 @@ pub fn spawn_program_args(
         cwd,
     );
     match parent {
-        // A user-space spawn inherits the caller's descriptor table, including
+        // a user-space spawn inherits the caller's descriptor table.
         Some(parent) => crate::vfs::fdtab::copy_table(parent.0, tid.0),
-        // Kernel boot: no caller to inherit from, so the newborn needs a set of
+        // kernel boot: no caller to inherit from, so the newborn needs a
+        // stdio set.
         None => {
             let (input, out) = match stdio {
                 Some(n) => (n.clone(), n),
-                // No caller asks for anything else on the boot path any more
+                // nothing else is asked for on the boot path any more.
                 None => match crate::vfs::devfs::console_node() {
                     Ok(n) => (n.clone(), n),
                     Err(_) => return Err(-9),
                 },
             };
             crate::vfs::fdtab::install(tid.0, input);
-            // Only two more, not three: three installs on a fresh table yield
-            // descriptors 0, 1 and 2 in order.
+            // three installs on a fresh table land as fds 0, 1 and 2 in order.
             crate::vfs::fdtab::install(tid.0, out.clone());
             crate::vfs::fdtab::install(tid.0, out);
         }
     }
-    // A process spawned from user space (via `PROC_SPAWN`) becomes a child of
+    // a process spawned from user space (via PROC_SPAWN) becomes a child of
+    // the spawner.
     if let Some(parent) = parent {
         crate::task::sched::set_parent(tid, parent);
     }
-    // Give the newborn process its identity before it can ever run.
+    // give the newborn process its identity before it can ever run.
     if p.root {
         crate::cred::seed_root(tid.0);
     } else {
@@ -238,29 +239,29 @@ pub fn spawn_program_args(
     Ok(tid)
 }
 
-/// The task the kernel itself started on the console pty: init.
+/// the task the kernel itself started on the console pty: init.
 pub static CONSOLE_TENANT: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
-/// Record the task the kernel started on the console pty, at that spawn.
+/// record the task the kernel started on the console pty, at that spawn.
 fn note_console_tenant(tid: crate::task::TaskId) {
     CONSOLE_TENANT.store(tid.0, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// Start `index`, reporting a refusal rather than discarding it.
+/// start `index`, reporting a refusal rather than discarding it.
 fn spawn_or_warn(index: usize) {
     let name = match BOOT_PROGRAMS.get(index) {
         Some(p) => p.path,
         None => "?",
     };
-    crate::log::kdebug!("user: boot: spawning {}", name); // TEMP
+    crate::log::kdebug!("user: boot: spawning {}", name);
     if let Err(e) = spawn_program(index) {
         crate::log::kwarn!("user: could not start \"{}\": {}", name, errno_name(e));
     }
-    crate::log::kdebug!("user: boot: spawned {}", name); // TEMP
+    crate::log::kdebug!("user: boot: spawned {}", name);
 }
 
-/// As [`spawn_or_warn`], for a program that needs the console attached.
+/// as [`spawn_or_warn`], for a program that needs the console attached.
 fn spawn_on_terminal_or_warn(index: usize, slave: crate::vfs::VnodeRef) -> bool {
     let name = match BOOT_PROGRAMS.get(index) {
         Some(p) => p.path,
@@ -268,8 +269,8 @@ fn spawn_on_terminal_or_warn(index: usize, slave: crate::vfs::VnodeRef) -> bool 
     };
     match spawn_program_on_terminal(index, slave) {
         Ok(tid) => {
-            // The kernel keeps one fact about its own spawn: which task arrived
-            // on the console pty. The framebuffer release wake points there.
+            // the kernel keeps one fact about its own spawn: which task arrived
+            // on the console pty. the framebuffer release wake points there.
             note_console_tenant(tid);
             true
         }
@@ -280,10 +281,10 @@ fn spawn_on_terminal_or_warn(index: usize, slave: crate::vfs::VnodeRef) -> bool 
     }
 }
 
-/// The name of an errno value, so a refusal is readable in the log.
+/// the name of an errno value, so a refusal is readable in the log.
 fn errno_name(e: i32) -> &'static str {
     use crate::abi::errno;
-    // The errno constants are `i64` and the value being named arrives as `i32`,
+    // the errno constants are i64 and the value being named arrives as i32.
     match e as i64 {
         errno::ENOENT => "ENOENT",
         errno::ENOMEM => "ENOMEM",
@@ -301,12 +302,12 @@ fn errno_name(e: i32) -> &'static str {
     }
 }
 
-/// Start the boot-time device servers, and init.
+/// start the boot-time device servers, and init.
 pub fn start_first_user() {
     spawn_or_warn(BOOT_CONSOLED);
     spawn_or_warn(BOOT_INPUTD);
 
-    // The console pty's two ends.
+    // the console pty's two ends.
     let slave = match crate::vfs::resolve("/dev/pts/0") {
         Ok(n) => n,
         Err(e) => {
@@ -321,14 +322,15 @@ pub fn start_first_user() {
             return;
         }
     };
-    // The master is not held, only checked: init opens `/dev/ptmx0` itself to
+    // the master is not held, only checked: init opens `/dev/ptmx0` itself.
     drop(master);
 
-    // Stop the kernel console painting over the display.
+    // stop the kernel console painting over the display.
     crate::console::detach();
     crate::log::kdebug!("user: boot: console detached, spawning init");
 
-    // init, on the console pty slave, and the only program the kernel starts
+    // init, on the console pty slave: the only program the kernel starts on
+    // a terminal.
     spawn_on_terminal_or_warn(BOOT_INIT, slave.clone());
 }
 
