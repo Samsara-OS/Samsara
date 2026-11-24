@@ -274,9 +274,52 @@ impl Default for Options {
     }
 }
 
+/// what `SO_PEERCRED` reports about the process at the other end.
+///
+/// D-Bus' `EXTERNAL` authentication checks the uid sent by the client against
+/// this credential, so these must come from the task's credentials rather
+/// than a hard-coded root identity.
+#[derive(Clone, Copy)]
+struct PeerCred {
+    pid: i32,
+    uid: u32,
+    gid: u32,
+}
+
+impl PeerCred {
+    /// the credentials of the calling task. A peer this layer cannot name is
+    /// reported as pid `0`, which is Linux' "unknown".
+    fn current() -> PeerCred {
+        let task = crate::task::sched::current_task_id();
+        let cred = task.map(|t| crate::cred::get(t.0));
+        PeerCred {
+            pid: task.map(|t| t.0 as i32).unwrap_or(0),
+            uid: cred.as_ref().map(|c| c.euid).unwrap_or(crate::cred::DEFAULT_UID),
+            gid: cred.as_ref().map(|c| c.egid).unwrap_or(crate::cred::DEFAULT_GID),
+        }
+    }
+
+    /// the calling task's pid, wrapped as credentials for the far end of a
+    /// connection it is about to make.
+    fn of(pid: Option<TaskId>) -> PeerCred {
+        let cred = pid.map(|t| crate::cred::get(t.0));
+        PeerCred {
+            pid: pid.map(|t| t.0 as i32).unwrap_or(0),
+            uid: cred.as_ref().map(|c| c.euid).unwrap_or(crate::cred::DEFAULT_UID),
+            gid: cred.as_ref().map(|c| c.egid).unwrap_or(crate::cred::DEFAULT_GID),
+        }
+    }
+}
+
 struct Inner {
     phase: Phase,
     options: Options,
+    /// the process at the other end, once there is one. `pid == 0` means the
+    /// kernel could not name it.
+    peer_cred: PeerCred,
+    /// the task that created this endpoint. It names the server's side of a
+    /// connection, which is otherwise not observable from the connecting end.
+    owner: Option<TaskId>,
     /// connections taken by neither side yet.
     pending: VecDeque<SocketHandle>,
     /// tasks blocked in `accept`.
@@ -348,6 +391,8 @@ impl SocketCore {
             inner: Spinlock::new(Inner {
                 phase: Phase::Unbound,
                 options: Options::default(),
+                peer_cred: PeerCred::current(),
+                owner: crate::task::sched::current_task_id(),
                 pending: VecDeque::new(),
                 accept_waiters: VecDeque::new(),
                 accept_pollers: VecDeque::new(),
@@ -644,8 +689,15 @@ fn link(
 
     let stream = Stream::new();
     let accepted = SocketCore::new();
+    // read before taking another endpoint's lock: the lock order here is one
+    // endpoint at a time, and holding two invites a cycle with `accept`.
+    let server_owner = server.inner.lock().owner;
     {
         let mut g = accepted.inner.lock();
+        // the accepted endpoint's peer is the process that connected. this is
+        // the side `SO_PEERCRED` is normally read from: a server asks who the
+        // client is, not the other way around.
+        g.peer_cred = PeerCred::current();
         g.phase = Phase::Connected {
             stream: stream.clone(),
             side: Side::A,
@@ -657,6 +709,9 @@ fn link(
     }
     {
         let mut g = caller.inner.lock();
+        // the far end of a connecting socket is whichever task created and
+        // listened on the server endpoint.
+        g.peer_cred = PeerCred::of(server_owner);
         g.phase = Phase::Connected {
             stream,
             side: Side::B,
@@ -1047,12 +1102,37 @@ pub fn getopt(core: &SocketHandle, level: u32, name: u32, out: &mut [u8]) -> Res
     const SO_ERROR: u32 = 4;
     const SO_SNDBUF: u32 = 7;
     const SO_RCVBUF: u32 = 8;
+    const SO_PEERCRED: u32 = 17;
     const SO_ACCEPTCONN: u32 = 30;
     const SO_DOMAIN: u32 = 39;
 
     if level != SOL_SOCKET {
         return Err(FsError::OperationNotSupported);
     }
+
+    // `SO_PEERCRED` answers with `struct ucred`, three four-byte fields, not
+    // the single `int` the other options here use.
+    if name == SO_PEERCRED {
+        let cred = {
+            let g = core.inner.lock();
+            match &g.phase {
+                Phase::Connected { .. } => g.peer_cred,
+                // nothing is connected, so there is no peer to describe.
+                Phase::Closed => return Err(FsError::BadDescriptor),
+                _ => return Err(FsError::NotConnected),
+            }
+        };
+        if out.len() < 12 {
+            // the caller cannot hold a `struct ucred`. refused rather than
+            // truncated, because a half-written credential is a wrong uid.
+            return Err(FsError::Invalid);
+        }
+        out[..4].copy_from_slice(&cred.pid.to_ne_bytes());
+        out[4..8].copy_from_slice(&cred.uid.to_ne_bytes());
+        out[8..12].copy_from_slice(&cred.gid.to_ne_bytes());
+        return Ok(12);
+    }
+
     if out.len() < 4 {
         // the caller cannot hold the answer. reported rather than truncated,
         // because a truncated `SO_ERROR` is indistinguishable from a real zero.
