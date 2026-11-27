@@ -29,17 +29,17 @@ impl Level {
 
     fn ansi(self) -> &'static str {
         match self {
-            Level::Emerg => "\x1b[1;97;41m",
-            Level::Error => "\x1b[91m",
-            Level::Warn => "\x1b[93m",
-            Level::Info => "\x1b[92m",
-            Level::Debug => "\x1b[96m",
+            Level::Emerg => "\x1b[1;97;41m", // white on red
+            Level::Error => "\x1b[91m",      // red
+            Level::Warn => "\x1b[95m",       // purple
+            Level::Info => "\x1b[97m",       // white
+            Level::Debug => "\x1b[34m",      // dark blue
         }
     }
 }
 
-const TS_START: (u8, u8, u8) = (0xFF, 0x30, 0x00);
-const TS_END: (u8, u8, u8) = (0xFF, 0xA5, 0x00);
+const TS_START: (u8, u8, u8) = (0x00, 0x00, 0x80);
+const TS_END: (u8, u8, u8) = (0x00, 0x00, 0xC8);
 
 fn timestamp_color(i: usize, len: usize) -> (u8, u8, u8) {
     if len <= 1 {
@@ -100,7 +100,7 @@ pub fn log(level: Level, args: fmt::Arguments<'_>) {
     let mut line = [0u8; 1024];
     let mut lw = BufWriter { buf: &mut line, pos: 0 };
 
-    // timestamp: one truecolor escape per char, red fading to orange.
+    // timestamp: one truecolor escape per char, dark blue fading to a lighter blue.
     let mut ts = [0u8; 24];
     let mut tw = BufWriter { buf: &mut ts, pos: 0 };
     let _ = fmt::write(&mut tw, format_args!("[{:>7}.{:03}]", sec, frac));
