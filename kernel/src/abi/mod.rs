@@ -1680,6 +1680,10 @@ fn sys_device_mmap(fd: u64, offset: u64, len: u64, prot: u64, _a5: u64, _a6: u64
     if let Ok(fbnode) = crate::vfs::resolve("/dev/fb0") {
         if alloc::sync::Arc::ptr_eq(&node, &fbnode) {
             crate::framebuffer::fb_taker_take(task);
+            // Hand the display over: the kernel's framebuffer console would
+            // otherwise keep drawing log lines over whatever the userspace
+            // graphics application renders, blanking the desktop.
+            crate::console::detach();
         }
     }
 
