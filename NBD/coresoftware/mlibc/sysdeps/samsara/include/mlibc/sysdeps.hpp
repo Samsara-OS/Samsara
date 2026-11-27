@@ -150,6 +150,10 @@ struct SamsaraSysdepTags :
 	GetEuid,
 	GetGid,
 	GetEgid,
+	// Supplementary groups. GLib's D-Bus error reporting asks for these;
+	// an absent tag triggers mlibc's fatal ensure instead of a recoverable
+	// ENOSYS, aborting the desktop while it handles a D-Bus error.
+	GetGroups,
 	// The "real, effective and saved" triples. See Sysdeps<GetResuid> in
 	// sysdeps.cpp: bash calls getresuid(3) unconditionally at start-up, to
 	// build `$UID` and `$EUID`, and with this pair missing mlibc spent the
@@ -263,6 +267,11 @@ struct SamsaraSysdepTags :
 	// optimizes toward anyway, so succeeding while ignoring advice is the
 	// honest shape. See shm.cpp's neighbouring comment about `IPC_STAT`.
 	Fadvise,
+	// Filesystem statistics. Samsara's root is a kernel-owned in-memory
+	// filesystem, so the answer is a fixed description of a single ext2-like
+	// volume rather than a query the kernel answers.
+	Statvfs,
+	Fstatvfs,
 	// Thread naming. glib names every thread it starts (`g_thread_proxy`
 	// calls pthread_setname_np), and mlibc reports an absent sysdep the same
 	// way it reports ENOSYS -- one diagnostic per call, on the console. The

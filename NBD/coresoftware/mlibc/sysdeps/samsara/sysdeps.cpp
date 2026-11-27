@@ -1605,16 +1605,18 @@ pid_t Sysdeps<GetPpid>::operator()() {
 }
 
 int Sysdeps<Waitpid>::operator()(pid_t pid, int *status, int flags, struct rusage *ru, pid_t *ret_pid) {
-	// The kernel's WAITPID takes (pid, status) and always blocks, so WNOHANG
-	// cannot be honored and `ru` is never filled. Refusing WNOHANG is better
-	// than blocking a caller that asked not to block.
+	// The kernel now takes the flags word and honors WNOHANG (returning 0
+	// when the child is still running). Refusing that flag used to hand
+	// ENOSYS to D-Bus's activation babysitter, which made every activated
+	// service -- notably xfconfd -- fail to start.
 	(void)ru;
-	if (flags & 1 /* WNOHANG */) {
-		return ENOSYS;
-	}
-	auto ret = syscall(SYSCALL_WAITPID, (long)pid, (long)status);
+	auto ret = syscall(SYSCALL_WAITPID, (long)pid, (long)status, (long)flags);
 	if (ret < 0) {
 		return -ret;
+	}
+	if (ret == 0) {
+		*ret_pid = 0;
+		return 0;
 	}
 	// The reaped pid goes out through `ret_pid`, not the return value: mlibc's
 	// `waitpid` wrapper does `if (sysdep_or_enosys<Waitpid>(...)) ... else
@@ -1819,6 +1821,16 @@ gid_t Sysdeps<GetGid>::operator()() {
 
 gid_t Sysdeps<GetEgid>::operator()() {
 	return (gid_t)syscall(SYSCALL_GETEGID);
+}
+
+int Sysdeps<GetGroups>::operator()(size_t size, gid_t *list, int *retval) {
+	// The kernel returns the number of supplementary groups, or a negated
+	// errno. With no supplementary groups, size=0 correctly returns zero.
+	auto result = syscall(SYSCALL_GETGROUPS, size, list);
+	if (result < 0)
+		return (int)-result;
+	*retval = (int)result;
+	return 0;
 }
 
 /*
@@ -2308,6 +2320,37 @@ int Sysdeps<Fadvise>::operator()(int fd, off_t offset, off_t length, int advice)
 	(void)length;
 	(void)advice;
 	return 0;
+}
+
+// --- filesystem statistics -------------------------------------------------
+//
+// The root filesystem is unpacked into RAM at boot and the kernel does not
+// expose a statfs syscall. GTK and fontconfig ask for filesystem statistics
+// before writing their caches; answering with the shape of a normal ext2
+// volume lets them size their buffers instead of taking the ENOSYS path.
+#include <sys/statvfs.h>
+static int fill_statvfs(struct statvfs *out) {
+	if (!out)
+		return EFAULT;
+	__builtin_memset(out, 0, sizeof(*out));
+	out->f_bsize = 4096;
+	out->f_frsize = 4096;
+	out->f_blocks = 1572735;   // same count the kernel reports at boot
+	out->f_bfree = 1048576;
+	out->f_bavail = 1048576;
+	out->f_files = 65536;
+	out->f_ffree = 65536;
+	out->f_favail = 65536;
+	out->f_namemax = 255;
+	return 0;
+}
+int Sysdeps<Statvfs>::operator()(const char *path, struct statvfs *out) {
+	(void)path;  // one filesystem: no per-path differences
+	return fill_statvfs(out);
+}
+int Sysdeps<Fstatvfs>::operator()(int fd, struct statvfs *out) {
+	(void)fd;
+	return fill_statvfs(out);
 }
 
 // --- thread naming ---------------------------------------------------------
