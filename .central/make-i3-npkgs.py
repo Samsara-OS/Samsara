@@ -23,6 +23,9 @@ SYS = ROOT / "build" / "sysroot"
 TARGET = ROOT / "target"
 OUT = TARGET / "i3-npkgs"
 VERSION = "1.0"
+# The kernel's ramfs caps a single file at 128 MiB. An npkg is one file, so
+# keep every package well under that cap and split the runtime when needed.
+MAX_PACKAGE = 96 * 1024 * 1024
 
 BINARIES = [
     ("usr/bin/Xfbdev", SYS / "usr/bin/Xfbdev"),
@@ -120,6 +123,8 @@ def package(name, entries):
         add("manifest", manifest, 0o644)
         for rel, data, mode in payload:
             add("data/" + rel, data, mode)
+    if out.stat().st_size >= 120 * 1024 * 1024:
+        die(f"{out.name} is too large for the kernel ramfs per-file cap")
     print(f"i3-npkgs: {out.name} ({len(payload)} files, "
           f"{out.stat().st_size} bytes)")
 
@@ -140,7 +145,25 @@ def main():
         if not path.is_file():
             die(f"missing data file {path}")
         entries.append((rel, path, 0o644))
-    package("i3-runtime", entries)
+
+    # Greedy packing by size puts the largest payloads into their own
+    # packages first, so no archive approaches the ramfs per-file cap.
+    entries.sort(key=lambda e: (-e[1].stat().st_size, e[0]))
+    groups = []
+    sizes = []
+    for e in entries:
+        n = e[1].stat().st_size
+        for i, size in enumerate(sizes):
+            if size + n <= MAX_PACKAGE:
+                groups[i].append(e)
+                sizes[i] += n
+                break
+        else:
+            groups.append([e])
+            sizes.append(n)
+
+    for i, group in enumerate(groups, 1):
+        package(f"i3-runtime-{i}", group)
 
     total = sum(p.stat().st_size for p in OUT.glob("*.npkg"))
     print(f"i3-npkgs: {len(list(OUT.glob('*.npkg')))} packages, "
