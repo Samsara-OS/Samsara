@@ -67,7 +67,7 @@ static const char* const client_path = "/usr/bin/st";
 /* The desktop session. With no client named on the command line the session
  * is i3. The old twm/st session is still what `xinit -- st` means; naming a
  * client keeps that path intact for debugging. */
-static const char* const session_path = "/bin/i3";
+static const char* const session_path = "/bin/i3-start";
 
 /* The root window's background, set and left in place by a client that reports
  * and exits.
@@ -356,13 +356,11 @@ int main(int argc, char** argv) {
 
         if (i3_session) {
             say("starting i3");
-            /* i3 is a static ELF image. Name the config explicitly: the
-             * session has no HOME/XDG variables, so i3 would otherwise
-             * start with its empty built-in config. */
-            client_pid = spawn((char* const[]){ (char*)session_path,
-                                                (char*)"-c",
-                                                (char*)"/etc/i3/config",
-                                                NULL });
+            /* The session script is a shell file: exec it through /bin/sh,
+             * since this kernel's execve does not read #! lines. It starts
+             * the D-Bus session bus and GVfs before exec'ing i3. */
+            client_pid = spawn((char* const[]){ (char*)"/bin/sh",
+                                                (char*)session_path, NULL });
             if (client_pid < 0) {
                 teardown();
                 return 1;

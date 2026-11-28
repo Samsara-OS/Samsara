@@ -28,11 +28,15 @@ BINARIES = [
     ("usr/bin/Xfbdev", SYS / "usr/bin/Xfbdev"),
     ("usr/bin/xkbcomp", SYS / "usr/bin/xkbcomp"),
     ("usr/bin/st", SYS / "usr/bin/st"),
+    ("usr/bin/dbus-daemon", SYS / "usr/bin/dbus-daemon"),
     ("bin/xinit", TARGET / "user-xinit.elf"),
     ("bin/xrootblue", TARGET / "user-xrootblue.elf"),
 ]
 
 SYS_TREES = [
+    "usr/libexec",
+    "usr/share/dbus-1",
+    "usr/share/glib-2.0",
     "usr/share/fonts",
     "usr/share/X11",
     "usr/share/fontconfig",
@@ -46,6 +50,7 @@ SYS_TREES = [
 DATA_FILES = [
     ("etc/i3/config", ROOT / "ports" / "i3" / "config"),
     ("usr/bin/dmenu_run", ROOT / "ports" / "dmenu" / "dmenu_run"),
+    ("bin/i3-start", ROOT / "ports" / "xinit" / "i3-start.sh"),
     # Interactive bash reads these, so st's shell shows the same prompt as
     # getty's fbterm shell on every login, not just the first one.
     ("root/.bashrc", ROOT / "ports" / "bash" / "bashrc"),
