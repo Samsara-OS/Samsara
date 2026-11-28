@@ -63,6 +63,10 @@ static GtkWidget *wall_default_item;
 static Window panel_xid;
 static int menu_attached;
 
+static GtkWidget *icon_button(const char *label, const char *icon,
+                              const char *tip, GCallback cb, gpointer data);
+static GtkWidget *menu_item(const char *label, const char *icon);
+
 /* ------------------------------------------------------------------ */
 /* X11 helpers                                                         */
 /* ------------------------------------------------------------------ */
@@ -324,7 +328,7 @@ static void on_wallpaper_chosen(GtkWidget *item, gpointer data)
 
 static void build_wallpaper_menu(void)
 {
-    wall_default_item = gtk_menu_item_new_with_label("Default (Blaze gradient)");
+    wall_default_item = menu_item("Default (Blaze gradient)", "image-x-generic");
     g_signal_connect(wall_default_item, "activate",
                      G_CALLBACK(on_wallpaper_chosen), NULL);
     gtk_menu_shell_append(GTK_MENU_SHELL(wall_menu), wall_default_item);
@@ -352,7 +356,7 @@ static void build_wallpaper_menu(void)
         for (int i = 0; i < n; i++) {
             char full[512];
             snprintf(full, sizeof(full), "%s/%s", WALL_DIR, names[i]);
-            GtkWidget *item = gtk_menu_item_new_with_label(full);
+            GtkWidget *item = menu_item(full, "image-x-generic");
             /* The callback data must outlive this function: GTK holds the
              * pointer until activation, so duplicate it and free on destroy. */
             char *stored = g_strdup(full);
@@ -453,7 +457,10 @@ static void add_app_entries(void)
             char *exec = g_key_file_get_string(kf, G_KEY_FILE_DESKTOP_GROUP,
                                                "Exec", NULL);
             if (label && exec && *exec) {
-                GtkWidget *item = gtk_menu_item_new_with_label(label);
+                char *icon = g_key_file_get_string(kf, G_KEY_FILE_DESKTOP_GROUP,
+                                                   "Icon", NULL);
+                GtkWidget *item = menu_item(label, icon ? icon : "applications-system");
+                if (icon) g_free(icon);
                 g_signal_connect(item, "activate", G_CALLBACK(launch_command),
                                  g_strdup(exec));
                 g_signal_connect(item, "destroy", G_CALLBACK(g_free),
@@ -481,7 +488,7 @@ static void build_app_menu(void)
 {
     app_menu = GTK_MENU(gtk_menu_new());
 
-    GtkWidget *head = gtk_menu_item_new_with_label("Applications");
+    GtkWidget *head = menu_item("Applications", "start-here");
     gtk_widget_set_sensitive(head, FALSE);
     gtk_menu_shell_append(GTK_MENU_SHELL(app_menu), head);
     gtk_menu_shell_append(GTK_MENU_SHELL(app_menu),
@@ -490,7 +497,7 @@ static void build_app_menu(void)
 
     gtk_menu_shell_append(GTK_MENU_SHELL(app_menu),
                           gtk_separator_menu_item_new());
-    GtkWidget *wall_head = gtk_menu_item_new_with_label("Wallpaper");
+    GtkWidget *wall_head = menu_item("Wallpaper", "preferences-system");
     gtk_widget_set_sensitive(wall_head, FALSE);
     gtk_menu_shell_append(GTK_MENU_SHELL(app_menu), wall_head);
     wall_menu = GTK_MENU(gtk_menu_new());
@@ -499,7 +506,7 @@ static void build_app_menu(void)
 
     gtk_menu_shell_append(GTK_MENU_SHELL(app_menu),
                           gtk_separator_menu_item_new());
-    GtkWidget *logout = gtk_menu_item_new_with_label("Log out");
+    GtkWidget *logout = menu_item("Log out", "system-log-out");
     g_signal_connect(logout, "activate", G_CALLBACK(gtk_main_quit), NULL);
     gtk_menu_shell_append(GTK_MENU_SHELL(app_menu), logout);
     gtk_widget_show_all(GTK_WIDGET(app_menu));
@@ -529,10 +536,13 @@ static void rebuild_tasklist(void)
         Window w = task_wins[i];
         char *title = window_title(w);
         char label[192];
-        snprintf(label, sizeof(label), "▣  %s", title);
-        GtkWidget *btn = gtk_button_new_with_label(label);
-        gtk_widget_set_tooltip_text(btn, title);
-        gtk_widget_set_can_focus(btn, FALSE);
+        snprintf(label, sizeof(label), "%s", title);
+        const char *icon = "applications-system";
+        if (strstr(title, "st") || strstr(title, "bash")) icon = "utilities-terminal";
+        else if (strstr(title, "about")) icon = "help-about";
+        GtkWidget *btn = icon_button(label, icon, title,
+                                     G_CALLBACK(on_task_clicked),
+                                     (gpointer)(uintptr_t)w);
         if (w == active_win)
             gtk_style_context_add_class(gtk_widget_get_style_context(btn),
                                         "blaze-active-task");
@@ -640,6 +650,44 @@ static GtkWidget *make_button(const char *label, const char *tip,
     return b;
 }
 
+/* XFCE-style panel button: a real icon from the installed icon theme next
+ * to a short label, never a glyph standing in for one. */
+static GtkWidget *icon_button(const char *label, const char *icon,
+                              const char *tip, GCallback cb, gpointer data)
+{
+    GtkWidget *b = gtk_button_new_with_label(label ? label : "");
+    gtk_widget_set_can_focus(b, FALSE);
+    if (icon && *icon) {
+        GtkWidget *img = gtk_image_new_from_icon_name(icon,
+                                                      GTK_ICON_SIZE_SMALL_TOOLBAR);
+        gtk_image_set_pixel_size(GTK_IMAGE(img), 16);
+        gtk_button_set_image(GTK_BUTTON(b), img);
+        gtk_button_set_image_position(GTK_BUTTON(b), GTK_POS_LEFT);
+        gtk_button_set_relief(GTK_BUTTON(b), GTK_RELIEF_NONE);
+    }
+    if (tip) gtk_widget_set_tooltip_text(b, tip);
+    if (cb) g_signal_connect(b, "clicked", cb, data);
+    return b;
+}
+
+/* Menu items carry icons too, the way XFCE's applications menu does. */
+static GtkWidget *menu_item(const char *label, const char *icon)
+{
+    GtkWidget *item = gtk_menu_item_new();
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    if (icon && *icon) {
+        GtkWidget *img = gtk_image_new_from_icon_name(icon,
+                                                      GTK_ICON_SIZE_MENU);
+        gtk_image_set_pixel_size(GTK_IMAGE(img), 16);
+        gtk_box_pack_start(GTK_BOX(box), img, FALSE, FALSE, 0);
+    }
+    GtkWidget *lbl = gtk_label_new(label);
+    gtk_widget_set_halign(lbl, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(box), lbl, TRUE, TRUE, 0);
+    gtk_container_add(GTK_CONTAINER(item), box);
+    return item;
+}
+
 static void set_panel_xprops(void)
 {
     GdkWindow *gwin = gtk_widget_get_window(panel_window);
@@ -678,6 +726,12 @@ static void build_panel(void)
     gtk_window_set_skip_pager_hint(GTK_WINDOW(panel_window), TRUE);
     gtk_window_set_default_size(GTK_WINDOW(panel_window), w, PANEL_H);
     gtk_window_move(GTK_WINDOW(panel_window), 0, h - PANEL_H);
+    /* Greybird styles XFCE panels through this pair of style classes; using
+     * them gives Blaze the real theme's panel chrome and button states. */
+    gtk_style_context_add_class(gtk_widget_get_style_context(panel_window),
+                                "xfce4-panel");
+    gtk_style_context_add_class(gtk_widget_get_style_context(panel_window),
+                                "background");
     g_signal_connect(panel_window, "realize", G_CALLBACK(set_panel_xprops), NULL);
     g_signal_connect(panel_window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
 
@@ -686,15 +740,18 @@ static void build_panel(void)
     gtk_container_add(GTK_CONTAINER(panel_window), bar);
 
     build_app_menu();
-    menu_button = make_button("◆ Blaze", "Applications and wallpaper",
+    menu_button = icon_button("Applications", "start-here",
+                              "Applications and wallpaper",
                               G_CALLBACK(show_app_menu), NULL);
     gtk_widget_set_name(menu_button, "blaze-menu-button");
-    gtk_box_pack_start(GTK_BOX(bar), menu_button, FALSE, FALSE, 4);
+    gtk_box_pack_start(GTK_BOX(bar), menu_button, FALSE, FALSE, 2);
 
-    GtkWidget *term = make_button("⌨ Terminal", "Open a terminal",
+    GtkWidget *term = icon_button("Terminal", "utilities-terminal",
+                                  "Open a terminal",
                                   G_CALLBACK(launch_command), (gpointer)"st");
     gtk_box_pack_start(GTK_BOX(bar), term, FALSE, FALSE, 2);
-    GtkWidget *about = make_button("ⓘ About", "About this system",
+    GtkWidget *about = icon_button("About", "help-about",
+                                   "About this system",
                                    G_CALLBACK(launch_command), (gpointer)"about");
     gtk_box_pack_start(GTK_BOX(bar), about, FALSE, FALSE, 2);
 
@@ -727,9 +784,9 @@ static void build_panel(void)
     gtk_widget_set_name(clock_label, "blaze-clock");
     gtk_box_pack_end(GTK_BOX(bar), clock_label, FALSE, FALSE, 8);
 
-    GtkWidget *out = make_button("⏻", "Log out",
+    GtkWidget *out = icon_button(NULL, "system-log-out", "Log out",
                                  G_CALLBACK(gtk_main_quit), NULL);
-    gtk_box_pack_end(GTK_BOX(bar), out, FALSE, FALSE, 4);
+    gtk_box_pack_end(GTK_BOX(bar), out, FALSE, FALSE, 2);
 
     gtk_widget_show_all(panel_window);
     set_panel_xprops();
