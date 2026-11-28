@@ -50,8 +50,8 @@ archives_for() {
     | tr ' ' '\n' \
     | awk -v libdir="$LIBC" '/^-l/ { printf "%s/lib%s.a\n", libdir, substr($0, 3) }'
 }
-DEPLIBS=$( { archives_for xft; archives_for fontconfig; archives_for freetype2;
-             archives_for xrender; archives_for x11; } \
+DEPLIBS=$( { archives_for xft; archives_for xpm; archives_for fontconfig;
+             archives_for freetype2; archives_for xrender; archives_for x11; } \
           | awk '!seen[$0]++' | tr '\n' ' ')
 [ -n "$DEPLIBS" ] || die "pkg-config resolved no X archives under $LIBC"
 for a in $DEPLIBS; do

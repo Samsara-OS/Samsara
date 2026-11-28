@@ -14,6 +14,7 @@
 #include <X11/Xatom.h>
 #include <X11/Xproto.h>
 #include <X11/Xutil.h>
+#include <X11/xpm.h>
 #include <X11/keysym.h>
 #include <X11/cursorfont.h>
 
@@ -52,6 +53,17 @@ static Atom a_utf8;
 static XftFont *font_active, *font_idle;
 static Window wm_check_win;
 static Cursor cursor_move, cursor_default;
+
+/* Greybird xfwm4 artwork, loaded once from /usr/share/themes/Greybird/xfwm4.
+ * Using the theme's real title tile and button bitmaps is what makes the
+ * decorations look like a Linux desktop rather than a drawn approximation. */
+typedef struct { Pixmap pm, mask; int w, h; } DecoPix;
+#define DECO_active 0
+#define DECO_inactive 1
+#define DECO_prelight 2
+static DecoPix deco_title[2];
+static DecoPix deco_btn[3][3];   /* hide, maximize, close x state */
+static GC deco_tile_gc, deco_icon_gc;
 
 /* drag state */
 static Client *drag_client;
@@ -308,64 +320,105 @@ void set_desktop(int desk)
 /* decorations                                                         */
 /* ------------------------------------------------------------------ */
 
+static DecoPix load_xpm(const char *name)
+{
+    DecoPix d = {None, None, 0, 0};
+    char path[256];
+    XpmAttributes attr;
+    snprintf(path, sizeof(path), "/usr/share/themes/Greybird/xfwm4/%s.xpm", name);
+    memset(&attr, 0, sizeof(attr));
+    attr.valuemask = 0;
+    if (XpmReadFileToPixmap(dpy, root, path, &d.pm, &d.mask, &attr) == Success) {
+        /* Ask the pixmap itself for its size rather than trusting which
+         * fields libXpm filled in for a zero valuemask. */
+        Window rroot;
+        int rx, ry;
+        unsigned int w, h, border, depth;
+        if (XGetGeometry(dpy, d.pm, &rroot, &rx, &ry, &w, &h,
+                         &border, &depth)) {
+            d.w = (int)w;
+            d.h = (int)h;
+        }
+    } else {
+        d.pm = None;
+    }
+    return d;
+}
+
+static void load_decorations(void)
+{
+    deco_title[DECO_active] = load_xpm("title-2-active");
+    deco_title[DECO_inactive] = load_xpm("title-2-inactive");
+    static const char *names[3] = {"hide", "maximize", "close"};
+    static const char *states[3] = {"active", "inactive", "prelight"};
+    for (int b = 0; b < 3; b++) {
+        for (int s = 0; s < 3; s++) {
+            char name[64];
+            snprintf(name, sizeof(name), "%s-%s", names[b], states[s]);
+            deco_btn[b][s] = load_xpm(name);
+        }
+    }
+    deco_tile_gc = XCreateGC(dpy, root, 0, NULL);
+    deco_icon_gc = XCreateGC(dpy, root, 0, NULL);
+    XSetFillStyle(dpy, deco_tile_gc, FillTiled);
+}
+
 void draw_frame(Client *c, int active)
 {
     if (!c || !c->title_win) return;
     int bw = c->w - 2 * BLAZE_BORDER;
-    unsigned long bar = active ? col_title_active : col_title_idle;
-    unsigned long txt = active ? col_text_active : col_text_idle;
+    int state = active ? DECO_active : DECO_inactive;
 
     XSetWindowBackground(dpy, c->frame, col_border);
-    XSetWindowBackground(dpy, c->title_win, bar);
+    XSetWindowBackground(dpy, c->title_win, col_title_idle);
     XClearWindow(dpy, c->frame);
     XClearWindow(dpy, c->title_win);
 
-    /* title text */
+    if (deco_title[state].pm != None) {
+        /* Greybird's title tile is a two-pixel-wide vertical gradient. */
+        XSetTile(dpy, deco_tile_gc, deco_title[state].pm);
+        XFillRectangle(dpy, c->title_win, deco_tile_gc,
+                       0, 0, bw, BLAZE_TITLE_H);
+    } else {
+        XSetWindowBackground(dpy, c->title_win,
+                             active ? col_title_active : col_title_idle);
+        XClearWindow(dpy, c->title_win);
+    }
+
+    /* Title text in Greybird's own colours. */
     XftFont *font = active ? font_active : font_idle;
-    XftDraw *draw = c->draw;
-    if (draw && font && c->title) {
+    if (c->draw && font && c->title) {
         XftColor fc;
-        XRenderColor rc;
-        XColor xc;
-        XParseColor(dpy, DefaultColormap(dpy, screen_num),
-                    active ? C_TEXT_ACTIVE : C_TEXT_IDLE, &xc);
-        rc.red = xc.red; rc.green = xc.green; rc.blue = xc.blue;
-        rc.alpha = 0xffff;
-        XftColorAllocValue(dpy, DefaultVisual(dpy, screen_num),
-                           DefaultColormap(dpy, screen_num), &rc, &fc);
-        int maxw = bw - 3 * BLAZE_BTN_W - 16;
-        if (maxw < 40) maxw = 40;
-        XftDrawStringUtf8(draw, &fc, font, 10, BLAZE_TITLE_H - 9,
+        XftColorAllocName(dpy, DefaultVisual(dpy, screen_num),
+                          DefaultColormap(dpy, screen_num),
+                          active ? "#686868" : "#bbbbbb", &fc);
+        XftDrawStringUtf8(c->draw, &fc, font, 8, BLAZE_TITLE_H - 7,
                           (const XftChar8 *)c->title, strlen(c->title));
         XftColorFree(dpy, DefaultVisual(dpy, screen_num),
                      DefaultColormap(dpy, screen_num), &fc);
-        (void)maxw;
     }
 
-    /* title buttons (right to left: close, maximize, minimize) */
-    int y = 3, h = BLAZE_TITLE_H - 6;
-    int xclose = bw - BLAZE_BTN_W - 3;
+    /* Buttons, right to left: close, maximize, minimize. */
+    int xclose = bw - BLAZE_BTN_W;
     int xmax = xclose - BLAZE_BTN_W;
     int xmin = xmax - BLAZE_BTN_W;
-
-    XSetForeground(dpy, DefaultGC(dpy, screen_num), col_border);
-    XFillRectangle(dpy, c->title_win, DefaultGC(dpy, screen_num), xmin, y, 1, h);
-    XFillRectangle(dpy, c->title_win, DefaultGC(dpy, screen_num), xmax, y, 1, h);
-    XFillRectangle(dpy, c->title_win, DefaultGC(dpy, screen_num), xclose, y, 1, h);
-
-    /* minimize: a small dash */
-    XSetForeground(dpy, DefaultGC(dpy, screen_num), txt);
-    XFillRectangle(dpy, c->title_win, DefaultGC(dpy, screen_num),
-                   xmin + 8, y + h / 2, BLAZE_BTN_W - 16, 2);
-    /* maximize: a square */
-    XDrawRectangle(dpy, c->title_win, DefaultGC(dpy, screen_num),
-                   xmax + 7, y + 6, BLAZE_BTN_W - 14, h - 12);
-    /* close: an X */
-    XSetForeground(dpy, DefaultGC(dpy, screen_num), col_close_hover);
-    XDrawLine(dpy, c->title_win, DefaultGC(dpy, screen_num),
-              xclose + 8, y + 7, xclose + BLAZE_BTN_W - 8, y + h - 7);
-    XDrawLine(dpy, c->title_win, DefaultGC(dpy, screen_num),
-              xclose + BLAZE_BTN_W - 8, y + 7, xclose + 8, y + h - 7);
+    int xs[3] = {xmin, xmax, xclose};
+    for (int b = 0; b < 3; b++) {
+        DecoPix *d = &deco_btn[b][state];
+        if (d->pm != None) {
+            XSetClipOrigin(dpy, deco_icon_gc, xs[b], 0);
+            XSetClipMask(dpy, deco_icon_gc, d->mask);
+            XCopyArea(dpy, d->pm, c->title_win, deco_icon_gc,
+                      0, 0, d->w, d->h, xs[b], 0);
+            XSetClipMask(dpy, deco_icon_gc, None);
+        } else {
+            /* Fallback for a machine without the theme installed. */
+            XSetForeground(dpy, deco_icon_gc,
+                           b == 2 ? col_close_hover : col_border);
+            XFillRectangle(dpy, c->title_win, deco_icon_gc,
+                           xs[b] + 3, 5, BLAZE_BTN_W - 6, BLAZE_TITLE_H - 10);
+        }
+    }
     XFlush(dpy);
 }
 
@@ -606,7 +659,7 @@ static void handle_button(XButtonEvent *ev)
 
     if (ev->type == ButtonPress && ev->window == c->title_win) {
         int bw = c->w - 2 * BLAZE_BORDER;
-        int xclose = bw - BLAZE_BTN_W - 3;
+        int xclose = bw - BLAZE_BTN_W;
         int xmax = xclose - BLAZE_BTN_W;
         int xmin = xmax - BLAZE_BTN_W;
         int lx = ev->x;
@@ -876,6 +929,7 @@ int main(int argc, char **argv)
     cursor_default = XCreateFontCursor(dpy, XC_left_ptr);
     XDefineCursor(dpy, root, cursor_default);
 
+    load_decorations();
     setup_atoms();
     XSelectInput(dpy, root, SubstructureRedirectMask | SubstructureNotifyMask |
                             KeyPressMask | PropertyChangeMask);

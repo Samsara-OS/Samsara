@@ -9,9 +9,9 @@
 #include <X11/Xlib.h>
 #include <X11/Xft/Xft.h>
 
-#define BLAZE_TITLE_H   30      /* title bar height in pixels */
+#define BLAZE_TITLE_H   24      /* matches Greybird's xfwm4 title assets */
 #define BLAZE_BORDER    1       /* frame border */
-#define BLAZE_BTN_W     26      /* title button width */
+#define BLAZE_BTN_W     20      /* matches Greybird's xfwm4 button assets */
 #define BLAZE_DESKS     4
 
 /* Adwaita-inspired dark palette. */
