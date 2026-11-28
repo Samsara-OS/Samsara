@@ -14,12 +14,13 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Per-file size cap, so one bad writer cannot exhaust the heap.
 ///
-/// 64 MiB, not 32: the npkg cache ships in the ramfs, and the netbsd-curses
-/// package (seven program images in one .npkg) is over 50 MiB. A cap below
-/// that means a CD boot silently loses one package from its cache every
-/// boot -- which is exactly the kind of failure a cap exists to prevent
-/// loudly, so the cap sits above the largest thing the tree knowingly ships.
-const MAX_FILE: usize = 64 * 1024 * 1024;
+/// The bootfs module carries whole npkg archives in ramfs. A runtime bundle
+/// can be several hundred MiB (GVfs, GTK and their helpers), and a cap below
+/// that silently drops the package from the cache before npkg can seed it --
+/// which is exactly the kind of failure a cap exists to prevent loudly. The
+/// limit is now a guard against a runaway multi-gigabyte writer, not a bound
+/// on anything this tree ships.
+const MAX_FILE: usize = 512 * 1024 * 1024;
 
 struct RamFile {
     data: Spinlock<Vec<u8>>,
