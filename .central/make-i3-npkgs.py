@@ -36,12 +36,20 @@ SYS_TREES = [
     "usr/share/fonts",
     "usr/share/X11",
     "usr/share/fontconfig",
+    "usr/share/Thunar",
+    "usr/share/applications",
+    "usr/share/metainfo",
+    "usr/share/icons",
     "etc/fonts",
 ]
 
 DATA_FILES = [
     ("etc/i3/config", ROOT / "ports" / "i3" / "config"),
     ("usr/bin/dmenu_run", ROOT / "ports" / "dmenu" / "dmenu_run"),
+    # Interactive bash reads these, so st's shell shows the same prompt as
+    # getty's fbterm shell on every login, not just the first one.
+    ("root/.bashrc", ROOT / "ports" / "bash" / "bashrc"),
+    ("etc/bash.bashrc", ROOT / "ports" / "bash" / "bashrc"),
 ]
 
 SKIP_SUFFIXES = (".a", ".la", ".pc")
