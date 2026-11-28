@@ -10,3 +10,4 @@ pub use storage;
 pub use ext2;
 pub use ac97;
 pub use hda;
+pub use pm;

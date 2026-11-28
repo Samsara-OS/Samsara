@@ -14,6 +14,7 @@ members = [
     "drivers/audio-common",
     "drivers/ac97",
     "drivers/hda",
+    "drivers/pm",
 ]
 
 [profile.release]

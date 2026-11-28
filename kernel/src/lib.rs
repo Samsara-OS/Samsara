@@ -96,6 +96,7 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
 
     // ---- SMP ---------------------------------------------------------------
     smp::init(&boot_info);
+    pm::init(boot_info.rsdp);
 
     // ---- virtual filesystem ------------------------------------------------
     vfs::init(vfs::ramfs::new_root());

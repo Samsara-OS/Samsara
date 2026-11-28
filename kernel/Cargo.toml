@@ -28,6 +28,7 @@ driver-common = { path = "../drivers/driver-common" }
 audio-common = { path = "../drivers/audio-common" }
 ac97 = { path = "../drivers/ac97" }
 hda = { path = "../drivers/hda" }
+pm = { path = "../drivers/pm" }
 
 [features]
 default = []
