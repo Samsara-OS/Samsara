@@ -53,8 +53,8 @@ say "configuring"
     --enable-static --disable-shared --disable-autodetect \
     --disable-everything --disable-asm \
     --disable-doc --disable-debug --disable-ffmpeg --disable-ffplay \
-    --disable-ffprobe --disable-avdevice --disable-swresample \
-    --disable-swscale --disable-avfilter \
+    --disable-ffprobe --disable-avdevice \
+    --enable-avfilter --enable-swresample --enable-swscale \
     --disable-network --disable-iconv --disable-zlib --disable-bzlib \
     --disable-lzma --disable-sdl2 --disable-libxcb --disable-xlib \
     --disable-pthreads --disable-w32threads --disable-os2threads \
