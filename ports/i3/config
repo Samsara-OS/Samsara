@@ -16,6 +16,9 @@ set $ws4 4
 bindsym $mod+Return exec st
 bindsym $mod+d exec dmenu_run
 bindsym $mod+o exec thunar
+bindsym $mod+e exec feh /
+bindsym $mod+c exec xclock
+bindsym $mod+y exec xeyes
 
 # Window control
 bindsym $mod+Shift+q kill
