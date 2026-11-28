@@ -60,6 +60,18 @@ static int drag_x, drag_y, drag_ox, drag_oy, drag_ow, drag_oh;
 
 static int done;
 
+/* A window can disappear between the event that made us manage it and the
+ * requests that reparent it. Xlib's default handler exits the process on the
+ * first such error, which took the whole desktop down. Report and carry on:
+ * the next MapRequest or DestroyNotify will settle the window's fate. */
+static int ignore_x_error(Display *display, XErrorEvent *ev)
+{
+    (void)display;
+    fprintf(stderr, "blaze-wm: X error %d on request %d ignored\n",
+            ev->error_code, ev->request_code);
+    return 0;
+}
+
 static unsigned long color(const char *name)
 {
     XColor c;
@@ -383,9 +395,12 @@ static int is_dock_or_desktop(Window w)
 
 static void manage(Window w)
 {
-    if (find_client(w)) return;
+    if (find_client(w) || w == wm_check_win || w == root) return;
     XWindowAttributes attr;
     if (XGetWindowAttributes(dpy, w, &attr) == 0 || attr.override_redirect) return;
+    /* MapRequest is only delivered for direct children of the root, and the
+     * startup adoption walks the root's children, so top-level windows are
+     * already guaranteed here. The guards above keep our own windows out. */
 
     Client *c = calloc(1, sizeof(Client));
     if (!c) return;
@@ -398,6 +413,13 @@ static void manage(Window w)
     c->desk = current_desk;
 
     c->dock = is_dock_or_desktop(w);
+    if (c->dock) {
+        /* Docks are not decorated: a title bar here would push the panel
+         * below the bottom edge of the screen. */
+        c->w = attr.width;
+        c->h = attr.height;
+        c->save_w = c->w; c->save_h = c->h;
+    }
     Atom type; int fmt; unsigned long n, left; unsigned char *data = NULL;
     if (XGetWindowProperty(dpy, w, a_net_wm_desktop, 0, 1, False, XA_CARDINAL,
                            &type, &fmt, &n, &left, &data) == Success && data && n) {
@@ -406,31 +428,48 @@ static void manage(Window w)
         XFree(data);
     }
 
-    XSetWindowAttributes frameattr;
-    frameattr.background_pixel = col_frame;
-    frameattr.border_pixel = col_border;
-    frameattr.event_mask = SubstructureRedirectMask | SubstructureNotifyMask |
-                           ButtonPressMask | ButtonReleaseMask | ExposureMask |
-                           PointerMotionMask;
-    c->frame = XCreateWindow(dpy, root, c->x, c->y, c->w, c->h, 0,
-                             CopyFromParent, InputOutput, CopyFromParent,
-                             CWBackPixel | CWBorderPixel | CWEventMask, &frameattr);
-
-    c->title_win = XCreateWindow(dpy, c->frame, BLAZE_BORDER, BLAZE_BORDER,
-                                 c->w - 2 * BLAZE_BORDER, BLAZE_TITLE_H, 0,
+    if (c->dock) {
+        /* Keep the client where GTK put it (bottom of the screen) and just
+         * watch its properties. No frame, no reparent, no extra title. */
+        c->frame = w;
+        c->title_win = None;
+        c->draw = NULL;
+        XSelectInput(dpy, w, PropertyChangeMask | StructureNotifyMask);
+        XMapWindow(dpy, w);
+    } else {
+        XSetWindowAttributes frameattr;
+        frameattr.background_pixel = col_frame;
+        frameattr.border_pixel = col_border;
+        frameattr.event_mask = SubstructureRedirectMask | SubstructureNotifyMask |
+                               ButtonPressMask | ButtonReleaseMask | ExposureMask |
+                               PointerMotionMask;
+        c->frame = XCreateWindow(dpy, root, c->x, c->y, c->w, c->h, 0,
                                  CopyFromParent, InputOutput, CopyFromParent,
-                                 CWBackPixel | CWEventMask, &frameattr);
-    XSelectInput(dpy, c->title_win, ExposureMask | ButtonPressMask | ButtonReleaseMask);
-    c->draw = XftDrawCreate(dpy, c->title_win, DefaultVisual(dpy, screen_num),
-                            DefaultColormap(dpy, screen_num));
-
-    XAddToSaveSet(dpy, w);
-    XReparentWindow(dpy, w, c->frame, BLAZE_BORDER, BLAZE_BORDER + BLAZE_TITLE_H);
-    XResizeWindow(dpy, w, c->w - 2 * BLAZE_BORDER,
-                  c->h - BLAZE_BORDER - BLAZE_TITLE_H - BLAZE_BORDER);
-    XSelectInput(dpy, w, PropertyChangeMask | StructureNotifyMask);
-    XMapWindow(dpy, c->frame);
-    if (c->desk == current_desk || c->dock) XMapWindow(dpy, w);
+                                 CWBackPixel | CWBorderPixel | CWEventMask,
+                                 &frameattr);
+        c->title_win = XCreateWindow(dpy, c->frame, BLAZE_BORDER, BLAZE_BORDER,
+                                     c->w - 2 * BLAZE_BORDER, BLAZE_TITLE_H, 0,
+                                     CopyFromParent, InputOutput, CopyFromParent,
+                                     CWBackPixel | CWEventMask, &frameattr);
+        XSelectInput(dpy, c->title_win,
+                     ExposureMask | ButtonPressMask | ButtonReleaseMask);
+        c->draw = XftDrawCreate(dpy, c->title_win,
+                                DefaultVisual(dpy, screen_num),
+                                DefaultColormap(dpy, screen_num));
+        /* XCreateWindow leaves children unmapped. Without this the frame had
+         * a blank bar, no title or buttons, and no clicks to drag with. */
+        XMapWindow(dpy, c->title_win);
+        /* No XAddToSaveSet: ChangeSaveSet rejects windows that are already
+         * reparented or on their way out with BadMatch, which killed the WM.
+         * The save set is only a restart convenience, not a requirement. */
+        XReparentWindow(dpy, w, c->frame, BLAZE_BORDER,
+                        BLAZE_BORDER + BLAZE_TITLE_H);
+        XResizeWindow(dpy, w, c->w - 2 * BLAZE_BORDER,
+                      c->h - BLAZE_BORDER - BLAZE_TITLE_H - BLAZE_BORDER);
+        XSelectInput(dpy, w, PropertyChangeMask | StructureNotifyMask);
+        XMapWindow(dpy, c->frame);
+        if (c->desk == current_desk) XMapWindow(dpy, w);
+    }
 
     c->next = clients;
     clients = c;
@@ -454,8 +493,12 @@ static void unmanage(Client *c)
         if (*p == c) { *p = c->next; break; }
     }
     if (c->draw) XftDrawDestroy(c->draw);
-    XDestroyWindow(dpy, c->title_win);
-    XDestroyWindow(dpy, c->frame);
+    /* A dock's frame is its own client window; destroying it here would
+     * kill the panel rather than clean up a decoration. */
+    if (!c->dock) {
+        XDestroyWindow(dpy, c->title_win);
+        XDestroyWindow(dpy, c->frame);
+    }
     free(c->title);
     free(c);
     ewmh_update_lists();
@@ -807,6 +850,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "blaze-wm: cannot open display\n");
         return 1;
     }
+    XSetErrorHandler(ignore_x_error);
     screen_num = DefaultScreen(dpy);
     root = RootWindow(dpy, screen_num);
 
