@@ -1,63 +1,128 @@
 /* SPDX-License-Identifier: MIT
  * Copyright (C) 2026 Harsh Nikarsa
  *
- * Blaze Desktop panel theme, in the Adwaita dark idiom: near-black chrome,
- * a hairline border and one blue accent for the active window and workspace.
+ * Blaze Desktop panel theme, XFCE-inspired and built on Adwaita dark:
+ * a near-black strip, flat controls with one blue accent and no
+ * bevels. GTK 3 CSS uses lowercase type names (button, menu, ...), which
+ * is why the earlier GtkButton selectors had no effect.
  */
 
+@define-color blaze-bg #1d1d1d;
+@define-color blaze-fg #f6f5f4;
+@define-color blaze-dim #a8a8a8;
+@define-color blaze-panel #202020;
+@define-color blaze-raised #2d2d2d;
+@define-color blaze-hover #3a3a3a;
+@define-color blaze-accent #3584e4;
+@define-color blaze-accent-dark #1c71d8;
+@define-color blaze-line #3f3f3f;
+
 #blaze-panel {
-    background-color: rgba(24, 24, 24, 0.96);
-    border-top: 1px solid #3f3f3f;
-    padding: 3px 6px;
-    box-shadow: 0 -1px 4px rgba(0, 0, 0, 0.35);
+    background-color: @blaze-panel;
+    color: @blaze-fg;
+    border-top: 2px solid shade(@blaze-bg, 1.18);
+    padding: 2px 6px;
 }
 
-#blaze-panel GtkButton {
+/* Every control on the panel is flat: XFCE's panel buttons have no
+ * bevel and no gradient, only a subtle hover and an accent when active. */
+#blaze-panel button {
+    background-color: @blaze-raised;
     background-image: none;
-    background-color: transparent;
-    color: #f6f5f4;
-    border: 1px solid transparent;
-    border-radius: 4px;
-    padding: 3px 8px;
-    font: 11px sans-serif;
+    color: @blaze-fg;
+    border: 1px solid @blaze-line;
+    border-radius: 5px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+    padding: 3px 9px;
+    font: 11px "Sans";
+    min-height: 20px;
+    transition: background-color 90ms linear;
 }
 
-#blaze-panel GtkButton:hover {
-    background-color: #303030;
-    border-color: #454545;
+#blaze-panel button:hover {
+    background-color: @blaze-hover;
+    border-color: shade(@blaze-hover, 1.12);
 }
 
-#blaze-panel GtkButton:active,
-#blaze-panel .blaze-active-task {
-    background-color: #3584e4;
+#blaze-panel button:active,
+#blaze-panel button:checked {
+    background-color: @blaze-accent-dark;
+    border-color: @blaze-accent;
     color: #ffffff;
-    border-color: #1c71d8;
+}
+
+/* The active window's task button: blue, with a brighter top edge. */
+#blaze-panel .blaze-active-task {
+    background-color: @blaze-accent;
+    border-color: @blaze-accent-dark;
+    color: #ffffff;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
+}
+
+/* Workspace buttons: small, square and quiet until selected. */
+#blaze-panel .blaze-desk {
+    min-width: 26px;
+    min-height: 22px;
+    padding: 2px 0;
+    border-radius: 4px;
+    font: bold 11px "Monospace";
 }
 
 #blaze-panel .blaze-active-desk {
-    background-color: #1c71d8;
-    border-color: #62a0ea;
+    background-color: @blaze-accent-dark;
+    border-color: @blaze-accent;
+    color: #ffffff;
 }
 
-#blaze-panel GtkSeparator {
-    background-color: #3f3f3f;
-    margin: 4px 2px;
-    min-width: 1px;
+/* The menu launcher is the one control with a name of its own. */
+#blaze-menu-button {
+    background-color: shade(@blaze-panel, 1.16);
+    border-color: shade(@blaze-panel, 1.35);
+    font: bold 11px "Sans";
+    padding: 3px 11px;
 }
 
 #blaze-clock {
-    color: #f6f5f4;
-    font: bold 12px monospace;
-    padding: 0 4px;
+    color: @blaze-fg;
+    font: bold 11px "Monospace";
+    padding: 0 6px;
 }
 
+#blaze-panel separator {
+    background-color: @blaze-line;
+    min-width: 1px;
+    margin: 4px 2px;
+}
+
+/* Menus use the same dark surface as the panel, with a thin border and
+ * high-contrast items -- no white popups over a dark desktop. */
 .menu {
-    background-color: #242424;
-    color: #f6f5f4;
-    border: 1px solid #3f3f3f;
+    background-color: shade(@blaze-panel, 1.08);
+    color: @blaze-fg;
+    border: 1px solid @blaze-line;
+    border-radius: 4px;
+    padding: 3px;
 }
 
-.menu:checked,
-.menu:hover {
-    background-color: #3584e4;
+.menu menuitem {
+    color: @blaze-fg;
+    padding: 4px 10px;
+    border-radius: 3px;
+}
+
+.menu menuitem:hover,
+.menu menuitem:checked {
+    background-color: @blaze-accent;
+    color: #ffffff;
+}
+
+.menu separator {
+    background-color: @blaze-line;
+    margin: 3px 4px;
+}
+
+tooltip {
+    background-color: @blaze-panel;
+    color: @blaze-fg;
+    border: 1px solid @blaze-line;
 }

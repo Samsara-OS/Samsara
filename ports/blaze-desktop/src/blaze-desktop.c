@@ -18,6 +18,7 @@
 #include <cairo/cairo-xlib.h>
 
 #include <dirent.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +26,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 
 #define PANEL_H       42
 #define DESKTOPS      4
@@ -58,6 +60,8 @@ static int current_desk = -1;
 static Pixmap wall_pixmap;
 static char *wallpaper_path;          /* NULL means the drawn default */
 static GtkWidget *wall_default_item;
+static Window panel_xid;
+static int menu_attached;
 
 /* ------------------------------------------------------------------ */
 /* X11 helpers                                                         */
@@ -382,17 +386,40 @@ static char *strip_field_codes(const char *exec)
     return out;
 }
 
+/* Launch through fork/execvp rather than g_spawn_command_line_async. On this
+ * kernel a child forked from a process that has already initialised GObject
+ * inherited that state into the new image and GLib aborted while trying to
+ * register the fundamental types a second time. A plain exec leaves the
+ * child's C library state entirely fresh. */
 static void launch_command(GtkWidget *item, gpointer data)
 {
     const char *exec = (const char *)data;
     char *cmd = strip_field_codes(exec);
-    GError *err = NULL;
-    if (!g_spawn_command_line_async(cmd, &err)) {
-        g_printerr("blaze-desktop: cannot launch %s: %s\n", cmd,
-                   err ? err->message : "unknown error");
-        if (err) g_error_free(err);
+    char *argv[17];
+    int argc = 0;
+    char *p = cmd;
+
+    while (*p && argc < 16) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        argv[argc++] = p;
+        while (*p && *p != ' ' && *p != '\t') p++;
+        if (*p) *p++ = 0;
     }
-    g_free(cmd);
+    argv[argc] = NULL;
+
+    if (argc == 0) {
+        free(cmd);
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    if (pid < 0)
+        g_printerr("blaze-desktop: cannot launch %s\n", cmd);
+    free(cmd);
     (void)item;
 }
 
@@ -545,6 +572,15 @@ static gboolean poll_windows(gpointer data)
     Window active = read_active();
     long desk = root_cardinal(a_current_desk, 0);
 
+    /* Defensive: never offer the panel itself as a task, even if the WM
+     * adopted it before its dock type was published. */
+    if (panel_xid && list) {
+        int k = 0;
+        for (int i = 0; i < n; i++)
+            if (list[i] != panel_xid) list[k++] = list[i];
+        n = k;
+    }
+
     if (n != task_count) {
         changed = 1;
     } else if (list && task_wins) {
@@ -584,7 +620,10 @@ static gboolean tick_clock(gpointer data)
 
 static void show_app_menu(GtkWidget *button, gpointer data)
 {
-    gtk_menu_attach_to_widget(app_menu, button, NULL);
+    if (!menu_attached) {
+        gtk_menu_attach_to_widget(app_menu, button, NULL);
+        menu_attached = 1;
+    }
     gtk_menu_popup_at_widget(app_menu, button,
                              GDK_GRAVITY_SOUTH_WEST, GDK_GRAVITY_NORTH_WEST,
                              NULL);
@@ -618,6 +657,7 @@ static void set_panel_xprops(void)
     XChangeProperty(dpy, xw, partial, a_cardinal, 32, PropModeReplace,
                     (unsigned char *)strut, 12);
     XFlush(dpy);
+    panel_xid = xw;
 }
 
 static void build_panel(void)
@@ -648,6 +688,7 @@ static void build_panel(void)
     build_app_menu();
     menu_button = make_button("◆ Blaze", "Applications and wallpaper",
                               G_CALLBACK(show_app_menu), NULL);
+    gtk_widget_set_name(menu_button, "blaze-menu-button");
     gtk_box_pack_start(GTK_BOX(bar), menu_button, FALSE, FALSE, 4);
 
     GtkWidget *term = make_button("⌨ Terminal", "Open a terminal",
@@ -675,8 +716,10 @@ static void build_panel(void)
         GtkWidget *b = make_button(lbl, "Switch workspace",
                                    G_CALLBACK(on_pager_clicked),
                                    (gpointer)(uintptr_t)i);
+        gtk_style_context_add_class(gtk_widget_get_style_context(b),
+                                    "blaze-desk");
         gtk_widget_set_size_request(b, 26, 24);
-        gtk_box_pack_end(GTK_BOX(pager_box), b, FALSE, FALSE, 1);
+        gtk_box_pack_start(GTK_BOX(pager_box), b, FALSE, FALSE, 1);
     }
     gtk_box_pack_end(GTK_BOX(bar), pager_box, FALSE, FALSE, 2);
 
@@ -720,6 +763,9 @@ static void load_css(void)
 
 int main(int argc, char **argv)
 {
+    /* Launched children are not waited for; the kernel reaps them when the
+     * session ends, and ignoring SIGCHLD avoids a pile of zombies. */
+    signal(SIGCHLD, SIG_IGN);
     gtk_init(&argc, &argv);
 
     dpy = gdk_x11_display_get_xdisplay(gdk_display_get_default());
