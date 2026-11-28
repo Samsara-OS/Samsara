@@ -39,6 +39,7 @@ static Window root;
 
 static Atom a_client_list, a_active, a_current_desk, a_num_desks;
 static Atom a_net_name, a_wm_name, a_window_type, a_utf8, a_atom;
+static Atom a_net_icon;
 static Atom a_active_msg, a_current_msg, a_dock_type;
 static Atom a_cardinal, a_window, a_root_pmap, a_eset_pmap;
 
@@ -89,6 +90,19 @@ static void init_atoms(void)
     a_current_msg = XInternAtom(dpy, "_NET_CURRENT_DESKTOP", False);
     a_root_pmap = XInternAtom(dpy, "_XROOTPMAP_ID", False);
     a_eset_pmap = XInternAtom(dpy, "ESETROOT_PMAP_ID", False);
+    a_net_icon = XInternAtom(dpy, "_NET_WM_ICON", False);
+}
+
+/* Poll reads root properties that name windows which may have been destroyed
+ * a moment earlier. GDK's default X error handler exits the process on the
+ * resulting BadWindow; ignore just that error and keep the panel alive. */
+static int blaze_x_error(Display *display, XErrorEvent *ev)
+{
+    (void)display;
+    if (ev->error_code != BadWindow)
+        fprintf(stderr, "blaze-desktop: X error %d (request %d)\n",
+                ev->error_code, ev->request_code);
+    return 0;
 }
 
 static long root_cardinal(Atom atom, long fallback)
@@ -171,6 +185,47 @@ static char *window_title(Window w)
     return title;
 }
 
+/* Read _NET_WM_ICON (width, height, then ARGB words) so every task button
+ * shows the application's own icon rather than a name-based guess. */
+static GdkPixbuf *window_icon(Window w)
+{
+    Atom type;
+    int fmt;
+    unsigned long n, left;
+    unsigned char *data = NULL;
+    GdkPixbuf *pix = NULL;
+
+    if (XGetWindowProperty(dpy, w, a_net_icon, 0, 32 * 32 + 2, False,
+                           XA_CARDINAL, &type, &fmt, &n, &left, &data)
+            != Success || !data || n < 3) {
+        if (data) XFree(data);
+        return NULL;
+    }
+
+    unsigned long *words = (unsigned long *)data;
+    int width = (int)words[0], height = (int)words[1];
+    if (width > 0 && height > 0 && width <= 128 && height <= 128 &&
+        n >= (unsigned long)(width * height + 2)) {
+        pix = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, width, height);
+        if (pix) {
+            guchar *pixels = gdk_pixbuf_get_pixels(pix);
+            int rowstride = gdk_pixbuf_get_rowstride(pix);
+            for (int y = 0; y < height; y++) {
+                for (int x = 0; x < width; x++) {
+                    unsigned long argb = words[2 + y * width + x];
+                    guchar *dst = pixels + y * rowstride + x * 4;
+                    dst[0] = (argb >> 16) & 0xff;  /* R */
+                    dst[1] = (argb >> 8) & 0xff;   /* G */
+                    dst[2] = argb & 0xff;          /* B */
+                    dst[3] = (argb >> 24) & 0xff;  /* A */
+                }
+            }
+        }
+    }
+    XFree(data);
+    return pix;
+}
+
 /* Ask the WM to do something. The WM grabs SubstructureRedirect on the root,
  * so a ClientMessage sent there is delivered to it. EWMH names the window the
  * message is about in `window` and puts the request details in data.l. */
@@ -198,9 +253,9 @@ static void draw_default(cairo_t *cr, int w, int h)
     /* Drawn at runtime: the desktop always has a wallpaper even on a fresh
      * image with no image files installed. */
     cairo_pattern_t *g = cairo_pattern_create_linear(0, 0, w, h);
-    cairo_pattern_add_color_stop_rgb(g, 0.0, 0.06, 0.12, 0.20);
-    cairo_pattern_add_color_stop_rgb(g, 0.55, 0.04, 0.20, 0.28);
-    cairo_pattern_add_color_stop_rgb(g, 1.0, 0.02, 0.09, 0.14);
+    cairo_pattern_add_color_stop_rgb(g, 0.0, 0.96, 0.96, 0.95);
+    cairo_pattern_add_color_stop_rgb(g, 0.55, 0.90, 0.91, 0.89);
+    cairo_pattern_add_color_stop_rgb(g, 1.0, 0.84, 0.85, 0.84);
     cairo_set_source(cr, g);
     cairo_paint(cr);
     cairo_pattern_destroy(g);
@@ -210,7 +265,7 @@ static void draw_default(cairo_t *cr, int w, int h)
     cairo_rotate(cr, -0.5);
     int i;
     for (i = 0; i < 4; i++) {
-        cairo_set_source_rgba(cr, 0.35, 0.65, 0.85, 0.05 + i * 0.02);
+        cairo_set_source_rgba(cr, 0.45, 0.45, 0.45, 0.02 + i * 0.01);
         cairo_new_path(cr);
         cairo_move_to(cr, -w, i * 70);
         cairo_line_to(cr, w, i * 70 + 40);
@@ -224,11 +279,11 @@ static void draw_default(cairo_t *cr, int w, int h)
     cairo_select_font_face(cr, "sans", CAIRO_FONT_SLANT_NORMAL,
                            CAIRO_FONT_WEIGHT_BOLD);
     cairo_set_font_size(cr, 72);
-    cairo_set_source_rgba(cr, 1, 1, 1, 0.10);
+    cairo_set_source_rgba(cr, 0.35, 0.35, 0.35, 0.10);
     cairo_move_to(cr, w * 0.08, h * 0.52);
     cairo_show_text(cr, "BLAZE");
     cairo_set_font_size(cr, 20);
-    cairo_set_source_rgba(cr, 1, 1, 1, 0.14);
+    cairo_set_source_rgba(cr, 0.3, 0.3, 0.3, 0.18);
     cairo_move_to(cr, w * 0.08 + 4, h * 0.52 + 30);
     cairo_show_text(cr, "Samsara desktop");
 }
@@ -537,17 +592,24 @@ static void rebuild_tasklist(void)
         char *title = window_title(w);
         char label[192];
         snprintf(label, sizeof(label), "%s", title);
+        GdkPixbuf *pix = window_icon(w);
         const char *icon = "applications-system";
-        if (strstr(title, "st") || strstr(title, "bash")) icon = "utilities-terminal";
-        else if (strstr(title, "about")) icon = "help-about";
+        if (!pix) {
+            if (strstr(title, "st") || strstr(title, "bash")) icon = "utilities-terminal";
+            else if (strstr(title, "about")) icon = "help-about";
+        }
         GtkWidget *btn = icon_button(label, icon, title,
                                      G_CALLBACK(on_task_clicked),
                                      (gpointer)(uintptr_t)w);
+        if (pix) {
+            GtkWidget *img = gtk_image_new_from_pixbuf(pix);
+            gtk_image_set_pixel_size(GTK_IMAGE(img), 16);
+            gtk_button_set_image(GTK_BUTTON(btn), img);
+            g_object_unref(pix);
+        }
         if (w == active_win)
             gtk_style_context_add_class(gtk_widget_get_style_context(btn),
                                         "blaze-active-task");
-        g_signal_connect(btn, "clicked", G_CALLBACK(on_task_clicked),
-                         (gpointer)(uintptr_t)w);
         gtk_box_pack_start(GTK_BOX(task_box), btn, FALSE, FALSE, 2);
         gtk_widget_show(btn);
         task_buttons[task_buttons_n++] = btn;
@@ -692,6 +754,10 @@ static void set_panel_xprops(void)
 {
     GdkWindow *gwin = gtk_widget_get_window(panel_window);
     if (!gwin) return;
+    /* The panel is a permanent fixture, not a managed window. Making it
+     * override-redirect means the WM never frames it, never offers a title
+     * bar for it and cannot take it down with a normal window close. */
+    gdk_window_set_override_redirect(gwin, TRUE);
     Window xw = gdk_x11_window_get_xid(gwin);
 
     XChangeProperty(dpy, xw, a_window_type, XA_ATOM, 32, PropModeReplace,
@@ -826,6 +892,7 @@ int main(int argc, char **argv)
     gtk_init(&argc, &argv);
 
     dpy = gdk_x11_display_get_xdisplay(gdk_display_get_default());
+    XSetErrorHandler(blaze_x_error);
     screen_num = DefaultScreen(dpy);
     root = RootWindow(dpy, screen_num);
     init_atoms();
