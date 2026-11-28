@@ -11,6 +11,9 @@ members = [
     "drivers/pty",
     "drivers/storage",
     "drivers/ext2",
+    "drivers/audio-common",
+    "drivers/ac97",
+    "drivers/hda",
 ]
 
 [profile.release]
