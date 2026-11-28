@@ -126,6 +126,25 @@ port-xinit:
 	./ports/xinit/build.sh
 	@mkdir -p build && touch build/.xinit.stamp
 
+# about and st are also port-built programs that the desktop launches by
+# name. Without stamps here the image kept carrying whatever target/user-*
+# images an earlier build happened to leave behind.
+build/.about.stamp: $(wildcard ports/about/*) build/.mlibc.stamp
+	./ports/about/build.sh
+	@mkdir -p build && touch $@
+
+build/.st.stamp: $(wildcard ports/st/*) build/.mlibc.stamp
+	./ports/st/build.sh
+	@mkdir -p build && touch $@
+
+.PHONY: port-about port-st
+port-about:
+	./ports/about/build.sh
+	@mkdir -p build && touch build/.about.stamp
+port-st:
+	./ports/st/build.sh
+	@mkdir -p build && touch build/.st.stamp
+
 # Blaze Desktop and Blaze window manager are built from the sources in their
 # ports, not fetched: each script is idempotent and installs into the sysroot
 # and target/. The theme port comes last only because it reads the pinned GTK
@@ -140,7 +159,7 @@ blaze:
 # Blaze ports staged. Repack on every image build so edits to a launch script
 # or a theme asset cannot be hidden by stale .npkg files left in target/.
 .PHONY: blaze-npkgs
-blaze-npkgs: blaze
+blaze-npkgs: blaze user-bins
 	@python3 .central/make-blaze-npkgs.py
 
 # Xfce stays buildable, but its packages are no longer part of the image. The
@@ -328,7 +347,8 @@ C_PROGRAMS := target/user-init.elf target/user-getty.elf \
               target/user-eventfdtest.elf target/user-drmtest.elf \
               target/user-installer.elf \
               target/user-npkg.elf
-user-bins: $(PORT_STAMPS) build/.xinit.stamp $(C_PROGRAMS)
+user-bins: $(PORT_STAMPS) build/.xinit.stamp build/.about.stamp \
+           build/.st.stamp $(C_PROGRAMS)
 	cd NBD && CARGO_TARGET_DIR="$(CURDIR)/target/user" cargo build --release --target x86_64-unknown-none --examples --bins
 	@for b in $(USER_EXAMPLES); do cp \
 	    target/user/x86_64-unknown-none/release/examples/$$b target/user-$$b.elf; done

@@ -52,4 +52,11 @@ mkdir -p "$DATA/etc/gtk-3.0" "$DATA/usr/share/icons/hicolor"
 cp -f "$PORT/settings.ini" "$DATA/etc/gtk-3.0/settings.ini"
 cp -f "$PORT/hicolor-index.theme" "$DATA/usr/share/icons/hicolor/index.theme"
 
+# GTK aborts when it cannot resolve an icon and therefore falls back to
+# image-missing. Samsara has no full icon theme, so ship the fallback.
+python3 "$PORT/tools/gen-fallback-icon.py" \
+  "$SYSROOT/usr/share/icons/hicolor/48x48/apps"
+python3 "$PORT/tools/gen-fallback-icon.py" \
+  "$DATA/usr/share/icons/hicolor/48x48/apps"
+
 say "done"

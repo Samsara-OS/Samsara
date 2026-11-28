@@ -33,6 +33,10 @@ BINARIES = {
     "blaze-session": [
         ("usr/bin/Xfbdev", SYS / "usr/bin/Xfbdev"),
         ("usr/bin/xkbcomp", SYS / "usr/bin/xkbcomp"),
+        # The panel's Terminal launcher execs `st` by name. st installs into
+        # the sysroot rather than staging target/user-st.elf, so it has to
+        # come from here.
+        ("usr/bin/st", SYS / "usr/bin/st"),
         ("bin/xinit", TARGET / "user-xinit.elf"),
         ("bin/xrootblue", TARGET / "user-xrootblue.elf"),
         ("bin/blaze-start",
@@ -58,6 +62,11 @@ SYS_TREES = [
 # Everything the Blaze ports staged into target/blaze-data: the panel CSS,
 # .desktop launchers, wallpapers, the Adwaita theme and GTK settings.
 BLAZE_DATA = TARGET / "blaze-data"
+
+# A file from another in-tree port that a desktop program reads by path.
+DATA_FILES = [
+    ("usr/share/about/samsara.png", ROOT / "ports" / "about" / "samsara.png"),
+]
 
 # Files that are build inputs, never runtime data.
 SKIP_SUFFIXES = (".a", ".la", ".pc")
@@ -146,6 +155,10 @@ def main():
     for tree in SYS_TREES:
         add_tree(data, SYS, tree)
     add_tree(data, BLAZE_DATA, "")
+    for rel, path in DATA_FILES:
+        if not path.is_file():
+            die(f"missing data file {path}")
+        data.append((rel, path, 0o644))
     packages["blaze-data"] = data
 
     for name in sorted(packages):
