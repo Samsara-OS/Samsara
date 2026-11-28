@@ -1,0 +1,147 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 Harsh Nikarsa
+#
+# Meson cross file for building gtk3 against Samsara -- template.
+#
+# `@SAMSARA_LIBDIR@` is substituted by build.sh. The indirection is forced by meson:
+# a machine file accepts only strings, numbers, arrays and booleans, so neither
+# `getenv('SAMSARA_SYSROOT') + '/usr/lib'` nor the `/` operator is expressible.
+#
+# The method is the one ports/freetype/samsara.cross-file.in fixes for this
+# generation of ports. atk is one of the smallest consumers on it: the glib
+# stack only (the freetype/link-args story below is template-inherited and
+# deliberate policy, not this port's need).
+#
+# The link arguments are the interesting part.
+#
+# The last entry is the compiler's own arithmetic builtins archive
+# (compiler-rt `libclang_rt.builtins-x86_64.a`, resolved with
+# `-print-file-name` at build time because it moves with the version). mlibc
+# was built with `libgcc_dependency=false` (a recorded decision in
+# ports/mlibc), so nothing supplies the 128-bit division/truncation calls a
+# C compiler emits when code actually divides 128-bit ints -- the recorded
+# instance is cairo's wideint layer, and a consumer of the resulting library
+# inherits the need. The archive is freestanding-clean: its undefined
+# references are libc names mlibc provides (abort, free, fflush, logbl,
+# fmaxl...).
+
+[binaries]
+c = ['clang', '--target=x86_64-pc-samsara', '-ffreestanding', '-fno-stack-protector']
+cpp = ['clang++', '--target=x86_64-pc-samsara', '-ffreestanding', '-fno-stack-protector']
+ar = ['llvm-ar']
+ranlib = ['llvm-ranlib']
+strip = ['llvm-strip']
+# The glib tools a meson build executes at build time, named as host-machine
+# programs: cross files bind find_program lookups before PATH is consulted,
+# and these were otherwise resolving to the Samsara-ABI bins the glib port
+# installed into the sysroot -- mlibc-static binaries whose job is to run
+# on the OS, not as tooling on the build host (they die SIGILL there;
+# 8/8 runs of one of them). The hosts' own tools compile the same stable
+# resource/schema formats.
+glib-compile-resources = ['@SAMSARA_GLIB_COMPILE_RESOURCES@']
+glib-compile-schemas = ['@SAMSARA_GLIB_COMPILE_SCHEMAS@']
+# Declared because this is a cross build: meson will not use `pkg-config` for a
+# host-machine dependency unless the cross file names it, and reports "Pkg-config
+# for machine host machine not found" even when it is installed and on PATH.
+#
+# It is the WRAPPER, and not pkg-config itself, for a reason specific to this
+# generation of ports: meson's dependency probes query without `--static`,
+# and several .pc files carry what a static link needs in
+# `Requires.private`/`Libs.private` -- which without `--static` comes out as
+# an unresolvable archive list and fails features that should pass (the
+# recorded instance is cairo, where libxcb's Xau reference sank every
+# `cc.has_function` probe that named it). Every link in this tree is static,
+# so the static answer is the honest answer. See ports/cairo/README.md and
+# the header comment in ports/cairo/pkgconfig-static; this port carries its
+# own copy because each port is self-contained here.
+pkg-config = ['@SAMSARA_PKGCFG_STATIC@']
+
+[properties]
+needs_exe_wrapper = true
+sys_root = '@SAMSARA_SYSROOT@'
+
+[host_machine]
+system = 'samsara'
+cpu_family = 'x86_64'
+cpu = 'x86_64'
+endian = 'little'
+
+[built-in options]
+# `-nostdinc` is load-bearing, and it is here because its absence is silent rather
+# than loud.
+#
+# meson only puts the sysroot on the include path if a `pkg-config` dependency
+# contributes it. A package with no `.pc` dependency therefore gets no `-I` at all,
+# clang falls back to
+# its built-in search path, and `#include <stdio.h>` resolves to the *build host's*
+# glibc header. That compiles, right up until it does not:
+#
+#     /usr/include/bits/floatn.h:83:52: error: unsupported machine mode '__TC__'
+#     /usr/include/bits/floatn.h:97:9:  error: __float128 is not supported on this target
+#
+# and the failure names a header in the build host's glibc, in a project that has no
+# glibc and should never have seen one.
+#
+# `-nostdlibinc` is the same flag with the compiler's own headers left in place, and
+# it is the right one here for the reason below.
+#
+# # The compiler's include directory comes first, and that is not a preference
+#
+# There are two x86 intrinsics header sets on this system and they must not be
+# mixed: clang's own, under its resource directory, and the copy in
+# freestnd-c-hdrs. freestnd's is written for GCC. It declares
+#
+#     typedef int __m64 __attribute__ ((__vector_size__ (8), __may_alias__));
+#
+# and then reaches for builtins that only GCC has:
+#
+#     return (__m64) __builtin_ia32_vec_init_v2si (__i, 0);
+#
+# Under clang that builtin does not exist, so the call decays to a function call
+# returning `int`, and the cast becomes a conversion from `int` to a 2x32-bit
+# vector. Every MMX intrinsic fails the same way:
+#
+#     freestnd-c-hdrs/x86_64/include/mmintrin.h:79:10: error: invalid conversion
+#       between vector type '__m64' (vector of 2 'int' values) and integer type
+#       'int' of different size
+#
+# MMX is not optional to work around here: `<emmintrin.h>` includes
+# `<xmmintrin.h>` includes `<mmintrin.h>`, so SSE cannot be used without it.
+# It is reached through the SSE ones, so a package that does not use MMX can still
+# be compiled against freestnd's copy by including one SSE header.
+#
+# So the compiler's own intrinsics headers are named first, ahead of the sysroot and
+# freestnd. That is not free of consequences -- `stddef.h`, `stdarg.h`, `limits.h`,
+# `float.h` and `stdint.h` also resolve to the compiler's copies rather than
+# freestnd's -- so it is the arrangement that has to be *verified* rather than
+# assumed, and the fact that it is verified is recorded on the port: a rasteriser
+# that compiles is not a rasteriser that computes.
+#
+# The path comes from `clang -print-resource-dir` at build time rather than being
+# written down, because it moves with the compiler version and a stale one is a
+# missing-header error about a directory nobody can see from here.
+#
+# `-I` and not `-isystem`, which is load-bearing in the other direction. meson drops
+# an `-isystem` argument that names a directory the compiler already searches
+# implicitly -- and without `-nostdlibinc` that is exactly what the resource
+# directory is. So the setting is silently discarded at configure time, the compile
+# line comes out with one fewer `-isystem` than the cross file asked for, and the
+# only symptom is freestnd's `mmintrin.h` failing again. `-I` is a user include
+# directory: meson keeps it, and it is searched before every `-isystem`, which is
+# the order wanted here.
+#
+# Joined to its path in one list entry. As two entries -- `'-I', path` -- meson
+# writes them to the command line as two arguments, the path becomes a bare operand,
+# and the compiler sees `-I` with nothing after it. That does not fail loudly at
+# configure time: every one of meson's checks comes back NO (usable `unistd.h`:
+# NO, size of `long`: -1, `__thread` compiles: NO) and the build carries on to
+# produce a library with every optional feature quietly absent. `-Ipath` is one
+# argument and cannot be split.
+c_args = ['-nostdlibinc', '-I@SAMSARA_CLANG_INCLUDE@', '-isystem', '@SAMSARA_SYSROOT@/usr/include', '-isystem', '@SAMSARA_FREESTND@', '-isystem', '@SAMSARA_PORT_INCLUDE@', '-D_GNU_SOURCE']
+cpp_args = ['-nostdlibinc', '-I@SAMSARA_CLANG_INCLUDE@', '-isystem', '@SAMSARA_SYSROOT@/usr/include', '-isystem', '@SAMSARA_FREESTND@', '-isystem', '@SAMSARA_PORT_INCLUDE@', '-D_GNU_SOURCE']
+# `-fPIC` because every program in this tree links `-static-pie`, and a static-PIE
+# link requires every object it pulls in to be position independent. meson adds it
+# for a static library when `b_staticpic` is on; naming it here means the setting is
+# visible rather than implicit in a meson version.
+c_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-fPIC', '-Wl,--defsym=syscall=__do_syscall4', '-Wl,--build-id=none', '@SAMSARA_LIBDIR@/libX11-xcb.a', '@SAMSARA_LIBDIR@/crt1.o', '@SAMSARA_LIBDIR@/libc.a', '@SAMSARA_CLANG_RTLIB@']
+cpp_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-fPIC', '-Wl,--defsym=syscall=__do_syscall4', '-Wl,--build-id=none', '@SAMSARA_LIBDIR@/libX11-xcb.a', '@SAMSARA_LIBDIR@/crt1.o', '@SAMSARA_LIBDIR@/libc.a', '@SAMSARA_CLANG_RTLIB@']

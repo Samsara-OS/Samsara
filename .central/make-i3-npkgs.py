@@ -32,6 +32,7 @@ BINARIES = [
     ("usr/bin/xkbcomp", SYS / "usr/bin/xkbcomp"),
     ("usr/bin/st", SYS / "usr/bin/st"),
     ("usr/bin/dbus-daemon", SYS / "usr/bin/dbus-daemon"),
+    ("bin/mpv", TARGET / "user-mpv.elf"),
     ("bin/xinit", TARGET / "user-xinit.elf"),
     ("bin/xrootblue", TARGET / "user-xrootblue.elf"),
 ]

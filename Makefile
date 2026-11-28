@@ -147,7 +147,10 @@ port-st:
 
 # i3 is a fetched, pinned upstream window manager. Its build script stages
 # target/user-i3.elf; the runtime package set below carries the X server and
-# the data programs read at boot.
+# the data programs read at boot. mpv and its dependencies follow: ffmpeg and
+# alsa-lib above are shared with the rest of the desktop, while libass,
+# libplacebo and the two X11 libraries exist only for the player. mpv stages
+# target/user-mpv.elf and is packed as /bin/mpv by the runtime packer.
 .PHONY: i3
 i3:
 	./ports/ffmpeg/build.sh
@@ -160,6 +163,11 @@ i3:
 	./ports/dmenu/build.sh
 	./ports/thunar/build.sh
 	./ports/i3/build.sh
+	./ports/libass/build.sh
+	./ports/libplacebo/build.sh
+	./ports/libxscrnsaver/build.sh
+	./ports/libxpresent/build.sh
+	./ports/mpv/build.sh
 
 .PHONY: i3-npkgs
 i3-npkgs: i3 user-bins
