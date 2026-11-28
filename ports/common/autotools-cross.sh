@@ -81,6 +81,10 @@ else
   fi
 fi
 
+if [ -n "${POST_CHECKOUT:-}" ]; then
+  ( cd "$SRC" && eval "$POST_CHECKOUT" ) || die "post-checkout patch failed"
+fi
+
 if [ ! -x "$SRC/configure" ] || [ "${FORCE_AUTORECONF:-0}" = 1 ]; then
   say "bootstrapping"
   [ "${FORCE_AUTORECONF:-0}" = 1 ] && ( cd "$SRC" && libtoolize -f -c ) >/dev/null 2>&1 || true
@@ -95,7 +99,7 @@ fi
 rm -rf "$BUILD/_build"
 mkdir -p "$BUILD/_build"
 
-CFLAGS="-g0 -O2 -ffreestanding -fno-stack-protector -fPIC"
+CFLAGS="-g0 -O2 -ffreestanding -fno-stack-protector -fPIC ${EXTRA_CFLAGS:-}"
 CPPFLAGS="-nostdinc -isystem $USR/include -isystem $FREESTND ${EXTRA_CPPFLAGS:-}"
 LDFLAGS="-nostdlib -fuse-ld=lld -Wl,--defsym=syscall=__do_syscall4 \
 -Wl,--build-id=none $LIBC/crt1.o $LIBC/libc.a"
