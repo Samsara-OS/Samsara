@@ -1412,26 +1412,37 @@ fn sys_poll(fds: u64, nfds: u64, timeout_ms: u64, _a4: u64, _a5: u64, _a6: u64) 
     }
 
     let sz = n * core::mem::size_of::<PollFd>();
-    let mem = match unsafe { user_bytes(fds, sz as u64) } {
-        Some(m) => m,
-        None => return crate::abi::errno::EINVAL,
-    };
-
-    // kernel-side snapshot; revents zeroed so nothing stale leaks out.
-    let mut polls: alloc::vec::Vec<PollFd> = alloc::vec::Vec::with_capacity(n);
     let pfsize = core::mem::size_of::<PollFd>();
-    for i in 0..n {
-        let off = i * pfsize;
-        polls.push(PollFd {
-            fd: i32::from_ne_bytes([mem[off], mem[off + 1], mem[off + 2], mem[off + 3]]),
-            events: u16::from_ne_bytes([mem[off + 4], mem[off + 5]]),
-            revents: 0,
-        });
+
+    // Copy the request into kernel memory first.  Never hold a `user_bytes`
+    // slice across `wait_on_polls`: that call parks the task, and while it is
+    // parked the address space can be replaced (exec, munmap, a dying worker
+    // thread).  Writing `revents` through the old slice would then fault from
+    // ring 0 and panic the kernel.
+    let mut polls: alloc::vec::Vec<PollFd> = alloc::vec::Vec::with_capacity(n);
+    {
+        let mem = match unsafe { user_bytes(fds, sz as u64) } {
+            Some(m) => m,
+            None => return crate::abi::errno::EINVAL,
+        };
+        for i in 0..n {
+            let off = i * pfsize;
+            polls.push(PollFd {
+                fd: i32::from_ne_bytes([mem[off], mem[off + 1], mem[off + 2], mem[off + 3]]),
+                events: u16::from_ne_bytes([mem[off + 4], mem[off + 5]]),
+                revents: 0,
+            });
+        }
     }
 
     let ret = wait_on_polls(task, &mut polls, tmo);
 
-    // write revents back before returning, so a non-zero return implies populated revents.
+    // Re-translate after the wait.  If the buffer is gone, the caller is
+    // going away too: report EFAULT instead of faulting in kernel mode.
+    let mem = match unsafe { user_bytes(fds, sz as u64) } {
+        Some(m) => m,
+        None => return crate::abi::errno::EFAULT,
+    };
     for (i, p) in polls.iter().enumerate() {
         let off = i * pfsize + 6;
         mem[off..off + 2].copy_from_slice(&p.revents.to_ne_bytes());
@@ -2766,7 +2777,8 @@ fn sys_execve(path: u64, path_len: u64, argv: u64, envp: u64, _a5: u64, _a6: u64
     }
 }
 
-fn sys_waitpid(pid: u64, status_ptr: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+fn sys_waitpid(pid: u64, status_ptr: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    const WNOHANG: u64 = 1;
     loop {
         // a deliverable signal interrupts (or restarts) the wait.
         if crate::sig::deliverable_now() {
@@ -2776,16 +2788,24 @@ fn sys_waitpid(pid: u64, status_ptr: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64
                 return errno::EINTR;
             }
         }
-        match crate::task::sched::waitpid(pid as usize) {
+        let no_hang = flags & WNOHANG != 0;
+        match crate::task::sched::waitpid(pid as usize, no_hang) {
             crate::task::sched::WaitResult::Reaped(child, status) => {
-                let bytes = match unsafe { user_bytes(status_ptr, 8) } {
-                    Some(b) => b,
-                    None => return errno::EINVAL,
-                };
-                bytes[..4].copy_from_slice(&(status).to_le_bytes());
+                if status_ptr != 0 {
+                    let bytes = match unsafe { user_bytes(status_ptr, 4) } {
+                        Some(b) => b,
+                        None => return errno::EFAULT,
+                    };
+                    bytes.copy_from_slice(&status.to_le_bytes());
+                }
                 // the reaped pid rides in the return register.
                 return child.0 as i64;
             }
+            // WNOHANG: report "child still running" without parking. libev's
+            // child watcher and D-Bus's activation babysitter poll this way;
+            // parking first leaves the caller blocked forever even though the
+            // syscall returned 0.
+            crate::task::sched::WaitResult::StillRunning => return 0,
             // blocked, then the child died: retry to reap.
             crate::task::sched::WaitResult::Wait => continue,
             crate::task::sched::WaitResult::Err(e) => return e,
@@ -4049,7 +4069,11 @@ fn sys_irq_unbind(irq: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) ->
 fn sys_map_anon(frames: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     match crate::memory::user_map::map_anon(frames as usize) {
         Some(va) => va as i64,
-        None => errno::ENOSYS,
+        // The map is implemented; a failure here means the allocator is out
+        // of frames, not that this syscall is missing. Reporting ENOSYS made
+        // mlibc's PrepareStack hand ENOSYS back to pthread_create, so GLib
+        // diagnosed a resourcing a thread as "Operation not implemented".
+        None => errno::ENOMEM,
     }
 }
 

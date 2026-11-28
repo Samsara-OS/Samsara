@@ -1081,6 +1081,20 @@ fn as_root_of(pid: usize) -> Option<usize> {
         .and_then(|t| t.as_root)
 }
 
+/// How many live tasks still use this address space.  Threads created with
+/// CLONE_VM share their parent's root, so the last task to leave decides when
+/// the page tables may be freed.  Freeing earlier leaves a still-scheduled
+/// thread walking page tables whose frames have gone back to the PMM -- which
+/// shows up as a #GP in `user_bytes` rather than as a neat fault in the thread.
+pub fn count_users_of_root(root: usize) -> usize {
+    SCHED
+        .lock()
+        .tasks
+        .values()
+        .filter(|t| t.as_root == Some(root))
+        .count()
+}
+
 /// terminate task pid with status, from another task.
 pub fn terminate(pid: usize, status: i32) {
     let id = TaskId(pid);
@@ -1368,12 +1382,15 @@ pub fn exit_current(status: i32) -> ! {
         crate::sig::drop_state(cur);
     }
 
-    // tear down the user address space; deferred because this process is
-    // still running in it.
+    // Tear down the user address space only when this is the last live task
+    // using it.  CLONE_VM threads share the root, and a still-scheduled thread
+    // must keep its page tables: freeing them here makes the next syscall's
+    // user-buffer check walk freed frames and fault in ring 0.
     if !is_thread(cur) {
         if let Some(root) = as_root_of(cur) {
-            // this cpu, and possibly a sibling thread's, is still walking it.
-            crate::memory::user_map::destroy_user_as_deferred_root(root);
+            if count_users_of_root(root) <= 1 {
+                crate::memory::user_map::destroy_user_as_deferred_root(root);
+            }
         }
     }
 
@@ -1597,11 +1614,15 @@ pub enum WaitResult {
     Reaped(TaskId, i32),
     /// live child; caller blocked, will retry after a wake.
     Wait,
+    /// WNOHANG: a live child exists but the caller must not be parked.
+    StillRunning,
     Err(i64),
 }
 
-/// reap cpid when it exits, or block the caller until then.
-pub fn waitpid(cpid: usize) -> WaitResult {
+/// reap cpid when it exits, or block the caller until then. WNOHANG must be
+/// handled here, before the caller is marked Blocked: parking first and
+/// returning 0 afterwards leaves the task blocked with no wake pending.
+pub fn waitpid(cpid: usize, no_hang: bool) -> WaitResult {
     let cur = current_raw();
     if cur == SCHEDULER_ID {
         return WaitResult::Err(crate::abi::errno::EPERM);
@@ -1659,6 +1680,10 @@ pub fn waitpid(cpid: usize) -> WaitResult {
     let Some(child) = child else {
         return WaitResult::Err(crate::abi::errno::ECHILD);
     };
+    // A live child with WNOHANG is answered immediately; never park.
+    if no_hang {
+        return WaitResult::StillRunning;
+    }
     let parked_on = if any_child { TaskId(usize::MAX) } else { child };
     g.tasks.get_mut(&self_id).expect("unknown task").state = State::Blocked;
     // a task can have only one active wait entry.
