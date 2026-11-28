@@ -356,8 +356,13 @@ int main(int argc, char** argv) {
 
         if (i3_session) {
             say("starting i3");
-            /* i3 is a static ELF image, so it can be exec'd directly. */
-            client_pid = spawn((char* const[]){ (char*)session_path, NULL });
+            /* i3 is a static ELF image. Name the config explicitly: the
+             * session has no HOME/XDG variables, so i3 would otherwise
+             * start with its empty built-in config. */
+            client_pid = spawn((char* const[]){ (char*)session_path,
+                                                (char*)"-c",
+                                                (char*)"/etc/i3/config",
+                                                NULL });
             if (client_pid < 0) {
                 teardown();
                 return 1;

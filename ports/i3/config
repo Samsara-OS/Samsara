@@ -36,3 +36,21 @@ bindsym $mod+f fullscreen toggle
 
 focus_follows_mouse no
 workspace_auto_back_and_forth yes
+
+# The bar makes the session visible immediately: workspace buttons on the
+# bottom edge, with no status command (i3status is not ported).
+bar {
+    i3bar_command /bin/i3bar
+    position bottom
+    font pango:Sans 10
+    colors {
+        background #1b1b1b
+        statusline #eeeeee
+        focused_workspace  #555555 #555555 #ffffff
+        active_workspace   #333333 #333333 #eeeeee
+        inactive_workspace #1b1b1b #1b1b1b #888888
+    }
+}
+
+# Make the session visibly usable as soon as it starts.
+exec st
