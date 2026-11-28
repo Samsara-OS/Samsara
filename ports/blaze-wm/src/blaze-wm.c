@@ -325,7 +325,7 @@ static DecoPix load_xpm(const char *name)
     DecoPix d = {None, None, 0, 0};
     char path[256];
     XpmAttributes attr;
-    snprintf(path, sizeof(path), "/usr/share/themes/Greybird/xfwm4/%s.xpm", name);
+    snprintf(path, sizeof(path), "/usr/share/themes/Greybird-dark/xfwm4/%s.xpm", name);
     memset(&attr, 0, sizeof(attr));
     attr.valuemask = 0;
     if (XpmReadFileToPixmap(dpy, root, path, &d.pm, &d.mask, &attr) == Success) {

@@ -28,7 +28,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 
-#define PANEL_H       42
+#define PANEL_H       34
 #define DESKTOPS      4
 #define WALL_DIR      "/usr/share/backgrounds/blaze"
 #define PREF_REL      ".config/blaze/wallpaper"
@@ -253,9 +253,9 @@ static void draw_default(cairo_t *cr, int w, int h)
     /* Drawn at runtime: the desktop always has a wallpaper even on a fresh
      * image with no image files installed. */
     cairo_pattern_t *g = cairo_pattern_create_linear(0, 0, w, h);
-    cairo_pattern_add_color_stop_rgb(g, 0.0, 0.96, 0.96, 0.95);
-    cairo_pattern_add_color_stop_rgb(g, 0.55, 0.90, 0.91, 0.89);
-    cairo_pattern_add_color_stop_rgb(g, 1.0, 0.84, 0.85, 0.84);
+    cairo_pattern_add_color_stop_rgb(g, 0.0, 0.14, 0.14, 0.14);
+    cairo_pattern_add_color_stop_rgb(g, 0.55, 0.10, 0.10, 0.10);
+    cairo_pattern_add_color_stop_rgb(g, 1.0, 0.06, 0.06, 0.06);
     cairo_set_source(cr, g);
     cairo_paint(cr);
     cairo_pattern_destroy(g);
@@ -265,7 +265,7 @@ static void draw_default(cairo_t *cr, int w, int h)
     cairo_rotate(cr, -0.5);
     int i;
     for (i = 0; i < 4; i++) {
-        cairo_set_source_rgba(cr, 0.45, 0.45, 0.45, 0.02 + i * 0.01);
+        cairo_set_source_rgba(cr, 0.65, 0.65, 0.65, 0.03 + i * 0.01);
         cairo_new_path(cr);
         cairo_move_to(cr, -w, i * 70);
         cairo_line_to(cr, w, i * 70 + 40);
@@ -279,11 +279,11 @@ static void draw_default(cairo_t *cr, int w, int h)
     cairo_select_font_face(cr, "sans", CAIRO_FONT_SLANT_NORMAL,
                            CAIRO_FONT_WEIGHT_BOLD);
     cairo_set_font_size(cr, 72);
-    cairo_set_source_rgba(cr, 0.35, 0.35, 0.35, 0.10);
+    cairo_set_source_rgba(cr, 0.75, 0.75, 0.75, 0.10);
     cairo_move_to(cr, w * 0.08, h * 0.52);
     cairo_show_text(cr, "BLAZE");
     cairo_set_font_size(cr, 20);
-    cairo_set_source_rgba(cr, 0.3, 0.3, 0.3, 0.18);
+    cairo_set_source_rgba(cr, 0.7, 0.7, 0.7, 0.18);
     cairo_move_to(cr, w * 0.08 + 4, h * 0.52 + 30);
     cairo_show_text(cr, "Samsara desktop");
 }
@@ -712,6 +712,48 @@ static GtkWidget *make_button(const char *label, const char *tip,
     return b;
 }
 
+
+/* Load an icon by path. GTK's themed icon lookup returned nothing on this
+ * image even though the icon files are installed, so search the installed
+ * Adwaita PNG tree directly. This is still a real icon theme -- just read
+ * without the icon-theme cache. */
+static GdkPixbuf *load_icon(const char *name, int size)
+{
+    static const int sizes[] = {16, 22, 24, 32, 48};
+    static const char *contexts[] = {
+        "apps", "legacy", "actions", "places", "status", "devices",
+        "mimetypes", "categories", NULL
+    };
+    if (!name || !*name) return NULL;
+    for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        for (int c = 0; contexts[c]; c++) {
+            char path[256];
+            snprintf(path, sizeof(path),
+                     "/usr/share/icons/Adwaita/%dx%d/%s/%s.png",
+                     sizes[i], sizes[i], contexts[c], name);
+            if (g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
+                GdkPixbuf *pix = gdk_pixbuf_new_from_file_at_size(path, size, size, NULL);
+                if (pix) return pix;
+            }
+        }
+    }
+    return NULL;
+}
+
+static GtkWidget *icon_image(const char *name, int size)
+{
+    GdkPixbuf *pix = load_icon(name, size);
+    if (pix) {
+        GtkWidget *img = gtk_image_new_from_pixbuf(pix);
+        g_object_unref(pix);
+        return img;
+    }
+    GtkWidget *img = gtk_image_new_from_icon_name(name ? name : "image-missing",
+                                                  GTK_ICON_SIZE_MENU);
+    gtk_image_set_pixel_size(GTK_IMAGE(img), size);
+    return img;
+}
+
 /* XFCE-style panel button: a real icon from the installed icon theme next
  * to a short label, never a glyph standing in for one. */
 static GtkWidget *icon_button(const char *label, const char *icon,
@@ -720,12 +762,8 @@ static GtkWidget *icon_button(const char *label, const char *icon,
     GtkWidget *b = gtk_button_new_with_label(label ? label : "");
     gtk_widget_set_can_focus(b, FALSE);
     if (icon && *icon) {
-        GtkWidget *img = gtk_image_new_from_icon_name(icon,
-                                                      GTK_ICON_SIZE_SMALL_TOOLBAR);
-        gtk_image_set_pixel_size(GTK_IMAGE(img), 16);
-        gtk_button_set_image(GTK_BUTTON(b), img);
+        gtk_button_set_image(GTK_BUTTON(b), icon_image(icon, 16));
         gtk_button_set_image_position(GTK_BUTTON(b), GTK_POS_LEFT);
-        gtk_button_set_relief(GTK_BUTTON(b), GTK_RELIEF_NONE);
     }
     if (tip) gtk_widget_set_tooltip_text(b, tip);
     if (cb) g_signal_connect(b, "clicked", cb, data);
@@ -737,12 +775,8 @@ static GtkWidget *menu_item(const char *label, const char *icon)
 {
     GtkWidget *item = gtk_menu_item_new();
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    if (icon && *icon) {
-        GtkWidget *img = gtk_image_new_from_icon_name(icon,
-                                                      GTK_ICON_SIZE_MENU);
-        gtk_image_set_pixel_size(GTK_IMAGE(img), 16);
-        gtk_box_pack_start(GTK_BOX(box), img, FALSE, FALSE, 0);
-    }
+    if (icon && *icon)
+        gtk_box_pack_start(GTK_BOX(box), icon_image(icon, 16), FALSE, FALSE, 0);
     GtkWidget *lbl = gtk_label_new(label);
     gtk_widget_set_halign(lbl, GTK_ALIGN_START);
     gtk_box_pack_start(GTK_BOX(box), lbl, TRUE, TRUE, 0);
