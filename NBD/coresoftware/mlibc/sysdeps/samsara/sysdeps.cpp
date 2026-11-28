@@ -1247,6 +1247,20 @@ int Sysdeps<Fdatasync>::operator()(int fd) {
 
 // --- directories ---------------------------------------------------------
 
+struct DirHandle {
+    char path[256];
+    bool loaded;
+    char *entries;
+    size_t entries_len;
+    size_t cursor;
+};
+
+// A pointer masquerading as an int handle breaks once the heap passes 2 GiB:
+// the sign-extended int becomes a kernel address. Use small table indices.
+constexpr int kMaxDirHandles = 256;
+static DirHandle *dir_handles[kMaxDirHandles];
+static int next_dir_handle = 1;
+
 int Sysdeps<OpenDir>::operator()(const char *path, int *handle) {
 	// There is no directory descriptor in the ABI: the kernel's READDIR takes a
 	// path and returns every name in one call. The "handle" is therefore a
@@ -1279,13 +1293,6 @@ int Sysdeps<OpenDir>::operator()(const char *path, int *handle) {
 		return ENOTDIR;
 	}
 
-	struct DirHandle {
-		char path[256];
-		bool loaded;
-		char *entries;
-		size_t entries_len;
-		size_t cursor;
-	};
 	auto dh = static_cast<DirHandle *>(malloc(sizeof(DirHandle)));
 	if (!dh) {
 		return ENOMEM;
@@ -1300,22 +1307,25 @@ int Sysdeps<OpenDir>::operator()(const char *path, int *handle) {
 	dh->entries = nullptr;
 	dh->entries_len = 0;
 	dh->cursor = 0;
-	*handle = (int)(intptr_t)dh;
+	if (next_dir_handle >= kMaxDirHandles)
+		next_dir_handle = 1;
+	while (dir_handles[next_dir_handle] && next_dir_handle < kMaxDirHandles - 1)
+		next_dir_handle++;
+	if (dir_handles[next_dir_handle]) {
+		free(dh);
+		return EMFILE;
+	}
+	dir_handles[next_dir_handle] = dh;
+	*handle = next_dir_handle++;
 	return 0;
 }
 
 int Sysdeps<ReadEntries>::operator()(int handle, void *buffer, size_t max_size, size_t *bytes_read) {
-	struct DirHandle {
-		char path[256];
-		bool loaded;
-		char *entries;
-		size_t entries_len;
-		size_t cursor;
-	};
-	auto dh = reinterpret_cast<DirHandle *>(handle);
-	if (!dh) {
+	if (handle <= 0 || handle >= kMaxDirHandles)
 		return EBADF;
-	}
+	auto dh = dir_handles[handle];
+	if (!dh)
+		return EBADF;
 
 	if (!dh->loaded) {
 		auto need = syscall(SYSCALL_READDIR, (long)dh->path,
