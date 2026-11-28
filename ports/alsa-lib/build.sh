@@ -14,3 +14,6 @@ EXTRA_CONFIG="--disable-python --disable-python2 --disable-resmgr \
 --disable-aload --without-libdl --disable-mixer-modules \
 --disable-mixer-pymods --disable-old-symbols --disable-ucm --disable-topology"
 . "$(dirname "$0")/../common/autotools-cross.sh"
+
+mkdir -p "$SYSROOT/usr/include/sys"
+cp -f "$(dirname "$0")/include/sys/endian.h" "$SYSROOT/usr/include/sys/endian.h"
