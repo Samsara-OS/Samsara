@@ -520,19 +520,27 @@ static void handle_key(XKeyEvent *ev)
     case XK_Escape: cycle_windows(); break;
     case XK_F7:
     case XK_space:
-        if (active_client) {
-            drag_client = active_client; drag_mode = 1;
-            XGrabPointer(dpy, root, False, ButtonMotionMask | ButtonReleaseMask,
-                         GrabModeAsync, GrabModeAsync, None, cursor_move, CurrentTime);
+    case XK_F8: {
+        Client *c = active_client;
+        if (!c) break;
+        /* Initialise the same state the title-bar drag uses. Without this
+         * the first MotionNotify applies a delta against stale coordinates
+         * and the window jumps to an unrelated position. */
+        {
+            Window win;
+            int rx, ry, wx, wy;
+            unsigned int mask;
+            XQueryPointer(dpy, root, &win, &win, &rx, &ry, &wx, &wy, &mask);
+            drag_x = rx; drag_y = ry;
         }
+        drag_ox = c->x; drag_oy = c->y;
+        drag_ow = c->w; drag_oh = c->h;
+        drag_client = c;
+        drag_mode = (ks == XK_F8) ? 2 : 1;
+        XGrabPointer(dpy, root, False, ButtonMotionMask | ButtonReleaseMask,
+                     GrabModeAsync, GrabModeAsync, None, cursor_move, CurrentTime);
         break;
-    case XK_F8:
-        if (active_client) {
-            drag_client = active_client; drag_mode = 2;
-            XGrabPointer(dpy, root, False, ButtonMotionMask | ButtonReleaseMask,
-                         GrabModeAsync, GrabModeAsync, None, cursor_move, CurrentTime);
-        }
-        break;
+    }
     default: break;
     }
 }
