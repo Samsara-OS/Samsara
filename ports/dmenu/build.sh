@@ -42,6 +42,7 @@ if [ "$(git -C "$SRC" rev-parse HEAD)" != "$COMMIT" ]; then
 fi
 
 cp -f "$SRC/config.def.h" "$SRC/config.h"
+python3 "$PORT/tools/patch-no-xim.py" "$SRC/dmenu.c" || die "XIM patch failed"
 
 export PKG_CONFIG_LIBDIR="$USR/share/pkgconfig:$LIBC/pkgconfig"
 export PKG_CONFIG_SYSROOT_DIR="$SYSROOT"
