@@ -14,15 +14,15 @@
 #define BLAZE_BTN_W     20      /* matches Greybird's xfwm4 button assets */
 #define BLAZE_DESKS     4
 
-/* Adwaita-inspired dark palette. */
-#define C_FRAME_BG      "#1b1b1b"
-#define C_TITLE_ACTIVE  "#2d2d2d"
-#define C_TITLE_IDLE    "#242424"
-#define C_TEXT_ACTIVE   "#f6f5f4"
-#define C_TEXT_IDLE     "#9a9a9a"
-#define C_BORDER        "#3f3f3f"
-#define C_ACCENT        "#3584e4"
-#define C_CLOSE_HOVER   "#c01c28"
+/* Light Greybird-aligned palette: everything reads as white/grey. */
+#define C_FRAME_BG      "#dcdcdc"
+#define C_TITLE_ACTIVE  "#e6e6e6"
+#define C_TITLE_IDLE    "#cfcfcf"
+#define C_TEXT_ACTIVE   "#202020"
+#define C_TEXT_IDLE     "#555555"
+#define C_BORDER        "#9a9a9a"
+#define C_ACCENT        "#7a7a7a"
+#define C_CLOSE_HOVER   "#b00020"
 
 typedef struct Client Client;
 

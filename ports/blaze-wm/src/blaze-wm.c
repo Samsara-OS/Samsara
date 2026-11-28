@@ -398,25 +398,34 @@ void draw_frame(Client *c, int active)
                      DefaultColormap(dpy, screen_num), &fc);
     }
 
-    /* Buttons, right to left: close, maximize, minimize. */
+    /* Buttons, right to left: minimize, maximize, close. Draw them with
+     * clean X primitives; the theme's XPM buttons render as opaque squares
+     * on this server because libXpm returns no usable clip mask here. */
     int xclose = bw - BLAZE_BTN_W;
     int xmax = xclose - BLAZE_BTN_W;
     int xmin = xmax - BLAZE_BTN_W;
     int xs[3] = {xmin, xmax, xclose};
     for (int b = 0; b < 3; b++) {
-        DecoPix *d = &deco_btn[b][state];
-        if (d->pm != None) {
-            XSetClipOrigin(dpy, deco_icon_gc, xs[b], 0);
-            XSetClipMask(dpy, deco_icon_gc, d->mask);
-            XCopyArea(dpy, d->pm, c->title_win, deco_icon_gc,
-                      0, 0, d->w, d->h, xs[b], 0);
-            XSetClipMask(dpy, deco_icon_gc, None);
-        } else {
-            /* Fallback for a machine without the theme installed. */
-            XSetForeground(dpy, deco_icon_gc,
-                           b == 2 ? col_close_hover : col_border);
+        int x = xs[b];
+        XSetForeground(dpy, deco_icon_gc, col_frame);
+        XFillRectangle(dpy, c->title_win, deco_icon_gc,
+                       x + 1, 3, BLAZE_BTN_W - 3, BLAZE_TITLE_H - 6);
+        XSetForeground(dpy, deco_icon_gc, col_border);
+        XDrawRectangle(dpy, c->title_win, deco_icon_gc,
+                       x + 1, 3, BLAZE_BTN_W - 3, BLAZE_TITLE_H - 6);
+        XSetForeground(dpy, deco_icon_gc,
+                       b == 2 ? col_close_hover : col_text_active);
+        if (b == 0) {  /* minimize */
             XFillRectangle(dpy, c->title_win, deco_icon_gc,
-                           xs[b] + 3, 5, BLAZE_BTN_W - 6, BLAZE_TITLE_H - 10);
+                           x + 5, 14, BLAZE_BTN_W - 11, 2);
+        } else if (b == 1) {  /* maximize */
+            XDrawRectangle(dpy, c->title_win, deco_icon_gc,
+                           x + 5, 8, BLAZE_BTN_W - 11, BLAZE_TITLE_H - 16);
+        } else {  /* close */
+            XDrawLine(dpy, c->title_win, deco_icon_gc,
+                      x + 6, 9, x + BLAZE_BTN_W - 7, BLAZE_TITLE_H - 9);
+            XDrawLine(dpy, c->title_win, deco_icon_gc,
+                      x + BLAZE_BTN_W - 7, 9, x + 6, BLAZE_TITLE_H - 9);
         }
     }
     XFlush(dpy);
