@@ -150,6 +150,7 @@ port-st:
 # the data programs read at boot.
 .PHONY: i3
 i3:
+	./ports/alsa-lib/build.sh
 	./ports/feh/build.sh
 	./ports/xclock/build.sh
 	./ports/xeyes/build.sh

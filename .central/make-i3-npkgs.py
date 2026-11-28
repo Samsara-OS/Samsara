@@ -43,6 +43,7 @@ SYS_TREES = [
     "usr/share/fonts",
     "usr/share/X11",
     "usr/share/fontconfig",
+    "usr/share/alsa",
     "usr/share/Thunar",
     "usr/share/applications",
     "usr/share/metainfo",
@@ -54,6 +55,7 @@ DATA_FILES = [
     ("etc/i3/config", ROOT / "ports" / "i3" / "config"),
     ("usr/bin/dmenu_run", ROOT / "ports" / "dmenu" / "dmenu_run"),
     ("bin/i3-start", ROOT / "ports" / "xinit" / "i3-start.sh"),
+    ("etc/asound.conf", ROOT / "ports" / "alsa-lib" / "asound.conf"),
     # Interactive bash reads these, so st's shell shows the same prompt as
     # getty's fbterm shell on every login, not just the first one.
     ("root/.bashrc", ROOT / "ports" / "bash" / "bashrc"),
