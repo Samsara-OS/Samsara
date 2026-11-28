@@ -150,10 +150,11 @@ port-st:
 # the data programs read at boot.
 .PHONY: i3
 i3:
+	./ports/dmenu/build.sh
 	./ports/i3/build.sh
 
 .PHONY: i3-npkgs
-i3-npkgs: user-bins
+i3-npkgs: i3 user-bins
 	@python3 .central/make-i3-npkgs.py
 
 # Xfce stays buildable, but its packages are no longer part of the image. The

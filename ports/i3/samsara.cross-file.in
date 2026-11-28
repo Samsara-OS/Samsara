@@ -58,6 +58,7 @@ pkg-config = ['@SAMSARA_PKGCFG_STATIC@']
 
 [properties]
 needs_exe_wrapper = true
+sys_root = '@SAMSARA_SYSROOT@'
 
 [host_machine]
 system = 'samsara'
@@ -136,11 +137,11 @@ endian = 'little'
 # NO, size of `long`: -1, `__thread` compiles: NO) and the build carries on to
 # produce a library with every optional feature quietly absent. `-Ipath` is one
 # argument and cannot be split.
-c_args = ['-nostdlibinc', '-I@SAMSARA_CLANG_INCLUDE@', '-isystem', '@SAMSARA_SYSROOT@/usr/include', '-isystem', '@SAMSARA_FREESTND@', '-D_GNU_SOURCE']
-cpp_args = ['-nostdlibinc', '-I@SAMSARA_CLANG_INCLUDE@', '-isystem', '@SAMSARA_SYSROOT@/usr/include', '-isystem', '@SAMSARA_FREESTND@', '-D_GNU_SOURCE']
+c_args = ['-nostdlibinc', '-I@SAMSARA_CLANG_INCLUDE@', '-isystem', '@SAMSARA_SYSROOT@/usr/include', '-isystem', '@SAMSARA_FREESTND@', '-isystem', '@SAMSARA_PORT_INCLUDE@', '-D_GNU_SOURCE']
+cpp_args = ['-nostdlibinc', '-I@SAMSARA_CLANG_INCLUDE@', '-isystem', '@SAMSARA_SYSROOT@/usr/include', '-isystem', '@SAMSARA_FREESTND@', '-isystem', '@SAMSARA_PORT_INCLUDE@', '-D_GNU_SOURCE']
 # `-fPIC` because every program in this tree links `-static-pie`, and a static-PIE
 # link requires every object it pulls in to be position independent. meson adds it
 # for a static library when `b_staticpic` is on; naming it here means the setting is
 # visible rather than implicit in a meson version.
-c_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-fPIC', '-Wl,--defsym=syscall=__do_syscall4', '-Wl,--build-id=none', '@SAMSARA_LIBDIR@/crt1.o', '@SAMSARA_LIBDIR@/libc.a', '@SAMSARA_CLANG_RTLIB@']
-cpp_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-fPIC', '-Wl,--defsym=syscall=__do_syscall4', '-Wl,--build-id=none', '@SAMSARA_LIBDIR@/crt1.o', '@SAMSARA_LIBDIR@/libc.a', '@SAMSARA_CLANG_RTLIB@']
+c_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-fPIC', '-Wl,--defsym=syscall=__do_syscall4', '-Wl,--build-id=none', '@SAMSARA_LIBDIR@/libX11-xcb.a', '@SAMSARA_LIBDIR@/crt1.o', '@SAMSARA_LIBDIR@/libc.a', '@SAMSARA_CLANG_RTLIB@']
+cpp_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-fPIC', '-Wl,--defsym=syscall=__do_syscall4', '-Wl,--build-id=none', '@SAMSARA_LIBDIR@/libX11-xcb.a', '@SAMSARA_LIBDIR@/crt1.o', '@SAMSARA_LIBDIR@/libc.a', '@SAMSARA_CLANG_RTLIB@']

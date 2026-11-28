@@ -15,7 +15,7 @@ set $ws3 3
 set $ws4 4
 
 bindsym $mod+Return exec st
-bindsym $mod+d exec st
+bindsym $mod+d exec dmenu_run
 bindsym $mod+Shift+q kill
 bindsym $mod+Shift+c reload
 bindsym $mod+Shift+e exit

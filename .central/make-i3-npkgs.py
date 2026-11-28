@@ -41,6 +41,7 @@ SYS_TREES = [
 
 DATA_FILES = [
     ("etc/i3/config", ROOT / "ports" / "i3" / "config"),
+    ("usr/bin/dmenu_run", ROOT / "ports" / "dmenu" / "dmenu_run"),
 ]
 
 SKIP_SUFFIXES = (".a", ".la", ".pc")

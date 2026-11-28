@@ -67,15 +67,22 @@ if [ "$(git -C "$SRC" rev-parse HEAD)" != "$COMMIT" ]; then
   git -C "$SRC" checkout --quiet "$COMMIT" || die "checkout failed"
 fi
 
+# Meson's find_library cannot see the sysroot archive in this cross build;
+# libev ships a pkg-config file, so use it instead.
+sed -i "s/ev_dep = cc.find_library('ev')/ev_dep = dependency('libev')/" "$SRC/meson.build"
 CLANG_INCLUDE=$(clang --target=x86_64-pc-samsara -print-resource-dir)/include
 CLANG_RTLIB=$(clang --target=x86_64-pc-samsara -print-file-name=libclang_rt.builtins-x86_64.a)
-[ -f "$CLANG_RTLIB" ] || \
-  CLANG_RTLIB="$(dirname "$CLANG_INCLUDE")/lib/linux/libclang_rt.builtins-x86_64.a"
+[ -f "$CLANG_RTLIB" ] || CLANG_RTLIB="$(dirname "$CLANG_INCLUDE")/lib/linux/libclang_rt.builtins-x86_64.a"
+[ -f "$CLANG_RTLIB" ] || CLANG_RTLIB="$(clang --print-runtime-dir)/libclang_rt.builtins.a"
 [ -f "$CLANG_RTLIB" ] || die "no compiler builtins archive found"
-
 CROSS="$BUILD/samsara.cross-file"
 mkdir -p "$BUILD"
 sed -e "s|@SAMSARA_LIBDIR@|$LIBC|g" \
+    -e "s|@SAMSARA_CLANG_RTLIB@|$CLANG_RTLIB|g" \
+    -e "s|@SAMSARA_CLANG_INCLUDE@|$CLANG_INCLUDE|g" \
+    -e "s|@SAMSARA_SYSROOT@|$SYSROOT|g" \
+    -e "s|@SAMSARA_FREESTND@|$FREESTND|g" \
+    -e "s|@SAMSARA_PORT_INCLUDE@|$PORT/include|g" \
     -e "s|@SAMSARA_GLIB_COMPILE_RESOURCES@|$(command -v glib-compile-resources || true)|g" \
     -e "s|@SAMSARA_GLIB_COMPILE_SCHEMAS@|$(command -v glib-compile-schemas || true)|g" \
     -e "s|@SAMSARA_PKGCFG_STATIC@|$PORT/pkgconfig-static|g" \
