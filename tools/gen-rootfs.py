@@ -32,6 +32,7 @@ and directories, 0644 for data files).
 """
 
 import sys
+import os
 import tarfile
 from pathlib import Path
 
@@ -45,7 +46,9 @@ MANIFEST = TARGET / "rootfs-manifest.txt"
 # built-in defaults when it is missing, so this file is what makes the shipped
 # defaults visible and editable on the machine.
 CONFIG = [
-    ("/etc/init.conf", ROOT / "NBD" / "init.conf"),
+    ("/etc/init.conf",
+     Path(os.environ.get("SAMSARA_INIT_CONF",
+                         ROOT / "NBD" / "init.conf"))),
 ]
 
 # The fastfetch configuration, shipped by the fastfetch port beside its own
@@ -65,16 +68,36 @@ TEXTFILES = [
      "nameserver 10.0.2.3\n"),
     ("/etc/hosts",
      "127.0.0.1 localhost\n"),
+    # npkg's configuration: the centrals it installs from. Empty on purpose --
+    # a machine's centrals are its own -- with the format stated where npkg
+    # install reads it back out.
+    ("/etc/npkg.conf",
+     "# /etc/npkg.conf -- the Numeric Package Manager's centrals.\n"
+     "#\n"
+     "# One central per line, name then url:\n"
+     "#\n"
+     "#   central <name> <url>\n"
+     "#\n"
+     "# npkg install speaks a local path (or file://) today; a network url is\n"
+     "# accepted and reported as not wired until lwipd's client face exists.\n"),
 ]
 
 # Directories the archive carries so the unpacker places the namespace one way
 # only. init creates its own (and more of them) at boot.
-DIRECTORIES = ["/bin", "/etc", "/etc/fastfetch", "/tmp", "/usr", "/usr/bin"]
+DIRECTORIES = ["/bin", "/etc", "/etc/fastfetch", "/tmp", "/usr", "/usr/bin",
+               "/usr/lib", "/usr/lib/npkg"]
 
 
 def die(msg):
     sys.stderr.write(f"gen-rootfs: {msg}\n")
     sys.exit(1)
+
+
+def _text(name, text):
+    """A generated text file in target/, outside the entry loop."""
+    path = TARGET / ("textfile-" + name)
+    path.write_text(text)
+    return path
 
 
 def main():
@@ -86,6 +109,21 @@ def main():
         die("no target/user-*.elf images -- run the build that produces them")
     for image in images:
         sources.append((f"/bin/{image.stem.removeprefix('user-')}", image, 0o755))
+
+    # The package cache: every .npkg the packer produced, at the one path
+    # npkg seed installs from. The packages carry the same files /bin
+    # already has -- shipping both is the point: the images make the first
+    # boot work, and the cache makes the same files installable, verifiable
+    # and removable by the machine's own package manager.
+    for pkg in sorted((TARGET / "npkgs").glob("*.npkg")):
+        sources.append((f"/usr/lib/npkg/{pkg.name}", pkg, 0o644))
+
+    # The Blaze Desktop runtime packages, assembled by
+    # .central/make-blaze-npkgs.py: the server, the session starter and the
+    # data the desktop reads. The XFCE package set is built by hand when
+    # wanted but is not part of this image.
+    for pkg in sorted((TARGET / "blaze-npkgs").glob("*.npkg")):
+        sources.append((f"/usr/lib/npkg/{pkg.name}", pkg, 0o644))
 
     for path, src in CONFIG:
         if not src.is_file():
@@ -100,6 +138,13 @@ def main():
         src = TARGET / ("textfile-" + path.rsplit("/", 1)[1])
         src.write_text(text)
         sources.append((path, src, 0o644))
+
+    # Development boots: an image that already carries the installer's marker
+    # skips the setup dialogs and goes straight to a login prompt. The shipped
+    # image leaves the marker out, so a fresh machine still configures itself.
+    if os.environ.get("SAMSARA_SETUP_DONE") == "1":
+        sources.append(("/etc/setup-done", _text("setup-done", "applied\n"),
+                        0o644))
 
     for d in DIRECTORIES:
         sources.append((d, None, 0o755))

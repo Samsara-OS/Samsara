@@ -72,13 +72,16 @@ USER_EXAMPLES  := sh
 #   bash           the login shell
 #   fastfetch      the system information tool
 #   lwip           the TCP/IP stack library lwipd links
+#   zlib           gzip compression, npkg's payload format and more
+#   openssl        TLS and the hash surface npkg verifies packages with
+#   curl           transfers: the fetch half of what npkg will do
 #
 # A port's stamp depends on its own files and the stamps of the ports it
 # needs, so editing a patch or a build script rebuilds exactly that port and
 # everything downstream of it. `make port-<name>` forces a rebuild past the
 # stamp, for when a build script has to change behaviour without its own
 # contents changing.
-CORESFTWARE := mlibc netbsd-curses bsddialog fbterm busybox bash fastfetch lwip
+CORESFTWARE := mlibc netbsd-curses bsddialog fbterm busybox bash fastfetch lwip zlib openssl curl
 
 PORT_STAMPS := $(foreach p,$(CORESFTWARE),build/.$(p).stamp)
 PORT_INPUTS  = $(shell find NBD/coresoftware/$(1) -type f -not -path '*/build/*' 2>/dev/null)
@@ -102,12 +105,45 @@ $(eval $(call PORT_RULE,busybox,build/.mlibc.stamp))
 $(eval $(call PORT_RULE,bash,build/.mlibc.stamp))
 $(eval $(call PORT_RULE,fastfetch,build/.mlibc.stamp))
 $(eval $(call PORT_RULE,lwip,build/.mlibc.stamp))
+$(eval $(call PORT_RULE,zlib,build/.mlibc.stamp))
+$(eval $(call PORT_RULE,openssl,build/.mlibc.stamp))
+# curl links the openssl and zlib archives, so its stamp is downstream of
+# theirs: an openssl patch change is a curl rebuild, not a stale curl.
+$(eval $(call PORT_RULE,curl,build/.openssl.stamp build/.zlib.stamp))
+
+# Blaze Desktop and Blaze window manager are built from the sources in their
+# ports, not fetched: each script is idempotent and installs into the sysroot
+# and target/. The theme port comes last only because it reads the pinned GTK
+# checkout that ports/gtk3 put in build/.
+.PHONY: blaze
+blaze:
+	./ports/blaze-wm/build.sh
+	./ports/blaze-desktop/build.sh
+	./ports/adwaita-theme/build.sh
+
+# The Blaze runtime packages are assembled from build/sysroot and the data the
+# Blaze ports staged. Repack on every image build so edits to a launch script
+# or a theme asset cannot be hidden by stale .npkg files left in target/.
+.PHONY: blaze-npkgs
+blaze-npkgs: blaze
+	@python3 .central/make-blaze-npkgs.py
+
+# Xfce stays buildable, but its packages are no longer part of the image. The
+# target is kept so `make xfce-npkgs` still assembles a set for anyone who
+# wants to boot it explicitly; nothing in `all` depends on it.
+.PHONY: xfce-npkgs
+xfce-npkgs:
+	@python3 .central/patch-wnohang.py
+	@python3 .central/patch-wnck-icon.py
+	@python3 .central/patch-wnck-resource.py
+	@python3 .central/make-xfce-npkgs.py
 
 # The root filesystem: every program image packed into one POSIX ustar tar by
 # tools/gen-rootfs.py, so the kernel boots from a module instead of carrying
-# each binary inside itself. Depends on user-bins (the images) and the kernel,
-# in that order, which is what the plan below spells out.
-target/rootfs.tar: user-bins
+# each binary inside itself. Depends on user-bins, the base package set and
+# the freshly generated Blaze runtime set. Xfce's package set is deliberately
+# not a dependency: Xfce remains buildable but ships in no image.
+target/rootfs.tar: user-bins target/npkgs/.built blaze-npkgs
 	@python3 tools/gen-rootfs.py
 
 # The ext2 boot disk, for the disk-root boot path. When the kernel is booted
@@ -122,6 +158,15 @@ target/rootfs.tar: user-bins
 # image: it exists so the disk-root entry has a current one to mount.
 target/ext2.img: target/rootfs.tar
 	@sh tools/gen-ext2-testimg.sh
+
+# The packages: every port that ships runtime files, packed into .npkg files
+# by tools/gen-npkg.py from the images user-bins staged. Depends on user-bins
+# because the packer packs exactly what was staged, no more, no less. The
+# stamp marks "packed and current"; a port rebuild changes its images, which
+# changes user-bins, which repacks.
+target/npkgs/.built: user-bins
+	@python3 tools/gen-npkg.py
+	@touch $@
 
 all: iso target/ext2.img
 
@@ -223,6 +268,19 @@ target/user-lwipd.elf: NBD/lwipd.c build/anchor.c | $(MLIBC_LIB)/libc.a build/.m
 	    NBD/lwipd.c build/anchor.c \
 	    $(MLIBC_LIB)/crt1.o $(MLIBC_LIB)/liblwip.a $(MLIBC_LIB)/libc.a $(MLIBC_LINK)
 
+# npkg, the Numeric Package Manager. Its sources live in NBD/npkg/ (one file
+# per part of the format, per the header there); the hash it verifies every
+# payload with is libcrypto's, from the openssl port -- which is the reason
+# that port exists. The libcrypto prerequisite is real, not order-only: a
+# rehashed libcrypto.a is a different npkg, byte for byte.
+NPKG_SRCS := $(wildcard NBD/npkg/*.c)
+target/user-npkg.elf: $(NPKG_SRCS) build/anchor.c \
+        $(MLIBC_LIB)/libcrypto.a | $(MLIBC_LIB)/libc.a build/.mlibc.stamp build/.openssl.stamp
+	$(MLIBC_CC) -isystem $(SYSROOT_USR)/include -isystem $(MLIBC_HDRS) -o $@ \
+	    $(NPKG_SRCS) build/anchor.c \
+	    $(MLIBC_LIB)/libcrypto.a \
+	    $(MLIBC_LIB)/crt1.o $(MLIBC_LIB)/libc.a $(MLIBC_LINK)
+
 # Build fbterm into a standalone ISO without disturbing the default build.
 # Kept for bisecting: a boot that misbehaves with fbterm can be compared
 # against one that only has the kernel console.
@@ -253,7 +311,8 @@ fbterm-run: build/.fbterm.stamp   # bisecting against a kernel-console-only boot
 C_PROGRAMS := target/user-init.elf target/user-getty.elf \
               target/user-mkpasswd.elf target/user-lwipd.elf \
               target/user-eventfdtest.elf target/user-drmtest.elf \
-              target/user-installer.elf
+              target/user-installer.elf \
+              target/user-npkg.elf
 user-bins: $(PORT_STAMPS) $(C_PROGRAMS)
 	cd NBD && CARGO_TARGET_DIR="$(CURDIR)/target/user" cargo build --release --target x86_64-unknown-none --examples --bins
 	@for b in $(USER_EXAMPLES); do cp \
