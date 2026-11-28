@@ -1,25 +1,53 @@
 # Samsara's default i3 configuration.
 #
-# i3 is the only session program: no desktop shell, no D-Bus, no status bar.
-# The terminal is bound to the modifier key so the session is usable as soon
-# as the server is up.
+# Alt is the modifier, not Super: QEMU's GTK window and most host desktops
+# swallow the Super key before the guest ever sees it. Alt reaches the guest.
 
-set $mod Mod4
+set $mod Mod1
 
 font pango:Sans 10
 
-# Workspaces are numbered to match the keys, like a classic X11 desktop.
 set $ws1 1
 set $ws2 2
 set $ws3 3
 set $ws4 4
 
+# Applications
 bindsym $mod+Return exec st
 bindsym $mod+d exec dmenu_run
-bindsym $mod+Shift+q kill
-bindsym $mod+Shift+c reload
-bindsym $mod+Shift+e exit
 
+# Window control
+bindsym $mod+Shift+q kill
+bindsym $mod+f fullscreen toggle
+bindsym $mod+space floating toggle
+bindsym $mod+t tiling toggle
+
+# Layout modes
+bindsym $mod+h split h
+bindsym $mod+v split v
+bindsym $mod+s layout stacking
+bindsym $mod+w layout tabbed
+bindsym $mod+e layout toggle split
+
+# Focus movement
+bindsym $mod+Left focus left
+bindsym $mod+Down focus down
+bindsym $mod+Up focus up
+bindsym $mod+Right focus right
+
+# Move containers
+bindsym $mod+Shift+Left move left
+bindsym $mod+Shift+Down move down
+bindsym $mod+Shift+Up move up
+bindsym $mod+Shift+Right move right
+
+# Resize containers
+bindsym $mod+Ctrl+Left resize shrink width 10 px or 10 ppt
+bindsym $mod+Ctrl+Down resize grow height 10 px or 10 ppt
+bindsym $mod+Ctrl+Up resize shrink height 10 px or 10 ppt
+bindsym $mod+Ctrl+Right resize grow width 10 px or 10 ppt
+
+# Workspaces
 bindsym $mod+1 workspace $ws1
 bindsym $mod+2 workspace $ws2
 bindsym $mod+3 workspace $ws3
@@ -30,15 +58,15 @@ bindsym $mod+Shift+2 move container to workspace $ws2
 bindsym $mod+Shift+3 move container to workspace $ws3
 bindsym $mod+Shift+4 move container to workspace $ws4
 
-bindsym $mod+h split h
-bindsym $mod+v split v
-bindsym $mod+f fullscreen toggle
+# Restart / exit
+bindsym $mod+Shift+c reload
+bindsym $mod+Shift+r restart
+bindsym $mod+Shift+e exit
 
 focus_follows_mouse no
 workspace_auto_back_and_forth yes
 
-# The bar makes the session visible immediately: workspace buttons on the
-# bottom edge, with no status command (i3status is not ported).
+# Bottom bar with workspace buttons; no status command (i3status not ported).
 bar {
     i3bar_command /bin/i3bar
     position bottom
@@ -52,5 +80,4 @@ bar {
     }
 }
 
-# Make the session visibly usable as soon as it starts.
 exec st
