@@ -1,0 +1,69 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Harsh Nikarsa
+ *
+ * Blaze window manager -- shared declarations.
+ */
+#ifndef BLAZE_WM_H
+#define BLAZE_WM_H
+
+#include <X11/Xlib.h>
+#include <X11/Xft/Xft.h>
+
+#define BLAZE_TITLE_H   30      /* title bar height in pixels */
+#define BLAZE_BORDER    1       /* frame border */
+#define BLAZE_BTN_W     26      /* title button width */
+#define BLAZE_DESKS     4
+
+/* Adwaita-inspired dark palette. */
+#define C_FRAME_BG      "#1b1b1b"
+#define C_TITLE_ACTIVE  "#2d2d2d"
+#define C_TITLE_IDLE    "#242424"
+#define C_TEXT_ACTIVE   "#f6f5f4"
+#define C_TEXT_IDLE     "#9a9a9a"
+#define C_BORDER        "#3f3f3f"
+#define C_ACCENT        "#3584e4"
+#define C_CLOSE_HOVER   "#c01c28"
+
+typedef struct Client Client;
+
+struct Client {
+    Window  win;              /* the application's own window */
+    Window  frame;            /* our decoration window */
+    Client *next;
+    int     x, y, w, h;       /* frame geometry */
+    int     save_x, save_y, save_w, save_h;
+    int     desk;
+    int     viewable;         /* window currently mapped on its desk */
+    int     minimized;
+    int     maximized;
+    int     fullscreen;
+    int     dock;             /* _NET_WM_WINDOW_TYPE_DOCK */
+    int     skip_taskbar;
+    int     ignore_unmap;
+    char   *title;            /* UTF-8 title, owned */
+    XftDraw *draw;
+    Window  title_win;        /* the title bar (a child of frame) */
+};
+
+/* blaze-wm.c */
+extern Display *dpy;
+extern int screen_num;
+extern Window root;
+extern Client *clients;
+extern Client *active_client;
+extern int current_desk;
+extern Atom atom_net_active, atom_net_client_list, atom_net_current_desk;
+
+void ewmh_update_lists(void);
+void ewmh_set_active(Client *c);
+void set_desktop(int desk);
+void client_activate(Client *c);
+void client_close(Client *c);
+void client_maximize(Client *c);
+void client_minimize(Client *c);
+void client_raise(Client *c);
+void client_get_title(Client *c);
+void apply_desktop(void);
+void draw_frame(Client *c, int active);
+
+#endif /* BLAZE_WM_H */
