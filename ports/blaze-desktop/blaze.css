@@ -1,0 +1,63 @@
+/* SPDX-License-Identifier: MIT
+ * Copyright (C) 2026 Harsh Nikarsa
+ *
+ * Blaze Desktop panel theme, in the Adwaita dark idiom: near-black chrome,
+ * a hairline border and one blue accent for the active window and workspace.
+ */
+
+#blaze-panel {
+    background-color: rgba(24, 24, 24, 0.96);
+    border-top: 1px solid #3f3f3f;
+    padding: 3px 6px;
+    box-shadow: 0 -1px 4px rgba(0, 0, 0, 0.35);
+}
+
+#blaze-panel GtkButton {
+    background-image: none;
+    background-color: transparent;
+    color: #f6f5f4;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    padding: 3px 8px;
+    font: 11px sans-serif;
+}
+
+#blaze-panel GtkButton:hover {
+    background-color: #303030;
+    border-color: #454545;
+}
+
+#blaze-panel GtkButton:active,
+#blaze-panel .blaze-active-task {
+    background-color: #3584e4;
+    color: #ffffff;
+    border-color: #1c71d8;
+}
+
+#blaze-panel .blaze-active-desk {
+    background-color: #1c71d8;
+    border-color: #62a0ea;
+}
+
+#blaze-panel GtkSeparator {
+    background-color: #3f3f3f;
+    margin: 4px 2px;
+    min-width: 1px;
+}
+
+#blaze-clock {
+    color: #f6f5f4;
+    font: bold 12px monospace;
+    padding: 0 4px;
+}
+
+.menu {
+    background-color: #242424;
+    color: #f6f5f4;
+    border: 1px solid #3f3f3f;
+}
+
+.menu:checked,
+.menu:hover {
+    background-color: #3584e4;
+}
