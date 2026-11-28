@@ -65,10 +65,9 @@ static const char* const server_path = "/usr/bin/Xfbdev";
 static const char* const wm_path = "/usr/bin/twm";
 static const char* const client_path = "/usr/bin/st";
 /* The desktop session. With no client named on the command line the session
- * is Blaze: blaze-start starts Blaze WM and then Blaze Desktop, which talk to
- * each other over X11 EWMH properties. The old twm/st session is still what
- * `xinit -- st` means; naming a client keeps that path intact for debugging. */
-static const char* const session_path = "/bin/blaze-start";
+ * is i3. The old twm/st session is still what `xinit -- st` means; naming a
+ * client keeps that path intact for debugging. */
+static const char* const session_path = "/bin/i3";
 
 /* The root window's background, set and left in place by a client that reports
  * and exits.
@@ -252,7 +251,7 @@ int main(int argc, char** argv) {
         } else if (!strcmp(argv[i], "--help")) {
             fprintf(stderr,
                     "usage: xinit [--display :0] [-- command [args...]]\n"
-                    "starts %s and, without a named client, the Blaze Desktop session;\n"
+                    "starts %s and, without a named client, the i3 session;\n"
                     "with `--`, starts that command under twm instead.\n",
                     server_path);
             fflush(stderr);
@@ -274,11 +273,10 @@ int main(int argc, char** argv) {
      * process's socket, and the server then refuses new connections. */
     mkdir(display, 01777);
 
-    /* An unnamed client means the desktop: the Blaze session starts instead
-     * of twm and st. The display name is in the environment as well as on the
-     * server command line because the WM and the shell are separate execs and
-     * neither of them is told where to look. */
-    int blaze_session = !have_client;
+    /* An unnamed client means the desktop: i3 starts instead of twm and st.
+     * The display name is in the environment as well as on the server command
+     * line because the WM is a separate exec and is not told where to look. */
+    int i3_session = !have_client;
     setenv("DISPLAY", ":0", 1);
 
     /* The window manager's configuration. Written here rather than left to the
@@ -308,7 +306,7 @@ int main(int argc, char** argv) {
         }
         say("the display is up");
 
-        if (!blaze_session) {
+        if (!i3_session) {
         /* The manager's configuration, before the manager: it reads this file
          * on its way in and builds its menu from it, so it must be on the
          * filesystem by the time the manager execs. Written on the same
@@ -336,7 +334,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        } /* !blaze_session: twm's configuration */
+        } /* !i3_session: twm's configuration */
 
         /* The background, before the manager: the first thing a session should
          * put over the boot that came before it is the surface everything sits
@@ -356,15 +354,10 @@ int main(int argc, char** argv) {
             say("no root background client installed");
         }
 
-        if (blaze_session) {
-            say("starting the Blaze Desktop session");
-            /* Through `/bin/sh`, because the kernel's execve loads ELF images
-             * and nothing else: a `#!` line is bytes it does not read, and
-             * exec'ing `/bin/blaze-start` directly fails with ENOEXEC before a
-             * single line of the script runs. The shell is the interpreter the
-             * script names, so name it here too. */
-            client_pid = spawn((char* const[]){ (char*)"/bin/sh",
-                                                (char*)session_path, NULL });
+        if (i3_session) {
+            say("starting i3");
+            /* i3 is a static ELF image, so it can be exec'd directly. */
+            client_pid = spawn((char* const[]){ (char*)session_path, NULL });
             if (client_pid < 0) {
                 teardown();
                 return 1;

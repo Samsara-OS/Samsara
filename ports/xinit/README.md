@@ -24,10 +24,9 @@ a colour but the previous boot's pixels -- until a client paints the root. Its
 link order note is in the build script: libX11's XKB runtime calls back into
 libxkbfile, so libxkbfile comes last inside the link group.
 
-With no client named on its command line, xinit now starts **Blaze Desktop**:
-`blaze-start.sh` brings up Blaze WM and then Blaze Desktop, which speak to
-each other over EWMH properties. `xinit -- st` still starts the twm/st session
-described below, which remains useful for debugging.
+With no client named on its command line, xinit now starts **i3** directly.
+`xinit -- st` still starts the twm/st session described below, which remains
+useful for debugging.
 
 What it needs at runtime are named system programs, not library outputs:
 `/usr/bin/Xfbdev` (ports/xserver), `/usr/bin/twm` (ports/twm),

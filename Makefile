@@ -145,24 +145,16 @@ port-st:
 	./ports/st/build.sh
 	@mkdir -p build && touch build/.st.stamp
 
-# Blaze Desktop and Blaze window manager are built from the sources in their
-# ports, not fetched: each script is idempotent and installs into the sysroot
-# and target/. The theme port comes last only because it reads the pinned GTK
-# checkout that ports/gtk3 put in build/.
-.PHONY: blaze
-blaze:
-	./ports/adwaita-icons/build.sh
-	./ports/greybird-theme/build.sh
-	./ports/adwaita-theme/build.sh
-	./ports/blaze-wm/build.sh
-	./ports/blaze-desktop/build.sh
+# i3 is a fetched, pinned upstream window manager. Its build script stages
+# target/user-i3.elf; the runtime package set below carries the X server and
+# the data programs read at boot.
+.PHONY: i3
+i3:
+	./ports/i3/build.sh
 
-# The Blaze runtime packages are assembled from build/sysroot and the data the
-# Blaze ports staged. Repack on every image build so edits to a launch script
-# or a theme asset cannot be hidden by stale .npkg files left in target/.
-.PHONY: blaze-npkgs
-blaze-npkgs: blaze user-bins
-	@python3 .central/make-blaze-npkgs.py
+.PHONY: i3-npkgs
+i3-npkgs: user-bins
+	@python3 .central/make-i3-npkgs.py
 
 # Xfce stays buildable, but its packages are no longer part of the image. The
 # target is kept so `make xfce-npkgs` still assembles a set for anyone who
@@ -177,9 +169,9 @@ xfce-npkgs:
 # The root filesystem: every program image packed into one POSIX ustar tar by
 # tools/gen-rootfs.py, so the kernel boots from a module instead of carrying
 # each binary inside itself. Depends on user-bins, the base package set and
-# the freshly generated Blaze runtime set. Xfce's package set is deliberately
+# the freshly generated i3 runtime set. Xfce's package set is deliberately
 # not a dependency: Xfce remains buildable but ships in no image.
-target/rootfs.tar: user-bins target/npkgs/.built blaze-npkgs
+target/rootfs.tar: user-bins target/npkgs/.built i3-npkgs
 	@python3 tools/gen-rootfs.py
 
 # The ext2 boot disk, for the disk-root boot path. When the kernel is booted

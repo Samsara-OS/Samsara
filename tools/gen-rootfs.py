@@ -118,11 +118,10 @@ def main():
     for pkg in sorted((TARGET / "npkgs").glob("*.npkg")):
         sources.append((f"/usr/lib/npkg/{pkg.name}", pkg, 0o644))
 
-    # The Blaze Desktop runtime packages, assembled by
-    # .central/make-blaze-npkgs.py: the server, the session starter and the
-    # data the desktop reads. The XFCE package set is built by hand when
-    # wanted but is not part of this image.
-    for pkg in sorted((TARGET / "blaze-npkgs").glob("*.npkg")):
+    # The i3 runtime packages, assembled by .central/make-i3-npkgs.py:
+    # the server, the keymap compiler and the data programs read at boot.
+    # The XFCE package set is built by hand when wanted but is not shipped.
+    for pkg in sorted((TARGET / "i3-npkgs").glob("*.npkg")):
         sources.append((f"/usr/lib/npkg/{pkg.name}", pkg, 0o644))
 
     for path, src in CONFIG:

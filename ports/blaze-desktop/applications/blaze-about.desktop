@@ -1,9 +1,0 @@
-[Desktop Entry]
-Version=1.0
-Type=Application
-Name=About Samsara
-Comment=Information about this system
-Exec=about
-Icon=system-run
-Categories=System;
-NoDisplay=false

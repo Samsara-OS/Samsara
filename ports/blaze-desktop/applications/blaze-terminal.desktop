@@ -1,9 +1,0 @@
-[Desktop Entry]
-Version=1.0
-Type=Application
-Name=Terminal
-Comment=Open a Samsara terminal
-Exec=st
-Icon=utilities-terminal
-Categories=System;TerminalEmulator;
-NoDisplay=false
