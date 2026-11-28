@@ -28,7 +28,7 @@ export XDG_DATA_DIRS=/usr/share:/usr/local/share
 export XDG_SESSION_TYPE=x11
 export XDG_CURRENT_DESKTOP=Blaze
 export GDK_BACKEND=x11
-export GTK_THEME=Greybird
+export GTK_THEME=Greybird-dark
 # GTK's accessibility bridge tries to activate a second D-Bus daemon. It is
 # not part of this session, so keep GTK from reaching for it.
 export NO_AT_BRIDGE=1

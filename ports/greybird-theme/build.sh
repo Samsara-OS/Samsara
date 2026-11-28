@@ -45,31 +45,30 @@ if [ "$(git -C "$SRC" rev-parse HEAD)" != "$COMMIT" ]; then
   git -C "$SRC" checkout --quiet "$COMMIT" || die "checkout failed"
 fi
 
-install_tree() {
-  local dest="$1"
+install_variant() {
+  local root="$1" variant="$2" css="$3" label="$4"
+  local dest="$root/usr/share/themes/$label"
   rm -rf "$dest"
   mkdir -p "$dest/gtk-3.0/assets" "$dest/xfwm4"
 
-  # index.theme: keep Greybird's own name, but point the icon lookup at the
-  # PNG icon theme this tree actually ships.
   sed -e 's/^IconTheme=.*/IconTheme=Adwaita/' \
+      -e "s/^Name=Greybird.*/Name=$label/" \
       "$SRC/light/index.theme" > "$dest/index.theme"
 
-  cp -f "$PORT/generated/gtk.css" "$dest/gtk-3.0/gtk.css"
+  cp -f "$PORT/generated/$css" "$dest/gtk-3.0/gtk.css"
   cp -f "$PORT/generated/gtk-dark.css" "$dest/gtk-3.0/gtk-dark.css"
-  cp -f "$SRC"/light/gtk-3.0/assets/*.png "$dest/gtk-3.0/assets/"
-  cp -f "$SRC"/light/gtk-3.0/assets/*.svg "$dest/gtk-3.0/assets/" 2>/dev/null || true
+  cp -f "$SRC/$variant/gtk-3.0/assets/"*.png "$dest/gtk-3.0/assets/" 2>/dev/null || true
+  cp -f "$SRC/light/gtk-3.0/assets/"*.png "$dest/gtk-3.0/assets/"
 
-  # Blaze WM reads these with libXpm from /usr/share/themes/Greybird/xfwm4.
-  cp -f "$SRC"/light/xfwm4/*.xpm "$dest/xfwm4/"
-  cp -f "$SRC"/light/xfwm4/*.png "$dest/xfwm4/"
-  cp -f "$SRC"/light/xfwm4/themerc "$dest/xfwm4/"
+  cp -f "$SRC/$variant/xfwm4/"*.xpm "$dest/xfwm4/"
+  cp -f "$SRC/$variant/xfwm4/"*.png "$dest/xfwm4/" 2>/dev/null || true
+  cp -f "$SRC/$variant/xfwm4/themerc" "$dest/xfwm4/"
 }
 
-say "installing into $SYSROOT/usr/share/themes/Greybird"
-install_tree "$SYSROOT/usr/share/themes/Greybird"
-
-say "staging into $DATA/usr/share/themes/Greybird"
-install_tree "$DATA/usr/share/themes/Greybird"
+for root in "$SYSROOT" "$DATA"; do
+  say "installing themes into $root/usr/share/themes"
+  install_variant "$root" light gtk.css Greybird
+  install_variant "$root" dark gtk-dark.css Greybird-dark
+done
 
 say "done"
