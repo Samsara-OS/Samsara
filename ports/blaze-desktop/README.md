@@ -27,6 +27,14 @@ window, so every window the WM manages appears as a button; clicking one sends
 and sends `_NET_CURRENT_DESKTOP` to switch workspace. A 350 ms poll keeps both
 in sync without any subscription or callback from the WM.
 
+Icons
+-----
+
+Panel buttons, menu items and task buttons use the installed Adwaita PNG
+icon theme, loaded through GTK's icon-theme API with the theme name forced
+at startup. The Applications button uses `/usr/share/about/samsara.png`.
+No generated placeholder icons are shipped.
+
 Wallpaper manager
 -----------------
 

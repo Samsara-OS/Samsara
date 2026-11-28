@@ -63,6 +63,7 @@ static char *wallpaper_path;          /* NULL means the drawn default */
 static GtkWidget *wall_default_item;
 static Window panel_xid;
 static int menu_attached;
+static GtkIconTheme *icon_theme;
 
 static GtkWidget *icon_button(const char *label, const char *icon,
                               const char *tip, GCallback cb, gpointer data);
@@ -713,25 +714,32 @@ static GtkWidget *make_button(const char *label, const char *tip,
 }
 
 
-/* Load an icon by path. GTK's themed icon lookup returned nothing on this
- * image even though the icon files are installed, so search the installed
- * Adwaita PNG tree directly. This is still a real icon theme -- just read
- * without the icon-theme cache. */
+/* Icons come from the installed Adwaita icon theme through GTK's own
+ * lookup. The theme is forced explicitly in main(), because relying on the
+ * settings file alone left the panel with no icons on this image. */
 static GdkPixbuf *load_icon(const char *name, int size)
 {
+    if (!name || !*name) return NULL;
+
+    if (strcmp(name, "samsara") == 0) {
+        return gdk_pixbuf_new_from_file_at_size("/usr/share/about/samsara.png",
+                                                size, size, NULL);
+    }
+
+    if (icon_theme) {
+        GdkPixbuf *pix = gtk_icon_theme_load_icon(
+            icon_theme, name, size,
+            GTK_ICON_LOOKUP_FORCE_SIZE | GTK_ICON_LOOKUP_USE_BUILTIN, NULL);
+        if (pix) return pix;
+    }
+
+    /* Last resort: read the real theme's PNG directly, still no generated
+     * artwork involved. */
     static const int sizes[] = {16, 22, 24, 32, 48};
     static const char *contexts[] = {
         "apps", "legacy", "actions", "places", "status", "devices",
         "mimetypes", "categories", NULL
     };
-    if (!name || !*name) return NULL;
-    /* Blaze's own high-contrast panel icons come first. */
-    char own[256];
-    snprintf(own, sizeof(own), "/usr/share/blaze/icons/%s.png", name);
-    if (g_file_test(own, G_FILE_TEST_IS_REGULAR)) {
-        GdkPixbuf *pix = gdk_pixbuf_new_from_file_at_size(own, size, size, NULL);
-        if (pix) return pix;
-    }
     for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
         for (int c = 0; contexts[c]; c++) {
             char path[256];
@@ -848,9 +856,10 @@ static void build_panel(void)
     gtk_container_add(GTK_CONTAINER(panel_window), bar);
 
     build_app_menu();
-    menu_button = icon_button("Applications", "start-here",
+    menu_button = icon_button("Applications", "samsara",
                               "Applications and wallpaper",
                               G_CALLBACK(show_app_menu), NULL);
+    gtk_button_set_image(GTK_BUTTON(menu_button), icon_image("samsara", 22));
     gtk_widget_set_name(menu_button, "blaze-menu-button");
     gtk_box_pack_start(GTK_BOX(bar), menu_button, FALSE, FALSE, 2);
 
@@ -943,6 +952,10 @@ int main(int argc, char **argv)
      * session ends, and ignoring SIGCHLD avoids a pile of zombies. */
     signal(SIGCHLD, SIG_IGN);
     gtk_init(&argc, &argv);
+
+    icon_theme = gtk_icon_theme_get_default();
+    gtk_icon_theme_append_search_path(icon_theme, "/usr/share/icons");
+    gtk_icon_theme_set_custom_theme(icon_theme, "Adwaita");
 
     dpy = gdk_x11_display_get_xdisplay(gdk_display_get_default());
     XSetErrorHandler(blaze_x_error);
