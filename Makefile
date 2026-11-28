@@ -151,9 +151,11 @@ port-st:
 # checkout that ports/gtk3 put in build/.
 .PHONY: blaze
 blaze:
+	./ports/adwaita-icons/build.sh
+	./ports/greybird-theme/build.sh
+	./ports/adwaita-theme/build.sh
 	./ports/blaze-wm/build.sh
 	./ports/blaze-desktop/build.sh
-	./ports/adwaita-theme/build.sh
 
 # The Blaze runtime packages are assembled from build/sysroot and the data the
 # Blaze ports staged. Repack on every image build so edits to a launch script
