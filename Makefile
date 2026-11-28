@@ -111,6 +111,21 @@ $(eval $(call PORT_RULE,openssl,build/.mlibc.stamp))
 # theirs: an openssl patch change is a curl rebuild, not a stale curl.
 $(eval $(call PORT_RULE,curl,build/.openssl.stamp build/.zlib.stamp))
 
+# xinit and xrootblue are built by ports/xinit/build.sh, not by the
+# NBD/coresoftware rules above. A stamp makes the source the trigger: editing
+# xinit.c (the session path, for example) must rebuild the image's xinit,
+# otherwise the rootfs keeps booting the previous session script.
+XINIT_INPUTS := $(wildcard ports/xinit/*.c ports/xinit/*.h ports/xinit/*.sh \
+                          ports/xinit/*.py)
+build/.xinit.stamp: $(XINIT_INPUTS) build/.mlibc.stamp
+	./ports/xinit/build.sh
+	@mkdir -p build && touch $@
+
+.PHONY: port-xinit
+port-xinit:
+	./ports/xinit/build.sh
+	@mkdir -p build && touch build/.xinit.stamp
+
 # Blaze Desktop and Blaze window manager are built from the sources in their
 # ports, not fetched: each script is idempotent and installs into the sysroot
 # and target/. The theme port comes last only because it reads the pinned GTK
@@ -313,7 +328,7 @@ C_PROGRAMS := target/user-init.elf target/user-getty.elf \
               target/user-eventfdtest.elf target/user-drmtest.elf \
               target/user-installer.elf \
               target/user-npkg.elf
-user-bins: $(PORT_STAMPS) $(C_PROGRAMS)
+user-bins: $(PORT_STAMPS) build/.xinit.stamp $(C_PROGRAMS)
 	cd NBD && CARGO_TARGET_DIR="$(CURDIR)/target/user" cargo build --release --target x86_64-unknown-none --examples --bins
 	@for b in $(USER_EXAMPLES); do cp \
 	    target/user/x86_64-unknown-none/release/examples/$$b target/user-$$b.elf; done
