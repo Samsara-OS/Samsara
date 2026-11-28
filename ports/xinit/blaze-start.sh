@@ -16,6 +16,9 @@
 export DISPLAY=:0
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export LANG=C
+# Match the login shell's prompt exactly, so a terminal launched from the
+# panel looks the same as the fbterm session behind the display.
+export PS1='\[\e[1;32m\]\u\[\e[0m\]@\[\e[1;36m\]\h\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\]\[\e[1;35m\]\$\[\e[0m\] '
 export HOME="${HOME:-/root}"
 export XDG_RUNTIME_DIR=/tmp/runtime-root
 export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
