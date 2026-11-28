@@ -1,0 +1,38 @@
+# Samsara's default i3 configuration.
+#
+# i3 is the only session program: no desktop shell, no D-Bus, no status bar.
+# The terminal is bound to the modifier key so the session is usable as soon
+# as the server is up.
+
+set $mod Mod4
+
+font pango:Sans 10
+
+# Workspaces are numbered to match the keys, like a classic X11 desktop.
+set $ws1 1
+set $ws2 2
+set $ws3 3
+set $ws4 4
+
+bindsym $mod+Return exec st
+bindsym $mod+d exec st
+bindsym $mod+Shift+q kill
+bindsym $mod+Shift+c reload
+bindsym $mod+Shift+e exit
+
+bindsym $mod+1 workspace $ws1
+bindsym $mod+2 workspace $ws2
+bindsym $mod+3 workspace $ws3
+bindsym $mod+4 workspace $ws4
+
+bindsym $mod+Shift+1 move container to workspace $ws1
+bindsym $mod+Shift+2 move container to workspace $ws2
+bindsym $mod+Shift+3 move container to workspace $ws3
+bindsym $mod+Shift+4 move container to workspace $ws4
+
+bindsym $mod+h split h
+bindsym $mod+v split v
+bindsym $mod+f fullscreen toggle
+
+focus_follows_mouse no
+workspace_auto_back_and_forth yes
