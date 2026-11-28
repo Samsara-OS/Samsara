@@ -725,6 +725,13 @@ static GdkPixbuf *load_icon(const char *name, int size)
         "mimetypes", "categories", NULL
     };
     if (!name || !*name) return NULL;
+    /* Blaze's own high-contrast panel icons come first. */
+    char own[256];
+    snprintf(own, sizeof(own), "/usr/share/blaze/icons/%s.png", name);
+    if (g_file_test(own, G_FILE_TEST_IS_REGULAR)) {
+        GdkPixbuf *pix = gdk_pixbuf_new_from_file_at_size(own, size, size, NULL);
+        if (pix) return pix;
+    }
     for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
         for (int c = 0; contexts[c]; c++) {
             char path[256];
@@ -764,6 +771,7 @@ static GtkWidget *icon_button(const char *label, const char *icon,
     if (icon && *icon) {
         gtk_button_set_image(GTK_BUTTON(b), icon_image(icon, 16));
         gtk_button_set_image_position(GTK_BUTTON(b), GTK_POS_LEFT);
+        gtk_button_set_always_show_image(GTK_BUTTON(b), TRUE);
     }
     if (tip) gtk_widget_set_tooltip_text(b, tip);
     if (cb) g_signal_connect(b, "clicked", cb, data);
@@ -862,6 +870,17 @@ static void build_panel(void)
     task_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
     gtk_box_pack_start(GTK_BOX(bar), task_box, TRUE, TRUE, 2);
 
+    gtk_box_pack_end(GTK_BOX(bar),
+                     gtk_separator_new(GTK_ORIENTATION_VERTICAL),
+                     FALSE, FALSE, 3);
+
+    /* Indicator area, like XFCE's panel plugins. */
+    for (const char *const *icon = (const char *const[]){
+             "audio-volume-high", "network-workgroup", NULL }; *icon; icon++) {
+        GtkWidget *img = icon_image(*icon, 16);
+        gtk_widget_set_tooltip_text(img, "Status");
+        gtk_box_pack_end(GTK_BOX(bar), img, FALSE, FALSE, 3);
+    }
     gtk_box_pack_end(GTK_BOX(bar),
                      gtk_separator_new(GTK_ORIENTATION_VERTICAL),
                      FALSE, FALSE, 3);

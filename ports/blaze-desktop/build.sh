@@ -105,6 +105,9 @@ for desktop in "$PORT"/applications/*.desktop; do
 done
 python3 "$PORT/tools/gen-wallpapers.py" "$DATA/usr/share/backgrounds/blaze" \
   || die "wallpaper generation failed"
+mkdir -p "$DATA/usr/share/blaze/icons"
+python3 "$PORT/tools/gen-icons.py" "$DATA/usr/share/blaze/icons" \
+  || die "icon generation failed"
 
 say "built $TARGET/user-blaze-desktop.elf ($(du -h "$TARGET/user-blaze-desktop.elf" | cut -f1))"
 say "done"

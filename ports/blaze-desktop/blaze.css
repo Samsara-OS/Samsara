@@ -26,6 +26,14 @@
     background-color: #3a3a3a;
 }
 
+#blaze-panel button image,
+#blaze-panel image {
+    min-width: 16px;
+    min-height: 16px;
+    opacity: 1;
+    -gtk-icon-style: normal;
+}
+
 #blaze-panel .blaze-active-task,
 #blaze-panel .blaze-active-desk {
     background-color: #555555;
