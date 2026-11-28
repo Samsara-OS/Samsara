@@ -15,6 +15,7 @@ set $ws4 4
 # Applications
 bindsym $mod+Return exec st
 bindsym $mod+d exec dmenu_run
+bindsym $mod+o exec thunar
 
 # Window control
 bindsym $mod+Shift+q kill

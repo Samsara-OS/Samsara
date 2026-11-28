@@ -151,6 +151,7 @@ port-st:
 .PHONY: i3
 i3:
 	./ports/dmenu/build.sh
+	./ports/thunar/build.sh
 	./ports/i3/build.sh
 
 .PHONY: i3-npkgs
