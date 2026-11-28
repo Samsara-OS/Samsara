@@ -1,0 +1,7 @@
+#!/bin/sh
+# Minimal dmenu_run: list the programs in PATH and launch the selection.
+# Written for Samsara; the image has no i3-dmenu-desktop or jq4.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+cmd=$(ls /usr/bin /bin 2>/dev/null | sort -u | dmenu -p "Run")
+[ -n "$cmd" ] && exec "$cmd"
