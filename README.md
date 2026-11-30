@@ -44,9 +44,7 @@ More will follow as time allows. Samsara is worked on whenever Harsh has time fo
 
 ## Base userspace
 
-The first-party boot programs are built from the in-tree `NBD/` Cargo workspace. The build also installs APK (dynamic and static tools), musl, OpenRC, kmscon, GNU coreutils, Bash, and their Alpine dependencies into `target/alpine-rootfs`; the package files and APK database are copied into the boot image without rebuilding those packages. The bootstrap stages an OpenRC inittab and a default KMS console service. Edit `tools/alpine-packages.txt` to choose the package set.
-
-Alpine packages are built for Linux, so Samsara implements the Linux x86-64 syscall ABI well enough to run them: dynamic ELF loading through `PT_INTERP`, musl, and the syscalls those binaries expect. `/sbin/init` hands off to `openrc-init`, OpenRC starts the default runlevel, and `kmscon` runs as the login console. The in-tree shell remains the fallback if the Alpine root is missing.
+The core software lives in-tree at `NBD/coresoftware/`. It's the minimal required amount of software for a base usable samsara distro.
 
 The base image targets a VT-style console rather than a framebuffer-only terminal: the kernel provides real Linux virtual terminals (`/dev/tty0`, `/dev/tty1`..`/dev/tty63`) with the `VT_*`/`KD*` ioctls and keyboard modes, and evdev input reaches the console the same way it does on Linux.
 
