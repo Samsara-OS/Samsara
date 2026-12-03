@@ -96,7 +96,6 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
 
     // ---- SMP ---------------------------------------------------------------
     smp::init(&boot_info);
-    pm::init(boot_info.rsdp);
 
     // ---- virtual filesystem ------------------------------------------------
     vfs::init(vfs::ramfs::new_root());
@@ -136,10 +135,6 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
 
     // ---- character devices (PTY) --------------------------------------------
     drivers::pty::init();
-
-    // ---- audio -----------------------------------------------------------
-    ac97::init();
-    hda::init();
     // the boot pty gets the real screen geometry while the console can still
     // answer for it; the pty driver itself cannot see the framebuffer.
     crate::drivers::pty::set_boot_winsize(crate::console::winsize());

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! inter-process communication — the heart of the microkernel.
+//! inter-process communication
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
