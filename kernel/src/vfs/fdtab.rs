@@ -8,6 +8,7 @@ use core::sync::atomic::Ordering;
 use crate::sync::Spinlock;
 use alloc::collections::BTreeMap;
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 /// the task whose descriptor table task uses.
@@ -56,6 +57,36 @@ pub fn install_full_cloexec(
     fd
 }
 
+/// install node for task with access mode, status flags, cloexec, and the
+/// absolute path it was opened through.
+pub fn install_full_path(
+    task: usize,
+    node: VnodeRef,
+    access: u32,
+    status: u32,
+    cloexec: bool,
+    path: &str,
+) -> usize {
+    let mut tables = TABLES.lock();
+    let fd = tables
+        .entry(key(task))
+        .or_default()
+        .install_full_path(node.clone(), access, status, cloexec, path);
+    node.on_open();
+    fd
+}
+
+/// the absolute path task's fd was opened through, if one was recorded.
+pub fn path_of(task: usize, fd: usize) -> Result<String, FsError> {
+    let tables = TABLES.lock();
+    tables
+        .get(&key(task))
+        .and_then(|t| t.fds.get(fd))
+        .and_then(|s| s.as_ref())
+        .and_then(|h| h.path.clone())
+        .ok_or(FsError::NotFound)
+}
+
 /// whether task's fd has fd_cloexec set.
 pub fn fd_cloexec(task: usize, fd: usize) -> Result<bool, FsError> {
     let tables = TABLES.lock();
@@ -97,6 +128,45 @@ pub fn close_cloexec(task: usize) {
     for node in closed {
         node.on_close();
     }
+}
+
+/// close every fd in the inclusive range, for close_range(2).
+pub fn close_range(task: usize, first: usize, last: usize) -> Result<(), FsError> {
+    let mut closed: Vec<VnodeRef> = Vec::new();
+    {
+        let mut tables = TABLES.lock();
+        let table = tables.get_mut(&key(task)).ok_or(FsError::BadDescriptor)?;
+        if table.fds.len() <= first {
+            return Ok(());
+        }
+        let end = last.min(table.fds.len() - 1);
+        for slot in &mut table.fds[first..=end] {
+            if let Some(h) = slot.take() {
+                closed.push(h.node);
+            }
+        }
+    }
+    for node in closed {
+        node.on_close();
+    }
+    Ok(())
+}
+
+/// mark every fd in the inclusive range close-on-exec, for
+/// close_range(..., CLOSE_RANGE_CLOEXEC).
+pub fn set_cloexec_range(task: usize, first: usize, last: usize) -> Result<(), FsError> {
+    let mut tables = TABLES.lock();
+    let table = tables.get_mut(&key(task)).ok_or(FsError::BadDescriptor)?;
+    if table.fds.len() <= first {
+        return Ok(());
+    }
+    let end = last.min(table.fds.len() - 1);
+    for slot in &mut table.fds[first..=end] {
+        if let Some(h) = slot.as_mut() {
+            h.cloexec = true;
+        }
+    }
+    Ok(())
 }
 
 /// install a socket for task, recording the endpoint handle beside the node.
@@ -165,7 +235,9 @@ pub fn seek(task: usize, fd: usize, offset: i64, whence: u32) -> Result<u64, FsE
         .and_then(|t| t.get_mut(fd))
         .ok_or(FsError::BadDescriptor)?;
 
-    if !h.node.is_seekable() {
+    // Directories carry a listing cookie in the same offset field and Linux
+    // permits lseek on them, which is what getdents64 relies on.
+    if !h.node.is_seekable() && h.node.kind() != super::NodeKind::Dir {
         return Err(FsError::IllegalSeek);
     }
 
@@ -193,21 +265,40 @@ pub fn dup(task: usize, oldfd: usize) -> Result<usize, FsError> {
     let mut handle = table.description(oldfd)?;
     // dup clears fd_cloexec on the new descriptor, and only on it.
     handle.cloexec = false;
-    Ok(table.install_description(handle))
+    let node = handle.node.clone();
+    let fd = table.install_description(handle);
+    // The new descriptor is a second reference to the same vnode.
+    node.on_open();
+    Ok(fd)
 }
 
 /// dup onto the lowest free fd at or above floor (fcntl fdup).
 pub fn dup_at_least(task: usize, oldfd: usize, floor: usize) -> Result<usize, FsError> {
+    dup_at_least_with_cloexec(task, oldfd, floor, false)
+}
+
+/// dup task's oldfd at or above floor, setting the new descriptor's
+/// close-on-exec flag atomically with installation.
+pub fn dup_at_least_with_cloexec(
+    task: usize,
+    oldfd: usize,
+    floor: usize,
+    cloexec: bool,
+) -> Result<usize, FsError> {
     let mut tables = TABLES.lock();
     let table = tables.get_mut(&key(task)).ok_or(FsError::BadDescriptor)?;
     let mut handle = table.description(oldfd)?;
-    handle.cloexec = false;
+    handle.cloexec = cloexec;
+    let node = handle.node.clone();
     // bounded so a caller cannot walk the whole fd space.
     const MAX_SCAN: usize = 4096;
     let mut candidate = floor;
     while candidate < floor.saturating_add(MAX_SCAN) {
         if !table.is_open(candidate) {
-            return table.install_at(candidate, handle);
+            let fd = table.install_at(candidate, handle)?;
+            // The new descriptor is a second reference to the same vnode.
+            node.on_open();
+            return Ok(fd);
         }
         candidate += 1;
     }
@@ -228,11 +319,14 @@ pub fn dup2(task: usize, oldfd: usize, newfd: usize) -> Result<usize, FsError> {
     let table = tables.get_mut(&key(task)).ok_or(FsError::BadDescriptor)?;
     let mut handle = table.description(oldfd)?;
     handle.cloexec = false;
+    let node = handle.node.clone();
     // displaces whatever was in the slot and closes it.
     let displaced = table.replace_at(newfd, handle);
     if let Some(old) = displaced {
         old.node.on_close();
     }
+    // The target slot now holds a second reference to the same vnode.
+    node.on_open();
     Ok(newfd)
 }
 

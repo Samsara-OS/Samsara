@@ -97,6 +97,8 @@ fn discard_range(va: usize, frames: usize) -> Result<(), i64> {
 
     let mut aspace = vmm::AddressSpace::from_root(as_root);
 
+    let mut release: Vec<u64> = Vec::new();
+    let mut retain: Vec<u64> = Vec::new();
     for (gva, m) in overlapping {
         let gend = gva + m.frames * FRAME_SIZE;
         let cut_lo = if va > gva { va } else { gva };
@@ -113,9 +115,9 @@ fn discard_range(va: usize, frames: usize) -> Result<(), i64> {
                 vmm::invlpg(a);
             }
         }
-        // a device window is hardware, not RAM; its frames never go back to
-        // the PMM
-        if m.kind != GrantKind::Device && m.kind != GrantKind::Dma {
+        // a device window is hardware, not RAM; shared frames belong to their
+        // region and survive until its last descriptor and alias are gone
+        if m.kind == GrantKind::Anon {
             for i in first..last {
                 pmm::free_frame(m.phys_base + i * FRAME_SIZE);
             }
@@ -125,11 +127,23 @@ fn discard_range(va: usize, frames: usize) -> Result<(), i64> {
 
         // survivors become their own grants, so a mapping larger than the cut
         // keeps working on both sides of the hole
-        if cut_lo > gva {
+        let left = cut_lo > gva;
+        let right = cut_hi < gend;
+        if m.kind == GrantKind::Shared {
+            if !left && !right {
+                // the whole alias is gone: drop one mapping reference
+                release.push(m.handle);
+            } else if left && right {
+                // the cut split one alias into two: the region gains a
+                // mapping reference to match
+                retain.push(m.handle);
+            }
+        }
+        if left {
             let kept = (cut_lo - gva) / FRAME_SIZE;
             record(gva, m.phys_base, kept, m.kind, m.owner, m.handle);
         }
-        if cut_hi < gend {
+        if right {
             let kept = (gend - cut_hi) / FRAME_SIZE;
             record(
                 cut_hi,
@@ -140,6 +154,12 @@ fn discard_range(va: usize, frames: usize) -> Result<(), i64> {
                 m.handle,
             );
         }
+    }
+    for h in retain {
+        shm_retain(h);
+    }
+    for h in release {
+        shm_release_n(h, 1);
     }
 
     // whatever is still present in the range was never a grant
@@ -177,27 +197,11 @@ pub fn map_anon_at(frames: usize, va: usize) -> Result<usize, i64> {
 
     let mut aspace = vmm::AddressSpace::from_root(as_root);
     let flags = vmm::USER_ACCESSIBLE | vmm::WRITABLE | vmm::NO_EXECUTE;
-    let mut phys_base = 0usize;
+    let Some(phys_base) = pmm::alloc_contiguous(frames) else {
+        return Err(crate::abi::errno::ENOMEM);
+    };
     for i in 0..frames {
-        let Some(phys) = pmm::alloc_frame() else {
-            // undo what was already placed
-            for j in 0..i {
-                let a = va + j * FRAME_SIZE;
-                // SAFETY: unmapping pages this call just mapped
-                unsafe {
-                    aspace.unmap_page(a);
-                    vmm::invlpg(a);
-                }
-                pmm::free_frame(phys_base + j * FRAME_SIZE);
-            }
-            if i > 0 {
-                take(va);
-            }
-            return Err(crate::abi::errno::ENOMEM);
-        };
-        if i == 0 {
-            phys_base = phys;
-        }
+        let phys = phys_base + i * FRAME_SIZE;
         // zero the fresh frame before it becomes reachable
         unsafe {
             core::ptr::write_bytes(phys_to_virt(phys) as *mut u8, 0, FRAME_SIZE);
@@ -253,12 +257,9 @@ pub fn map_anon(frames: usize) -> Option<usize> {
     let va = alloc_va(frames)?;
 
     let flags = vmm::USER_ACCESSIBLE | vmm::WRITABLE | vmm::NO_EXECUTE;
-    let mut phys_base = 0usize;
+    let phys_base = pmm::alloc_contiguous(frames)?;
     for i in 0..frames {
-        let phys = pmm::alloc_frame()?;
-        if i == 0 {
-            phys_base = phys;
-        }
+        let phys = phys_base + i * FRAME_SIZE;
         // zero the fresh frame before it becomes reachable
         unsafe {
             core::ptr::write_bytes(phys_to_virt(phys) as *mut u8, 0, FRAME_SIZE);
@@ -366,6 +367,117 @@ pub fn protect_anon(va: usize, size: usize, prot: u32) -> Result<(), i64> {
     Ok(())
 }
 
+/// Change protections on any mapped user range, including ELF image pages.
+pub fn protect_range(va: usize, size: usize, prot: u32) -> Result<(), i64> {
+    if size == 0 || va & (FRAME_SIZE - 1) != 0 {
+        return Err(crate::abi::errno::EINVAL);
+    }
+    let known = PROT_READ | PROT_WRITE | PROT_EXEC;
+    if prot & !known != 0 {
+        return Err(crate::abi::errno::EINVAL);
+    }
+    let rounded = size
+        .checked_add(FRAME_SIZE - 1)
+        .ok_or(crate::abi::errno::ENOMEM)?
+        & !(FRAME_SIZE - 1);
+    let end = va
+        .checked_add(rounded)
+        .ok_or(crate::abi::errno::ENOMEM)?;
+    let root = crate::task::sched::current_as_root().ok_or(crate::abi::errno::EPERM)?;
+    let mut aspace = vmm::AddressSpace::from_root(root);
+    let mut flags = 0u64;
+    if prot & PROT_WRITE != 0 {
+        flags |= vmm::WRITABLE;
+    }
+    if prot & PROT_EXEC == 0 {
+        flags |= vmm::NO_EXECUTE;
+    }
+    if prot != PROT_NONE {
+        flags |= vmm::USER_ACCESSIBLE;
+    }
+    let mut page = va;
+    while page < end {
+        let (phys, _) = aspace.translate(page).ok_or(crate::abi::errno::EFAULT)?;
+        // SAFETY: the target page is already mapped in the current user's
+        // address space; only its leaf permissions are changed.
+        unsafe {
+            aspace.remap_page(page, phys & !(FRAME_SIZE - 1), flags);
+            vmm::invlpg(page);
+        }
+        page += FRAME_SIZE;
+    }
+    Ok(())
+}
+
+/// Remove a user mapping range, freeing frames owned by tracked mmap grants.
+/// Grow or shrink a mapping.  Only shared memfd aliases can move: their
+/// backing frames live in the region, so the new alias reuses them and the
+/// old pages are simply unmapped.  Anonymous mappings keep the old behaviour
+/// callers expect (failure is a valid realloc fallback).
+pub fn mremap_range(
+    old_va: usize,
+    old_size: usize,
+    new_size: usize,
+    flags: u32,
+) -> Result<usize, i64> {
+    const MREMAP_FIXED: u32 = 0x2;
+    const MREMAP_DONTUNMAP: u32 = 0x4;
+    if old_va & (FRAME_SIZE - 1) != 0 || old_size == 0 || new_size == 0 {
+        return Err(crate::abi::errno::EINVAL);
+    }
+    // MREMAP_FIXED and MREMAP_DONTUNMAP are not used by the Wayland shm pool.
+    if flags & (MREMAP_FIXED | MREMAP_DONTUNMAP) != 0 {
+        return Err(crate::abi::errno::EINVAL);
+    }
+    let old_pages = (old_size + FRAME_SIZE - 1) / FRAME_SIZE;
+    let new_pages = (new_size + FRAME_SIZE - 1) / FRAME_SIZE;
+    if new_pages == old_pages {
+        return Ok(old_va);
+    }
+    let m = lookup(old_va).ok_or(crate::abi::errno::EFAULT)?;
+    if m.kind != GrantKind::Shared || m.frames < old_pages {
+        return Err(crate::abi::errno::ENOMEM);
+    }
+    if new_pages < old_pages {
+        // Wayland only grows, and shrinking would need the mapping's tail
+        // handed back one page at a time.
+        return Err(crate::abi::errno::ENOMEM);
+    }
+    let phys = {
+        let g = SHM_REGIONS.lock();
+        let r = g
+            .iter()
+            .flatten()
+            .find(|r| r.handle == m.handle)
+            .ok_or(crate::abi::errno::EINVAL)?;
+        if r.phys.len() < new_pages {
+            return Err(crate::abi::errno::EINVAL);
+        }
+        r.phys.clone()
+    };
+    let new_va = shm_map_pages(m.handle, &phys[..new_pages])
+        .ok_or(crate::abi::errno::ENOMEM)?;
+    shm_retain(m.handle);
+    if unmap_range(old_va, old_pages * FRAME_SIZE).is_err() {
+        let _ = unmap_range(new_va, new_pages * FRAME_SIZE);
+        return Err(crate::abi::errno::ENOMEM);
+    }
+    Ok(new_va)
+}
+
+pub fn unmap_range(va: usize, size: usize) -> Result<(), i64> {
+    if size == 0 || va & (FRAME_SIZE - 1) != 0 {
+        return Err(crate::abi::errno::EINVAL);
+    }
+    let frames = size
+        .checked_add(FRAME_SIZE - 1)
+        .ok_or(crate::abi::errno::ENOMEM)?
+        / FRAME_SIZE;
+    va.checked_add(frames.checked_mul(FRAME_SIZE).ok_or(crate::abi::errno::ENOMEM)?)
+        .ok_or(crate::abi::errno::ENOMEM)?;
+    discard_range(va, frames)
+}
+
 /// map an authorized device-MMIO range into the current process
 pub fn map_phys(phys: u64, frames: usize, flags: u64) -> Option<usize> {
     if frames == 0 || !device_range_authorized(phys, frames) {
@@ -437,8 +549,19 @@ const MAX_SHM_REGIONS: usize = 256;
 
 struct SharedRegion {
     handle: u64,
+    /// logical length in bytes (memfd's file size; the mapped size for SysV)
+    size: u64,
+    /// backing frames.  memfd regions are contiguous and grow in place when
+    /// possible; SysV regions keep the older frame-at-a-time allocation.
     phys: Vec<usize>,
+    /// mapping references, one per address-space alias (see `shm_retain`)
     refs: u32,
+    /// open descriptor references (memfd fds; zero for SysV segments)
+    fd_refs: u32,
+    /// whether `MFD_ALLOW_SEALING` was set at creation
+    sealing_allowed: bool,
+    /// currently applied `F_SEAL_*` bits
+    seals: u32,
 }
 
 static SHM_REGIONS: Spinlock<Vec<Option<SharedRegion>>> = Spinlock::new(Vec::new());
@@ -464,17 +587,6 @@ fn shm_alloc_frames(frames: usize) -> Option<Vec<usize>> {
 fn shm_slot(handle: u64) -> Option<usize> {
     let g = SHM_REGIONS.lock();
     g.iter().position(|s| matches!(s, Some(r) if r.handle == handle))
-}
-
-fn shm_phys_to_handle() -> BTreeMap<usize, u64> {
-    let mut out = BTreeMap::new();
-    let g = SHM_REGIONS.lock();
-    for s in g.iter().flatten() {
-        for &p in &s.phys {
-            out.insert(p, s.handle);
-        }
-    }
-    out
 }
 
 fn shm_map_pages(handle: u64, phys: &[usize]) -> Option<usize> {
@@ -545,7 +657,9 @@ fn shm_release_n(handle: u64, n: u32) {
                 _ => return,
             };
             r.refs = r.refs.saturating_sub(n);
-            r.refs == 0
+            // a memfd stays alive while either a descriptor or a mapping
+            // still names it; SysV regions have no descriptor side.
+            r.refs == 0 && r.fd_refs == 0
         };
         if dead {
             if let Some(r) = g[slot].take() {
@@ -584,8 +698,12 @@ pub fn shm_create(frames: usize) -> Result<u64, i64> {
     };
     SHM_REGIONS.lock().push(Some(SharedRegion {
         handle,
+        size: (frames * FRAME_SIZE) as u64,
         phys,
         refs: 1,
+        fd_refs: 0,
+        sealing_allowed: false,
+        seals: 0,
     }));
     crate::log::kdebug!("umem: shm {} frames at {:#x} (handle {:#x})", frames, va, handle);
     Ok(handle)
@@ -621,6 +739,356 @@ pub fn shm_destroy(handle: u64) -> Result<(), i64> {
     let n = shm_unmap_own(handle)?;
     shm_release_n(handle, n as u32);
     Ok(())
+}
+
+// memfd (anonymous files backing wl_shm pools)
+
+/// Linux `F_SEAL_*` bits, shared with `abi::linux`.
+const F_SEAL_SEAL: u32 = 0x1;
+const F_SEAL_SHRINK: u32 = 0x2;
+const F_SEAL_GROW: u32 = 0x4;
+const F_SEAL_WRITE: u32 = 0x8;
+const F_SEAL_FUTURE_WRITE: u32 = 0x10;
+const F_SEAL_ALL: u32 = F_SEAL_SEAL
+    | F_SEAL_SHRINK
+    | F_SEAL_GROW
+    | F_SEAL_WRITE
+    | F_SEAL_FUTURE_WRITE;
+
+const MAX_MEMFD_BYTES: u64 = 1 << 30;
+
+fn zero_frame(phys: usize) {
+    // SAFETY: `phys` is a frame this allocator handed out
+    unsafe {
+        core::ptr::write_bytes(phys_to_virt(phys) as *mut u8, 0, FRAME_SIZE);
+    }
+}
+
+fn copy_frame(dst: usize, src: usize) {
+    // SAFETY: both are distinct frames owned by the caller
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            phys_to_virt(src) as *const u8,
+            phys_to_virt(dst) as *mut u8,
+            FRAME_SIZE,
+        );
+    }
+}
+
+fn memfd_frames(size: u64) -> usize {
+    ((size + FRAME_SIZE as u64 - 1) / FRAME_SIZE as u64) as usize
+}
+
+fn shm_count() -> usize {
+    SHM_REGIONS.lock().iter().filter(|s| s.is_some()).count()
+}
+
+fn memfd_lookup(handle: u64) -> Option<(u64, u32)> {
+    let g = SHM_REGIONS.lock();
+    g.iter()
+        .flatten()
+        .find(|r| r.handle == handle)
+        .map(|r| (r.size, r.seals))
+}
+
+/// create an anonymous, sealable file.  The region starts empty; `ftruncate`
+/// or `fallocate` gives it a size.  The returned handle becomes the node's
+/// `shared_handle` and the key for every later operation.
+pub fn memfd_create(flags: u32) -> Result<u64, i64> {
+    const MFD_CLOEXEC: u32 = 0x1;
+    const MFD_ALLOW_SEALING: u32 = 0x2;
+    const MFD_HUGETLB: u32 = 0x4;
+    const MFD_NOEXEC_SEAL: u32 = 0x8;
+    const MFD_EXEC: u32 = 0x10;
+    if flags & MFD_HUGETLB != 0 {
+        return Err(crate::abi::errno::EINVAL);
+    }
+    if flags & (MFD_NOEXEC_SEAL | MFD_EXEC) == (MFD_NOEXEC_SEAL | MFD_EXEC) {
+        return Err(crate::abi::errno::EINVAL);
+    }
+    if flags & !(MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL | MFD_EXEC) != 0 {
+        return Err(crate::abi::errno::EINVAL);
+    }
+    if cur_id() == 0 {
+        return Err(crate::abi::errno::EPERM);
+    }
+    if shm_count() >= MAX_SHM_REGIONS {
+        return Err(crate::abi::errno::ENOMEM);
+    }
+    let handle = NEXT_SHM_HANDLE.fetch_add(1, Ordering::Relaxed) as u64;
+    SHM_REGIONS.lock().push(Some(SharedRegion {
+        handle,
+        size: 0,
+        phys: Vec::new(),
+        refs: 0,
+        fd_refs: 0,
+        sealing_allowed: flags & MFD_ALLOW_SEALING != 0,
+        seals: 0,
+    }));
+    Ok(handle)
+}
+
+/// One open file description now names the region.
+pub fn memfd_retain_fd(handle: u64) {
+    let mut g = SHM_REGIONS.lock();
+    if let Some(r) = g.iter_mut().flatten().find(|r| r.handle == handle) {
+        r.fd_refs += 1;
+    }
+}
+
+/// Drop one descriptor reference; free the region only when no mapping or
+/// descriptor still names it.
+pub fn memfd_release_fd(handle: u64) {
+    let dead = {
+        let mut g = SHM_REGIONS.lock();
+        match g.iter_mut().flatten().find(|r| r.handle == handle) {
+            Some(r) => {
+                r.fd_refs = r.fd_refs.saturating_sub(1);
+                r.refs == 0 && r.fd_refs == 0
+            }
+            None => false,
+        }
+    };
+    if dead {
+        shm_release_n(handle, 0);
+    }
+}
+
+pub fn memfd_size(handle: u64) -> Result<u64, i64> {
+    memfd_lookup(handle)
+        .map(|(size, _)| size)
+        .ok_or(crate::abi::errno::ENOENT)
+}
+
+pub fn memfd_seals(handle: u64) -> Result<u32, i64> {
+    memfd_lookup(handle)
+        .map(|(_, seals)| seals)
+        .ok_or(crate::abi::errno::ENOENT)
+}
+
+pub fn memfd_add_seals(handle: u64, seals: u32) -> Result<(), i64> {
+    if seals & !F_SEAL_ALL != 0 {
+        return Err(crate::abi::errno::EINVAL);
+    }
+    let mut g = SHM_REGIONS.lock();
+    let r = g
+        .iter_mut()
+        .flatten()
+        .find(|r| r.handle == handle)
+        .ok_or(crate::abi::errno::ENOENT)?;
+    // Linux only accepts seals on a memfd created with MFD_ALLOW_SEALING,
+    // and F_SEAL_SEAL freezes the set for good.
+    if !r.sealing_allowed || r.seals & F_SEAL_SEAL != 0 {
+        return Err(crate::abi::errno::EPERM);
+    }
+    r.seals |= seals;
+    Ok(())
+}
+
+/// Resize the file, appending or releasing whole frames as needed.  Live
+/// aliases keep their existing pages; new pages are mapped page-by-page by
+/// `mmap`/`mremap`, so the backing frames need not be contiguous.
+pub fn memfd_resize(handle: u64, size: u64) -> Result<(), i64> {
+    if size > MAX_MEMFD_BYTES {
+        return Err(crate::abi::errno::ENOMEM);
+    }
+    let new_frames = memfd_frames(size);
+    let mut g = SHM_REGIONS.lock();
+    let r = g
+        .iter_mut()
+        .flatten()
+        .find(|r| r.handle == handle)
+        .ok_or(crate::abi::errno::ENOENT)?;
+    let old_frames = r.phys.len();
+    if new_frames == old_frames {
+        r.size = size;
+        return Ok(());
+    }
+    if new_frames < old_frames && r.seals & F_SEAL_SHRINK != 0 {
+        return Err(crate::abi::errno::EPERM);
+    }
+    if new_frames > old_frames && r.seals & F_SEAL_GROW != 0 {
+        return Err(crate::abi::errno::EPERM);
+    }
+    if new_frames < old_frames && r.refs != 0 {
+        // Shrinking under a live mapping would leave its tail pointing at
+        // freed frames; Linux only faults on access past the new EOF.
+        return Err(crate::abi::errno::EBUSY);
+    }
+
+    if new_frames > old_frames {
+        // Append frames rather than moving the region.  Existing aliases keep
+        // their old pages; `mmap`/`mremap` map the new tail page-by-page, so
+        // the backing frames do not need to be physically contiguous.
+        let mut appended = Vec::with_capacity(new_frames - old_frames);
+        for _ in old_frames..new_frames {
+            match pmm::alloc_frame() {
+                Some(p) => {
+                    zero_frame(p);
+                    appended.push(p);
+                }
+                None => {
+                    for p in appended {
+                        pmm::free_frame(p);
+                    }
+                    return Err(crate::abi::errno::ENOMEM);
+                }
+            }
+        }
+        r.phys.extend(appended);
+        r.size = size;
+        return Ok(());
+    }
+
+    // shrink: return the trailing frames
+    for i in new_frames..old_frames {
+        pmm::free_frame(r.phys[i]);
+    }
+    r.phys.truncate(new_frames);
+    r.size = size;
+    Ok(())
+}
+
+/// Copy bytes out of a region at a byte offset, clipped to its logical end.
+pub fn memfd_read(handle: u64, offset: u64, buf: &mut [u8]) -> Result<usize, i64> {
+    let off = usize::try_from(offset).map_err(|_| crate::abi::errno::EINVAL)?;
+    let (phys, size) = {
+        let g = SHM_REGIONS.lock();
+        let r = g
+            .iter()
+            .flatten()
+            .find(|r| r.handle == handle)
+            .ok_or(crate::abi::errno::ENOENT)?;
+        (r.phys.clone(), r.size as usize)
+    };
+    if off >= size || buf.is_empty() {
+        return Ok(0);
+    }
+    let n = buf.len().min(size - off);
+    let mut done = 0;
+    while done < n {
+        let pos = off + done;
+        let frame = pos / FRAME_SIZE;
+        let in_page = pos % FRAME_SIZE;
+        let chunk = (FRAME_SIZE - in_page).min(n - done);
+        // SAFETY: `frame` is inside the region and `in_page + chunk` fits
+        let src = unsafe {
+            core::slice::from_raw_parts(phys_to_virt(phys[frame]) as *const u8, FRAME_SIZE)
+        };
+        buf[done..done + chunk].copy_from_slice(&src[in_page..in_page + chunk]);
+        done += chunk;
+    }
+    Ok(n)
+}
+
+/// Copy bytes into a region, growing it unless `F_SEAL_GROW` forbids that.
+pub fn memfd_write(handle: u64, offset: u64, buf: &[u8]) -> Result<usize, i64> {
+    let off = usize::try_from(offset).map_err(|_| crate::abi::errno::EINVAL)?;
+    let end = off
+        .checked_add(buf.len())
+        .ok_or(crate::abi::errno::ENOMEM)? as u64;
+    let (size, seals) = memfd_lookup(handle).ok_or(crate::abi::errno::ENOENT)?;
+    if end > size && seals & F_SEAL_GROW == 0 {
+        memfd_resize(handle, end)?;
+    }
+    let (phys, size) = {
+        let g = SHM_REGIONS.lock();
+        let r = g
+            .iter()
+            .flatten()
+            .find(|r| r.handle == handle)
+            .ok_or(crate::abi::errno::ENOENT)?;
+        (r.phys.clone(), r.size as usize)
+    };
+    if off >= size {
+        return Ok(0);
+    }
+    let n = buf.len().min(size - off);
+    let mut done = 0;
+    while done < n {
+        let pos = off + done;
+        let frame = pos / FRAME_SIZE;
+        let in_page = pos % FRAME_SIZE;
+        let chunk = (FRAME_SIZE - in_page).min(n - done);
+        // SAFETY: `frame` is inside the region and `in_page + chunk` fits
+        let dst = unsafe {
+            core::slice::from_raw_parts_mut(phys_to_virt(phys[frame]) as *mut u8, FRAME_SIZE)
+        };
+        dst[in_page..in_page + chunk].copy_from_slice(&buf[done..done + chunk]);
+        done += chunk;
+    }
+    Ok(n)
+}
+
+fn map_shared_pages(handle: u64, phys: &[usize], prot: u32) -> Option<usize> {
+    if phys.is_empty() {
+        return None;
+    }
+    let as_root = crate::task::sched::current_as_root()?;
+    let mut aspace = vmm::AddressSpace::from_root(as_root);
+    let va = alloc_va(phys.len())?;
+    let mut flags = vmm::USER_ACCESSIBLE;
+    if prot & PROT_WRITE != 0 {
+        flags |= vmm::WRITABLE;
+    }
+    if prot & PROT_EXEC == 0 {
+        flags |= vmm::NO_EXECUTE;
+    }
+    // SAFETY: the frames belong to the region and the VAs are freshly
+    // reserved; each page is flushed after mapping
+    unsafe {
+        for (i, &p) in phys.iter().enumerate() {
+            aspace.map_page(va + i * FRAME_SIZE, p, flags);
+            vmm::invlpg(va + i * FRAME_SIZE);
+        }
+    }
+    record(va, phys[0], phys.len(), GrantKind::Shared, cur_id(), handle);
+    Some(va)
+}
+
+/// Map a window of a memfd as a shared alias of its frames.  Every process
+/// that maps the same file sees the same bytes, which is exactly the wl_shm
+/// contract.
+pub fn memfd_map(handle: u64, offset: u64, len: u64, prot: u32) -> Result<usize, i64> {
+    if cur_id() == 0 {
+        return Err(crate::abi::errno::EPERM);
+    }
+    let off = usize::try_from(offset).map_err(|_| crate::abi::errno::EINVAL)?;
+    let len = usize::try_from(len).map_err(|_| crate::abi::errno::ENOMEM)?;
+    if len == 0 || off % FRAME_SIZE != 0 {
+        return Err(crate::abi::errno::EINVAL);
+    }
+    let rounded = len
+        .checked_add(FRAME_SIZE - 1)
+        .ok_or(crate::abi::errno::ENOMEM)?
+        & !(FRAME_SIZE - 1);
+    let frames = rounded / FRAME_SIZE;
+    let phys = {
+        let g = SHM_REGIONS.lock();
+        let r = g
+            .iter()
+            .flatten()
+            .find(|r| r.handle == handle)
+            .ok_or(crate::abi::errno::ENOENT)?;
+        if r.seals & F_SEAL_WRITE != 0 && prot & PROT_WRITE != 0 {
+            return Err(crate::abi::errno::EPERM);
+        }
+        let first = off / FRAME_SIZE;
+        // The caller may ask for a length that rounds past EOF: Linux maps
+        // the whole partial last page and only faults on access well beyond
+        // it.  What must exist is a backing frame for every mapped page.
+        if first >= r.phys.len() || first + frames > r.phys.len() {
+            return Err(crate::abi::errno::EINVAL);
+        }
+        r.phys[first..first + frames].to_vec()
+    };
+    let va = map_shared_pages(handle, &phys, prot).ok_or(crate::abi::errno::ENOMEM)?;
+    // Count the alias before the region can be freed by a closing fd.
+    let mut g = SHM_REGIONS.lock();
+    if let Some(r) = g.iter_mut().flatten().find(|r| r.handle == handle) {
+        r.refs += 1;
+    }
+    Ok(va)
 }
 
 // address-space cloning / teardown (fork, exec, exit)
@@ -664,8 +1132,12 @@ fn sysv_create(key: i64, size: u64) -> Result<u64, i64> {
     let handle = NEXT_SHM_HANDLE.fetch_add(1, Ordering::Relaxed) as u64;
     SHM_REGIONS.lock().push(Some(SharedRegion {
         handle,
+        size: (frames * FRAME_SIZE) as u64,
         phys,
         refs: 0,
+        fd_refs: 0,
+        sealing_allowed: false,
+        seals: 0,
     }));
     // IPC_PRIVATE segments register under their own id: the X server's
     // MIT-SHM attach resolves a client segment via shmget(shmid, 0, 0)
@@ -805,15 +1277,12 @@ fn active_shared_map() -> BTreeMap<usize, usize> {
 
 pub fn clone_user_as(parent_root: usize) -> Result<usize, i64> {
     let shared = active_shared_map();
-    // which region each shared frame belongs to, so the child's new mapping
-    // sets refcount exactly (see `shm_retain`)
-    let shm_owner = shm_phys_to_handle();
     let mut child = vmm::AddressSpace::new();
     child.clone_kernel_half(vmm::kernel_root());
     let parent = vmm::AddressSpace::from_root(parent_root);
 
     let mut ok = true;
-    let mut retained: Vec<u64> = Vec::new();
+    let mut shared_leaf_vas: BTreeSet<usize> = BTreeSet::new();
     parent.for_each_user_leaf(&mut |va, phys, flags| {
         if !ok {
             return;
@@ -822,13 +1291,7 @@ pub fn clone_user_as(parent_root: usize) -> Result<usize, i64> {
         if let Some(sp) = shared.get(&va) {
             // SAFETY: shared physical frame; freshly built child tables
             unsafe { child.map_page(va, *sp, flags) };
-            // one new mapping set per inherited region — retain once
-            if let Some(h) = shm_owner.get(&phys) {
-                if !retained.contains(h) {
-                    retained.push(*h);
-                    shm_retain(*h);
-                }
-            }
+            shared_leaf_vas.insert(va);
             return;
         }
         let np = match pmm::alloc_frame() {
@@ -855,6 +1318,17 @@ pub fn clone_user_as(parent_root: usize) -> Result<usize, i64> {
         crate::log::kwarn!("clone_user_as: out of frames cloning a user address space");
         // ENOMEM, not ENOSYS
         return Err(crate::abi::errno::ENOMEM);
+    }
+    // Mirror `teardown_user_space` exactly: one reference per inherited alias
+    // (a region may be mapped at several VAs), not one per region.
+    let retained: Vec<u64> = MAPPINGS
+        .lock()
+        .iter()
+        .filter(|(&va, m)| m.kind == GrantKind::Shared && shared_leaf_vas.contains(&va))
+        .map(|(_, m)| m.handle)
+        .collect();
+    for handle in retained {
+        shm_retain(handle);
     }
     Ok(child.root())
 }

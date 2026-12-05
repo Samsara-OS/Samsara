@@ -474,17 +474,14 @@ pub fn init() {
 }
 
 pub fn write(bytes: &[u8]) {
+    // every byte bound for the console reaches the serial line exactly once,
+    // whether or not the framebuffer is still ours. this is the single place
+    // the mirror happens; callers must not send to the uart themselves.
+    crate::io::uart::write(bytes);
     let mut guard = CONSOLE.lock();
-    match guard.as_mut() {
-        Some(con) => {
-            con.write(bytes);
-            con.cursor_cell();
-        }
-        // detached.
-        None => {
-            drop(guard);
-            crate::io::uart::write(bytes);
-        }
+    if let Some(con) = guard.as_mut() {
+        con.write(bytes);
+        con.cursor_cell();
     }
 }
 

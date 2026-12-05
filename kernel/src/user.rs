@@ -20,8 +20,10 @@ pub(crate) const BOOT_CONSOLED: usize = 0;
 /// index of the input server, which feeds the console pty from keyboard
 /// and mouse.
 pub(crate) const BOOT_INPUTD: usize = 1;
-/// index of `init`, which builds the rest of the filesystem and supervises boot.
-pub(crate) const BOOT_INIT: usize = 2;
+/// index of Alpine OpenRC, the intended PID 1.
+pub(crate) const BOOT_OPENRC: usize = 2;
+/// recovery shell used only if the configured init cannot be started.
+pub(crate) const BOOT_SHELL: usize = 3;
 
 /// a program the kernel starts at boot, named by the path it is installed at.
 pub(crate) struct BootProgram {
@@ -33,7 +35,7 @@ pub(crate) struct BootProgram {
     root: bool,
 }
 
-pub(crate) const BOOT_PROGRAMS: [BootProgram; 3] = [
+pub(crate) const BOOT_PROGRAMS: [BootProgram; 4] = [
     BootProgram {
         path: "/bin/consoled",
         endpoint: Some(crate::ipc::EP_CONSOLED),
@@ -44,9 +46,14 @@ pub(crate) const BOOT_PROGRAMS: [BootProgram; 3] = [
         endpoint: Some(crate::ipc::EP_INPUTD),
         root: false,
     },
-    // init, the first program to run.
+    // OpenRC init, followed by a recovery shell if init cannot be loaded.
     BootProgram {
-        path: "/bin/init",
+        path: "/sbin/init",
+        endpoint: None,
+        root: true,
+    },
+    BootProgram {
+        path: "/bin/samsara-recovery-shell",
         endpoint: None,
         root: true,
     },
@@ -193,6 +200,8 @@ pub fn spawn_program_args(
         loaded.rsp,
         Some(loaded.fs_base),
         p.endpoint,
+        loaded.linux_abi,
+        loaded.brk_start,
         args,
         env,
         cwd,
@@ -239,7 +248,7 @@ pub fn spawn_program_args(
     Ok(tid)
 }
 
-/// the task the kernel itself started on the console pty: init.
+/// the task the kernel itself started on the console pty.
 pub static CONSOLE_TENANT: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
@@ -302,11 +311,8 @@ fn errno_name(e: i32) -> &'static str {
     }
 }
 
-/// start the boot-time device servers, and init.
+/// start the boot-time device servers and configured init.
 pub fn start_first_user() {
-    spawn_or_warn(BOOT_CONSOLED);
-    spawn_or_warn(BOOT_INPUTD);
-
     // the console pty's two ends.
     let slave = match crate::vfs::resolve("/dev/pts/0") {
         Ok(n) => n,
@@ -322,16 +328,23 @@ pub fn start_first_user() {
             return;
         }
     };
-    // the master is not held, only checked: init opens `/dev/ptmx0` itself.
+    // The master is only checked here; consoled opens `/dev/ptmx0` itself.
     drop(master);
 
-    // stop the kernel console painting over the display.
-    crate::console::detach();
-    crate::log::kdebug!("user: boot: console detached, spawning init");
+    // Keep painting the boot console until userspace claims the display
+    // through /dev/fb0 or DRM. OpenRC writes to /dev/console, so detaching
+    // here would throw away every init message before kmscon comes up.
+    crate::log::kdebug!("user: boot: console stays owned until userspace takes it");
 
-    // init, on the console pty slave: the only program the kernel starts on
-    // a terminal.
-    spawn_on_terminal_or_warn(BOOT_INIT, slave.clone());
+    // Linux init programs require PID 1. Spawn the configured Alpine init
+    // before device servers so it receives the first process id.
+    if !spawn_on_terminal_or_warn(BOOT_OPENRC, slave.clone()) {
+        crate::log::kwarn!("user: OpenRC unavailable; starting the recovery shell");
+        spawn_on_terminal_or_warn(BOOT_SHELL, slave);
+    }
+
+    spawn_or_warn(BOOT_CONSOLED);
+    spawn_or_warn(BOOT_INPUTD);
 }
 
 

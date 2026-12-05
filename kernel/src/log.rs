@@ -129,11 +129,9 @@ pub fn log(level: Level, args: fmt::Arguments<'_>) {
     let _ = lw.write_str("\x1b[0m\n");
     let line_len = lw.pos;
 
-    // mirror to serial when a framebuffer console is active.
-    if crate::console::active() {
-        crate::io::uart::write(&line[..line_len]);
-    }
-    crate::console::write(&line[..line_len]);
+    // kernel diagnostics go to serial only: the framebuffer belongs to
+    // userspace (openrc, kmscon), so boot chatter does not fight it.
+    crate::io::uart::write(&line[..line_len]);
 }
 
 macro_rules! kemerg {

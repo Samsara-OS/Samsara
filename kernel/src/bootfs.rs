@@ -12,6 +12,12 @@ const BLOCK: usize = 512;
 // fixed offsets in a posix ustar header block.
 const OFF_NAME: usize = 0;
 const LEN_NAME: usize = 100;
+const OFF_LINKNAME: usize = 157;
+const LEN_LINKNAME: usize = 100;
+const OFF_PREFIX: usize = 345;
+const LEN_PREFIX: usize = 155;
+const OFF_MODE: usize = 100;
+const LEN_MODE: usize = 8;
 const OFF_SIZE: usize = 124; // ustar: uid@108, gid@116, size@124, mtime@136
 const OFF_CHKSUM: usize = 148;
 const OFF_TYPEFLAG: usize = 156;
@@ -71,8 +77,10 @@ pub fn unpack_module(module: &BootModule) -> Result<usize, &'static str> {
             return Err("not a ustar archive");
         }
 
-        let name = read_name(block);
+        let name = read_name(block)?;
         let size = parse_octal(&block[OFF_SIZE..OFF_SIZE + 12]).unwrap_or(0) as usize;
+        let mode = parse_octal(&block[OFF_MODE..OFF_MODE + LEN_MODE])
+            .unwrap_or(0) as u32 & 0o7777;
         let typeflag = block[OFF_TYPEFLAG];
 
         match typeflag {
@@ -84,9 +92,7 @@ pub fn unpack_module(module: &BootModule) -> Result<usize, &'static str> {
                     &[]
                 };
                 let path = alloc::format!("/{}", name);
-                match crate::vfs::create_as(
-                    &path, crate::vfs::NodeKind::File, 0, 0, 0o755,
-                ) {
+                match crate::vfs::create_as(&path, crate::vfs::NodeKind::File, 0, 0, mode) {
                     Ok(node) => match node.write_at(0, data) {
                         Ok(_) => count += 1,
                         Err(e) => log::kwarn!("bootfs: {} write failed: {:?}", path, e),
@@ -97,11 +103,37 @@ pub fn unpack_module(module: &BootModule) -> Result<usize, &'static str> {
             // directory ('5')
             b'5' => {
                 let path = alloc::format!("/{}", name);
-                match crate::vfs::create_as(
-                    &path, crate::vfs::NodeKind::Dir, 0, 0, 0o755,
-                ) {
+                match crate::vfs::create_as(&path, crate::vfs::NodeKind::Dir, 0, 0, mode) {
                     Ok(_) => count += 1,
                     Err(e) => log::kwarn!("bootfs: could not create {}: {:?}", path, e),
+                }
+            }
+            // symbolic link ('2')
+            b'2' => {
+                let target = read_field(block, OFF_LINKNAME, LEN_LINKNAME)?;
+                let (parent, leaf) = name.rsplit_once('/').unwrap_or(("", name.as_str()));
+                let parent = if parent.is_empty() {
+                    "/"
+                } else {
+                    // The archive path has no leading slash; parent is
+                    // converted to the absolute VFS path below.
+                    parent
+                };
+                let parent_path = if parent == "/" {
+                    alloc::string::String::from(parent)
+                } else {
+                    alloc::format!("/{parent}")
+                };
+                match crate::vfs::resolve(&parent_path) {
+                    Ok(dir) => match dir.create_symlink(leaf, target, 0, 0, mode) {
+                        Ok(_) => count += 1,
+                        Err(e) => log::kwarn!("bootfs: could not create symlink {}: {:?}", name, e),
+                    },
+                    Err(e) => log::kwarn!(
+                        "bootfs: could not resolve symlink parent {}: {:?}",
+                        parent_path,
+                        e
+                    ),
                 }
             }
             // links, devices, pax headers: not our format, skip.
@@ -124,10 +156,28 @@ fn phys_slice(start: u64, offset: usize, len: usize) -> Result<&'static [u8], &'
     Ok(unsafe { core::slice::from_raw_parts(addr as *const u8, len) })
 }
 
-fn read_name(block: &[u8]) -> &str {
-    let field = &block[OFF_NAME..OFF_NAME + LEN_NAME];
+fn read_field(block: &[u8], offset: usize, len: usize) -> Result<&str, &'static str> {
+    let field = &block[offset..offset + len];
     let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
-    core::str::from_utf8(&field[..end]).unwrap_or("")
+    core::str::from_utf8(&field[..end]).map_err(|_| "non-UTF-8 path in ustar archive")
+}
+
+fn read_name(block: &[u8]) -> Result<alloc::string::String, &'static str> {
+    let name = read_field(block, OFF_NAME, LEN_NAME)?;
+    let prefix = read_field(block, OFF_PREFIX, LEN_PREFIX)?;
+    let path = if prefix.is_empty() {
+        alloc::string::String::from(name)
+    } else {
+        alloc::format!("{prefix}/{name}")
+    };
+    let path = path.trim_end_matches('/');
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err("unsafe path in ustar archive");
+    }
+    Ok(alloc::string::String::from(path))
 }
 
 fn parse_octal(field: &[u8]) -> Option<u64> {

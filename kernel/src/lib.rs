@@ -23,24 +23,31 @@ pub mod drivers;
 pub mod drm;
 pub mod elf;
 pub mod entropy;
+pub mod epoll;
 pub mod eventfd;
 pub mod framebuffer;
 pub mod interrupts;
+pub mod inet;
 pub mod ipc;
 pub mod io;
+pub mod itimer;
 pub mod log;
 pub mod memory;
 pub mod multiboot2;
+pub mod netlink;
 pub mod pipe;
 pub mod rtc;
 pub mod sig;
+pub mod signalfd;
 pub mod smp;
+pub mod timerfd;
 pub mod socket;
 pub mod sync;
 pub mod task;
 pub mod time;
 pub mod user;
 pub mod vfs;
+pub mod vt;
 
 use core::arch::asm;
 use core::panic::PanicInfo;
@@ -102,6 +109,11 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
     rtc::diag_dump();
     entropy::diag();
     let _ = vfs::mount("/dev", vfs::devfs::new_root());
+    // real Linux VTs: `/dev/tty0` and `/dev/tty1`..`/dev/tty63` with the
+    // `tty` major, VT_*/KD* ioctls, and termios/winsize queries.  A console
+    // program opens one of these to own the display; the framebuffer console
+    // remains the text renderer.
+    vt::register();
     // `/dev/fb0`, for programs that want the display as a device.
     if framebuffer::active() {
         let _ = vfs::devfs::register("fb0", alloc::sync::Arc::new(vfs::devfs::FbDevice));
@@ -111,6 +123,10 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
     drm::init();
     let _ = vfs::mount("/proc", vfs::procfs::new_root());
     vfs::procfs::register_defaults();
+    // `/sys`: the kobject tree udev enumerates.  Every device directory
+    // has a real `uevent` and `subsystem` link, and `/sys/class` names the
+    // same devices as symlinks, exactly as libudev's scan expects.
+    let _ = vfs::mount("/sys", vfs::sysfs::new_root());
 
     // /dev/console backs the standard descriptors of kernel-started processes.
     vfs::devfs::register_standard_streams();
@@ -133,8 +149,25 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
     // every registered nic also becomes a character device (`/dev/eth0`, ...).
     vfs::nic::publish();
 
+    // ---- tcp/ip over the first registered nic --------------------------------
+    let nics = vfs::devfs::net_devices();
+    if let Some((name, dev)) = nics.first() {
+        match drivers::tcpd::init(dev.clone()) {
+            Ok(()) => log::kinfo!("tcpd: ipv4 stack on {}", name),
+            Err(e) => log::kwarn!("tcpd: {} did not come up: {:?}", name, e),
+        }
+    } else {
+        log::kdebug!("tcpd: no nic to attach");
+    }
+
     // ---- character devices (PTY) --------------------------------------------
     drivers::pty::init();
+
+    // ---- power management and audio --------------------------------------
+    // These register device nodes, so they run after devfs exists.
+    pm::init(boot_info.rsdp);
+    ac97::init();
+    hda::init();
     // the boot pty gets the real screen geometry while the console can still
     // answer for it; the pty driver itself cannot see the framebuffer.
     crate::drivers::pty::set_boot_winsize(crate::console::winsize());

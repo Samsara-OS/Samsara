@@ -83,6 +83,34 @@ impl FrameAllocator {
         None
     }
 
+    /// Grow an existing contiguous block in place when the frames directly
+    /// after it are still free.  Returns false (allocator untouched) if the
+    /// block would run off the bitmap or collide with a live frame, leaving
+    /// the caller to allocate a fresh block instead.
+    fn extend_contiguous(&mut self, base: usize, old_pages: usize, new_pages: usize) -> bool {
+        if new_pages <= old_pages {
+            return true;
+        }
+        if base % FRAME_SIZE != 0 {
+            return false;
+        }
+        let start = base / FRAME_SIZE;
+        if start + new_pages > self.total_frames {
+            return false;
+        }
+        for k in old_pages..new_pages {
+            if self.test(start + k) {
+                return false;
+            }
+        }
+        for k in old_pages..new_pages {
+            self.set(start + k);
+        }
+        self.used_frames += new_pages - old_pages;
+        self.hint = (start + new_pages) % self.total_frames.max(1);
+        true
+    }
+
     fn free(&mut self, phys: usize) {
         debug_assert_eq!(phys % FRAME_SIZE, 0, "unaligned frame free");
         let index = phys / FRAME_SIZE;
@@ -209,6 +237,13 @@ pub fn alloc_frame() -> Option<usize> {
 
 pub fn alloc_contiguous(count: usize) -> Option<usize> {
     lock().alloc_contiguous(count)
+}
+
+/// Extend an already-contiguous `old_pages` block at `base` to `new_pages`.
+/// On success the block keeps its base address, so existing mappings stay
+/// valid; on failure the allocator is unchanged.
+pub fn extend_contiguous(base: usize, old_pages: usize, new_pages: usize) -> bool {
+    lock().extend_contiguous(base, old_pages, new_pages)
 }
 
 pub fn free_frame(phys: usize) {

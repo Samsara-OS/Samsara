@@ -131,6 +131,24 @@ impl Vnode for RamNode {
         }
     }
 
+    fn set_size(&self, size: u64) -> Result<(), FsError> {
+        match &self.inner {
+            Inner::File(f) => {
+                let size = usize::try_from(size).map_err(|_| FsError::OutOfSpace)?;
+                if size > MAX_FILE {
+                    return Err(FsError::OutOfSpace);
+                }
+                // Growing zero-fills, shrinking drops the tail, exactly the
+                // contract ftruncate(2) promises.
+                f.data.lock().resize(size, 0);
+                self.touch();
+                Ok(())
+            }
+            Inner::Dir(_) => Err(FsError::IsADirectory),
+            Inner::Symlink(_) => Err(FsError::AccessDenied),
+        }
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         match &self.inner {
             Inner::File(f) => {

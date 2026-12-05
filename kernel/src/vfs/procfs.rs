@@ -10,6 +10,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Content generator invoked whenever a proc file is read.
 pub type Generator = Box<dyn Fn() -> Vec<u8> + Send + Sync>;
@@ -22,6 +23,12 @@ struct ProcDir {
     files: Spinlock<BTreeMap<String, Arc<ProcFile>>>,
     dirs: BTreeMap<String, VnodeRef>,
 }
+
+struct ProcTaskDir {
+    task: usize,
+}
+
+static RUN_MOUNTED: AtomicBool = AtomicBool::new(false);
 
 impl Vnode for ProcFile {
     fn kind(&self) -> NodeKind {
@@ -56,6 +63,12 @@ impl Vnode for ProcDir {
     }
 
     fn lookup(&self, name: &str) -> Result<VnodeRef, FsError> {
+        if name == "self" {
+            let task = crate::task::sched::current_task_id()
+                .map(|task| task.0)
+                .ok_or(FsError::NotFound)?;
+            return Ok(Arc::new(ProcTaskDir { task }));
+        }
         if let Some(f) = self.files.lock().get(name) {
             return Ok(f.clone());
         }
@@ -73,8 +86,71 @@ impl Vnode for ProcDir {
         for k in self.dirs.keys() {
             out.push((k.clone(), NodeKind::Dir));
         }
+        out.push((String::from("self"), NodeKind::Dir));
         out.sort();
         Ok(out)
+    }
+}
+
+/// `/proc/mounts`, the table `mount(8)` reads back. The rootfs, devfs and
+/// procfs mounts are always present; /run appears once its tmpfs is mounted.
+fn mounts_text() -> Vec<u8> {
+    let mut out = String::from(
+        "rootfs / rootfs rw 0 0\n\
+         devfs /dev devfs rw,nosuid 0 0\n\
+         proc /proc proc rw,nosuid,nodev 0 0\n",
+    );
+    if RUN_MOUNTED.load(Ordering::Relaxed) {
+        out.push_str("tmpfs /run tmpfs rw,nosuid,nodev 0 0\n");
+    }
+    out.into_bytes()
+}
+
+fn mountinfo_text() -> Vec<u8> {
+    let mut out = String::from(
+        "1 0 0:1 / / rw - ramfs rootfs rw\n\
+         2 1 0:2 / /dev rw,nosuid - devfs devfs rw\n\
+         3 1 0:3 / /proc rw,nosuid,nodev - proc proc rw\n",
+    );
+    if RUN_MOUNTED.load(Ordering::Relaxed) {
+        out.push_str("4 1 0:4 / /run rw,nosuid,nodev - tmpfs tmpfs rw\n");
+    }
+    out.into_bytes()
+}
+
+impl Vnode for ProcTaskDir {
+    fn kind(&self) -> NodeKind {
+        NodeKind::Dir
+    }
+
+    fn mode(&self) -> u32 {
+        0o555
+    }
+
+    fn lookup(&self, name: &str) -> Result<VnodeRef, FsError> {
+        let task = self.task;
+        let generate: Generator = match name {
+            "environ" => Box::new(move || {
+                let mut out = Vec::new();
+                for entry in crate::task::sched::task_env(task) {
+                    out.extend_from_slice(entry.as_bytes());
+                    out.push(0);
+                }
+                out
+            }),
+            "mountinfo" => Box::new(mountinfo_text),
+            "mounts" => Box::new(mounts_text),
+            _ => return Err(FsError::NotFound),
+        };
+        Ok(Arc::new(ProcFile { generate }))
+    }
+
+    fn list(&self) -> Result<Vec<(String, NodeKind)>, FsError> {
+        Ok(alloc::vec![
+            (String::from("environ"), NodeKind::File),
+            (String::from("mountinfo"), NodeKind::File),
+            (String::from("mounts"), NodeKind::File),
+        ])
     }
 }
 
@@ -110,6 +186,18 @@ pub fn register_defaults() {
     add_file("version", Box::new(|| {
         crate::abi::KERNEL_VERSION_STRING.to_vec()
     }));
+
+    add_file(
+        "filesystems",
+        Box::new(|| b"nodev ramfs\nnodev devfs\nnodev proc\n".to_vec()),
+    );
+
+    // `/proc/mounts` is what mount(8) and OpenRC's mountinfo read.
+    add_file("mounts", Box::new(mounts_text));
+    add_file("mountinfo", Box::new(mountinfo_text));
+    // The kernel was booted without arguments when this is empty; it is a
+    // valid (and common) value, not an error.
+    add_file("cmdline", Box::new(Vec::new));
 
     // `/proc/uptime`, in the format that path is specified to have: the uptime
     add_file("uptime", Box::new(|| {
@@ -158,4 +246,11 @@ pub fn register_defaults() {
             Err(_) => b"devfs unavailable\n".to_vec(),
         }
     }));
+}
+
+/// Record the mountpoint OpenRC uses for volatile runtime state.
+pub fn record_tmpfs_mount(path: &str) {
+    if path == "/run" {
+        RUN_MOUNTED.store(true, Ordering::Relaxed);
+    }
 }

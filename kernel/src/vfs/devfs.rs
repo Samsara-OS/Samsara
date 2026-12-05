@@ -22,11 +22,17 @@ struct DevDir {
 
 pub struct CharDeviceNode {
     dev: Arc<dyn CharDevice>,
+    /// linux `dev_t` reported in `fstat().st_rdev`; 0 for anonymous nodes.
+    rdev: u32,
 }
 
 impl Vnode for CharDeviceNode {
     fn kind(&self) -> NodeKind {
         NodeKind::CharDevice
+    }
+
+    fn device(&self) -> u32 {
+        self.rdev
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
@@ -66,12 +72,8 @@ impl Vnode for CharDeviceNode {
     }
 
     /// writes always accepted; input readiness follows the device's data.
-    fn poll_events(&self, _interest: u16) -> u16 {
-        let mut r = driver_common::POLLOUT;
-        if self.dev.has_data() {
-            r |= driver_common::POLLIN;
-        }
-        r
+    fn poll_events(&self, interest: u16) -> u16 {
+        self.dev.poll_events(interest)
     }
 
     fn poll_park(&self, task: usize, interest: u16) -> bool {
@@ -89,6 +91,14 @@ impl Vnode for CharDeviceNode {
 
     fn mmap_phys(&self) -> Option<(u64, u64)> {
         self.dev.mmap_phys()
+    }
+
+    fn on_open(&self) {
+        self.dev.on_open();
+    }
+
+    fn on_close(&self) {
+        self.dev.on_close();
     }
 }
 
@@ -457,11 +467,9 @@ impl CharDevice for ConsoleDevice {
     }
 
     fn write(&self, buf: &[u8]) -> usize {
-        // both halves of the console, which is what makes it *the* console.
+        // `console::write` paints the framebuffer while it is ours and always
+        // mirrors to the serial line, so this is the whole console.
         crate::console::write(buf);
-        for &b in buf {
-            crate::io::uart::send(b);
-        }
         buf.len()
     }
 
@@ -706,7 +714,14 @@ pub fn register_subdir(name: &str, dir: Arc<DevSubdir>) -> Result<(), FsError> {
 
 /// wrap dev in an unpublished vnode.
 pub fn anonymous(dev: Arc<dyn CharDevice>) -> VnodeRef {
-    Arc::new(CharDeviceNode { dev })
+    Arc::new(CharDeviceNode { dev, rdev: 0 })
+}
+
+/// wrap dev in a vnode that reports a real linux `dev_t` in `st_rdev`.
+pub fn char_node_numbered(dev: Arc<dyn CharDevice>, major: u32, minor: u32) -> VnodeRef {
+    // linux's `new_encode_dev`: 12 major bits, 20 minor bits.
+    let rdev = (minor & 0xff) | ((major & 0xfff) << 8) | ((minor & !0xff) << 12);
+    Arc::new(CharDeviceNode { dev, rdev })
 }
 
 /// copy value into an ioctl argument buffer.
@@ -731,10 +746,32 @@ pub fn register(name: &str, dev: Arc<dyn CharDevice>) -> Result<(), FsError> {
         return Err(FsError::Exists);
     }
     crate::log::kdebug!("devfs: registered /dev/{} ({})", name, dev.name());
-    let node: VnodeRef = Arc::new(CharDeviceNode { dev });
+    let node: VnodeRef = Arc::new(CharDeviceNode { dev, rdev: 0 });
     devs.insert(String::from(name), node.clone());
     // record only after the insert succeeded, so the reverse index never
     // names a path resolve() would refuse.
+    drop(devs);
+    record(alloc::format!("/dev/{}", name), node);
+    Ok(())
+}
+
+/// register a character device and report a real linux `dev_t` in `st_rdev`.
+/// `major`/`minor` are what a program sees from `fstat`, `ttyname`, and
+/// the `major()`/`minor()` macros.
+pub fn register_numbered(
+    name: &str,
+    dev: Arc<dyn CharDevice>,
+    major: u32,
+    minor: u32,
+) -> Result<(), FsError> {
+    let guard = DEV_DIR.lock();
+    let dir = guard.as_ref().ok_or(FsError::NotFound)?;
+    let mut devs = dir.devices.lock();
+    if devs.contains_key(name) {
+        return Err(FsError::Exists);
+    }
+    let node = char_node_numbered(dev, major, minor);
+    devs.insert(String::from(name), node.clone());
     drop(devs);
     record(alloc::format!("/dev/{}", name), node);
     Ok(())

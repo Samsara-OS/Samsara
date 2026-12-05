@@ -30,6 +30,7 @@ const EM_X86_64: u16 = 62;
 // program header types / flags.
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
+const PT_INTERP: u32 = 3;
 const PT_TLS: u32 = 7;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
@@ -75,6 +76,8 @@ const MAX_ENV: usize = 64;
 const TCB_RESERVE: usize = 256;
 
 const TCB_ALIGN: usize = 8;
+const MAIN_PIE_BASE: usize = 0x4000_0000;
+const INTERPRETER_BASE: usize = 0x8000_0000;
 
 #[derive(Clone, Copy)]
 struct Tls {
@@ -128,6 +131,7 @@ fn u64_at(b: &[u8], o: usize) -> Option<u64> {
 }
 
 struct Header {
+    e_type: u16,
     entry: usize,
     phoff: usize,
     phentsize: usize,
@@ -159,18 +163,26 @@ fn parse_header(img: &[u8]) -> Option<Header> {
     if phoff.checked_add(phentsize * phnum).map_or(true, |e| e > img.len()) {
         return None;
     }
-    Some(Header { entry: u64_at(img, 24)? as usize, phoff, phentsize, phnum })
+    Some(Header {
+        e_type,
+        entry: u64_at(img, 24)? as usize,
+        phoff,
+        phentsize,
+        phnum,
+    })
 }
 
 struct Phdrs {
     segs: Vec<Seg>,
     dynamic_file: Option<usize>,
+    interp: Option<(usize, usize)>,
     tls: Option<Tls>,
 }
 
 fn parse_phdrs(img: &[u8], h: &Header) -> Option<Phdrs> {
     let mut segs = Vec::new();
     let mut dynamic_file = None;
+    let mut interp = None;
     let mut tls = None;
     for i in 0..h.phnum {
         let p = h.phoff + i * h.phentsize;
@@ -182,6 +194,15 @@ fn parse_phdrs(img: &[u8], h: &Header) -> Option<Phdrs> {
         let mem_sz = u64_at(img, p + 40)?;
         let align = u64_at(img, p + 48)?;
         match p_type {
+            PT_INTERP => {
+                if interp.is_some()
+                    || file_sz == 0
+                    || off.checked_add(file_sz).map_or(true, |e| e > img.len() as u64)
+                {
+                    return None;
+                }
+                interp = Some((off as usize, file_sz as usize));
+            }
             PT_DYNAMIC => {
                 if file_sz != 0 {
                     dynamic_file = Some(off as usize);
@@ -201,24 +222,14 @@ fn parse_phdrs(img: &[u8], h: &Header) -> Option<Phdrs> {
             PT_LOAD => {
                 let (off, vaddr, file_sz, mem_sz) =
                     (off as usize, vaddr as usize, file_sz as usize, mem_sz as usize);
-                if mem_sz == 0 || off.checked_add(file_sz).map_or(true, |e| e > img.len()) {
+                if mem_sz == 0
+                    || file_sz > mem_sz
+                    || off.checked_add(file_sz).map_or(true, |e| e > img.len())
+                    || vaddr.checked_add(mem_sz).is_none()
+                {
                     crate::log::kdebug!(
                         "elf: PT_LOAD {i} file span {off:#x}+{file_sz:#x} outside image {}",
                         img.len()
-                    );
-                    return None;
-                }
-                if vaddr.checked_add(mem_sz).map_or(true, |e| e > MAX_IMAGE_END) {
-                    crate::log::kdebug!(
-                        "elf: PT_LOAD {i} vaddr {vaddr:#x}+{mem_sz:#x} past MAX_IMAGE_END {MAX_IMAGE_END:#x}"
-                    );
-                    return None;
-                }
-                // a load at or below the first page is rejected: the null
-                // page is unmapped on purpose.
-                if vaddr < PAGE {
-                    crate::log::kdebug!(
-                        "elf: PT_LOAD {i} vaddr {vaddr:#x} is below the first page"
                     );
                     return None;
                 }
@@ -233,8 +244,63 @@ fn parse_phdrs(img: &[u8], h: &Header) -> Option<Phdrs> {
     Some(Phdrs {
         segs,
         dynamic_file,
+        interp,
         tls,
     })
+}
+
+fn read_interpreter_path(img: &[u8], range: (usize, usize)) -> Result<String, i64> {
+    let (offset, size) = range;
+    let bytes = img
+        .get(offset..offset.checked_add(size).ok_or(ENOEXEC)?)
+        .ok_or(ENOEXEC)?;
+    let end = bytes.iter().position(|&b| b == 0).ok_or(ENOEXEC)?;
+    if end == 0 || end >= 4096 {
+        return Err(ENOEXEC);
+    }
+    let path = core::str::from_utf8(&bytes[..end]).map_err(|_| ENOEXEC)?;
+    if !path.starts_with('/') {
+        return Err(ENOEXEC);
+    }
+    Ok(String::from(path))
+}
+
+fn read_vfs_image(path: &str) -> Result<Vec<u8>, i64> {
+    let node = crate::vfs::resolve(path).map_err(i64::from)?;
+    if node.kind() != crate::vfs::NodeKind::File {
+        return Err(ENOEXEC);
+    }
+    let size = usize::try_from(node.size_hint()).map_err(|_| ENOMEM)?;
+    if size == 0 {
+        return Err(ENOEXEC);
+    }
+    let mut image = alloc::vec![0; size];
+    let mut filled = 0usize;
+    while filled < size {
+        match node.read_at(filled as u64, &mut image[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled = filled.checked_add(n).ok_or(ENOMEM)?,
+            Err(error) => return Err(i64::from(error)),
+        }
+    }
+    image.truncate(filled);
+    if image.is_empty() {
+        return Err(ENOEXEC);
+    }
+    Ok(image)
+}
+
+fn bias_segments(segs: &[Seg], bias: usize) -> Result<Vec<Seg>, i64> {
+    segs.iter()
+        .map(|s| {
+            let vaddr = s.vaddr.checked_add(bias).ok_or(ENOEXEC)?;
+            let end = vaddr.checked_add(s.mem_sz).ok_or(ENOEXEC)?;
+            if vaddr < PAGE || end > MAX_IMAGE_END {
+                return Err(ENOEXEC);
+            }
+            Ok(Seg { vaddr, ..*s })
+        })
+        .collect()
 }
 
 fn map_segment(aspace: &mut vmm::AddressSpace, img: &[u8], s: &Seg) -> Result<(), i64> {
@@ -494,8 +560,10 @@ fn write_entry_stack(
     stack_base: usize,
     stack_end: usize,
     phdr_vaddr: usize,
+    phent: usize,
     phnum: usize,
     entry: usize,
+    interp_base: usize,
     tcb: usize,
     args: &[String],
     env: &[String],
@@ -506,10 +574,10 @@ fn write_entry_stack(
     let hwcap: u64 = (1 << 0) | (1 << 25) | (1 << 26);
     let auxv: [(u64, u64); 13] = [
         (AT_PHDR, phdr_vaddr as u64),
-        (AT_PHENT, 56),
+        (AT_PHENT, phent as u64),
         (AT_PHNUM, phnum as u64),
         (AT_PAGESZ, PAGE as u64),
-        (AT_BASE, 0),
+        (AT_BASE, interp_base as u64),
         (AT_ENTRY, entry as u64),
         (AT_TCB, tcb as u64),
         (AT_SECURE, 0),
@@ -654,6 +722,8 @@ pub struct Loaded {
     pub entry: usize,
     pub rsp: usize,
     pub fs_base: usize,
+    pub linux_abi: bool,
+    pub brk_start: usize,
 }
 
 fn align_up(v: usize, a: usize) -> usize {
@@ -744,52 +814,103 @@ pub fn load(
 ) -> Result<Loaded, i64> {
     let h = parse_header(img).ok_or(ENOEXEC)?;
     let mut phdrs = parse_phdrs(img, &h).ok_or(ENOEXEC)?;
+    let interp_path = phdrs
+        .interp
+        .map(|range| read_interpreter_path(img, range))
+        .transpose()?;
 
     // the elf identity and program headers may live in a file page before
     // the first load.
     let first = phdrs.segs[0];
     if first.file_off > 0 && first.file_off <= PAGE {
+        let vaddr = first.vaddr.checked_sub(first.file_off).ok_or(ENOEXEC)?;
         phdrs.segs.insert(
             0,
             Seg {
                 file_off: 0,
-                vaddr: first.vaddr - first.file_off,
+                vaddr,
                 file_sz: first.file_off,
                 mem_sz: first.file_off,
                 flags: PF_R | PF_X,
             },
         );
     }
-    let segs = phdrs.segs;
+    let main_bias = if interp_path.is_some() && h.e_type == ET_DYN {
+        MAIN_PIE_BASE
+    } else {
+        0
+    };
+    let main_entry = h.entry.checked_add(main_bias).ok_or(ENOEXEC)?;
+    let segs = bias_segments(&phdrs.segs, main_bias)?;
     let tls = phdrs.tls;
 
-    // reject overlapping page ranges between loads (each is mapped as its
-    // own set of fresh frames).
-    let mut ranges: Vec<(usize, usize)> = segs
-        .iter()
-        .map(|s| (s.vaddr & !(PAGE - 1), (s.vaddr + s.mem_sz + PAGE - 1) & !(PAGE - 1)))
-        .collect();
-    ranges.sort_unstable();
-    for w in ranges.windows(2) {
-        if w[0].1 > w[1].0 {
-            return Err(ENOEXEC);
-        }
-    }
+    validate_segments(&segs)?;
 
     // the entry point must live inside an executable load.
-    if h.entry == 0
+    if main_entry == 0
         || !segs.iter().any(|s| {
-            s.flags & PF_X != 0 && s.vaddr <= h.entry && h.entry < s.vaddr + s.mem_sz
+            s.flags & PF_X != 0
+                && s.vaddr <= main_entry
+                && main_entry < s.vaddr + s.mem_sz
         })
     {
         return Err(ENOEXEC);
     }
+
+    let mut interp_image = None;
+    let mut interp_entry = main_entry;
+    let interp_base = if let Some(path) = interp_path.as_deref() {
+        let image = read_vfs_image(path)?;
+        let ih = parse_header(&image).ok_or(ENOEXEC)?;
+        if ih.e_type != ET_DYN {
+            return Err(ENOEXEC);
+        }
+        let iph = parse_phdrs(&image, &ih).ok_or(ENOEXEC)?;
+        if iph.interp.is_some() {
+            return Err(ENOEXEC);
+        }
+        let interp_segs = bias_segments(&iph.segs, INTERPRETER_BASE)?;
+        validate_segments(&interp_segs)?;
+        if interp_segs.iter().any(|s| {
+            segs.iter().any(|main| {
+                (s.vaddr & !(PAGE - 1))
+                    < (main.vaddr + main.mem_sz + PAGE - 1) & !(PAGE - 1)
+                    && (main.vaddr & !(PAGE - 1))
+                        < (s.vaddr + s.mem_sz + PAGE - 1) & !(PAGE - 1)
+            })
+        }) {
+            return Err(ENOEXEC);
+        }
+        interp_entry = INTERPRETER_BASE.checked_add(ih.entry).ok_or(ENOEXEC)?;
+        if !interp_segs.iter().any(|s| {
+            s.flags & PF_X != 0
+                && s.vaddr <= interp_entry
+                && interp_entry < s.vaddr + s.mem_sz
+        }) {
+            return Err(ENOEXEC);
+        }
+        interp_image = Some((image, interp_segs));
+        INTERPRETER_BASE
+    } else {
+        0
+    };
 
     let mut aspace = vmm::AddressSpace::new();
     aspace.clone_kernel_half(vmm::kernel_root());
 
     for s in segs.iter() {
         map_segment(&mut aspace, img, s)?;
+    }
+    if let Some((image, interp_segs)) = interp_image.as_ref() {
+        for s in interp_segs {
+            map_segment(&mut aspace, image, s)?;
+        }
+        crate::log::kinfo!(
+            "elf: interpreter {} loaded at {:#x}, entry {:#x}",
+            interp_path.as_deref().unwrap_or("?"),
+            interp_base,
+            interp_entry
+        );
     }
 
     // every segment's contents are checked against the image after mapping.
@@ -829,19 +950,27 @@ pub fn load(
     }
 
     // dynamic linking, when there is any to do.
-    let nrel = match phdrs.dynamic_file {
-        Some(off) if off + 16 <= img.len() => {
-            relocate(&aspace, img, &segs, off, tls.map_or(0, |t| t.mem_sz))?
+    let nrel = if interp_path.is_some() {
+        0
+    } else {
+        match phdrs.dynamic_file {
+            Some(off) if off.checked_add(16).is_some_and(|end| end <= img.len()) => {
+                relocate(&aspace, img, &segs, off, tls.map_or(0, |t| t.mem_sz))?
+            }
+            Some(_) => return Err(ENOEXEC),
+            None => 0,
         }
-        Some(off) => return Err(ENOEXEC),
-        None => 0,
     };
 
     // thread block, before the stack: an image with thread-local variables
     // needs its fs_base at entry.
-    let fs_base = match tls {
-        Some(t) => map_thread_block(&mut aspace, &t, image_name)?,
-        None => 0,
+    let fs_base = if interp_path.is_some() {
+        0
+    } else {
+        match tls {
+            Some(t) => map_thread_block(&mut aspace, &t, image_name)?,
+            None => 0,
+        }
     };
 
     // user stack: read/write, non-executable.
@@ -873,34 +1002,74 @@ pub fn load(
 
     // AT_PHDR: the phdr table sits at file offset `h.phoff`, which the
     // lead-in segment may not cover.
-    let ph_vaddr = {
-        let lead = segs[0];
-        lead.vaddr + (h.phoff.saturating_sub(lead.file_off))
-    };
+    let phdr_file_end = h
+        .phoff
+        .checked_add(h.phentsize.checked_mul(h.phnum).ok_or(ENOEXEC)?)
+        .ok_or(ENOEXEC)?;
+    let ph_vaddr = segs
+        .iter()
+        .find_map(|s| {
+            let file_end = s.file_off.checked_add(s.file_sz)?;
+            (s.file_off <= h.phoff && phdr_file_end <= file_end)
+                .then(|| s.vaddr + (h.phoff - s.file_off))
+        })
+        .ok_or(ENOEXEC)?;
     let rsp = write_entry_stack(
         &aspace,
         stack_base,
         stack_end,
         ph_vaddr,
+        h.phentsize,
         h.phnum,
-        h.entry,
+        main_entry,
+        interp_base,
         fs_base,
         args,
         env,
     );
+    let brk_start = if interp_path.is_some() {
+        align_up(
+            segs.iter()
+                .map(|s| s.vaddr + s.mem_sz)
+                .max()
+                .ok_or(ENOEXEC)?,
+            PAGE,
+        )
+    } else {
+        0
+    };
 
     crate::log::kinfo!(
         "elf: loaded {} bytes, {} load segments, {} relocations applied, entry {:#x}, cr3={:#x}",
         img.len(),
         segs.len(),
         nrel,
-        h.entry,
+        interp_entry,
         aspace.root()
     );
     Ok(Loaded {
         cr3: aspace.root(),
-        entry: h.entry,
+        entry: interp_entry,
         rsp,
         fs_base,
+        linux_abi: interp_path.is_some(),
+        brk_start,
     })
+}
+
+fn validate_segments(segs: &[Seg]) -> Result<(), i64> {
+    let mut ranges = Vec::with_capacity(segs.len());
+    for s in segs {
+        let end = s.vaddr.checked_add(s.mem_sz).ok_or(ENOEXEC)?;
+        if s.vaddr < PAGE || end > MAX_IMAGE_END {
+            return Err(ENOEXEC);
+        }
+        let page_end = end.checked_add(PAGE - 1).ok_or(ENOEXEC)? & !(PAGE - 1);
+        ranges.push((s.vaddr & !(PAGE - 1), page_end));
+    }
+    ranges.sort_unstable();
+    if ranges.windows(2).any(|w| w[0].1 > w[1].0) {
+        return Err(ENOEXEC);
+    }
+    Ok(())
 }

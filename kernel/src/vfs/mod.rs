@@ -5,9 +5,11 @@
 
 pub mod devfs;
 pub mod fdtab;
+pub mod memfd;
 pub mod nic;
 pub mod procfs;
 pub mod ramfs;
+pub mod sysfs;
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -72,6 +74,12 @@ pub fn mount(path: &str, fs_root: VnodeRef) -> Result<(), FsError> {
     }
     m.mounts.push((norm, fs_root));
     Ok(())
+}
+
+/// Whether a filesystem is already mounted at the absolute path `path`.
+pub fn is_mounted(path: &str) -> bool {
+    let norm = normalize(path);
+    MOUNTS.lock().mounts.iter().any(|(p, _)| *p == norm)
 }
 
 fn normalize(path: &str) -> String {
@@ -349,6 +357,10 @@ pub struct FileHandle {
     pub socket: Option<crate::socket::SocketHandle>,
     /// `FD_CLOEXEC`: close this descriptor when the task execs.
     pub cloexec: bool,
+    /// Absolute path this node was opened through, when known. `*at` syscalls
+    /// use it to turn a directory descriptor back into a path so the normal
+    /// mount-aware resolver can walk it.
+    pub path: Option<String>,
 }
 
 impl FileHandle {
@@ -415,8 +427,26 @@ impl FdTable {
             status,
             socket,
             cloexec: false,
+            path: None,
         };
         self.insert(handle)
+    }
+
+    /// Install `node` with an access mode, status flags, and the absolute path
+    /// it was opened through, so `*at` syscalls can resolve relative to it.
+    pub fn install_full_path(
+        &mut self,
+        node: VnodeRef,
+        access: u32,
+        status: u32,
+        cloexec: bool,
+        path: &str,
+    ) -> usize {
+        let fd = self.install_full_cloexec(node, access, status, cloexec);
+        if let Some(handle) = self.get_mut(fd) {
+            handle.path = Some(String::from(path));
+        }
+        fd
     }
 
     /// Install `node` with an access mode, status flags, and `FD_CLOEXEC` set.

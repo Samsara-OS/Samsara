@@ -6,6 +6,7 @@
 use crate::sig::samsara_post_syscall;
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::arch::asm;
 
 unsafe extern "C" {
@@ -20,6 +21,7 @@ unsafe extern "C" {
 }
 
 pub mod drm;
+mod linux;
 
 pub mod errno {
     pub const EPERM: i64 = -1;
@@ -32,6 +34,7 @@ pub mod errno {
     pub const ENOMEM: i64 = -12;
     pub const ENOEXEC: i64 = -8;
     pub const EACCES: i64 = -13;
+    pub const EBUSY: i64 = -16;
     pub const EEXIST: i64 = -17;
     pub const ENOTDIR: i64 = -20;
     pub const EISDIR: i64 = -21;
@@ -55,6 +58,7 @@ pub mod errno {
     /// posix EPROTOTYPE
     pub const EPROTOTYPE: i64 = -91;
     pub const EOPNOTSUPP: i64 = -95;
+    pub const EPROTONOSUPPORT: i64 = -93;
     pub const EAFNOSUPPORT: i64 = -97;
     pub const EADDRINUSE: i64 = -98;
     pub const EISCONN: i64 = -106;
@@ -103,6 +107,9 @@ pub mod nr {
     /// `eventfd(2)`: the fd talks read/write/poll of exactly eight
     /// little-endian bytes; see kernel/src/eventfd.rs.
     pub const EVENTFD2: u64 = 207;
+    /// Return the number of online CPUs. `sysconf(_SC_NPROCESSORS_ONLN)`
+    /// uses this so libraries can size their worker pools correctly.
+    pub const GETCPUCOUNT: u64 = 208;
     pub const WAITPID: u64 = 25;
     pub const PIPE: u64 = 26;
     pub const STAT: u64 = 27;
@@ -280,6 +287,9 @@ pub fn register(number: u64, handler: SyscallFn) {
 
 #[no_mangle]
 unsafe extern "C" fn samsara_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> i64 {
+    if crate::task::sched::current_uses_linux_abi() {
+        return linux::dispatch(nr, a1, a2, a3, a4, a5, a6);
+    }
     if nr >= NR_MAX as u64 {
         return errno::ENOSYS;
     }
@@ -315,7 +325,7 @@ fn sys_debug_write(buf: u64, len: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -
         return 0;
     }
     let bytes = unsafe { core::slice::from_raw_parts(buf as *const u8, safe) };
-    crate::io::uart::write(bytes);
+    // console::write mirrors to the uart itself.
     crate::console::write(bytes);
     safe as i64
 }
@@ -390,6 +400,7 @@ pub fn register_defaults() {
     register(nr::WRITE, sys_write);
     register(nr::PIPE, sys_pipe);
     register(nr::EVENTFD2, sys_eventfd2);
+    register(nr::GETCPUCOUNT, |_, _, _, _, _, _| crate::smp::cpu_count() as i64);
 
     // file metadata + credentials surface.
     register(nr::STAT, sys_stat);
@@ -539,7 +550,7 @@ pub fn register_defaults() {
 
 /// safety: the returned slice is borrowed user memory; use it within the
 /// syscall, never store it.
-unsafe fn user_bytes(buf: u64, len: u64) -> Option<&'static mut [u8]> {
+pub(crate) unsafe fn user_bytes(buf: u64, len: u64) -> Option<&'static mut [u8]> {
     let len = len.min(1 << 20) as usize;
     // a zero-length buffer is real: `ioctl(fd, TIOCSCTTY, 0)`.
     if len == 0 {
@@ -594,6 +605,32 @@ fn task_abs_path(path: &str) -> alloc::string::String {
         alloc::string::String::from(path)
     } else {
         alloc::format!("{}/{}", crate::task::sched::current_cwd(), path)
+    }
+}
+
+/// Turn a `*at` syscall's `(dirfd, path)` pair into an absolute path. A path
+/// relative to a directory descriptor is joined onto the absolute path that
+/// descriptor was opened through, preserving mount crossings.
+pub(super) fn dirfd_abs_path(task: usize, dirfd: u64, path: &str) -> Result<String, i64> {
+    const AT_FDCWD: i64 = -100;
+    if path.starts_with('/') {
+        return Ok(String::from(path));
+    }
+    let fd = dirfd as i64;
+    if fd == AT_FDCWD {
+        return Ok(task_abs_path(path));
+    }
+    if fd < 0 {
+        return Err(errno::EBADF);
+    }
+    let base = crate::vfs::fdtab::path_of(task, fd as usize).map_err(|e| -> i64 { e.into() })?;
+    if path.is_empty() {
+        return Ok(base);
+    }
+    if base == "/" {
+        Ok(alloc::format!("/{}", path))
+    } else {
+        Ok(alloc::format!("{}/{}", base, path))
     }
 }
 
@@ -675,8 +712,6 @@ fn sys_open(path: u64, path_len: u64, flags: u64, mode: u64, _a5: u64, _a6: u64)
         Ok(t) => t,
         Err(e) => return e,
     };
-    let flags = flags as u32;
-    let accmode = flags & crate::vfs::O_ACCMODE;
     let bytes = match unsafe { user_bytes(path, path_len) } {
         Some(b) => b,
         None => return crate::abi::errno::EINVAL,
@@ -685,11 +720,18 @@ fn sys_open(path: u64, path_len: u64, flags: u64, mode: u64, _a5: u64, _a6: u64)
         Ok(s) => s.trim_end_matches('\0'),
         Err(_) => return crate::abi::errno::EINVAL,
     };
+    // relative paths resolve against the calling process's working directory.
+    let abs = task_abs_path(path_str);
+    sys_open_abs(task, &abs, flags, mode)
+}
+
+/// Open an already-absolute path for `task`.
+pub(super) fn sys_open_abs(task: usize, abs: &str, flags: u64, mode: u64) -> i64 {
+    let flags = flags as u32;
+    let accmode = flags & crate::vfs::O_ACCMODE;
     let cred = crate::cred::get(task);
 
     // resolve (the final component is *not* access-checked by the resolver).
-    // relative paths resolve against the calling process's working directory.
-    let abs = task_abs_path(path_str);
 
     // the pty multiplexer allocates on open, so it is intercepted before the
     // ordinary path walk: there is no node to resolve to a terminal.
@@ -709,12 +751,12 @@ fn sys_open(path: u64, path_len: u64, flags: u64, mode: u64, _a5: u64, _a6: u64)
     // whether `O_CREAT` just made this file, which decides what `O_EXCL` means.
     let mut just_created = false;
 
-    let node = match crate::vfs::resolve_checked(&abs, &cred) {
+    let node = match crate::vfs::resolve_checked(abs, &cred) {
         Ok(n) => n,
         Err(crate::vfs::FsError::NotFound) if flags & crate::vfs::O_CREAT != 0 => {
             let want = ((mode as u32) & driver_common::S_PERM_MASK) & !crate::cred::umask_of(task);
             match crate::vfs::create_checked(
-                &abs,
+                abs,
                 crate::vfs::NodeKind::File,
                 cred.fsuid,
                 cred.fsgid,
@@ -761,12 +803,13 @@ fn sys_open(path: u64, path_len: u64, flags: u64, mode: u64, _a5: u64, _a6: u64)
 
     acquire_controlling_tty(task, &node);
 
-    crate::vfs::fdtab::install_full_cloexec(
+    crate::vfs::fdtab::install_full_path(
         task,
         node,
         accmode,
         flags & crate::vfs::F_SETFL_MASK,
         flags & crate::vfs::O_CLOEXEC != 0,
+        abs,
     ) as i64
 }
 
@@ -851,7 +894,6 @@ fn sys_readv(fd: u64, iov: u64, iovcnt: u64, _a4: u64, _a5: u64, _a6: u64) -> i6
             None => return errno::EFAULT,
         }
     }
-
     let mut total = 0u64;
     for (base, len) in vecs {
         if len == 0 {
@@ -910,7 +952,6 @@ fn sys_writev(fd: u64, iov: u64, iovcnt: u64, _a4: u64, _a5: u64, _a6: u64) -> i
             None => return errno::EFAULT,
         }
     }
-
     let mut total = 0u64;
     for (base, len) in vecs {
         if len == 0 {
@@ -973,9 +1014,7 @@ fn sys_read(fd: u64, buf: u64, len: u64, _a3: u64, _a4: u64, _a5: u64) -> i64 {
     };
     loop {
         match crate::vfs::fdtab::read(task, fd as usize, mem) {
-            Ok(n) => {
-                return n as i64;
-            }
+            Ok(n) => return n as i64,
             Err(e) if e.is_interrupted() => {
                 // `EINTR`: retry transparently when every deliverable signal
                 // requested `SA_RESTART`, otherwise surface it.
@@ -985,9 +1024,7 @@ fn sys_read(fd: u64, buf: u64, len: u64, _a3: u64, _a4: u64, _a5: u64) -> i64 {
                 }
                 return crate::abi::errno::EINTR;
             }
-            Err(e) => {
-                return e.into();
-            }
+            Err(e) => return e.into(),
         }
     }
 }
@@ -1235,21 +1272,46 @@ fn ioctl_arg_len(cmd: u32) -> Option<usize> {
             // copy length, bounded like everything else here.
             Some(((cmd >> IOC_SIZE_SHIFT) & IOC_SIZE_MASK).min(4096) as usize)
         }
+        // VT and keyboard ioctls.  `linux/vt.h` uses `_IO` for several of
+        // these even though the argument is an int, so the size is explicit
+        // here rather than read from the command word.
+        0x5600 => Some(4),                     // VT_OPENQRY
+        0x5601 | 0x5602 => Some(8),             // VT_GETMODE/VT_SETMODE
+        0x5603 => Some(6),                      // VT_GETSTATE
+        0x5604..=0x5607 => Some(4),              // VT_SENDSIG .. VT_WAITACTIVE
+        0x5608 => Some(0),                      // VT_DISALLOCATE
+        0x4B33 | 0x4B3A | 0x4B3B => Some(4),      // KDGKBTYPE/KDSETMODE/KDGETMODE
+        0x4B44 | 0x4B45 | 0x4B64 | 0x4B65 => Some(4), // KDGKBMODE/KDSKBMODE/LEDs
+        // font and screen-map queries copy no scalar back; their arguments
+        // are buffers this kernel does not own.
+        0x4B40 | 0x4B41 | 0x4B60 | 0x4B61 => Some(0),
         _ => None,
     }
 }
 
 fn ioctl_arg_is_value(cmd: u32) -> bool {
-    if cmd >> IOC_TYPE_SHIFT & IOC_TYPE_MASK != EVDEV_IOCTL_TYPE {
-        return false;
+    // evdev's grab/release requests carry the value in the argument word.
+    if cmd >> IOC_TYPE_SHIFT & IOC_TYPE_MASK == EVDEV_IOCTL_TYPE {
+        let nr = cmd & 0xff;
+        return (0x90..=0x9f).contains(&nr);
     }
-    let nr = cmd & 0xff;
-    (0x90..=0x9f).contains(&nr)
+    // VT and keyboard requests whose argument is an int, not a pointer.
+    // tcxonc/tcflsh take the operation in the argument word itself.
+    matches!(
+        cmd,
+        0x4B3A | 0x4B45 | 0x4B65 | 0x540A | 0x540B | 0x5604..=0x5607
+    )
 }
 
 fn dispatch_value_ioctl(task: usize, fd: u64, cmd: u32, arg: u64) -> i64 {
-    let width = ((cmd >> IOC_SIZE_SHIFT) & IOC_SIZE_MASK) as u64;
-    let width = width.clamp(1, 8) as usize;
+    let width = if matches!(
+        cmd,
+        0x4B3A | 0x4B45 | 0x4B65 | 0x540A | 0x540B | 0x5604..=0x5607
+    ) {
+        4
+    } else {
+        (((cmd >> IOC_SIZE_SHIFT) & IOC_SIZE_MASK) as usize).clamp(1, 8)
+    };
     let mut data = alloc::vec![0u8; width];
     data[..width].copy_from_slice(&arg.to_le_bytes()[..width]);
     let node = match crate::vfs::fdtab::get(task, fd as usize) {
@@ -1275,10 +1337,9 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64, _a4: u64, _a5: u64, _a6: u64) -> i
         Ok(task) => task,
         Err(e) => return e,
     };
+    // the libc prototype takes an int request, so requests with the top bit
+    // set arrive sign-extended; linux truncates them to 32 bits, and so here.
     let cmd = request as u32;
-    if request != cmd as u64 {
-        return errno::EINVAL;
-    }
     let len = match ioctl_arg_len(cmd) {
         Some(len) => len,
         None => return errno::ENOTTY,
@@ -1364,10 +1425,10 @@ fn sys_eventfd2(initval: u64, flags: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64
 }
 
 #[repr(C)]
-struct PollFd {
-    fd: i32,
-    events: u16,
-    revents: u16,
+pub(crate) struct PollFd {
+    pub(crate) fd: i32,
+    pub(crate) events: u16,
+    pub(crate) revents: u16,
 }
 
 const MAX_POLLFDS: usize = 128;
@@ -1450,7 +1511,7 @@ fn sys_poll(fds: u64, nfds: u64, timeout_ms: u64, _a4: u64, _a5: u64, _a6: u64) 
     ret
 }
 
-fn wait_on_polls(task: usize, polls: &mut alloc::vec::Vec<PollFd>, tmo: i64) -> i64 {
+pub(crate) fn wait_on_polls(task: usize, polls: &mut alloc::vec::Vec<PollFd>, tmo: i64) -> i64 {
     let n = polls.len();
 
     let deadline: Option<u64> = if tmo > 0 {
@@ -1871,10 +1932,15 @@ fn sys_readlink(path: u64, path_len: u64, buf: u64, buflen: u64, _a5: u64, _a6: 
     if path_str.contains('\0') {
         return errno::EINVAL;
     }
-    let cred = crate::cred::get(task);
     let abs = task_abs_path(&path_str);
+    sys_readlink_abs(task, &abs, buf, buflen)
+}
+
+/// Read the target of the symbolic link at an already-absolute path.
+pub(super) fn sys_readlink_abs(task: usize, abs: &str, buf: u64, buflen: u64) -> i64 {
+    let cred = crate::cred::get(task);
     // no-follow: readlink describes the link itself.
-    let node = match crate::vfs::resolve_checked_nofollow(&abs, &cred) {
+    let node = match crate::vfs::resolve_checked_nofollow(abs, &cred) {
         Ok(n) => n,
         Err(e) => return e.into(),
     };
@@ -1912,11 +1978,20 @@ fn sys_chmod(path: u64, path_len: u64, mode: u64, _a4: u64, _a5: u64, _a6: u64) 
         Ok(n) => n,
         Err(e) => return e.into(),
     };
+    chmod_node(&cred, node.as_ref(), mode as u32)
+}
+
+/// Change a resolved node's mode, enforcing chmod rules.
+pub(super) fn chmod_node(
+    cred: &crate::cred::Credentials,
+    node: &dyn crate::vfs::Vnode,
+    mode: u32,
+) -> i64 {
     // only the owner (or root) may chmod.
     if cred.fsuid != node.uid() && !cred.is_privileged() {
         return errno::EPERM;
     }
-    let mut m = (mode as u32) & driver_common::S_PERM_MASK;
+    let mut m = mode & driver_common::S_PERM_MASK;
     // unprivileged chmod clears setuid/setgid.
     if !cred.is_privileged() {
         m &= !(driver_common::S_ISUID | driver_common::S_ISGID);
@@ -1943,6 +2018,16 @@ fn sys_chown(path: u64, path_len: u64, uid: u64, gid: u64, _a5: u64, _a6: u64) -
         Ok(n) => n,
         Err(e) => return e.into(),
     };
+    chown_node(&cred, node.as_ref(), uid as u32, gid as u32)
+}
+
+/// Change the owner of an already-resolved node, enforcing chown rules.
+pub(super) fn chown_node(
+    cred: &crate::cred::Credentials,
+    node: &dyn crate::vfs::Vnode,
+    uid: u32,
+    gid: u32,
+) -> i64 {
     let uid_changed = uid != u32::MAX;
     let gid_changed = gid != u32::MAX;
     let priv_ = cred.is_privileged();
@@ -1968,6 +2053,19 @@ fn sys_chown(path: u64, path_len: u64, uid: u64, gid: u64, _a5: u64, _a6: u64) -
         let _ = node.set_mode(node.mode() & !(driver_common::S_ISUID | driver_common::S_ISGID));
     }
     0
+}
+
+fn sys_fchown(fd: u64, uid: u64, gid: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    let task = match current_task() {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let node = match crate::vfs::fdtab::node_of(task, fd as usize) {
+        Ok(n) => n,
+        Err(e) => return e.into(),
+    };
+    let cred = crate::cred::get(task);
+    chown_node(&cred, node.as_ref(), uid as u32, gid as u32)
 }
 
 fn sys_kill(pid: u64, sig: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
@@ -2002,20 +2100,52 @@ fn sys_getegid(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i6
     }
 }
 
-fn sys_getresuid(out: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+fn sys_getresuid(ruid: u64, euid: u64, suid: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     let c = match current_cred() {
         Ok(c) => c,
         Err(e) => return e,
     };
-    write_u32s(out, &[c.uid, c.euid, c.suid])
+    // linux takes three separate pointers, not one array: a library that
+    // passes three locals must not have the second and third overwritten.
+    if ruid != 0 {
+        if let Err(e) = user_write_u32(ruid, c.uid) {
+            return e;
+        }
+    }
+    if euid != 0 {
+        if let Err(e) = user_write_u32(euid, c.euid) {
+            return e;
+        }
+    }
+    if suid != 0 {
+        if let Err(e) = user_write_u32(suid, c.suid) {
+            return e;
+        }
+    }
+    0
 }
 
-fn sys_getresgid(out: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+fn sys_getresgid(rgid: u64, egid: u64, sgid: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     let c = match current_cred() {
         Ok(c) => c,
         Err(e) => return e,
     };
-    write_u32s(out, &[c.gid, c.egid, c.sgid])
+    if rgid != 0 {
+        if let Err(e) = user_write_u32(rgid, c.gid) {
+            return e;
+        }
+    }
+    if egid != 0 {
+        if let Err(e) = user_write_u32(egid, c.egid) {
+            return e;
+        }
+    }
+    if sgid != 0 {
+        if let Err(e) = user_write_u32(sgid, c.sgid) {
+            return e;
+        }
+    }
+    0
 }
 
 fn write_u32s(out: u64, words: &[u32]) -> i64 {
@@ -2591,7 +2721,11 @@ fn sys_proc_exit(code: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) ->
         crate::task::sched::current_task_id().map(|t| t.0).unwrap_or(0),
         code as i32
     );
-    crate::task::sched::exit_current(code as i32)
+    // wait(2) stores a normal exit as (code & 0xff) << 8; the low seven bits
+    // are reserved for the terminating signal.  Storing the raw code makes
+    // every small exit status decode as a signal (1 -> SIGHUP), which is
+    // exactly the "Hangup"/"Unknown signal" spam OpenRC printed.
+    crate::task::sched::exit_current(((code as i32) & 0xff) << 8)
 }
 
 fn sys_fork(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
@@ -2604,25 +2738,40 @@ fn sys_fork(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
 fn sys_clone(
     flags: u64,
     child_stack: u64,
-    _ptid: u64,
-    _ctid: u64,
+    ptid: u64,
+    ctid: u64,
     tls: u64,
     _a6: u64,
 ) -> i64 {
-    // linux's CLONE_* bits; only the honoured ones named, the rest refused below.
+    // linux's CLONE_* bits. The sharing bits this kernel does not model are
+    // accepted because refusing them breaks pthread_create outright: musl
+    // passes CLONE_FS|CLONE_SIGHAND|CLONE_SYSVSEM|CLONE_DETACHED alongside
+    // CLONE_VM|CLONE_THREAD for every thread.
+    const CLONE_VM: u64 = 0x0000_0100;
+    const CLONE_FS: u64 = 0x0000_0200;
+    const CLONE_FILES: u64 = 0x0000_0400;
+    const CLONE_SIGHAND: u64 = 0x0000_0800;
+    const CLONE_VFORK: u64 = 0x0000_4000;
     const CLONE_THREAD: u64 = 0x0001_0000;
+    const CLONE_SYSVSEM: u64 = 0x0004_0000;
     const CLONE_SETTLS: u64 = 0x0008_0000;
     const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
     const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+    const CLONE_DETACHED: u64 = 0x0040_0000;
+    const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
 
-    const CLONE_VM: u64 = 0x0000_0100;
-    const CLONE_FILES: u64 = 0x0000_0400;
     let known = CLONE_VM
+        | CLONE_FS
         | CLONE_FILES
+        | CLONE_SIGHAND
+        | CLONE_VFORK
         | CLONE_THREAD
+        | CLONE_SYSVSEM
         | CLONE_SETTLS
         | CLONE_PARENT_SETTID
-        | CLONE_CHILD_CLEARTID;
+        | CLONE_CHILD_CLEARTID
+        | CLONE_DETACHED
+        | CLONE_CHILD_SETTID;
     if flags & !known != 0 {
         // logged, not just refused: the caller wants to know which flag.
         crate::log::kwarn!("clone: refused unsupported flags {:#x}", flags & !known);
@@ -2635,15 +2784,30 @@ fn sys_clone(
         return errno::EINVAL;
     }
 
-    match crate::task::sched::clone_current(
+    let tid = match crate::task::sched::clone_current(
         child_stack as usize,
         tls as usize,
         flags & CLONE_VM != 0,
         flags & CLONE_FILES != 0,
     ) {
-        Ok(tid) => tid.0 as i64,
-        Err(e) => e,
+        Ok(tid) => tid,
+        Err(e) => return e,
+    };
+
+    if flags & CLONE_PARENT_SETTID != 0 {
+        if let Some(bytes) = unsafe { user_bytes(ptid, 4) } {
+            bytes.copy_from_slice(&(tid.0 as u32).to_le_bytes());
+        }
     }
+    if flags & CLONE_CHILD_SETTID != 0 {
+        if let Some(bytes) = unsafe { user_bytes(ctid, 4) } {
+            bytes.copy_from_slice(&(tid.0 as u32).to_le_bytes());
+        }
+    }
+    if flags & CLONE_CHILD_CLEARTID != 0 {
+        crate::task::sched::set_clear_child_tid(tid, ctid as usize);
+    }
+    tid.0 as i64
 }
 
 fn sys_futex(
@@ -2765,12 +2929,71 @@ fn sys_execve(path: u64, path_len: u64, argv: u64, envp: u64, _a5: u64, _a6: u64
     if image.is_empty() {
         return errno::ENOEXEC;
     }
+
+    let mut exec_name = path_str.clone();
+    let mut exec_args = args;
+    for _ in 0..4 {
+        if !image.starts_with(b"#!") {
+            break;
+        }
+        let line_end = image.iter().position(|byte| *byte == b'\n').unwrap_or(image.len());
+        if line_end > 127 {
+            return errno::ENOEXEC;
+        }
+        let line = match core::str::from_utf8(&image[2..line_end]) {
+            Ok(line) => line.trim(),
+            Err(_) => return errno::ENOEXEC,
+        };
+        let separator = line.find(char::is_whitespace).unwrap_or(line.len());
+        let interpreter = &line[..separator];
+        if interpreter.is_empty() || !interpreter.starts_with('/') {
+            return errno::ENOEXEC;
+        }
+        let optional_arg = line[separator..].trim();
+
+        let interpreter_node =
+            match crate::vfs::resolve_checked(&task_abs_path(interpreter), &cred) {
+                Ok(node) => node,
+                Err(error) => return error.into(),
+            };
+        if interpreter_node.kind() == crate::vfs::NodeKind::Dir {
+            return errno::EACCES;
+        }
+        let interpreter_size = interpreter_node.size_hint() as usize;
+        if interpreter_size == 0 {
+            return errno::ENOEXEC;
+        }
+        let mut interpreter_image = alloc::vec![0u8; interpreter_size];
+        let mut interpreter_filled = 0usize;
+        while interpreter_filled < interpreter_size {
+            match interpreter_node
+                .read_at(interpreter_filled as u64, &mut interpreter_image[interpreter_filled..])
+            {
+                Ok(0) => break,
+                Ok(count) => interpreter_filled += count,
+                Err(error) => return error.into(),
+            }
+        }
+        interpreter_image.truncate(interpreter_filled);
+        if interpreter_image.is_empty() {
+            return errno::ENOEXEC;
+        }
+
+        let interpreted_path = exec_name;
+        let mut interpreter_args = alloc::vec![String::from(interpreter)];
+        if !optional_arg.is_empty() {
+            interpreter_args.push(String::from(optional_arg));
+        }
+        interpreter_args.push(interpreted_path);
+        interpreter_args.extend(exec_args.into_iter().skip(1));
+        exec_args = interpreter_args;
+        exec_name = String::from(interpreter);
+        image = interpreter_image;
+    }
+
     crate::log::kdebug!("execve: {} -> {} bytes", path_str, image.len());
 
-    // close-on-exec fds die here, only once the new image is loaded.
-    crate::vfs::fdtab::close_cloexec(task);
-
-    match crate::task::sched::exec_path_with_env(image, args, &path_str, env) {
+    match crate::task::sched::exec_path_with_env(image, exec_args, &exec_name, env) {
         // exec_path only returns on failure.
         Err(e) => e,
         Ok(()) => errno::ENOENT,
@@ -2907,6 +3130,9 @@ fn sys_getsid(pid: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64
 
 fn sys_set_fs_base(base: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     // IA32_FS_BASE. a zero base is legal ("no TCB"), not rejected.
+    if !crate::task::sched::set_current_fs_base(base as usize) {
+        return errno::EPERM;
+    }
     unsafe {
         core::arch::asm!("wrmsr", in("ecx") 0xc000_0100u32, in("eax") base as u32, in("edx") (base >> 32) as u32, options(nostack, preserves_flags));
     }
@@ -3006,21 +3232,23 @@ fn sys_unlink(dirfd: u64, path: u64, path_len: u64, _a4: u64, _a5: u64, _a6: u64
         Ok(p) => p,
         Err(e) => return e,
     };
-    // dirfd-relative paths when given, AT_FDCWD otherwise.
-    const AT_FDCWD: i64 = -100;
-    let fd = dirfd as i64;
-    if fd != AT_FDCWD && fd < 0 {
-        return errno::EBADF;
-    }
+    let abs = match dirfd_abs_path(task, dirfd, &path) {
+        Ok(abs) => abs,
+        Err(e) => return e,
+    };
+    sys_unlink_abs(task, &abs)
+}
+
+/// Unlink an already-absolute path.
+pub(super) fn sys_unlink_abs(task: usize, abs: &str) -> i64 {
     let cred = crate::cred::get(task);
-    let abs = task_abs_path(&path);
     // dirs are not unlinkable; rmdir exists for that.
-    if let Ok(node) = crate::vfs::resolve_checked(&abs, &cred) {
+    if let Ok(node) = crate::vfs::resolve_checked(abs, &cred) {
         if node.kind() == crate::vfs::NodeKind::Dir {
             return errno::EISDIR;
         }
     }
-    match crate::vfs::remove_checked(&abs, &cred) {
+    match crate::vfs::remove_checked(abs, &cred) {
         Ok(_) => 0,
         Err(e) => e.into(),
     }
@@ -3031,19 +3259,22 @@ fn sys_rmdir(dirfd: u64, path: u64, path_len: u64, _a4: u64, _a5: u64, _a6: u64)
         Ok(t) => t,
         Err(e) => return e,
     };
-    const AT_FDCWD: i64 = -100;
-    let fd = dirfd as i64;
-    if fd != AT_FDCWD && fd < 0 {
-        return errno::EBADF;
-    }
     let path = match user_str(path, path_len) {
         Ok(p) => p,
         Err(e) => return e,
     };
+    let abs = match dirfd_abs_path(task, dirfd, &path) {
+        Ok(abs) => abs,
+        Err(e) => return e,
+    };
+    sys_rmdir_abs(task, &abs)
+}
+
+/// Remove an already-absolute empty directory.
+pub(super) fn sys_rmdir_abs(task: usize, abs: &str) -> i64 {
     let cred = crate::cred::get(task);
-    let abs = task_abs_path(&path);
     // rmdir on a non-dir is ENOTDIR.
-    let node = match crate::vfs::resolve_checked(&abs, &cred) {
+    let node = match crate::vfs::resolve_checked(abs, &cred) {
         Ok(n) => n,
         Err(e) => return e.into(),
     };
@@ -3062,7 +3293,7 @@ fn sys_rmdir(dirfd: u64, path: u64, path_len: u64, _a4: u64, _a5: u64, _a6: u64)
         Ok(_) => {}
         Err(e) => return e.into(),
     }
-    match crate::vfs::remove_checked(&abs, &cred) {
+    match crate::vfs::remove_checked(abs, &cred) {
         Ok(_) => 0,
         Err(e) => e.into(),
     }
@@ -3080,12 +3311,6 @@ fn sys_rename(
         Ok(t) => t,
         Err(e) => return e,
     };
-    const AT_FDCWD: i64 = -100;
-    for f in [oldfd as i64, newfd as i64] {
-        if f != AT_FDCWD && f < 0 {
-            return errno::EBADF;
-        }
-    }
     let old_path = match user_str(old, old_len) {
         Ok(p) => p,
         Err(e) => return e,
@@ -3095,8 +3320,14 @@ fn sys_rename(
         Err(e) => return e,
     };
     let cred = crate::cred::get(task);
-    let old_abs = task_abs_path(&old_path);
-    let new_abs = task_abs_path(&new_path);
+    let old_abs = match dirfd_abs_path(task, oldfd, &old_path) {
+        Ok(abs) => abs,
+        Err(e) => return e,
+    };
+    let new_abs = match dirfd_abs_path(task, newfd, &new_path) {
+        Ok(abs) => abs,
+        Err(e) => return e,
+    };
     match crate::vfs::rename_checked(&old_abs, &new_abs, &cred) {
         Ok(_) => 0,
         Err(e) => e.into(),
@@ -3153,10 +3384,20 @@ impl AbiSockAddr {
     }
 
     fn decode(&self) -> Result<crate::socket::SockAddr, i64> {
+        let raw = &self.path[..self.len];
+        if self.family as u64 == crate::netlink::AF_NETLINK {
+            // struct sockaddr_nl: family, pad, pid, groups.  The pad is
+            // ignored, as Linux does.
+            if raw.len() < 10 {
+                return Err(errno::EINVAL);
+            }
+            let pid = u32::from_le_bytes([raw[2], raw[3], raw[4], raw[5]]);
+            let groups = u32::from_le_bytes([raw[6], raw[7], raw[8], raw[9]]);
+            return Ok(crate::socket::SockAddr::Netlink { pid, groups });
+        }
         if self.family as u64 != AF_UNIX {
             return Err(errno::EAFNOSUPPORT);
         }
-        let raw = &self.path[..self.len];
         if raw.is_empty() {
             return Err(errno::EDESTADDRREQ);
         }
@@ -3189,6 +3430,14 @@ fn write_addr(addr: u64, addrlen: u64, value: &crate::socket::SockAddr) -> Resul
 }
 
 fn render_addr(addr: &crate::socket::SockAddr, buf: &mut [u8]) -> usize {
+    if let crate::socket::SockAddr::Netlink { pid, groups } = addr {
+        // struct sockaddr_nl: 12 bytes, no trailing name.
+        buf[..2].copy_from_slice(&(crate::netlink::AF_NETLINK as u16).to_le_bytes());
+        buf[2..4].fill(0);
+        buf[4..8].copy_from_slice(&pid.to_le_bytes());
+        buf[8..12].copy_from_slice(&groups.to_le_bytes());
+        return 12;
+    }
     buf[..2].copy_from_slice(&(AF_UNIX as u16).to_le_bytes());
     let n = match addr {
         crate::socket::SockAddr::UnixPath(p) => {
@@ -3205,6 +3454,8 @@ fn render_addr(addr: &crate::socket::SockAddr, buf: &mut [u8]) -> usize {
             buf[3..3 + n].copy_from_slice(&name[..n]);
             n + 1
         }
+        // handled before the family byte is rendered.
+        crate::socket::SockAddr::Netlink { .. } => 0,
     };
     2 + n
 }
@@ -3213,6 +3464,42 @@ fn user_write_u32(ptr: u64, value: u32) -> Result<(), i64> {
     let bytes = unsafe { user_bytes(ptr, 4) }.ok_or(errno::EFAULT)?;
     bytes[..4].copy_from_slice(&value.to_le_bytes());
     Ok(())
+}
+
+const AF_INET: u64 = 2;
+
+/// read a `struct sockaddr_in` from user memory.
+fn read_inet_addr(ptr: u64, addrlen: u64) -> Result<tcpd::Addr, i64> {
+    if addrlen < 16 {
+        return Err(errno::EINVAL);
+    }
+    let bytes = match unsafe { user_bytes(ptr, 16) } {
+        Some(b) => b,
+        None => return Err(errno::EFAULT),
+    };
+    let family = u16::from_le_bytes([bytes[0], bytes[1]]);
+    if family as u64 != AF_INET {
+        return Err(errno::EAFNOSUPPORT);
+    }
+    let port = u16::from_be_bytes([bytes[2], bytes[3]]);
+    let ip = tcpd::Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7]);
+    Ok(tcpd::Addr::new(ip, port))
+}
+
+/// write a `struct sockaddr_in` and its length back to user memory.
+fn write_inet_addr(ptr: u64, addrlen: u64, value: tcpd::Addr) -> Result<(), i64> {
+    if ptr == 0 || addrlen == 0 {
+        return Ok(());
+    }
+    let bytes = match unsafe { user_bytes(ptr, 16) } {
+        Some(b) => b,
+        None => return Err(errno::EFAULT),
+    };
+    bytes[..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+    bytes[2..4].copy_from_slice(&value.port.to_be_bytes());
+    bytes[4..8].copy_from_slice(&value.ip.octets());
+    bytes[8..16].fill(0);
+    user_write_u32(addrlen, 16)
 }
 
 fn socket_status(flags: u64) -> u32 {
@@ -3230,6 +3517,44 @@ fn sys_socket(domain: u64, ty: u64, _protocol: u64, _a4: u64, _a5: u64, _a6: u64
     };
     // type carries SOCK_* flags in the high bits; strip them before comparing.
     let base = ty & !(SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if domain == crate::netlink::AF_NETLINK {
+        if _protocol != crate::netlink::NETLINK_KOBJECT_UEVENT {
+            return errno::EPROTONOSUPPORT;
+        }
+        if base != crate::netlink::SOCK_RAW {
+            return errno::EPROTOTYPE;
+        }
+        let node = crate::netlink::create();
+        return crate::vfs::fdtab::install_full_cloexec(
+            task,
+            node,
+            crate::vfs::O_RDWR,
+            socket_status(ty),
+            ty & SOCK_CLOEXEC != 0,
+        ) as i64;
+    }
+    if domain == AF_INET {
+        let kind = match base {
+            SOCK_STREAM => tcpd::SockType::Stream,
+            2 => tcpd::SockType::Dgram, // SOCK_DGRAM
+            _ => return errno::EPROTOTYPE,
+        };
+        // 0 lets the family choose; 6 and 17 name the two protocols it has.
+        if !matches!(_protocol, 0 | 6 | 17) {
+            return errno::EPROTONOSUPPORT;
+        }
+        let (node, _id) = match crate::inet::create(kind) {
+            Ok(v) => v,
+            Err(e) => return e.into(),
+        };
+        return crate::vfs::fdtab::install_full_cloexec(
+            task,
+            node,
+            crate::vfs::O_RDWR,
+            socket_status(ty),
+            ty & SOCK_CLOEXEC != 0,
+        ) as i64;
+    }
     if domain != AF_UNIX {
         return errno::EAFNOSUPPORT;
     }
@@ -3280,10 +3605,20 @@ fn sys_bind(fd: u64, addr: u64, addrlen: u64, _a4: u64, _a5: u64, _a6: u64) -> i
         Ok(t) => t,
         Err(e) => return e,
     };
-    let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
-        Ok(c) => c,
+    let node = match crate::vfs::fdtab::node_of(task, fd as usize) {
+        Ok(n) => n,
         Err(e) => return e.into(),
     };
+    if let Some(id) = crate::inet::id_of(&node) {
+        let target = match read_inet_addr(addr, addrlen) {
+            Ok(a) => a,
+            Err(e) => return e,
+        };
+        return match tcpd::bind(id, target) {
+            Ok(()) => 0,
+            Err(e) => -(e.errno() as i64),
+        };
+    }
     let raw = match AbiSockAddr::read(addr, addrlen) {
         Ok(a) => a,
         Err(e) => return e,
@@ -3291,6 +3626,19 @@ fn sys_bind(fd: u64, addr: u64, addrlen: u64, _a4: u64, _a5: u64, _a6: u64) -> i
     let target = match raw.decode() {
         Ok(a) => a,
         Err(e) => return e,
+    };
+    if matches!(target, crate::socket::SockAddr::Netlink { .. }) {
+        if !crate::netlink::is_netlink(&node) {
+            return errno::ENOTSOCK;
+        }
+        return match crate::netlink::bind(&node, &target) {
+            Ok(()) => 0,
+            Err(e) => e.into(),
+        };
+    }
+    let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
+        Ok(c) => c,
+        Err(e) => return e.into(),
     };
     let reuse = crate::socket::reuse_requested(&core);
 
@@ -3321,6 +3669,8 @@ fn sys_bind(fd: u64, addr: u64, addrlen: u64, _a4: u64, _a5: u64, _a6: u64) -> i
                 return e.into();
             }
         }
+        // netlink was dispatched above; this arm keeps the match exhaustive.
+        crate::socket::SockAddr::Netlink { .. } => return errno::ENOTSOCK,
     }
     0
 }
@@ -3330,6 +3680,16 @@ fn sys_listen(fd: u64, backlog: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> 
         Ok(t) => t,
         Err(e) => return e,
     };
+    let node = match crate::vfs::fdtab::node_of(task, fd as usize) {
+        Ok(n) => n,
+        Err(e) => return e.into(),
+    };
+    if let Some(id) = crate::inet::id_of(&node) {
+        return match tcpd::listen(id, backlog as usize) {
+            Ok(()) => 0,
+            Err(e) => -(e.errno() as i64),
+        };
+    }
     let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
         Ok(c) => c,
         Err(e) => return e.into(),
@@ -3347,6 +3707,38 @@ fn sys_accept(fd: u64, addr: u64, addrlen: u64, flags: u64, _a5: u64, _a6: u64) 
         Ok(t) => t,
         Err(e) => return e,
     };
+    let node = match crate::vfs::fdtab::node_of(task, fd as usize) {
+        Ok(n) => n,
+        Err(e) => return e.into(),
+    };
+    if let Some(id) = crate::inet::id_of(&node) {
+        if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
+            return errno::EINVAL;
+        }
+        let nonblock = crate::vfs::fdtab::fd_nonblock(task, fd as usize)
+            .unwrap_or(false)
+            || flags & SOCK_NONBLOCK != 0;
+        let (child, peer) = match crate::inet::accept(id, nonblock) {
+            Ok(Some(v)) => v,
+            Ok(None) => return errno::EAGAIN,
+            Err(e) => return e,
+        };
+        let cnode = crate::inet::wrap(child);
+        let new_fd = crate::vfs::fdtab::install_full_cloexec(
+            task,
+            cnode,
+            crate::vfs::O_RDWR,
+            socket_status(flags),
+            flags & SOCK_CLOEXEC != 0,
+        );
+        if addr != 0 {
+            if let Err(e) = write_inet_addr(addr, addrlen, peer) {
+                let _ = crate::vfs::fdtab::close(task, new_fd);
+                return e;
+            }
+        }
+        return new_fd as i64;
+    }
     let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
         Ok(c) => c,
         Err(e) => return e.into(),
@@ -3383,10 +3775,21 @@ fn sys_connect(fd: u64, addr: u64, addrlen: u64, _a4: u64, _a5: u64, _a6: u64) -
         Ok(t) => t,
         Err(e) => return e,
     };
-    let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
-        Ok(c) => c,
+    let node = match crate::vfs::fdtab::node_of(task, fd as usize) {
+        Ok(n) => n,
         Err(e) => return e.into(),
     };
+    if let Some(id) = crate::inet::id_of(&node) {
+        let target = match read_inet_addr(addr, addrlen) {
+            Ok(a) => a,
+            Err(e) => return e,
+        };
+        let nonblock = crate::vfs::fdtab::fd_nonblock(task, fd as usize).unwrap_or(false);
+        return match crate::inet::connect(id, target, nonblock) {
+            Ok(()) => 0,
+            Err(e) => e,
+        };
+    }
     let raw = match AbiSockAddr::read(addr, addrlen) {
         Ok(a) => a,
         Err(e) => return e,
@@ -3394,6 +3797,19 @@ fn sys_connect(fd: u64, addr: u64, addrlen: u64, _a4: u64, _a5: u64, _a6: u64) -
     let target = match raw.decode() {
         Ok(a) => a,
         Err(e) => return e,
+    };
+    if matches!(target, crate::socket::SockAddr::Netlink { .. }) {
+        if !crate::netlink::is_netlink(&node) {
+            return errno::ENOTSOCK;
+        }
+        return match crate::netlink::connect(&node, &target) {
+            Ok(()) => 0,
+            Err(e) => e.into(),
+        };
+    }
+    let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
+        Ok(c) => c,
+        Err(e) => return e.into(),
     };
     let cred = crate::cred::get(task);
 
@@ -3428,6 +3844,8 @@ fn sys_connect(fd: u64, addr: u64, addrlen: u64, _a4: u64, _a5: u64, _a6: u64) -
             // nothing bound there: the peer is absent, not the address malformed.
             None => return errno::ECONNREFUSED,
         },
+        // netlink was dispatched above; keep the match exhaustive.
+        crate::socket::SockAddr::Netlink { .. } => return errno::ENOTSOCK,
     };
 
     match with_restart(|| crate::socket::connect(&core, &server)) {
@@ -3441,6 +3859,32 @@ fn sys_sendto(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, _addrlen: u64)
         Ok(t) => t,
         Err(e) => return e,
     };
+    let node = match crate::vfs::fdtab::node_of(task, fd as usize) {
+        Ok(n) => n,
+        Err(e) => return e.into(),
+    };
+    if let Some(id) = crate::inet::id_of(&node) {
+        if len > 65507 {
+            return errno::EMSGSIZE;
+        }
+        let dest = if addr != 0 {
+            match read_inet_addr(addr, _addrlen) {
+                Ok(a) => Some(a),
+                Err(e) => return e,
+            }
+        } else {
+            None
+        };
+        let src = match unsafe { user_bytes(buf, len) } {
+            Some(b) => b,
+            None => return errno::EFAULT,
+        };
+        let nonblock = crate::vfs::fdtab::fd_nonblock(task, fd as usize).unwrap_or(false);
+        return match crate::inet::sendto(id, src, dest, nonblock) {
+            Ok(n) => n as i64,
+            Err(e) => e,
+        };
+    }
     let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
         Ok(c) => c,
         Err(e) => return e.into(),
@@ -3471,6 +3915,34 @@ fn sys_recvfrom(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, addrlen: u64
         Ok(t) => t,
         Err(e) => return e,
     };
+    let node = match crate::vfs::fdtab::node_of(task, fd as usize) {
+        Ok(n) => n,
+        Err(e) => return e.into(),
+    };
+    if crate::netlink::is_netlink(&node) {
+        // No uevent has been multicast to this socket.
+        let _ = (buf, len, flags, addr, addrlen);
+        return errno::EAGAIN;
+    }
+    if let Some(id) = crate::inet::id_of(&node) {
+        let dst = match unsafe { user_bytes(buf, len) } {
+            Some(b) => b,
+            None => return errno::EFAULT,
+        };
+        let nonblock = crate::vfs::fdtab::fd_nonblock(task, fd as usize).unwrap_or(false);
+        return match crate::inet::recvfrom(id, dst, nonblock) {
+            Ok(Some((n, from))) => {
+                if addr != 0 {
+                    if let Err(e) = write_inet_addr(addr, addrlen, from) {
+                        return e;
+                    }
+                }
+                n as i64
+            }
+            Ok(None) => errno::EAGAIN,
+            Err(e) => e,
+        };
+    }
     let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
         Ok(c) => c,
         Err(e) => return e.into(),
@@ -3504,6 +3976,8 @@ struct MsgHdrIn {
     msg_namelen: u32,
     msg_iov: u64,
     msg_iovlen: i32,
+    msg_control: u64,
+    msg_controllen: u64,
     msg_flags: u32,
 }
 
@@ -3513,7 +3987,29 @@ mod msghdr {
     pub const MSG_NAMELEN: u64 = 8;
     pub const MSG_IOV: u64 = 16;
     pub const MSG_IOVLEN: u64 = 24;
+    pub const MSG_CONTROL: u64 = 32;
+    pub const MSG_CONTROLLEN: u64 = 40;
     pub const MSG_FLAGS: u64 = 48;
+}
+
+// ancillary data
+
+/// `SOL_SOCKET`, the level `SCM_RIGHTS` rides in.
+const SOL_SOCKET: i32 = 1;
+/// `SCM_RIGHTS`, the control message that carries descriptors.
+const SCM_RIGHTS: i32 = 1;
+/// `MSG_CTRUNC`: part of the control data did not fit and was discarded.
+const MSG_CTRUNC: u32 = 0x8;
+/// `MSG_CMSG_CLOEXEC`: received descriptors get `FD_CLOEXEC`.
+const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
+
+/// byte offsets into `struct cmsghdr`. `HEADER` is also the offset of the
+/// descriptor array that follows the header.
+mod cmsghdr {
+    pub const LEN: u64 = 0;
+    pub const LEVEL: u64 = 8;
+    pub const TYPE: u64 = 12;
+    pub const HEADER: u64 = 16;
 }
 
 unsafe fn read_msghdr(ptr: u64) -> Result<MsgHdrIn, i64> {
@@ -3524,22 +4020,142 @@ unsafe fn read_msghdr(ptr: u64) -> Result<MsgHdrIn, i64> {
     let msg_namelen = user_read_u32(ptr + msghdr::MSG_NAMELEN).ok_or(errno::EFAULT)?;
     let msg_iov = user_read_ptr(ptr + msghdr::MSG_IOV).ok_or(errno::EFAULT)?;
     let msg_iovlen = user_read_u32(ptr + msghdr::MSG_IOVLEN).ok_or(errno::EFAULT)? as i32;
+    let msg_control = user_read_ptr(ptr + msghdr::MSG_CONTROL).ok_or(errno::EFAULT)?;
+    let msg_controllen = user_read_u32(ptr + msghdr::MSG_CONTROLLEN).ok_or(errno::EFAULT)? as u64;
     let msg_flags = user_read_u32(ptr + msghdr::MSG_FLAGS).ok_or(errno::EFAULT)?;
     Ok(MsgHdrIn {
         msg_name,
         msg_namelen,
         msg_iov,
         msg_iovlen,
+        msg_control,
+        msg_controllen,
         msg_flags,
     })
 }
 
+/// how many descriptors a `recvmsg` control buffer has room for.
+fn scm_rights_capacity(control: u64, controllen: u64) -> usize {
+    if control == 0 || controllen < cmsghdr::HEADER {
+        return 0;
+    }
+    ((controllen - cmsghdr::HEADER) / 4) as usize
+}
+
+/// the descriptors a `sendmsg` attaches, as vnode references in caller order.
+fn read_scm_rights(
+    task: usize,
+    control: u64,
+    controllen: u64,
+) -> Result<Vec<crate::vfs::VnodeRef>, i64> {
+    if control == 0 || controllen < cmsghdr::HEADER {
+        return Ok(Vec::new());
+    }
+    let bytes = match unsafe { user_bytes(control, controllen) } {
+        Some(b) => b,
+        None => return Err(errno::EFAULT),
+    };
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at + cmsghdr::HEADER as usize <= bytes.len() {
+        let len = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
+        let level = i32::from_le_bytes(bytes[at + 8..at + 12].try_into().unwrap());
+        let kind = i32::from_le_bytes(bytes[at + 12..at + 16].try_into().unwrap());
+        if len < cmsghdr::HEADER as usize || at + len > bytes.len() {
+            break;
+        }
+        if level == SOL_SOCKET && kind == SCM_RIGHTS {
+            let mut off = cmsghdr::HEADER as usize;
+            while off + 4 <= len {
+                let fd = i32::from_le_bytes(bytes[at + off..at + off + 4].try_into().unwrap());
+                if fd >= 0 {
+                    match crate::vfs::fdtab::node_of(task, fd as usize) {
+                        Ok(node) => out.push(node),
+                        // a descriptor the caller does not hold fails the call.
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                off += 4;
+            }
+        }
+        let step = (len + 7) & !7;
+        if step == 0 {
+            break;
+        }
+        at += step;
+    }
+    Ok(out)
+}
+
+/// write one `SCM_RIGHTS` message holding `fds` into the control buffer.
+/// returns the bytes written, or `None` when the buffer is too small.
+fn write_scm_rights(control: u64, controllen: u64, fds: &[i32]) -> Option<u64> {
+    let need = cmsghdr::HEADER + 4 * fds.len() as u64;
+    if control == 0 || controllen < need {
+        return None;
+    }
+    let bytes = unsafe { user_bytes(control, need) }?;
+    let len = need as usize;
+    bytes[0..8].copy_from_slice(&(len as u64).to_le_bytes());
+    bytes[8..12].copy_from_slice(&SOL_SOCKET.to_le_bytes());
+    bytes[12..16].copy_from_slice(&SCM_RIGHTS.to_le_bytes());
+    let mut off = cmsghdr::HEADER as usize;
+    for fd in fds {
+        bytes[off..off + 4].copy_from_slice(&fd.to_le_bytes());
+        off += 4;
+    }
+    Some(need)
+}
+
 const MSG_PEEK: u32 = 0x2;
+
+fn read_msghdr_iov(hdr: &MsgHdrIn) -> Result<Vec<(u64, u64)>, i64> {
+    let mut out = Vec::new();
+    for i in 0..hdr.msg_iovlen.max(0) as u64 {
+        let ent = hdr.msg_iov + i * 16;
+        let (Some(base), Some(len)) = (user_read_ptr(ent), user_read_u64(ent + 8)) else {
+            return Err(errno::EFAULT);
+        };
+        out.push((base, len));
+    }
+    Ok(out)
+}
+
 fn sys_sendmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     let task = match current_task() {
         Ok(t) => t,
         Err(e) => return e,
     };
+    let node = match crate::vfs::fdtab::node_of(task, fd as usize) {
+        Ok(n) => n,
+        Err(e) => return e.into(),
+    };
+    if let Some(id) = crate::inet::id_of(&node) {
+        let hdr = match unsafe { read_msghdr(msg) } {
+            Ok(h) => h,
+            Err(e) => return e,
+        };
+        if hdr.msg_iovlen < 0 {
+            return errno::EINVAL;
+        }
+        let iov = match read_msghdr_iov(&hdr) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let dest = if hdr.msg_name != 0 {
+            match read_inet_addr(hdr.msg_name, hdr.msg_namelen as u64) {
+                Ok(a) => Some(a),
+                Err(e) => return e,
+            }
+        } else {
+            None
+        };
+        let nonblock = crate::vfs::fdtab::fd_nonblock(task, fd as usize).unwrap_or(false);
+        return match crate::inet::send_iov(id, &iov, dest, nonblock) {
+            Ok(n) => n as i64,
+            Err(e) => e,
+        };
+    }
     let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
         Ok(c) => c,
         Err(e) => return e.into(),
@@ -3556,9 +4172,26 @@ fn sys_sendmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
     if hdr.msg_iovlen < 0 {
         return errno::EINVAL;
     }
+    // the descriptors ride with the first bytes queued, not with the last.
+    let attached = match read_scm_rights(task, hdr.msg_control, hdr.msg_controllen) {
+        Ok(fds) => fds,
+        Err(e) => return e,
+    };
     if hdr.msg_iovlen == 0 {
-        return 0;
+        // a message whose whole payload is a descriptor set: linux queues it
+        // and reports nothing sent, which is exactly seatd's device reply.
+        if attached.is_empty() {
+            return 0;
+        }
+        // MSG_NOSIGNAL rides in the flags, not the header.
+        return match with_restart(|| {
+            crate::socket::send_with_fds(&core, &[], flags as u32, nonblock, attached.clone())
+        }) {
+            Ok(_) => 0,
+            Err(e) => e,
+        };
     }
+    let mut pending = Some(attached);
     // MSG_NOSIGNAL rides in the flags, not the header.
     let mut sent = 0usize;
     for i in 0..hdr.msg_iovlen as u64 {
@@ -3575,8 +4208,10 @@ fn sys_sendmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
                 Some(b) => b,
                 None => return if sent > 0 { sent as i64 } else { errno::EFAULT },
             };
-            let n = match with_restart(|| crate::socket::send(&core, bytes, flags as u32, nonblock))
-            {
+            let carry = pending.take().unwrap_or_default();
+            let n = match with_restart(|| {
+                crate::socket::send_with_fds(&core, bytes, flags as u32, nonblock, carry.clone())
+            }) {
                 Ok(n) => n,
                 Err(e) => return if sent > 0 { sent as i64 } else { e },
             };
@@ -3600,6 +4235,38 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
         Ok(t) => t,
         Err(e) => return e,
     };
+    let node = match crate::vfs::fdtab::node_of(task, fd as usize) {
+        Ok(n) => n,
+        Err(e) => return e.into(),
+    };
+    if crate::netlink::is_netlink(&node) {
+        let _ = (msg, flags);
+        return errno::EAGAIN;
+    }
+    if let Some(id) = crate::inet::id_of(&node) {
+        let hdr = match unsafe { read_msghdr(msg) } {
+            Ok(h) => h,
+            Err(e) => return e,
+        };
+        if hdr.msg_iovlen < 0 {
+            return errno::EINVAL;
+        }
+        let iov = match read_msghdr_iov(&hdr) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let nonblock = crate::vfs::fdtab::fd_nonblock(task, fd as usize).unwrap_or(false);
+        let n = match crate::inet::recv_iov(id, &iov, nonblock) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        if hdr.msg_name != 0 {
+            if let Ok(peer) = tcpd::peer_addr(id) {
+                let _ = write_inet_addr(hdr.msg_name, hdr.msg_namelen as u64, peer);
+            }
+        }
+        return n as i64;
+    }
     let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
         Ok(c) => c,
         Err(e) => return e.into(),
@@ -3621,6 +4288,9 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
             let _ = write_addr(hdr.msg_name, hdr.msg_namelen as u64, &peer);
         }
     }
+    // room for the descriptors a message may carry, and whether the caller
+    // wants them close-on-exec.
+    let capacity = scm_rights_capacity(hdr.msg_control, hdr.msg_controllen);
     let mut got = 0usize;
     for i in 0..hdr.msg_iovlen as u64 {
         let ent = hdr.msg_iov + i * 16;
@@ -3637,16 +4307,19 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
                 Some(b) => b,
                 None => return if got > 0 { got as i64 } else { errno::EFAULT },
             };
-            let r = match with_restart(|| {
-                crate::socket::recv(
+            // descriptor sets ride with the first segment's bytes.
+            let controlled = got == 0 && i == 0;
+            let (r, fds) = match with_restart(|| {
+                crate::socket::recv_with_fds(
                     &core,
                     bytes,
                     flags as u32,
                     // a non-peeking read past the first segment must not park.
                     if may_block { nonblock } else { true },
+                    if controlled { capacity } else { 0 },
                 )
             }) {
-                Ok(n) => n,
+                Ok(v) => v,
                 Err(e) => {
                     // EAGAIN partway through just ends the transfer.
                     if got > 0 && e == errno::EAGAIN {
@@ -3655,6 +4328,9 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
                     return if got > 0 { got as i64 } else { e };
                 }
             };
+            if !fds.is_empty() {
+                deliver_scm_rights(task, msg, &hdr, fds, flags as u32 & MSG_CMSG_CLOEXEC != 0);
+            }
             if r == 0 {
                 return got as i64;
             }
@@ -3671,6 +4347,43 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
         }
     }
     got as i64
+}
+
+/// install the descriptors a `recvmsg` carried into `task`, and report them in
+/// the caller's control buffer as one `SCM_RIGHTS` message.
+fn deliver_scm_rights(
+    task: usize,
+    msg: u64,
+    hdr: &MsgHdrIn,
+    fds: Vec<crate::vfs::VnodeRef>,
+    cloexec: bool,
+) {
+    let mut numbers: Vec<i32> = Vec::new();
+    for node in fds {
+        let fd = crate::vfs::fdtab::install_full_cloexec(
+            task,
+            node,
+            crate::vfs::O_RDWR,
+            0,
+            cloexec,
+        );
+        numbers.push(fd as i32);
+    }
+    if let Some(written) = write_scm_rights(hdr.msg_control, hdr.msg_controllen, &numbers) {
+        if let Some(bytes) = unsafe { user_bytes(msg + msghdr::MSG_CONTROLLEN, 8) } {
+            bytes.copy_from_slice(&written.to_le_bytes());
+        }
+    } else {
+        // the caller has no room to report them, so linux closes them and
+        // flags the truncation.
+        for fd in &numbers {
+            let _ = crate::vfs::fdtab::close(task, *fd as usize);
+        }
+        if let Some(bytes) = unsafe { user_bytes(msg + msghdr::MSG_FLAGS, 4) } {
+            let flags_out = hdr.msg_flags | MSG_CTRUNC;
+            bytes.copy_from_slice(&flags_out.to_le_bytes());
+        }
+    }
 }
 
 const RLIMIT_NOFILE_CEILING: u64 = 4096;
@@ -3727,6 +4440,29 @@ fn sys_getsockname(fd: u64, addr: u64, addrlen: u64, _a4: u64, _a5: u64, _a6: u6
         Ok(t) => t,
         Err(e) => return e,
     };
+    let node = match crate::vfs::fdtab::node_of(task, fd as usize) {
+        Ok(n) => n,
+        Err(e) => return e.into(),
+    };
+    if crate::netlink::is_netlink(&node) {
+        return match crate::netlink::sockname(&node) {
+            Ok(name) => match write_addr(addr, addrlen, &name) {
+                Ok(()) => 0,
+                Err(e) => e,
+            },
+            Err(e) => e.into(),
+        };
+    }
+    if let Some(id) = crate::inet::id_of(&node) {
+        let name = match tcpd::local_addr(id) {
+            Ok(a) => a,
+            Err(e) => return -(e.errno() as i64),
+        };
+        return match write_inet_addr(addr, addrlen, name) {
+            Ok(()) => 0,
+            Err(e) => e,
+        };
+    }
     let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
         Ok(c) => c,
         Err(e) => return e.into(),
@@ -3745,6 +4481,29 @@ fn sys_getpeername(fd: u64, addr: u64, addrlen: u64, _a4: u64, _a5: u64, _a6: u6
         Ok(t) => t,
         Err(e) => return e,
     };
+    let node = match crate::vfs::fdtab::node_of(task, fd as usize) {
+        Ok(n) => n,
+        Err(e) => return e.into(),
+    };
+    if crate::netlink::is_netlink(&node) {
+        return match crate::netlink::peername(&node) {
+            Ok(name) => match write_addr(addr, addrlen, &name) {
+                Ok(()) => 0,
+                Err(e) => e,
+            },
+            Err(e) => e.into(),
+        };
+    }
+    if let Some(id) = crate::inet::id_of(&node) {
+        let name = match tcpd::peer_addr(id) {
+            Ok(a) => a,
+            Err(e) => return -(e.errno() as i64),
+        };
+        return match write_inet_addr(addr, addrlen, name) {
+            Ok(()) => 0,
+            Err(e) => e,
+        };
+    }
     let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
         Ok(c) => c,
         Err(e) => return e.into(),
@@ -3763,6 +4522,36 @@ fn sys_setsockopt(fd: u64, level: u64, name: u64, val: u64, len: u64, _a6: u64) 
         Ok(t) => t,
         Err(e) => return e,
     };
+    let node = match crate::vfs::fdtab::node_of(task, fd as usize) {
+        Ok(n) => n,
+        Err(e) => return e.into(),
+    };
+    if crate::netlink::is_netlink(&node) {
+        if len > 1024 {
+            return errno::EINVAL;
+        }
+        let value = match unsafe { user_bytes(val, len) } {
+            Some(b) => b,
+            None => return errno::EFAULT,
+        };
+        return match crate::netlink::setopt(&node, level as u32, name as u32, value) {
+            Ok(()) => 0,
+            Err(e) => e.into(),
+        };
+    }
+    if let Some(id) = crate::inet::id_of(&node) {
+        if len > 1024 {
+            return errno::EINVAL;
+        }
+        let value = match unsafe { user_bytes(val, len) } {
+            Some(b) => b,
+            None => return errno::EFAULT,
+        };
+        return match crate::inet::setopt(id, level as i32, name as i32, value) {
+            Ok(()) => 0,
+            Err(e) => e,
+        };
+    }
     let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
         Ok(c) => c,
         Err(e) => return e.into(),
@@ -3785,6 +4574,16 @@ fn sys_getsockopt(fd: u64, level: u64, name: u64, val: u64, len: u64, _a6: u64) 
         Ok(t) => t,
         Err(e) => return e,
     };
+    let node = match crate::vfs::fdtab::node_of(task, fd as usize) {
+        Ok(n) => n,
+        Err(e) => return e.into(),
+    };
+    if crate::netlink::is_netlink(&node) {
+        return netlink_getsockopt(&node, level, name, val, len);
+    }
+    if let Some(id) = crate::inet::id_of(&node) {
+        return inet_getsockopt(id, level, name, val, len);
+    }
     let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
         Ok(c) => c,
         Err(e) => return e.into(),
@@ -3810,6 +4609,76 @@ fn sys_getsockopt(fd: u64, level: u64, name: u64, val: u64, len: u64, _a6: u64) 
     let mut buf = [0u8; 1024];
     let written = match crate::socket::getopt(&core, level as u32, name as u32, &mut buf[..want])
     {
+        Ok(n) => n,
+        Err(e) => return e.into(),
+    };
+    let dst = match unsafe { user_bytes(val, written as u64) } {
+        Some(b) => b,
+        None => return errno::EFAULT,
+    };
+    dst[..written].copy_from_slice(&buf[..written]);
+    if len == 0 {
+        return 0;
+    }
+    match user_write_u32(len, written as u32) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+fn inet_getsockopt(id: u32, level: u64, name: u64, val: u64, len: u64) -> i64 {
+    if val == 0 {
+        return errno::EFAULT;
+    }
+    let want = if len == 0 {
+        1024
+    } else {
+        match user_read_u32(len) {
+            Some(n) => n as usize,
+            None => return errno::EFAULT,
+        }
+    };
+    let want = want.min(1024);
+    if want < 4 {
+        return errno::EINVAL;
+    }
+    let mut buf = [0u8; 1024];
+    let written = match crate::inet::getopt(id, level as i32, name as i32, &mut buf[..want]) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let dst = match unsafe { user_bytes(val, written as u64) } {
+        Some(b) => b,
+        None => return errno::EFAULT,
+    };
+    dst[..written].copy_from_slice(&buf[..written]);
+    if len == 0 {
+        return 0;
+    }
+    match user_write_u32(len, written as u32) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+fn netlink_getsockopt(node: &crate::vfs::VnodeRef, level: u64, name: u64, val: u64, len: u64) -> i64 {
+    if val == 0 {
+        return errno::EFAULT;
+    }
+    let want = if len == 0 {
+        1024
+    } else {
+        match user_read_u32(len) {
+            Some(n) => n as usize,
+            None => return errno::EFAULT,
+        }
+    };
+    let want = want.min(1024);
+    if want < 4 {
+        return errno::EINVAL;
+    }
+    let mut buf = [0u8; 1024];
+    let written = match crate::netlink::getopt(node, level as u32, name as u32, &mut buf[..want]) {
         Ok(n) => n,
         Err(e) => return e.into(),
     };
@@ -3871,6 +4740,16 @@ fn sys_shutdown(fd: u64, how: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i6
         Ok(t) => t,
         Err(e) => return e,
     };
+    let node = match crate::vfs::fdtab::node_of(task, fd as usize) {
+        Ok(n) => n,
+        Err(e) => return e.into(),
+    };
+    if let Some(id) = crate::inet::id_of(&node) {
+        return match crate::inet::shutdown(id, how as u32) {
+            Ok(()) => 0,
+            Err(e) => e,
+        };
+    }
     let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
         Ok(c) => c,
         Err(e) => return e.into(),
@@ -4010,17 +4889,22 @@ fn sys_mkdir(path: u64, path_len: u64, mode: u64, _a4: u64, _a5: u64, _a6: u64) 
         Ok(p) => p,
         Err(e) => return e,
     };
-    let cred = crate::cred::get(task);
     let abs = task_abs_path(&path);
+    sys_mkdir_abs(task, &abs, mode)
+}
+
+/// Create a directory at an already-absolute path.
+pub(super) fn sys_mkdir_abs(task: usize, abs: &str, mode: u64) -> i64 {
+    let cred = crate::cred::get(task);
     // mkdir fails when the target exists (no recursion).
-    match crate::vfs::resolve_checked(&abs, &cred) {
+    match crate::vfs::resolve_checked(abs, &cred) {
         Ok(_) => return errno::EEXIST,
         Err(crate::vfs::FsError::NotFound) => {}
         Err(e) => return e.into(),
     }
     let want = ((mode as u32) & driver_common::S_PERM_MASK) & !crate::cred::umask_of(task);
     match crate::vfs::create_checked(
-        &abs,
+        abs,
         crate::vfs::NodeKind::Dir,
         cred.fsuid,
         cred.fsgid,

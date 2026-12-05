@@ -115,7 +115,12 @@ impl State {
 fn emit(source: Source, kind: u16, code: u16, value: i32) {
     let mut s = STATE.lock();
     let mut ev = [0u8; INPUT_EVENT_SIZE];
-    // timestamp stays zero
+    // evdev stamps events from CLOCK_MONOTONIC; libinput compares these
+    // against its own clock to filter motion and schedule debounce timers,
+    // so a zero timestamp reads as an event ~40s in the past.
+    let now = crate::time::millis();
+    ev[0..8].copy_from_slice(&((now / 1000) as i64).to_ne_bytes());
+    ev[8..16].copy_from_slice(&(((now % 1000) * 1000) as i64).to_ne_bytes());
     ev[16..18].copy_from_slice(&kind.to_ne_bytes());
     ev[18..20].copy_from_slice(&code.to_ne_bytes());
     ev[20..24].copy_from_slice(&value.to_ne_bytes());
@@ -440,21 +445,104 @@ fn ioc_parts(cmd: u32) -> Option<(u32, u32, u32, u32)> {
 }
 
 const EVIOCGRAB: u32 = 0x4004_4590;
+const EVIOCREVOKE: u32 = 0x4004_4591;
+
+/// `struct input_id`; the kernel fills it from the device's identity.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct InputId {
+    bustype: u16,
+    vendor: u16,
+    product: u16,
+    version: u16,
+}
+const _: () = assert!(core::mem::size_of::<InputId>() == 8);
+
+fn source_name(source: Source) -> &'static [u8] {
+    match source {
+        // Names the kernel's i8042 drivers would give these devices.  The
+        // name is what an input stack displays and what libudev exposes.
+        Source::Keyboard => b"AT Translated Set 2 keyboard\0",
+        Source::Mouse => b"PS/2 Generic Mouse\0",
+    }
+}
+
+fn source_id(source: Source) -> InputId {
+    InputId {
+        bustype: 0x11, // BUS_I8042
+        vendor: 0x0001,
+        product: match source {
+            Source::Keyboard => 0x0001,
+            Source::Mouse => 0x0002,
+        },
+        version: 0xab41,
+    }
+}
+
+fn copy_out<T: Copy>(data: &mut [u8], value: &T) -> Result<(), FsError> {
+    let n = core::mem::size_of::<T>();
+    if data.len() < n {
+        return Err(FsError::Invalid);
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(value as *const T as *const u8, n) };
+    data[..n].copy_from_slice(bytes);
+    Ok(())
+}
+
+fn copy_name(data: &mut [u8], name: &[u8]) -> Result<(), FsError> {
+    if data.is_empty() {
+        return Err(FsError::Invalid);
+    }
+    data.fill(0);
+    let n = name.len().min(data.len());
+    data[..n].copy_from_slice(&name[..n]);
+    data[n - 1] = 0;
+    Ok(())
+}
 
 fn evdev_ioctl(cmd: u32, data: &mut [u8], source: Source) -> Result<(), crate::vfs::FsError> {
-    if cmd == EVIOCGRAB {
+    if cmd == EVIOCGRAB || cmd == EVIOCREVOKE {
+        // Exclusive access is a property of this node; there is exactly one
+        // consumer per event stream, so grabbing and revoking are both no-ops
+        // that keep their success/failure contract.
         return Ok(());
     }
     let Some((dir, _size, typ, nr)) = ioc_parts(cmd) else {
         return Err(FsError::Invalid);
     };
-    // both queries are _IOC_READ: state copied out
-    if dir != 2 || typ != b'E' as u32 {
+    if typ != b'E' as u32 {
         return Err(FsError::NotSupported);
     }
-
+    // Every query below copies state out; the set operations are writes.
     match nr {
-        // EVIOCGBIT(ev, len): which event codes the device can emit
+        // EVIOCGVERSION: the evdev protocol version.
+        0x01 if dir >= 2 => {
+            if data.len() < 4 {
+                return Err(FsError::Invalid);
+            }
+            data[..4].copy_from_slice(&0x0001_0001u32.to_le_bytes());
+            Ok(())
+        }
+        // EVIOCGID: bustype/vendor/product/version.
+        0x02 if dir >= 2 => copy_out(data, &source_id(source)),
+        // EVIOCGNAME: the device name a UI and libudev report.
+        0x06 => copy_name(data, source_name(source)),
+        // EVIOCGPHYS/EVIOCGUNIQ: this device has no physical path and no
+        // unique id; an empty NUL-terminated string is the kernel's answer.
+        0x07 | 0x08 => copy_name(data, b"\0"),
+        // EVIOCGPROP: no INPUT_PROP_* flags (not direct, not a pointer).
+        0x09 => {
+            data.fill(0);
+            Ok(())
+        }
+        // EVIOCGKEY/EVIOCGLED/EVIOCGSND/EVIOCGSW: whole bitsets.  The
+        // pressed set is in the event queue, not in a cached snapshot;
+        // zero is the truthful "no latched keys" answer.
+        0x18..=0x1b => {
+            data.fill(0);
+            Ok(())
+        }
+        // EVIOCGBIT(ev, len): which event codes the device can emit.
         0x20..=0x3f => {
             let ev = nr - 0x20;
             let bits = ev_bits(ev as u16, source);
@@ -462,7 +550,15 @@ fn evdev_ioctl(cmd: u32, data: &mut [u8], source: Source) -> Result<(), crate::v
             data[..n].copy_from_slice(&bits[..n]);
             Ok(())
         }
-        // EVIOCGVERSION/EVIOCGSW: informational only
+        // EVIOCSCLOCKID: libevdev sets the timestamp clock when a device is
+        // opened.  Events are already stamped from CLOCK_MONOTONIC, so any
+        // requested clock is accepted and reflected in ``time`` as-is.
+        0xa0 if dir == 1 => Ok(()),
+        // EVIOCGABS(abs): only meaningful for ABS devices; this keyboard
+        // and mouse report relative motion and keys, so there is no axis.
+        0x40..=0x7f => Err(FsError::NotSupported),
+        // EVIOCSABS/EVIOCSREP/EVIOCSKEY etc: no device-side settings
+        // this hardware can change.
         _ => Err(FsError::NotSupported),
     }
 }
@@ -502,12 +598,36 @@ fn ev_bits(ev: u16, source: Source) -> Vec<u8> {
             }
         }
         0x01 => {
-            let codes: &[u16] = match source {
-                Source::Mouse => MOUSE_BUTTON_CODES,
-                Source::Keyboard => KEY_CODES,
-            };
-            for &code in codes {
-                set(&mut out, code);
+            match source {
+                Source::Mouse => {
+                    for &code in MOUSE_BUTTON_CODES {
+                        set(&mut out, code);
+                    }
+                }
+                Source::Keyboard => {
+                    // advertise every key translate_keyboard can emit, not just
+                    // the special keys: libinput probes the QWERTY row to tag a
+                    // device as a keyboard, and clients query the bitmap.
+                    // digits 1..0
+                    for code in 2..=11 {
+                        set(&mut out, code);
+                    }
+                    // qwertyuiop[]
+                    for code in 16..=27 {
+                        set(&mut out, code);
+                    }
+                    // asdfghjkl;'`
+                    for code in 30..=41 {
+                        set(&mut out, code);
+                    }
+                    // backslash zxcvbnm,./
+                    for code in 43..=53 {
+                        set(&mut out, code);
+                    }
+                    for &code in KEY_CODES {
+                        set(&mut out, code);
+                    }
+                }
             }
         }
         0x02 => {
@@ -537,12 +657,21 @@ const KEY_CODES: &[u16] = &[
 pub fn register() -> Arc<crate::vfs::devfs::DevSubdir> {
     let dir = Arc::new(crate::vfs::devfs::DevSubdir::new("input"));
     // event0 is the mouse, event1 the keyboard
-    let event0 = crate::vfs::devfs::char_node(Arc::new(InputDevice {
-        source: Source::Mouse,
-    }) as Arc<dyn CharDevice>);
-    let event1 = crate::vfs::devfs::char_node(Arc::new(InputDevice {
-        source: Source::Keyboard,
-    }) as Arc<dyn CharDevice>);
+    // evdev majors/minors: /dev/input/event0 is 13:64, event1 is 13:65.
+    let event0 = crate::vfs::devfs::char_node_numbered(
+        Arc::new(InputDevice {
+            source: Source::Mouse,
+        }) as Arc<dyn CharDevice>,
+        13,
+        64,
+    );
+    let event1 = crate::vfs::devfs::char_node_numbered(
+        Arc::new(InputDevice {
+            source: Source::Keyboard,
+        }) as Arc<dyn CharDevice>,
+        13,
+        65,
+    );
     dir.insert("event0", event0);
     dir.insert("event1", event1);
     dir
