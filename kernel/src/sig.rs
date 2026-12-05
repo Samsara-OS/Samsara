@@ -44,7 +44,7 @@ pub const SIGSYS: u32 = 31;
 
 pub const SIG_MAX: u32 = 31;
 
-const VALID_MASK: u64 = (1u64 << 32) - 2;
+pub const VALID_MASK: u64 = (1u64 << 32) - 2;
 
 const STOP_PENDINGS: u64 =
     (1u64 << SIGSTOP) | (1u64 << SIGTSTP) | (1u64 << SIGTTIN) | (1u64 << SIGTTOU);
@@ -186,6 +186,9 @@ fn disposition(st: &SigState, sig: u32) -> Disposition {
 struct SigState {
     actions: [SigAction; 32],
     pending: u64,
+    /// pid of the last sender for each pending signal, as signalfd's
+    /// `ssi_pid` reports it.
+    senders: [u32; 32],
     blocked: u64,
     deferred: u64,
     alt_stack: Option<AltStack>,
@@ -198,6 +201,7 @@ fn default_state() -> SigState {
     SigState {
         actions: [DEFAULT_ACTION; 32],
         pending: 0,
+        senders: [0; 32],
         blocked: 0,
         deferred: 0,
         alt_stack: None,
@@ -293,6 +297,7 @@ pub fn fork_state(src: usize, dst: usize) {
     let mut s = STATES.lock();
     let mut st = s.get(&src).cloned().unwrap_or_else(default_state);
     st.pending = 0;
+    st.senders = [0; 32];
     st.deferred = 0;
     st.frame_base = None;
     st.suspended = false;
@@ -304,6 +309,7 @@ pub fn exec_reset(task: usize) {
     if let Some(st) = STATES.lock().get_mut(&task) {
         st.actions = [DEFAULT_ACTION; 32];
         st.pending = 0;
+        st.senders = [0; 32];
         st.blocked = 0;
         st.deferred = 0;
         st.alt_stack = None;
@@ -347,29 +353,10 @@ pub fn kill(pid: u64, sig: u32) -> i64 {
         return 0;
     }
 
-    let mut kill_now = false;
-    let mut wake = false;
-    {
-        let mut map = STATES.lock();
-        let st = map.entry(pid as usize).or_insert_with(default_state);
-        st.pending |= 1u64 << sig;
-        if sig == SIGCONT {
-            // a continue clears the (dropped) stop pendings.
-            st.pending &= !STOP_PENDINGS;
-        }
-        let disp = disposition(st, sig);
-        if matches!(disp, Disposition::Ignore | Disposition::Stop) {
-            // accepted-and-dropped: never even stays pending.
-            st.pending &= !(1u64 << sig);
-        }
-        // immediate termination only when the signal is unblocked *and* has
-        // no handler: a blocked or caught signal must pend until it is due.
-        let deliverable = (st.blocked & (1u64 << sig)) == 0;
-        kill_now = deliverable && disp == Disposition::Default;
-        wake = actionable(st) != 0;
-    }
+    let (wake, kill_now) = queue(pid as usize, sig, sender as u32);
     if kill_now {
-        let status = 128 + sig as i32;
+        // wait(2) signal status: the signal number lives in the low 7 bits.
+        let status = sig as i32;
         if pid as usize == sender {
             crate::task::sched::exit_current(status)
         }
@@ -381,6 +368,116 @@ pub fn kill(pid: u64, sig: u32) -> i64 {
         crate::task::sched::wake(TaskId(pid as usize));
     }
     0
+}
+
+/// queue `sig` for `pid`, returning `(needs_wake, fatal_now)`.
+fn queue(pid: usize, sig: u32, sender: u32) -> (bool, bool) {
+    let mut kill_now = false;
+    let mut wake = false;
+    let mut queued = false;
+    {
+        let mut map = STATES.lock();
+        let st = map.entry(pid).or_insert_with(default_state);
+        let bit = 1u64 << sig;
+        st.pending |= bit;
+        st.senders[sig as usize] = sender;
+        if sig == SIGCONT {
+            // a continue clears the (dropped) stop pendings.
+            st.pending &= !STOP_PENDINGS;
+        }
+        let disp = disposition(st, sig);
+        if disp == Disposition::Stop {
+            // accepted-and-dropped: never even stays pending.
+            st.pending &= !bit;
+        } else if disp == Disposition::Ignore {
+            // An explicit SIG_IGN discards the signal outright.  A signal
+            // whose *default* action is ignore (SIGCHLD and friends) is
+            // still queued while it is blocked, so a signalfd can read it.
+            let explicit_ignore = st.actions[sig as usize].sa_handler == SIG_IGN;
+            let blocked = (st.blocked & bit) != 0;
+            if explicit_ignore || !blocked {
+                st.pending &= !bit;
+            }
+        }
+        // immediate termination only when the signal is unblocked *and* has
+        // no handler: a blocked or caught signal must pend until it is due.
+        let deliverable = (st.blocked & bit) == 0;
+        kill_now = deliverable && disp == Disposition::Default;
+        wake = actionable(st) != 0;
+        queued = (st.pending & bit) != 0;
+    }
+    if queued {
+        crate::signalfd::notify(pid, sig);
+    }
+    (wake, kill_now)
+}
+
+/// queue a kernel-originated signal: no sender, no permission check. the
+/// target picks it up on its next return to user mode, which applies the
+/// handler or the default action.
+pub fn raise_kernel(pid: usize, sig: u32) {
+    if sig == 0 || sig > SIG_MAX || !crate::task::sched::task_alive(pid) {
+        return;
+    }
+    let (wake, _) = queue(pid, sig, 0);
+    if wake {
+        crate::task::sched::wake(TaskId(pid));
+    }
+}
+
+/// the pending mask a signalfd may read (still only valid signals).
+pub fn pending(task: usize) -> u64 {
+    STATES
+        .lock()
+        .get(&task)
+        .map(|s| s.pending & VALID_MASK)
+        .unwrap_or(0)
+}
+
+/// consume one pending occurrence of `sig` for a signalfd read, returning
+/// the pid of the last sender.
+pub fn take_signal(task: usize, sig: u32) -> Option<u32> {
+    if sig == 0 || sig > 31 {
+        return None;
+    }
+    let mut s = STATES.lock();
+    let st = s.get_mut(&task)?;
+    let bit = 1u64 << sig;
+    if st.pending & bit == 0 {
+        return None;
+    }
+    st.pending &= !bit;
+    st.deferred &= !bit;
+    Some(st.senders[sig as usize])
+}
+
+/// a child of `parent` has exited: queue the default-ignore SIGCHLD so a
+/// blocked signalfd/wait loop can observe it, exactly as linux does.
+pub fn child_exit(parent: usize, child: usize) {
+    let bit = 1u64 << SIGCHLD;
+    let mut queued = false;
+    let mut wake = false;
+    {
+        let mut s = STATES.lock();
+        let st = s.entry(parent).or_insert_with(default_state);
+        if st.actions[SIGCHLD as usize].sa_handler == SIG_IGN {
+            return;
+        }
+        st.pending |= bit;
+        st.senders[SIGCHLD as usize] = child as u32;
+        let blocked = (st.blocked & bit) != 0;
+        if !blocked && matches!(disposition(st, SIGCHLD), Disposition::Ignore) {
+            st.pending &= !bit;
+        }
+        queued = (st.pending & bit) != 0;
+        wake = actionable(st) != 0;
+    }
+    if queued {
+        crate::signalfd::notify(parent, SIGCHLD);
+    }
+    if wake {
+        crate::task::sched::wake(TaskId(parent));
+    }
 }
 
 pub fn sigaction(
@@ -657,7 +754,8 @@ pub unsafe extern "C" fn samsara_post_syscall(frame: *mut TrapFrame) -> i64 {
         match disposition(&st, sig) {
             Disposition::Default => {
                 // fatal default: the process dies here (never returns).
-                let status = 128 + sig as i32;
+                // wait(2) signal status: the signal number lives in the low 7 bits.
+        let status = sig as i32;
                 crate::log::kinfo!(
                     "sig: pid {} killed by sig {} (status {})",
                     cur,

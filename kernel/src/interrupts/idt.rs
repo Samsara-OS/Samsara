@@ -353,7 +353,7 @@ fn handle_user_fault(frame: InterruptFrame, cr2: usize, error: u64) {
         task.0,
         frame.rip
     );
-    crate::task::sched::exit_current(128 + crate::sig::SIGSEGV as i32);
+    crate::task::sched::exit_current(crate::sig::SIGSEGV as i32);
 }
 
 fn read_cr3() -> usize {
@@ -551,7 +551,7 @@ fn user_fault(f: &InterruptFrame, name: &str, sig: u32) -> ! {
         task.0,
         f.rip
     );
-    crate::task::sched::exit_current(128 + sig as i32);
+    crate::task::sched::exit_current(sig as i32);
     die("user fault exit", 0)
 }
 

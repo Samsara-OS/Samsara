@@ -410,6 +410,7 @@ fn do_switch(next: TaskId) {
             next_as,
             next_fs,
             next_io,
+            next_fpu,
         ) = {
             let mut g = SCHED.lock();
 
@@ -417,14 +418,17 @@ fn do_switch(next: TaskId) {
             if prev_id != SCHEDULER_ID {
                 if let Some(pt) = g.tasks.get_mut(&TaskId(prev_id)) {
                     pt.fs_base = context::read_fs_base();
+                    // Save the outgoing thread's SIMD/x87 state before the
+                    // next thread's state is restored over these registers.
+                    unsafe { context::save_fpu(pt.fpu.as_mut_ptr()) };
                     // dispatchers may publish this task once its context is saved.
                     pt.parked = true;
                 }
             }
 
-            let (rsp, top) = {
+            let (rsp, top, next_fpu) = {
                 let nt = g.tasks.get_mut(&next).expect("switch to unknown task");
-                (nt.saved_rsp, nt.kstack_top())
+                (nt.saved_rsp, nt.kstack_top(), nt.fpu.as_ptr())
             };
             // next is live once selected.
             g.tasks.get_mut(&next).expect("switch to unknown task").parked = false;
@@ -447,7 +451,7 @@ fn do_switch(next: TaskId) {
                     .expect("unknown running task");
                 &mut pt.saved_rsp as *mut usize
             };
-            (rsp, top, pslot, next_as, next_fs, io)
+            (rsp, top, pslot, next_as, next_fs, io, next_fpu)
         };
 
         // skip the tlb flush when this cpu already has the right root.
@@ -501,6 +505,10 @@ fn do_switch(next: TaskId) {
                 next, ret_target
             );
         }
+
+        // Restore the incoming thread's SIMD/x87 state. Its FXSAVE image is
+        // owned by the task and stays alive across the switch.
+        unsafe { context::restore_fpu(next_fpu) };
 
         // safety: interrupts off, and the collected pointers stay stable
         // until the switch (nothing mutates the collections meanwhile).
@@ -556,6 +564,8 @@ pub fn spawn_user(name: &str, as_root: usize, entry: usize, stack_top: usize) ->
         stack_top,
         None,
         None,
+        false,
+        0,
         alloc::vec::Vec::new(),
         alloc::vec::Vec::new(),
         alloc::string::String::from("/"),
@@ -570,6 +580,8 @@ pub fn spawn_user_ep(
     stack_top: usize,
     fs_base: Option<usize>,
     ep: Option<crate::ipc::EndpointId>,
+    linux_abi: bool,
+    brk_start: usize,
     args: Vec<String>,
     env: Vec<String>,
     cwd: String,
@@ -577,7 +589,9 @@ pub fn spawn_user_ep(
     let mut s = SCHED.lock();
     let id = s.alloc_id();
     let fs = fs_base.unwrap_or(0);
-    let mut task = Task::new_user(id, name, as_root, entry, stack_top, fs);
+    let mut task = Task::new_user(
+        id, name, as_root, entry, stack_top, fs, linux_abi, brk_start,
+    );
     task.args = args;
     task.env = env;
     task.cwd = cwd;
@@ -617,6 +631,50 @@ pub fn spawn_user_ep(
     drop(s);
     request_resched();
     id
+}
+
+/// whether the current task is executing an ELF that uses Linux syscall numbers.
+pub fn current_uses_linux_abi() -> bool {
+    let id = current_raw();
+    SCHED
+        .lock()
+        .tasks
+        .get(&TaskId(id))
+        .is_some_and(|task| task.linux_abi)
+}
+
+pub fn current_brk() -> Option<(usize, usize)> {
+    let id = current_raw();
+    let scheduler = SCHED.lock();
+    let task = scheduler.tasks.get(&TaskId(id))?;
+    Some((task.brk_start, task.brk_end))
+}
+
+pub fn current_fs_base() -> Option<usize> {
+    let id = current_raw();
+    SCHED.lock().tasks.get(&TaskId(id)).map(|task| task.fs_base)
+}
+
+pub fn set_current_fs_base(value: usize) -> bool {
+    let id = current_raw();
+    match SCHED.lock().tasks.get_mut(&TaskId(id)) {
+        Some(task) => {
+            task.fs_base = value;
+            true
+        }
+        None => false,
+    }
+}
+
+pub fn set_current_brk(value: usize) -> bool {
+    let id = current_raw();
+    match SCHED.lock().tasks.get_mut(&TaskId(id)) {
+        Some(task) => {
+            task.brk_end = value;
+            true
+        }
+        None => false,
+    }
 }
 
 /// run the scheduler loop forever.
@@ -916,6 +974,18 @@ pub fn on_timer_tick() {
     // re-probe here.
     crate::vfs::nic::nudge();
 
+    // the ipv4 stack has no interrupt of its own: move its wire on the tick.
+    if cpu == 0 {
+        crate::inet::pump();
+    }
+
+    // timers are tick-driven too: wake every reader whose deadline has
+    // passed before taking the scheduler lock (wake takes it itself).
+    crate::timerfd::tick();
+
+    // real-time interval timers (`setitimer`/`alarm`) fire SIGALRM.
+    crate::itimer::tick();
+
     // slice accounting + preemption decision, per cpu.
     let switch_to = {
         let mut s = match SCHED.try_lock() {
@@ -937,8 +1007,22 @@ pub fn on_timer_tick() {
             .filter(|(_, at)| *at <= now)
             .map(|(id, _)| *id)
             .collect();
+        // a task between `state = Blocked` and its context save is not
+        // enqueuable yet. Dropping its deadline here would strand it forever:
+        // keep the entry so the next tick, after it has parked, wakes it.
+        let deferred: Vec<TaskId> = due
+            .iter()
+            .copied()
+            .filter(|id| {
+                s.tasks
+                    .get(id)
+                    .map(|t| t.state == State::Blocked && !t.parked)
+                    .unwrap_or(false)
+            })
+            .collect();
         if !due.is_empty() {
-            s.sleepers.retain(|(_, at)| *at > now);
+            s.sleepers
+                .retain(|(id, at)| *at > now || deferred.contains(id));
         }
         for id in due {
             if let Some(t) = s.tasks.get_mut(&id) {
@@ -957,7 +1041,8 @@ pub fn on_timer_tick() {
                         record_push(b'd', cpu, id, State::Blocked);
                     } else {
                         // blocked but never parked: the context save is still
-                        // in flight.
+                        // in flight, and its sleeper entry was kept for the
+                        // next tick to fire.
                     }
                 }
             }
@@ -1062,6 +1147,11 @@ pub fn current_task_id() -> Option<TaskId> {
     }
 }
 
+pub fn current_parent() -> Option<TaskId> {
+    let id = current_raw();
+    SCHED.lock().tasks.get(&TaskId(id)).and_then(|task| task.parent)
+}
+
 /// whether pid is a live task.
 pub fn task_alive(pid: usize) -> bool {
     SCHED.lock().tasks.contains_key(&TaskId(pid))
@@ -1073,7 +1163,7 @@ pub fn is_zombie(pid: usize) -> bool {
 }
 
 /// cr3 of task pid, if it has one.
-fn as_root_of(pid: usize) -> Option<usize> {
+pub fn as_root_of(pid: usize) -> Option<usize> {
     SCHED
         .lock()
         .tasks
@@ -1106,6 +1196,10 @@ pub fn terminate(pid: usize, status: i32) {
     crate::vfs::fdtab::close_all(pid);
     crate::cred::drop_creds(pid);
     crate::sig::drop_state(pid);
+    // interval timers belong to the process, not one thread of it.
+    if !is_thread(pid) {
+        crate::itimer::clear(pid);
+    }
     // the user address space is reaped here too.
     if let Some(root) = as_root_of(pid) {
         // deferred teardown: the target may still be scheduled on another cpu.
@@ -1152,6 +1246,13 @@ pub fn terminate(pid: usize, status: i32) {
     for q in g.queues.iter_mut() {
         q.retain(|t| *t != id);
     }
+    drop(g);
+
+    // finally tell the parent, after the scheduler lock is gone: the
+    // delivery queues a (blocked) SIGCHLD and wakes a parked signalfd.
+    if let Some(p) = parent {
+        crate::sig::child_exit(p.0, pid);
+    }
 }
 
 /// name of the currently executing thread.
@@ -1183,6 +1284,14 @@ pub fn set_parent(child: TaskId, parent: TaskId) {
     let mut s = SCHED.lock();
     if let Some(t) = s.tasks.get_mut(&child) {
         t.parent = Some(parent);
+    }
+}
+
+/// record the user word clone(CLONE_CHILD_CLEARTID) asked to have cleared.
+pub fn set_clear_child_tid(task: TaskId, address: usize) {
+    let mut s = SCHED.lock();
+    if let Some(t) = s.tasks.get_mut(&task) {
+        t.clear_child_tid = Some(address);
     }
 }
 
@@ -1223,7 +1332,7 @@ pub fn clone_current(
         return Err(crate::abi::errno::EPERM);
     }
 
-    let (name, as_root, io, args, env, cwd, pgid, sid, _fs) = {
+    let (name, as_root, io, args, env, cwd, pgid, sid, _fs, linux_abi, brk_start, brk_end) = {
         let g = SCHED.lock();
         let t = g.tasks.get(&TaskId(cur)).expect("unknown running task");
         (
@@ -1236,6 +1345,9 @@ pub fn clone_current(
             t.pgid,
             t.sid,
             t.fs_base,
+            t.linux_abi,
+            t.brk_start,
+            t.brk_end,
         )
     };
 
@@ -1274,9 +1386,20 @@ pub fn clone_current(
     }
 
     task.io_allow = io;
+    task.linux_abi = linux_abi;
+    task.brk_start = brk_start;
+    task.brk_end = brk_end;
     task.args = args;
     task.env = env;
     task.cwd = cwd;
+    // A thread is the same process as its creator: it must act with the
+    // creator's credentials and umask. Without this, cred::get() falls back
+    // to the unprivileged default for the new task id, so any syscall a
+    // secondary thread makes that checks permissions (connecting to a
+    // root-owned X socket, opening a device node) fails with EACCES while
+    // the same call on the main thread succeeds.
+    crate::cred::fork_creds(cur, id.0);
+
     task.pgid = pgid;
     task.sid = sid;
     // the whole point of the extra arguments: a thread's stack is the
@@ -1374,12 +1497,36 @@ pub fn exit_current(status: i32) -> ! {
     assert!(cur != SCHEDULER_ID, "scheduler context cannot exit");
     let id = TaskId(cur);
 
+    // pthread_join waits on the word named by CLONE_CHILD_CLEARTID: zero it
+    // and wake the waiters before the address space can go away.
+    //
+    // Read the address into a local first.  In `if let Some(x) = SCHED.lock()...`
+    // the lock guard is a temporary that lives until the end of the whole
+    // `if let`, and the body calls back into the scheduler (via
+    // `current_user_aspace_phys` -> `current_as_root`); that re-enters the
+    // non-reentrant lock and spins forever with interrupts off.
+    let clear_child_tid = SCHED
+        .lock()
+        .tasks
+        .get(&id)
+        .and_then(|task| task.clear_child_tid);
+    if let Some(address) = clear_child_tid {
+        let phys = crate::memory::vmm::AddressSpace::current_user_aspace_phys(address);
+        if let Some(bytes) = unsafe { crate::abi::user_ptr_bytes(address as u64, 4) } {
+            bytes.fill(0);
+        }
+        if let Some(phys) = phys {
+            futex_wake(phys as u64, i64::MAX);
+        }
+    }
+
     // a thread owns neither the memory nor the descriptors it runs on.
     if !is_thread(cur) {
         // release the open file descriptions before tearing down the process.
         crate::vfs::fdtab::close_all(cur);
         crate::cred::drop_creds(cur);
         crate::sig::drop_state(cur);
+        crate::itimer::clear(cur);
     }
 
     // Tear down the user address space only when this is the last live task
@@ -1433,28 +1580,34 @@ pub fn exit_current(status: i32) -> ! {
 
     // present this cpu as ownerless for the remainder of the teardown.
     CPUS[this_cpu()].current.store(SCHEDULER_ID, Ordering::Release);
-    let staged_next: Option<(usize, usize, Option<usize>, [u8; 128], usize, usize)> = {
+    let staged_next: Option<(usize, usize, Option<usize>, [u8; 128], usize, usize, *const u8)> = {
         match g.dequeue_best() {
             Some(n) => {
                 let (rsp, top) = {
                     let nt = g.tasks.get_mut(&n).unwrap();
                     (nt.saved_rsp, nt.kstack_top())
                 };
-                let (as_root, fs) = {
+                let (as_root, fs, fpu) = {
                     let nt = g.tasks.get(&n).unwrap();
-                    (nt.as_root, nt.fs_base)
+                    (nt.as_root, nt.fs_base, nt.fpu.as_ptr())
                 };
                 let io = g.tasks.get(&n).map(|t| t.io_allow).unwrap_or([0xFF; 128]);
                 let nt = g.tasks.get_mut(&n).unwrap();
                 nt.state = State::Running;
-                Some((rsp, top, as_root, io, n.0, fs))
+                Some((rsp, top, as_root, io, n.0, fs, fpu))
             }
             None => None,
         }
     };
     drop(g);
 
-    let Some((next_rsp, next_kstack_top, next_as, next_io, next_id, next_fs)) =
+    // tell the parent after the scheduler lock is gone; a blocked SIGCHLD
+    // queues and wakes a parked signalfd, exactly as linux reports a child.
+    if let Some(p) = parent {
+        crate::sig::child_exit(p.0, cur);
+    }
+
+    let Some((next_rsp, next_kstack_top, next_as, next_io, next_id, next_fs, next_fpu)) =
         staged_next
     else {
         // nothing left runnable at all: park the cpu until an interrupt.
@@ -1490,6 +1643,9 @@ pub fn exit_current(status: i32) -> ! {
         unsafe { context::write_fs_base(next_fs) };
     }
 
+    // The dying thread never resumes; restore the successor's SIMD state.
+    unsafe { context::restore_fpu(next_fpu) };
+
     // safety: interrupts off, dead task gone, switch target fully armed.
     unsafe {
         context::switch_to_thread(next_rsp);
@@ -1518,12 +1674,24 @@ fn wake_locked(g: &mut Scheduler, id: TaskId) {
 
 /// duplicate the currently running process.
 pub fn fork_current() -> Result<TaskId, i64> {
+    fork_current_with_stack(None)
+}
+
+/// duplicate the current process, optionally starting the child on a caller
+/// supplied user stack.
+///
+/// A copy-on-fork address space is used even for Linux's `CLONE_VM` process
+/// clones: `exec_finish` tears down the address space the task ran on, so
+/// sharing it with a spawning parent would destroy the parent on exec. The
+/// child stack still has to be honoured, because musl's `clone` trampoline
+/// reads its function and argument from there.
+pub fn fork_current_with_stack(child_stack: Option<usize>) -> Result<TaskId, i64> {
     let cur = current_raw();
     if cur == SCHEDULER_ID {
         return Err(crate::abi::errno::EPERM);
     }
 
-    let (name, as_root, io, args, env, cwd, pgid, sid, fs_base) = {
+    let (name, as_root, io, args, env, cwd, pgid, sid, fs_base, linux_abi, brk_start, brk_end) = {
         let g = SCHED.lock();
         let t = g.tasks.get(&TaskId(cur)).expect("unknown running task");
         (
@@ -1536,6 +1704,9 @@ pub fn fork_current() -> Result<TaskId, i64> {
             t.pgid,
             t.sid,
             t.fs_base,
+            t.linux_abi,
+            t.brk_start,
+            t.brk_end,
         )
     };
     let cr3 = match as_root {
@@ -1550,6 +1721,9 @@ pub fn fork_current() -> Result<TaskId, i64> {
     let id = g.alloc_id();
     let mut task = Task::new_forked(id, &name, cr3);
     task.io_allow = io;
+    task.linux_abi = linux_abi;
+    task.brk_start = brk_start;
+    task.brk_end = brk_end;
     task.args = args;
     task.env = env;
     task.cwd = cwd;
@@ -1570,6 +1744,14 @@ pub fn fork_current() -> Result<TaskId, i64> {
     unsafe {
         core::ptr::copy_nonoverlapping(src as *const u8, frame as *mut u8, context::SYSCALL_FRAME_SIZE);
         *(frame as *mut usize) = 0;
+        if let Some(stack) = child_stack {
+            // The child resumes from the syscall instruction with its own
+            // user rsp, exactly as Linux clone(2) promises.
+            *((frame + context::USER_RSP_SLOT * 8) as *mut usize) = stack;
+        }
+    }
+    if let Some(stack) = child_stack {
+        task.user_stack = Some(stack);
     }
     crate::log::kdebug!(
         "fork: child frame @{:#x} rip={:#x} rsp={:#x} rax={} r0..3={:x} {:x} {:x} {:x}",
@@ -1776,6 +1958,10 @@ fn exec_finish(
     let (cr3, entry, rsp) = (loaded.cr3, loaded.entry, loaded.rsp);
     // the new image starts with a clean signal state.
     crate::sig::exec_reset(cur);
+    // exec disarms interval timers (see setitimer(2)), unlike fork, which
+    // never gave the child a timer in the first place.
+    crate::itimer::clear(cur);
+    crate::vfs::fdtab::close_cloexec(cur);
 
     // swap the task's image state; capture the old address space for teardown.
     let (old_root, new_saved) = {
@@ -1789,6 +1975,9 @@ fn exec_finish(
         t.as_root = Some(cr3);
         // the thread pointer belongs to the new image's thread block.
         t.fs_base = loaded.fs_base;
+        t.linux_abi = loaded.linux_abi;
+        t.brk_start = loaded.brk_start;
+        t.brk_end = loaded.brk_start;
         // the exec'd image gets the new argv; cwd and envp carry across.
         t.args = args;
         // the task now runs the new image: log lines and well-known names

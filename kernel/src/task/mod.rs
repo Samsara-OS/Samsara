@@ -27,6 +27,15 @@ pub enum State {
 /// Size of each thread's dedicated kernel stack.
 pub const KSTACK_SIZE: usize = 32 * 1024;
 
+/// A clean FXSAVE image: MXCSR at offset 24 with all exceptions masked,
+/// x87 control word at offset 0. Everything else zero is a valid reset state.
+fn clean_fpu() -> Box<[u8; 512]> {
+    let mut b = Box::new([0u8; 512]);
+    b[0..2].copy_from_slice(&0x037fu16.to_ne_bytes()); // x87 control word
+    b[24..28].copy_from_slice(&0x1f80u32.to_ne_bytes()); // MXCSR
+    b
+}
+
 pub struct Task {
     pub id: TaskId,
     pub name: String,
@@ -51,13 +60,28 @@ pub struct Task {
     pub entry: Option<(fn(usize), usize)>,
     /// true once saved_rsp is a live context, not a fabricated first-run frame.
     pub started: bool,
+    /// XMM/x87 state (FXSAVE image, 512 bytes) saved across context switches.
+    /// SIMD code in user threads uses these registers; without per-task save
+    /// and restore, switching between mpv's threads corrupts every in-flight
+    /// vector computation. The image is 16-byte aligned and starts as a clean
+    /// FPU state (MXCSR 0x1f80, all exceptions masked).
+    pub fpu: Box<[u8; 512]>,
     /// cr3 of a user thread's address space.
     pub as_root: Option<usize>,
     /// the thread's ia32_fs_base, switched on every context switch.
     pub fs_base: usize,
+    /// syscall-number personality selected by the loaded executable.
+    pub linux_abi: bool,
+    /// initial and current Linux `brk` addresses.
+    pub brk_start: usize,
+    pub brk_end: usize,
 
     /// clone(2) child's stack, when given one.
     pub user_stack: Option<usize>,
+
+    /// clone(CLONE_CHILD_CLEARTID): user word cleared and woken on exit,
+    /// which is how pthread_join learns a thread is gone.
+    pub clear_child_tid: Option<usize>,
 
     /// created by clone(2), not fork.
     pub is_thread: bool,
@@ -106,11 +130,16 @@ impl Task {
             enqueued_at: 0,
             kstack,
             saved_rsp,
+            fpu: clean_fpu(),
             entry: Some((entry, arg)),
             started: false,
             as_root: None,
             fs_base: 0,
+            linux_abi: false,
+            brk_start: 0,
+            brk_end: 0,
             user_stack: None,
+            clear_child_tid: None,
             is_thread: false,
             user: None,
             endpoint: 0,
@@ -134,6 +163,8 @@ impl Task {
         entry: usize,
         stack_top: usize,
         fs_base: usize,
+        linux_abi: bool,
+        brk_start: usize,
     ) -> Self {
         let kstack = vec![0u8; KSTACK_SIZE].into_boxed_slice();
         let stack_end = kstack.as_ptr().addr() + KSTACK_SIZE;
@@ -149,11 +180,16 @@ impl Task {
             enqueued_at: 0,
             kstack,
             saved_rsp,
+            fpu: clean_fpu(),
             entry: None,
             started: false,
             as_root: Some(as_root),
             fs_base,
+            linux_abi,
+            brk_start,
+            brk_end: brk_start,
             user_stack: None,
+            clear_child_tid: None,
             is_thread: false,
             user: Some(UserState {
                 entry,
@@ -188,12 +224,17 @@ impl Task {
             enqueued_at: 0,
             kstack,
             saved_rsp,
+            fpu: clean_fpu(),
             entry: None,
             // load-bearing: the fork child resumes straight into its trampoline.
             started: true,
             as_root: Some(as_root),
             fs_base: 0,
+            linux_abi: false,
+            brk_start: 0,
+            brk_end: 0,
             user_stack: None,
+            clear_child_tid: None,
             is_thread: false,
             user: None,
             endpoint: 0,

@@ -69,6 +69,23 @@ global_asm!(
     ".size switch_raw, . - switch_raw",
 );
 
+/// Save the current CPU's XMM/x87 state into a 16-byte-aligned 512-byte
+/// FXSAVE image. `dst` must be 16-byte aligned and at least 512 bytes.
+#[inline]
+pub unsafe fn save_fpu(dst: *mut u8) {
+    unsafe {
+        core::arch::asm!("fxsave [{}]", in(reg) dst, options(nostack, preserves_flags));
+    }
+}
+
+/// Restore XMM/x87 state from a 16-byte-aligned 512-byte FXSAVE image.
+#[inline]
+pub unsafe fn restore_fpu(src: *const u8) {
+    unsafe {
+        core::arch::asm!("fxrstor [{}]", in(reg) src, options(nostack, preserves_flags));
+    }
+}
+
 /// # Safety
 /// scheduler only, with interrupts disabled.
 #[inline]
