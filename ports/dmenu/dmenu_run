@@ -1,9 +1,0 @@
-#!/bin/sh
-# Minimal dmenu_run for Samsara. Use a short, curated list of the graphical
-# programs installed in the image rather than every executable in /bin: it
-# keeps the menu readable and avoids shell pipelines between dmenu and the
-# program it launches.
-PATH=/usr/bin:/bin:/usr/sbin:/sbin
-export PATH
-cmd=$(printf '%s\n' st thunar about dmenu | dmenu -p "Run")
-[ -n "$cmd" ] && exec "$cmd"

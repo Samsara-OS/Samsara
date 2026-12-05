@@ -1,7 +1,0 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
-# Samsara's interactive bash prompt, identical to the one getty exports for
-# the fbterm login shell. Installed at /root/.bashrc and /etc/bash.bashrc so
-# terminals started from i3 (or any other program) get the same prompt.
-
-PS1='\[\e[1;32m\]\u\[\e[0m\]@\[\e[1;36m\]\h\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\]\[\e[1;35m\]\$\[\e[0m\] '
-export PS1
