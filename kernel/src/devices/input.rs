@@ -608,8 +608,12 @@ fn ev_bits(ev: u16, source: Source) -> Vec<u8> {
                     // advertise every key translate_keyboard can emit, not just
                     // the special keys: libinput probes the QWERTY row to tag a
                     // device as a keyboard, and clients query the bitmap.
-                    // digits 1..0
-                    for code in 2..=11 {
+                    // digits 1..0, then the two keys that sit beside them:
+                    // KEY_MINUS (12) and KEY_EQUAL (13).  libinput only
+                    // forwards a key whose code the device advertises here,
+                    // so leaving 12 and 13 out made `-`, `=` and `+` dead in
+                    // every Wayland client while the rest of the row worked.
+                    for code in 2..=13 {
                         set(&mut out, code);
                     }
                     // qwertyuiop[]
