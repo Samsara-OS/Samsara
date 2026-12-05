@@ -312,8 +312,6 @@ def configure_openrc():
             "    echo \"WESTON-TERMINAL: exited rc=$?\"\n"
             "    cat /tmp/weston-terminal.log 2>&1\n"
             "fi\n"
-            "echo '--- fastfetch ---'\n"
-            "fastfetch 2>&1\n"
             "echo '--- runtime dir ---'\n"
             "ls -l /run/user/0 2>&1\n"
             "echo '--- weston log ---'\n"
@@ -421,8 +419,8 @@ def install_fastfetch_config():
 
     tools/config/fastfetch holds the wheel drawn from samsara.svg and the
     config that points at it.  Copy the pair to /root/.config/fastfetch so a
-    plain `fastfetch`, including the one the Weston bring-up script runs,
-    picks them up.
+    plain `fastfetch` picks them up.  It is installed but never run
+    automatically; opening a terminal should just give you a shell.
     """
     source = ROOT / "tools" / "config" / "fastfetch"
     destination = STAGE / "root" / ".config" / "fastfetch"
