@@ -21,10 +21,15 @@ bench = false
 [dependencies]
 nvme = { path = "../drivers/nvme" }
 netd = { path = "../drivers/netd" }
+tcpd = { path = "../drivers/tcpd" }
 pty = { path = "../drivers/pty" }
 storage = { path = "../drivers/storage" }
 ext2 = { path = "../drivers/ext2" }
 driver-common = { path = "../drivers/driver-common" }
+audio-common = { path = "../drivers/audio-common" }
+ac97 = { path = "../drivers/ac97" }
+hda = { path = "../drivers/hda" }
+pm = { path = "../drivers/pm" }
 
 [features]
 default = []

@@ -3,6 +3,21 @@
 version = 4
 
 [[package]]
+name = "ac97"
+version = "0.1.0"
+dependencies = [
+ "audio-common",
+ "driver-common",
+]
+
+[[package]]
+name = "audio-common"
+version = "0.1.0"
+dependencies = [
+ "driver-common",
+]
+
+[[package]]
 name = "bitflags"
 version = "2.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -21,6 +36,14 @@ version = "0.1.0"
 dependencies = [
  "driver-common",
  "spin",
+]
+
+[[package]]
+name = "hda"
+version = "0.1.0"
+dependencies = [
+ "audio-common",
+ "driver-common",
 ]
 
 [[package]]
@@ -49,6 +72,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pm"
+version = "0.1.0"
+dependencies = [
+ "driver-common",
+]
+
+[[package]]
 name = "pty"
 version = "0.1.0"
 dependencies = [
@@ -60,12 +90,17 @@ dependencies = [
 name = "samsara"
 version = "0.1.0"
 dependencies = [
+ "ac97",
+ "audio-common",
  "driver-common",
  "ext2",
+ "hda",
  "netd",
  "nvme",
+ "pm",
  "pty",
  "storage",
+ "tcpd",
 ]
 
 [[package]]
@@ -85,6 +120,14 @@ dependencies = [
 
 [[package]]
 name = "storage"
+version = "0.1.0"
+dependencies = [
+ "driver-common",
+ "spin",
+]
+
+[[package]]
+name = "tcpd"
 version = "0.1.0"
 dependencies = [
  "driver-common",

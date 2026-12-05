@@ -8,6 +8,7 @@ members = [
     "drivers/driver-common",
     "drivers/nvme",
     "drivers/netd",
+    "drivers/tcpd",
     "drivers/pty",
     "drivers/storage",
     "drivers/ext2",
