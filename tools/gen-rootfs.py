@@ -1,181 +1,210 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Harsh Nikarsa
-"""Generate target/rootfs.tar, the program image the kernel boots with.
+"""Pack the Alpine package root and in-tree boot programs into a ustar image."""
 
-The kernel unpacks this POSIX ustar archive into its ramfs before user space
-runs (kernel/src/bootfs.rs); GRUB hands it over as a Multiboot2 module
-(`module2 /boot/rootfs.tar` in grub/grub.cfg).
-
-This script is deliberately dumb. It carries no placement table and knows no
-program by name:
-
-  * every target/user-*.elf the build left behind goes to /bin/<name>;
-  * the handful of shipped data files below go where they go;
-  * a manifest of every packed file is written to target/rootfs-manifest.txt
-    so tools/gen-ext2-testimg.sh can mirror the same layout without parsing
-    anything.
-
-A port decides what ships by staging a `user-<name>.elf` into target/ (see
-NBD/coresoftware/*/build.sh); adding a program to the system never means
-editing this file.
-
-ustar rather than cpio or a private format: every header is a fixed 512-byte
-block with fields at fixed byte offsets, the format has ANSI/POSIX standing
-and readers on every system, and the header carries a checksum the kernel
-verifies, so a truncated or corrupted module fails loudly instead of planting
-a half system. No compression: the kernel reads cartloads of blob already.
-
-Reproducible: entries are packed in sorted path order, and every header field
-that is content-independent is fixed (mtime 0, uid/gid 0, 0755 for programs
-and directories, 0644 for data files).
-"""
-
-import sys
+import io
 import os
+import sys
 import tarfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TARGET = ROOT / "target"
+ALPINE_ROOT = TARGET / "alpine-rootfs"
 OUT = TARGET / "rootfs.tar"
 MANIFEST = TARGET / "rootfs-manifest.txt"
 
-# The one data file the NBD userland ships beside init's own writes: init's
-# configuration. init reads /etc/init.conf at boot and falls back to its
-# built-in defaults when it is missing, so this file is what makes the shipped
-# defaults visible and editable on the machine.
-CONFIG = [
-    ("/etc/init.conf",
-     Path(os.environ.get("SAMSARA_INIT_CONF",
-                         ROOT / "NBD" / "init.conf"))),
-]
+PROGRAMS = ("consoled", "inputd")
 
-# The fastfetch configuration, shipped by the fastfetch port beside its own
-# sources; the port names this path, so the rootfs does too.
-FASTFETCH_CONFIG = ("/etc/fastfetch/config.jsonc",
-                    ROOT / "NBD" / "coresoftware" / "fastfetch" / "config.jsonc")
+# Directories every boot must have, even when no package happened to ship
+# them. The bootfs unpacker creates a directory only after its parent exists,
+# and the tar is ordered parent-first.
+BASE_DIRS = (
+    "bin",
+    "dev",
+    "etc",
+    "home",
+    "lib",
+    "mnt",
+    "opt",
+    "proc",
+    "root",
+    "run",
+    "sbin",
+    "srv",
+    "sys",
+    "tmp",
+    "usr",
+    "usr/bin",
+    "usr/lib",
+    "usr/libexec",
+    "usr/sbin",
+    "var",
+    "var/log",
+    "var/run",
+)
 
-# Text files generated here (always rewritten into target/), packed exactly
-# like the binaries. They are the honest defaults for a machine whose network
-# daemon did not come up: lwipd rewrites resolv.conf from its DHCP lease on
-# every boot with a NIC; this file only answers when lwipd never ran, and its
-# content names the one resolver the static fallback address also assumes
-# (slirp's fixed 10.0.2.3).
-TEXTFILES = [
-    ("/etc/resolv.conf",
-     "# static fallback; lwipd rewrites this from its DHCP lease\n"
-     "nameserver 10.0.2.3\n"),
-    ("/etc/hosts",
-     "127.0.0.1 localhost\n"),
-    # npkg's configuration: the centrals it installs from. Empty on purpose --
-    # a machine's centrals are its own -- with the format stated where npkg
-    # install reads it back out.
-    ("/etc/npkg.conf",
-     "# /etc/npkg.conf -- the Numeric Package Manager's centrals.\n"
-     "#\n"
-     "# One central per line, name then url:\n"
-     "#\n"
-     "#   central <name> <url>\n"
-     "#\n"
-     "# npkg install speaks a local path (or file://) today; a network url is\n"
-     "# accepted and reported as not wired until lwipd's client face exists.\n"),
-]
-
-# Directories the archive carries so the unpacker places the namespace one way
-# only. init creates its own (and more of them) at boot.
-DIRECTORIES = ["/bin", "/etc", "/etc/fastfetch", "/tmp", "/usr", "/usr/bin",
-               "/usr/lib", "/usr/lib/npkg"]
+FSTAB = """\
+# <device> <mountpoint> <type> <options> <dump> <pass>
+proc      /proc      proc   defaults                 0 0
+tmpfs     /run       tmpfs  mode=0755,nosuid,nodev   0 0
+"""
 
 
 def die(msg):
     sys.stderr.write(f"gen-rootfs: {msg}\n")
-    sys.exit(1)
+    raise SystemExit(1)
 
 
-def _text(name, text):
-    """A generated text file in target/, outside the entry loop."""
-    path = TARGET / ("textfile-" + name)
-    path.write_text(text)
-    return path
+def normalized(info, mode):
+    info.mode = mode
+    info.mtime = 0
+    info.uid = info.gid = 0
+    info.uname = info.gname = "root"
+    return info
+
+
+def add_entry(entries, path, kind, source, mode, target=""):
+    path = path.as_posix()
+    if "\t" in path or "\n" in path:
+        die(f"unsupported control character in rootfs path {path!r}")
+    entries[path] = (kind, source, mode, target)
+
+
+def collect_alpine(entries):
+    if not (ALPINE_ROOT / ".installed").is_file():
+        die(f"{ALPINE_ROOT} is missing -- run 'make alpine-rootfs' first")
+
+    for current, dirs, files in os.walk(ALPINE_ROOT, topdown=True, followlinks=False):
+        current_path = Path(current)
+        dirs.sort()
+        files.sort()
+
+        for name in list(dirs):
+            source = current_path / name
+            rel = source.relative_to(ALPINE_ROOT)
+            if source.is_symlink():
+                dirs.remove(name)
+                add_entry(entries, rel, "symlink", None, 0o777, os.readlink(source))
+            else:
+                add_entry(entries, rel, "dir", None, source.stat().st_mode & 0o7777)
+
+        for name in files:
+            source = current_path / name
+            rel = source.relative_to(ALPINE_ROOT)
+            if rel.as_posix() == ".installed":
+                continue
+            if source.is_symlink():
+                add_entry(entries, rel, "symlink", None, 0o777, os.readlink(source))
+            elif source.is_file():
+                add_entry(entries, rel, "file", source, source.stat().st_mode & 0o7777)
+            else:
+                die(f"unsupported special file in Alpine root: {source}")
+
+
+def ensure_dirs(entries, relative):
+    """Create `relative` and its ancestors as plain 0755 directories."""
+    parts = Path(relative).parts
+    for index in range(1, len(parts) + 1):
+        path = Path(*parts[:index]).as_posix()
+        if path not in entries:
+            add_entry(entries, Path(path), "dir", None, 0o755)
+
+
+def add_busybox_applets(entries):
+    """Recreate the applet links busybox's post-install trigger would make.
+
+    The package set is installed with --no-scripts, so only the explicit
+    /bin/sh link exists. Alpine ships the authoritative applet list in
+    /etc/busybox-paths.d/busybox.
+    """
+    paths_file = ALPINE_ROOT / "etc" / "busybox-paths.d" / "busybox"
+    if not paths_file.is_file():
+        return
+    for line in paths_file.read_text(encoding="utf-8").splitlines():
+        relative = line.strip().lstrip("/")
+        if not relative:
+            continue
+        if relative in entries:
+            # A real package (coreutils, openrc, ...) owns this path.
+            continue
+        parent = Path(relative).parent
+        if parent != Path("."):
+            ensure_dirs(entries, parent)
+        add_entry(entries, Path(relative), "symlink", None, 0o777, "/bin/busybox")
 
 
 def main():
-    sources = []  # (path in the archive, source file or None, mode)
+    TARGET.mkdir(parents=True, exist_ok=True)
+    entries = {}
+    collect_alpine(entries)
 
-    # Every program image the build staged, under one rule and no table.
-    images = sorted(TARGET.glob("user-*.elf"))
-    if not images:
-        die("no target/user-*.elf images -- run the build that produces them")
-    for image in images:
-        sources.append((f"/bin/{image.stem.removeprefix('user-')}", image, 0o755))
+    for directory in BASE_DIRS:
+        ensure_dirs(entries, directory)
 
-    # The package cache: every .npkg the packer produced, at the one path
-    # npkg seed installs from. The packages carry the same files /bin
-    # already has -- shipping both is the point: the images make the first
-    # boot work, and the cache makes the same files installable, verifiable
-    # and removable by the machine's own package manager.
-    for pkg in sorted((TARGET / "npkgs").glob("*.npkg")):
-        sources.append((f"/usr/lib/npkg/{pkg.name}", pkg, 0o644))
+    entries[Path("etc/fstab").as_posix()] = (
+        "inline",
+        FSTAB.encode("utf-8"),
+        0o644,
+        "",
+    )
+    # Modern mtab is a view of the kernel's mount table. The procfs `mounts`
+    # generator serves it.
+    if "etc/mtab" not in entries:
+        add_entry(entries, Path("etc/mtab"), "symlink", None, 0o777,
+                  "/proc/self/mounts")
 
-    # The i3 runtime packages, assembled by .central/make-i3-npkgs.py:
-    # the server, the keymap compiler and the data programs read at boot.
-    # The XFCE package set is built by hand when wanted but is not shipped.
-    for pkg in sorted((TARGET / "i3-npkgs").glob("*.npkg")):
-        sources.append((f"/usr/lib/npkg/{pkg.name}", pkg, 0o644))
+    add_busybox_applets(entries)
 
-    for path, src in CONFIG:
-        if not src.is_file():
-            die(f"{src} is missing -- the NBD userland ships init's configuration")
-        sources.append((path, src, 0o644))
+    for name in PROGRAMS:
+        image = TARGET / f"user-{name}.elf"
+        if not image.is_file():
+            die(f"{image} is missing -- run 'make user-bins' first")
+        add_entry(entries, Path("bin") / name, "file", image, 0o755)
 
-    for path, src in [FASTFETCH_CONFIG]:
-        if src.is_file():
-            sources.append((path, src, 0o644))
+    recovery_shell = TARGET / "user-sh.elf"
+    if not recovery_shell.is_file():
+        die(f"{recovery_shell} is missing -- run 'make user-bins' first")
+    add_entry(
+        entries,
+        Path("bin") / "samsara-recovery-shell",
+        "file",
+        recovery_shell,
+        0o755,
+    )
 
-    for path, text in TEXTFILES:
-        src = TARGET / ("textfile-" + path.rsplit("/", 1)[1])
-        src.write_text(text)
-        sources.append((path, src, 0o644))
-
-    # Development boots: an image that already carries the installer's marker
-    # skips the setup dialogs and goes straight to a login prompt. The shipped
-    # image leaves the marker out, so a fresh machine still configures itself.
-    if os.environ.get("SAMSARA_SETUP_DONE") == "1":
-        sources.append(("/etc/setup-done", _text("setup-done", "applied\n"),
-                        0o644))
-
-    for d in DIRECTORIES:
-        sources.append((d, None, 0o755))
-
-    sources.sort(key=lambda entry: entry[0])
-
-    with tarfile.open(OUT, "w", format=tarfile.USTAR_FORMAT) as t, \
-            MANIFEST.open("w") as m:
-        for path, src, mode in sources:
-            if src is None:
-                info = tarfile.TarInfo(name=path[1:])  # no leading slash in tar
+    with tarfile.open(OUT, "w", format=tarfile.USTAR_FORMAT) as archive, \
+            MANIFEST.open("w", encoding="utf-8") as manifest:
+        order = {"dir": 0, "symlink": 1, "file": 2, "inline": 2}
+        ordered_entries = sorted(entries.items(), key=lambda item: (order[item[1][0]], item[0]))
+        for path, (kind, source, mode, link_target) in ordered_entries:
+            info = tarfile.TarInfo(path)
+            info = normalized(info, mode)
+            if kind == "dir":
                 info.type = tarfile.DIRTYPE
-                info.mode = mode
-                t.addfile(info)
-                continue
-            t.add(
-                src,
-                arcname=path[1:],
-                recursive=False,
-                filter=lambda ti: (
-                    setattr(ti, "mode", mode),
-                    setattr(ti, "mtime", 0),
-                    setattr(ti, "uid", 0),
-                    setattr(ti, "gid", 0),
-                    setattr(ti, "uname", "root"),
-                    setattr(ti, "gname", "root"),
-                    ti,
-                )[-1],
-            )
-            m.write(f"{path}\t{src}\n")
+                archive.addfile(info)
+                manifest.write(f"{path}\tdir\t{mode:o}\t\n")
+            elif kind == "symlink":
+                if "\t" in link_target or "\n" in link_target:
+                    die(f"unsupported control character in symlink target for {path}")
+                info.type = tarfile.SYMTYPE
+                info.linkname = link_target
+                archive.addfile(info)
+                manifest.write(f"{path}\tsymlink\t{mode:o}\t{link_target}\n")
+            elif kind == "inline":
+                info.type = tarfile.REGTYPE
+                info.size = len(source)
+                archive.addfile(info, io.BytesIO(source))
+                manifest.write(f"{path}\tfile\t{mode:o}\t<generated>\n")
+            else:
+                info.type = tarfile.REGTYPE
+                info.size = source.stat().st_size
+                with source.open("rb") as stream:
+                    archive.addfile(info, stream)
+                manifest.write(f"{path}\tfile\t{mode:o}\t{source}\n")
 
-    print(f"rootfs: wrote {OUT} ({OUT.stat().st_size} bytes, {len(sources)} entries)")
+    print(f"rootfs: wrote {OUT} ({OUT.stat().st_size} bytes, {len(entries)} entries)")
 
 
 if __name__ == "__main__":
