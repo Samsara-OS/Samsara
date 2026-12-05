@@ -15,7 +15,6 @@ use nutcracker_rt::println;
 use nutcracker_rt::syscall::{self, poll_events, PollFd};
 
 const MAX_LINE: usize = 512;
-/// Index of `busybox`, the multi-call binary this shell runs its commands
 fn write_all(fd: usize, bytes: &[u8]) {
     let mut off = 0;
     while off < bytes.len() {
@@ -67,8 +66,7 @@ fn prompt(fd: usize) {
 
 /// Restore a normal interactive tty on the slave: canonical editing with echo
 fn set_tty(fd: usize) {
-    let mut t = core::mem::MaybeUninit::<syscall::Termios>::uninit();
-    let mut t = unsafe { t.assume_init() };
+    let mut t = syscall::Termios::default();
     if syscall::ioctl(fd, syscall::TCGETS, &mut t).is_err() {
         return;
     }
@@ -83,8 +81,52 @@ fn tokenize(line: &str) -> Vec<String> {
     line.split_whitespace().map(String::from).collect()
 }
 
-/// Run one command line: either a builtin (cd / exit) or an external command
-/// via fork -> exec(busybox, argv) -> waitpid.
+fn list_directory(fd: usize, path: &str) {
+    let mut entries = [0u8; 4096];
+    match syscall::readdir(path, &mut entries) {
+        Ok(n) => {
+            for entry in entries[..n]
+                .split(|&byte| byte == 0)
+                .filter(|entry| !entry.is_empty())
+            {
+                let name = core::str::from_utf8(entry).unwrap_or("<invalid name>");
+                let mut w = SlaveWriter { fd };
+                let _ = writeln!(w, "{}", name);
+            }
+        }
+        Err(error) => {
+            let mut w = SlaveWriter { fd };
+            let _ = writeln!(w, "sh: ls: {}: {}", path, errstr(error));
+        }
+    }
+}
+
+fn print_file(fd: usize, path: &str) {
+    let file = match syscall::open(path, syscall::O_RDONLY, 0) {
+        Ok(file) => file,
+        Err(error) => {
+            let mut w = SlaveWriter { fd };
+            let _ = writeln!(w, "sh: cat: {}: {}", path, errstr(error));
+            return;
+        }
+    };
+
+    let mut buffer = [0u8; 512];
+    loop {
+        match syscall::read(file, &mut buffer) {
+            Ok(0) => break,
+            Ok(n) => write_all(fd, &buffer[..n]),
+            Err(error) => {
+                let mut w = SlaveWriter { fd };
+                let _ = writeln!(w, "sh: cat: {}: {}", path, errstr(error));
+                break;
+            }
+        }
+    }
+    let _ = syscall::close(file);
+}
+
+/// Run one command line using this shell's built-in commands.
 fn run_line(fd: usize, line: &[u8]) {
     let s = match core::str::from_utf8(line) {
         Ok(s) => s.trim(),
@@ -112,53 +154,38 @@ fn run_line(fd: usize, line: &[u8]) {
             write_all(fd, b"bye\n");
             syscall::proc_exit_code(0);
         }
-        _ => run_external(fd, cmd, &words),
-    }
-}
-
-/// Fork, exec the utility binary with the given argv in the child, and reap.
-fn run_external(fd: usize, cmd: &str, words: &[String]) {
-    // argv[0] is the command name (busybox dispatches on it), like bash.
-    let argv: Vec<&str> = words.iter().map(|w| w.as_str()).collect();
-    // The applet host is a filesystem file like any other program: the child
-    // execs /bin/<command>, and busybox selects the applet from argv[0].
-    let mut path_buf = [0u8; 5 + 16];
-    let path = {
-        let mut n = 0;
-        for (i, b) in b"/bin/".iter().enumerate() {
-            path_buf[i] = *b;
-            n = i + 1;
+        "help" => write_all(fd, b"builtins: cd pwd ls cat echo help exit\n"),
+        "pwd" => {
+            let cwd = syscall::getcwd().unwrap_or_else(|_| String::from("/"));
+            let mut w = SlaveWriter { fd };
+            let _ = writeln!(w, "{}", cwd);
         }
-        for b in cmd.as_bytes() {
-            path_buf[n] = *b;
-            n += 1;
+        "ls" => {
+            let path = words.get(1).map(|s| s.as_str()).unwrap_or(".");
+            list_directory(fd, path);
         }
-        #[allow(unused_unsafe)]
-        match core::str::from_utf8(&path_buf[..n]) {
-            Ok(s) => s,
-            Err(_) => return,
-        }
-    };
-
-    match syscall::fork() {
-        // Child: replace this image with the applet host. Only exec failure returns.
-        0 => {
-            if let Err(e) = syscall::execve(path, &argv) {
-                let mut w = SlaveWriter { fd };
-                let _ = write!(w, "sh: {}: {}\n", cmd, errstr(e));
-                syscall::proc_exit_code(127);
+        "cat" => {
+            if words.len() < 2 {
+                write_all(fd, b"usage: cat FILE\n");
+            } else {
+                for path in &words[1..] {
+                    print_file(fd, path);
+                }
             }
-            unreachable!()
         }
-        // Parent: wait for the command to finish, then reprompt.
-        pid if pid > 0 => {
-            let mut status = 0i32;
-            let _ = syscall::waitpid(pid as u64, &mut status);
+        "echo" => {
+            let mut w = SlaveWriter { fd };
+            for (index, word) in words.iter().skip(1).enumerate() {
+                if index > 0 {
+                    let _ = w.write_str(" ");
+                }
+                let _ = w.write_str(word);
+            }
+            let _ = w.write_str("\n");
         }
-        // Fork failed.
         _ => {
             let mut w = SlaveWriter { fd };
-            let _ = write!(w, "sh: fork failed\n");
+            let _ = writeln!(w, "sh: {}: command not found", cmd);
         }
     }
 }
@@ -175,11 +202,14 @@ pub extern "C" fn _start() -> ! {
         }
     };
 
-    // The installer ran the slave raw; put it back into canonical mode so the
-    // kernel discipline echoes, edits and delivers whole lines.
+    // Put the slave in canonical mode so the kernel discipline echoes, edits
+    // and delivers whole lines.
     set_tty(fd);
 
-    write_all(fd, b"\x1b[1;36mSamsara shell\x1b[0m - try `help`, `ls /dev` or `cat /etc/init.conf`\n");
+    write_all(
+        fd,
+        b"\x1b[1;36mSamsara shell\x1b[0m - try `help`, `ls /dev` or `pwd`\n",
+    );
     prompt(fd);
 
     let mut p = [PollFd {

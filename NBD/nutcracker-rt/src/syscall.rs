@@ -123,7 +123,7 @@ pub const SHM_MAP: u64 = 69;
 /// the last mapping goes away: `(handle) -> 0`.
 pub const SHM_DESTROY: u64 = 70;
 /// SysV `shmget(key, size, flags)`; the kernel's SysV layer over the region
-/// store (`sysv_shmget`). Numbers mirror the mlibc samsara ABI header.
+/// store (`sysv_shmget`). The number is part of the userspace/kernel ABI.
 pub const SHMGET: u64 = 203;
 /// SysV `shmat(shmid, addr, shmflg)`; a zero `addr` is the only attach the
 /// kernel takes, and the return is the virtual base.
@@ -554,7 +554,7 @@ pub const ONLCR: u32 = 0x0000_0004;
 
 /// ABI-stable terminal settings for the `TC*` ioctls.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Termios {
     pub c_iflag: u32,
     pub c_oflag: u32,
@@ -802,9 +802,7 @@ pub fn shm_destroy(handle: u64) -> Result<(), i64> {
 }
 
 /// SysV `shmget(key, size, flags)`, over the same region store as
-/// [`shm_create`]. Called by the mlibc sysdeps; exposed so Rust consumers of
-/// the raw numbers agree with the ABI. See the SHMGET note in
-/// `ports/mlibc/sysdeps/samsara/include/bits/samsara-abi.h`.
+/// [`shm_create`]. Its number mirrors the kernel's SysV shared-memory ABI.
 pub fn sysv_shmget(key: i64, size: u64, flags: u64) -> Result<i64, i64> {
     let r = unsafe { raw(SHMGET, key as u64, size, flags, 0, 0, 0) };
     if r < 0 {

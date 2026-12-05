@@ -124,7 +124,7 @@ const DVORAK_MAP: &[(u8, u8)] = &[
     (b'b', b'B'), (b'm', b'M'), (b'w', b'W'), (b'v', b'V'), (b'z', b'Z'),
 ];
 
-/// The layouts offered by the installer, in the same order it presents them.
+/// Keyboard layouts supported by the decoder.
 const LAYOUTS: [Layout; 4] = [
     Layout { name: "us", map: US_MAP },
     Layout { name: "de", map: DE_MAP },
@@ -296,7 +296,7 @@ impl Kbd {
 
 static mut KBD: Kbd = Kbd::new();
 
-/// Where the installer persists the active layout name (`/etc/keymap.conf`).
+/// Configuration file containing the active layout name.
 const KEYMAP_CONF: &str = "/etc/keymap.conf";
 
 /// A `Notify` arrived with `args[0] == RELOAD_LAYOUT` after the file was
@@ -357,8 +357,7 @@ pub extern "C" fn _start() -> ! {
     println!("[inputd] reading {}", DEV_KBD);
     println!("[inputd] irq 1 left to the kernel keyboard driver");
 
-    // Honour a layout configured before this driver came up (e.g. persisted
-    // by a previous session's installer).
+    // Honour a layout configured before this driver came up.
     reload_keymap();
 
     let mut frame = MsgFrame::new();
