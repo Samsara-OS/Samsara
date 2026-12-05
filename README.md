@@ -117,7 +117,8 @@ core builds the `/sys` tree udev reads.
 Two main commands to build which you will need:
 
 "make karma-system" which builds an entire consumer ready distro 
-"make base-system" fetched the absolute bare required packages for a distro experience
+"make base-system" fetches the absolute bare required packages for a distro experience
+
 ---
 
 ## FAQ
