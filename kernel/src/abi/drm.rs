@@ -30,11 +30,19 @@ pub const fn ioc(dir: u32, nr: u32, size: u32) -> u32 {
 // drm.h: capability and client-capability ids.
 
 pub const CAP_DUMB_BUFFER: u64 = 0x1;
+pub const CAP_VBLANK_HIGH_CRTC: u64 = 0x2;
 pub const CAP_DUMB_PREFERRED_DEPTH: u64 = 0x3;
 pub const CAP_DUMB_PREFER_SHADOW: u64 = 0x4;
+pub const CAP_PRIME: u64 = 0x5;
+pub const CAP_TIMESTAMP_MONOTONIC: u64 = 0x6;
+pub const CAP_ASYNC_PAGE_FLIP: u64 = 0x7;
 pub const CAP_CURSOR_WIDTH: u64 = 0x8;
 pub const CAP_CURSOR_HEIGHT: u64 = 0x9;
-pub const CAP_TIMESTAMP_MONOTONIC: u64 = 0x6;
+pub const CAP_ADDFB2_MODIFIERS: u64 = 0x10;
+pub const CAP_PAGE_FLIP_TARGET: u64 = 0x11;
+pub const CAP_CRTC_IN_VBLANK_EVENT: u64 = 0x12;
+pub const CAP_SYNCOBJ: u64 = 0x13;
+pub const CAP_SYNCOBJ_TIMELINE: u64 = 0x14;
 
 pub const CLIENT_CAP_STEREO_3D: u64 = 1;
 pub const CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
@@ -69,6 +77,11 @@ pub const MODE_FLAG_NVSYNC: u32 = 1 << 3;
 
 pub const EVENT_VBLANK: u32 = 0x01;
 pub const EVENT_FLIP_COMPLETE: u32 = 0x02;
+
+/// `DRM_MODE_PAGE_FLIP_EVENT`: ask for a completion event.
+pub const PAGE_FLIP_EVENT: u32 = 0x01;
+/// `DRM_MODE_PAGE_FLIP_ASYNC`: do not wait for vertical blank.
+pub const PAGE_FLIP_ASYNC: u32 = 0x02;
 
 // arguments: repr(C) layouts matching the c structures on x86_64, padding
 // where c leaves it implicit.
@@ -226,6 +239,81 @@ pub struct DrmModeGetConnector {
 }
 const _: () = assert!(size_of::<DrmModeGetConnector>() == 80);
 
+/// `DRM_MODE_OBJECT_CRTC` / `_CONNECTOR` / `_PLANE`: the object type a
+/// property or object ioctl is addressed as.
+pub const OBJECT_CRTC: u32 = 0xcccc_cccc;
+pub const OBJECT_CONNECTOR: u32 = 0xc0c0_c0c0;
+pub const OBJECT_PLANE: u32 = 0xeeee_eeee;
+
+/// property ids.  clients only ever learn these from the object-property
+/// ioctls and match them by name, so a small stable catalogue is enough:
+/// connector DPMS/CRTC_ID, CRTC MODE_ID/ACTIVE, and the primary plane's
+/// immutable type plus the state properties atomic commits carry.
+pub const PROP_ID_DPMS: u32 = 1;
+pub const PROP_ID_PLANE_TYPE: u32 = 2;
+pub const PROP_ID_CRTC_MODE_ID: u32 = 3;
+pub const PROP_ID_CRTC_ACTIVE: u32 = 4;
+pub const PROP_ID_CONNECTOR_CRTC_ID: u32 = 5;
+pub const PROP_ID_PLANE_SRC_X: u32 = 6;
+pub const PROP_ID_PLANE_SRC_Y: u32 = 7;
+pub const PROP_ID_PLANE_SRC_W: u32 = 8;
+pub const PROP_ID_PLANE_SRC_H: u32 = 9;
+pub const PROP_ID_PLANE_CRTC_X: u32 = 10;
+pub const PROP_ID_PLANE_CRTC_Y: u32 = 11;
+pub const PROP_ID_PLANE_CRTC_W: u32 = 12;
+pub const PROP_ID_PLANE_CRTC_H: u32 = 13;
+pub const PROP_ID_PLANE_FB_ID: u32 = 14;
+pub const PROP_ID_PLANE_CRTC_ID: u32 = 15;
+pub const DPMS_ON: u64 = 0;
+
+/// `enum drm_plane_type`: the raw values carried by the `type` property.
+pub const PLANE_TYPE_PRIMARY: u64 = 0;
+pub const PLANE_TYPE_OVERLAY: u64 = 1;
+pub const PLANE_TYPE_CURSOR: u64 = 2;
+
+/// `DRM_MODE_PROP_*` flag bits used by the property objects above.
+pub const PROP_FLAG_RANGE: u32 = 1 << 1;
+pub const PROP_FLAG_IMMUTABLE: u32 = 1 << 2;
+pub const PROP_FLAG_ENUM: u32 = 1 << 3;
+pub const PROP_FLAG_BLOB: u32 = 1 << 5;
+pub const PROP_FLAG_OBJECT: u32 = 1 << 6;
+pub const PROP_FLAG_SIGNED_RANGE: u32 = 1 << 7;
+
+/// `DRM_MODE_OBJECT_FB`, the object type an fb-id property references.
+pub const OBJECT_FB: u32 = 0xfbfb_fbfb;
+
+/// `drm_mode_atomic` flag bits.
+pub const ATOMIC_TEST_ONLY: u32 = 0x0100;
+pub const ATOMIC_NONBLOCK: u32 = 0x0200;
+pub const ATOMIC_ALLOW_MODESET: u32 = 0x0400;
+
+// struct drm_mode_get_property -- sizeof 64.  the two pointers come first,
+// then the id/flags/name block, then the counts.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrmModeGetProperty {
+    pub values_ptr: u64,
+    pub enum_blob_ptr: u64,
+    pub prop_id: u32,
+    pub flags: u32,
+    pub name: [u8; 32],
+    pub count_values: u32,
+    pub count_enum_blobs: u32,
+}
+const _: () = assert!(size_of::<DrmModeGetProperty>() == 64);
+
+// struct drm_mode_obj_set_property -- sizeof 24.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrmModeObjSetProperty {
+    pub value: u64,
+    pub prop_id: u32,
+    pub obj_id: u32,
+    pub obj_type: u32,
+    pub _pad: u32,
+}
+const _: () = assert!(size_of::<DrmModeObjSetProperty>() == 24);
+
 // struct drm_mode_fb_cmd -- sizeof 28.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -300,6 +388,88 @@ pub struct DrmModeDestroyDumb {
 }
 const _: () = assert!(size_of::<DrmModeDestroyDumb>() == 4);
 
+// struct drm_mode_get_plane_res -- sizeof 16.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrmModeGetPlaneRes {
+    pub plane_id_ptr: u64,
+    pub count_planes: u32,
+    pub _pad: u32,
+}
+const _: () = assert!(size_of::<DrmModeGetPlaneRes>() == 16);
+
+// struct drm_mode_get_plane -- sizeof 32.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrmModeGetPlane {
+    pub plane_id: u32,
+    pub crtc_id: u32,
+    pub fb_id: u32,
+    pub possible_crtcs: u32,
+    pub gamma_size: u32,
+    pub count_format_types: u32,
+    pub format_type_ptr: u64,
+}
+const _: () = assert!(size_of::<DrmModeGetPlane>() == 32);
+
+// struct drm_mode_property_enum -- sizeof 40.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrmModePropertyEnum {
+    pub value: u64,
+    pub name: [u8; 32],
+}
+const _: () = assert!(size_of::<DrmModePropertyEnum>() == 40);
+
+// struct drm_mode_obj_get_properties -- sizeof 32.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrmModeObjGetProperties {
+    pub props_ptr: u64,
+    pub prop_values_ptr: u64,
+    pub count_props: u32,
+    pub obj_id: u32,
+    pub obj_type: u32,
+    pub _pad: u32,
+}
+const _: () = assert!(size_of::<DrmModeObjGetProperties>() == 32);
+
+// struct drm_mode_connector_set_property -- sizeof 16.  This is the legacy
+// 0xAB argument (drmModeConnectorSetProperty), not the 0xBA object form.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrmModeConnectorSetProperty {
+    pub value: u64,
+    pub prop_id: u32,
+    pub connector_id: u32,
+}
+const _: () = assert!(size_of::<DrmModeConnectorSetProperty>() == 16);
+
+// struct drm_mode_atomic -- sizeof 56.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrmModeAtomic {
+    pub flags: u32,
+    pub count_objs: u32,
+    pub objs_ptr: u64,
+    pub count_props_ptr: u64,
+    pub props_ptr: u64,
+    pub prop_values_ptr: u64,
+    pub reserved: u64,
+    pub user_data: u64,
+}
+const _: () = assert!(size_of::<DrmModeAtomic>() == 56);
+
+// struct drm_mode_get_blob -- sizeof 16.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrmModeGetBlob {
+    pub blob_id: u32,
+    pub length: u32,
+    pub data_ptr: u64,
+}
+const _: () = assert!(size_of::<DrmModeGetBlob>() == 16);
+
 // struct drm_mode_create_blob -- sizeof 16.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -330,6 +500,29 @@ pub struct DrmModeCrtcPageFlip {
 }
 const _: () = assert!(size_of::<DrmModeCrtcPageFlip>() == 24);
 
+// struct drm_event -- sizeof 8.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrmEvent {
+    pub event_type: u32,
+    pub length: u32,
+}
+const _: () = assert!(size_of::<DrmEvent>() == 8);
+
+// struct drm_event_vblank -- sizeof 32.  `user_data` is deliberately
+// returned untouched so a page-flip waiter matches its own request.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrmEventVblank {
+    pub base: DrmEvent,
+    pub user_data: u64,
+    pub tv_sec: u32,
+    pub tv_usec: u32,
+    pub sequence: u32,
+    pub crtc_id: u32,
+}
+const _: () = assert!(size_of::<DrmEventVblank>() == 32);
+
 // the ioctl table.
 
 pub const IOCTL_VERSION: u32 = ioc(DIR_READ_WRITE, 0x00, size_of::<DrmVersion>() as u32);
@@ -350,15 +543,30 @@ pub const IOCTL_MODE_GETRESOURCES: u32 =
     ioc(DIR_READ_WRITE, 0xA0, size_of::<DrmModeCardRes>() as u32);
 pub const IOCTL_MODE_GETCRTC: u32 = ioc(DIR_READ_WRITE, 0xA1, size_of::<DrmModeCrtc>() as u32);
 pub const IOCTL_MODE_SETCRTC: u32 = ioc(DIR_READ_WRITE, 0xA2, size_of::<DrmModeCrtc>() as u32);
+/// deliberately not dispatched.  The stdvga scanout has no hardware cursor
+/// plane, so a compositor must draw its pointer itself (the pixman renderer
+/// does exactly that).  The number stays in the table because libdrm computes
+/// it; the kernel answers `ENOTTY`, which is the signal to fall back.
 pub const IOCTL_MODE_CURSOR: u32 = ioc(DIR_READ_WRITE, 0xA3, 24);
 pub const IOCTL_MODE_GETENCODER: u32 =
     ioc(DIR_READ_WRITE, 0xA6, size_of::<DrmModeGetEncoder>() as u32);
 pub const IOCTL_MODE_GETCONNECTOR: u32 =
     ioc(DIR_READ_WRITE, 0xA7, size_of::<DrmModeGetConnector>() as u32);
-pub const IOCTL_MODE_GETPROPBLOB: u32 = ioc(DIR_READ_WRITE, 0xAC, 16);
+pub const IOCTL_MODE_GETPROPBLOB: u32 =
+    ioc(DIR_READ_WRITE, 0xAC, size_of::<DrmModeGetBlob>() as u32);
+pub const IOCTL_MODE_ATOMIC: u32 =
+    ioc(DIR_READ_WRITE, 0xBC, size_of::<DrmModeAtomic>() as u32);
 pub const IOCTL_MODE_GETFB: u32 = ioc(DIR_READ_WRITE, 0xAD, size_of::<DrmModeFbCmd>() as u32);
 pub const IOCTL_MODE_ADDFB: u32 = ioc(DIR_READ_WRITE, 0xAE, size_of::<DrmModeFbCmd>() as u32);
 pub const IOCTL_MODE_RMFB: u32 = ioc(DIR_READ_WRITE, 0xAF, 4);
+pub const IOCTL_MODE_GETPROPERTY: u32 =
+    ioc(DIR_READ_WRITE, 0xAA, size_of::<DrmModeGetProperty>() as u32);
+pub const IOCTL_MODE_SETPROPERTY: u32 =
+    ioc(DIR_READ_WRITE, 0xAB, size_of::<DrmModeConnectorSetProperty>() as u32);
+pub const IOCTL_MODE_GETPLANERESOURCES: u32 =
+    ioc(DIR_READ_WRITE, 0xB5, size_of::<DrmModeGetPlaneRes>() as u32);
+pub const IOCTL_MODE_GETPLANE: u32 =
+    ioc(DIR_READ_WRITE, 0xB6, size_of::<DrmModeGetPlane>() as u32);
 pub const IOCTL_MODE_PAGE_FLIP: u32 =
     ioc(DIR_READ_WRITE, 0xB0, size_of::<DrmModeCrtcPageFlip>() as u32);
 pub const IOCTL_MODE_DIRTYFB: u32 =
@@ -368,6 +576,10 @@ pub const IOCTL_MODE_CREATE_DUMB: u32 =
 pub const IOCTL_MODE_MAP_DUMB: u32 = ioc(DIR_READ_WRITE, 0xB3, size_of::<DrmModeMapDumb>() as u32);
 pub const IOCTL_MODE_DESTROY_DUMB: u32 =
     ioc(DIR_READ_WRITE, 0xB4, size_of::<DrmModeDestroyDumb>() as u32);
+pub const IOCTL_MODE_OBJ_GETPROPERTIES: u32 =
+    ioc(DIR_READ_WRITE, 0xB9, size_of::<DrmModeObjGetProperties>() as u32);
+pub const IOCTL_MODE_OBJ_SETPROPERTY: u32 =
+    ioc(DIR_READ_WRITE, 0xBA, size_of::<DrmModeObjSetProperty>() as u32);
 pub const IOCTL_MODE_ADDFB2: u32 = ioc(DIR_READ_WRITE, 0xB8, size_of::<DrmModeFbCmd2>() as u32);
 pub const IOCTL_MODE_GETFB2: u32 = ioc(DIR_READ_WRITE, 0xCE, size_of::<DrmModeFbCmd2>() as u32);
 pub const IOCTL_MODE_CREATEPROPBLOB: u32 =
