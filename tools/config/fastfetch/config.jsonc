@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Harsh Nikarsa
+//
+// fastfetch for Samsara: the wheel from samsara.svg, drawn in the logo's own
+// colours.  $2 is the white rim/spokes/hub; $1 is the indigo field disc
+// (#241a4d).  The bootstrap installs this directory to /root/.config/fastfetch
+// so a plain `fastfetch` picks it up.
+{
+  "$schema": "https://github.com/fastfetch-cli/fastfetch/raw/dev/doc/json_schema.json",
+  "logo": {
+    "type": "file",
+    "source": "/root/.config/fastfetch/samsara.txt",
+    "color": {
+      "1": "#241a4d",
+      "2": "#ffffff"
+    },
+    "padding": {
+      "top": 1,
+      "left": 2,
+      "right": 4
+    }
+  },
+  "display": {
+    "separator": ": ",
+    "color": {
+      "keys": "#ffffff",
+      "title": "#ffffff",
+      "separator": "#ffffff"
+    },
+    "key": {
+      "width": 12
+    }
+  },
+  "modules": [
+    "title",
+    "separator",
+    "os",
+    "kernel",
+    "uptime",
+    "shell",
+    "terminal",
+    "cpu",
+    "memory",
+    "separator",
+    "colors"
+  ]
+}

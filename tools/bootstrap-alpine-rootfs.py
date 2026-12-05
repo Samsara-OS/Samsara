@@ -417,6 +417,22 @@ def configure_shell():
     profile.chmod(0o644)
 
 
+def install_fastfetch_config():
+    """Install the Samsara fastfetch config into root's home.
+
+    tools/config/fastfetch holds the wheel drawn from samsara.svg and the
+    config that points at it.  Copy the pair to /root/.config/fastfetch so a
+    plain `fastfetch`, including the one the Weston bring-up script runs,
+    picks them up.
+    """
+    source = ROOT / "tools" / "config" / "fastfetch"
+    destination = STAGE / "root" / ".config" / "fastfetch"
+    destination.mkdir(parents=True, exist_ok=True)
+    for entry in sorted(source.iterdir()):
+        if entry.is_file():
+            shutil.copyfile(entry, destination / entry.name)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", default="alpine:edge")
@@ -480,6 +496,7 @@ def main():
         configure_openrc()
         configure_network()
         configure_shell()
+        install_fastfetch_config()
     except FileNotFoundError:
         die(f"could not start {podman}")
     except subprocess.CalledProcessError as error:
