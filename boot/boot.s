@@ -17,6 +17,7 @@
 %define KBASE       0xFFFFFFFF80000000
 %define KBASE_LOW    0x80000000
 %define PHYSMAP     0xFFFFFFC000000000
+%define PHYS_DIRS   64                  ; 64 x 1 GiB = 64 GiB of direct map
 %define MB2_MAGIC   0x36D76289
 %define STACK_SIZE  0x10000
 
@@ -55,14 +56,18 @@ section .boot.bss nobits alloc noexec write align=4096
 
 pml4:               resb 4096           ; PML4[0]   = pdpt_common (identity)
                                         ; PML4[511] = pdpt_common (higher half)
-pdpt_common:        resb 4096           ; PDPT[0]    = pd_ident
-                                        ; PDPT[256..260] = pd_phys0..3
-                                        ; PDPT[510]   = pd_kern
+pdpt_common:        resb 4096           ; PDPT[0]       = pd_ident
+                                        ; PDPT[256..271] = pd_phys0..15
+                                        ; PDPT[510]     = pd_kern
 pd_ident:           resb 4096           ; phys 0 .. 1 GiB at virt 0 ..
-pd_phys0:           resb 4096           ; phys 0 .. 1 GiB  at PHYSMAP_BASE
-pd_phys1:           resb 4096           ; phys 1 .. 2 GiB  at PHYSMAP_BASE+1G
-pd_phys2:           resb 4096           ; phys 2 .. 3 GiB  at PHYSMAP_BASE+2G
-pd_phys3:           resb 4096           ; phys 3 .. 4 GiB  at PHYSMAP_BASE+3G
+; The direct map is a contiguous run of one-GiB page directories. Keeping them
+; adjacent lets one loop fill all of them, and lets pmm manage every byte of
+; RAM the machine reports instead of stopping at an arbitrary 4 GiB ceiling.
+%assign i 0
+%rep PHYS_DIRS
+pd_phys%+i:         resb 4096           ; phys i .. i+1 GiB at PHYSMAP_BASE+iG
+%assign i i+1
+%endrep
 pd_kern:            resb 4096           ; phys 0 .. 1 GiB at KBASE ..
 
 alignb 16
@@ -89,9 +94,11 @@ _start:
     mov edi, eax                        ; edi = bootloader magic
     mov esi, ebx                        ; esi = MBI physical address
 
-    ; ---- zero the nine static page tables ------------------------------
+    ; ---- zero the static page tables -----------------------------------
+    ; 1 PML4 + 1 PDPT + 1 identity PD + PHYS_DIRS map PDs + 1 kernel PD,
+    ; plus one spare page so the count stays a round number.
     xor eax, eax
-    mov ecx, (9 * 4096) / 4
+    mov ecx, ((PHYS_DIRS + 5) * 4096) / 4
     mov edx, pml4
 .zero_tables:
     mov [edx], dword 0
@@ -106,10 +113,11 @@ _start:
     mov [(pml4) + 511*8], eax
 
     ; PDPT[0] -> identity 1 GiB.
-    ; PDPT[256..260] -> the physical map: phys 0 .. 4 GiB at 0xFFFFFFC000000000
-    ; (one GI for each 2 MiB-page directory). ACPI firmware stashes its tables
-    ; in the top megabyten of memory *behind* the 1 GiB mark, and the smp
-    ; module reads them through this window.
+    ; PDPT[256..256+PHYS_DIRS-1] -> the direct map: phys 0 .. PHYS_DIRS GiB at
+    ; 0xFFFFFFC000000000 (one GiB per 2 MiB-page directory). The window is
+    ; sized from the build-time constant rather than a hard-coded handful of
+    ; slots so a machine with more RAM does not leave most of it unmanaged.
+    ; ACPI tables still live below 4 GiB and are read through the same window.
     ; PDPT[510] -> higher half: PML4[511] window starts at 0xFFFFFF8000000000
     ; and slot 510 begins at 0xFFFFFFFF80000000 where the kernel is linked.
     mov eax, pd_ident
@@ -117,16 +125,13 @@ _start:
     mov [(pdpt_common) + 0*8], eax
     mov eax, pd_phys0
     or  eax, 0x03
-    mov [(pdpt_common) + 256*8], eax
-    mov eax, pd_phys1
-    or  eax, 0x03
-    mov [(pdpt_common) + 257*8], eax
-    mov eax, pd_phys2
-    or  eax, 0x03
-    mov [(pdpt_common) + 258*8], eax
-    mov eax, pd_phys3
-    or  eax, 0x03
-    mov [(pdpt_common) + 259*8], eax
+    mov ecx, 256
+.fill_pdpt_phys:
+    mov [(pdpt_common) + ecx*8], eax
+    add eax, 4096                       ; next contiguous page directory
+    inc ecx
+    cmp ecx, 256 + PHYS_DIRS
+    jl .fill_pdpt_phys
     mov eax, pd_kern
     or  eax, 0x03
     mov [(pdpt_common) + 510*8], eax
@@ -142,8 +147,8 @@ _start:
     cmp ecx, 512
     jl .fill_pd_ident
 
-    ; Fill the four physical-map directories: 2048 entries = 4 GiB. The
-    ; directories are contiguous in memory, so one loop sweeps them all.
+    ; Fill every physical-map directory: PHYS_DIRS * 512 entries, each a 2 MiB
+    ; huge page. The directories are contiguous, so one loop sweeps them all.
     xor ecx, ecx
 .fill_pd_phys:
     mov eax, ecx
@@ -151,7 +156,7 @@ _start:
     or  eax, 0x83                       ; present | writable | 2MiB page
     mov [(pd_phys0) + ecx*8], eax
     inc ecx
-    cmp ecx, 2048
+    cmp ecx, PHYS_DIRS * 512
     jl .fill_pd_phys
 
     xor ecx, ecx
