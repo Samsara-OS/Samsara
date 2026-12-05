@@ -392,6 +392,31 @@ def configure_network():
         resolver.chmod(0o644)
 
 
+def configure_shell():
+    """Colourise the GNU tools by default.
+
+    GNU coreutils and grep make colour opt-in.  A login shell sources
+    /etc/profile, which sources every /etc/profile.d/*.sh, so an alias there
+    is the least surprising way to get `ls`, `dir`, `vdir`, `grep`, `egrep`,
+    `fgrep` and `diff` coloured without typing --color every time.  `auto`
+    still keeps pipes and redirects plain.
+    """
+    profile = STAGE / "etc" / "profile.d" / "samsara-color.sh"
+    profile.parent.mkdir(parents=True, exist_ok=True)
+    profile.write_text(
+        "# colourise the GNU tools by default; --color=auto stays plain off a tty\n"
+        "alias ls='ls --color=auto'\n"
+        "alias dir='dir --color=auto'\n"
+        "alias vdir='vdir --color=auto'\n"
+        "alias grep='grep --color=auto'\n"
+        "alias egrep='egrep --color=auto'\n"
+        "alias fgrep='fgrep --color=auto'\n"
+        "alias diff='diff --color=auto'\n",
+        encoding="utf-8",
+    )
+    profile.chmod(0o644)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", default="alpine:edge")
@@ -454,6 +479,7 @@ def main():
             extract_rootfs(archive)
         configure_openrc()
         configure_network()
+        configure_shell()
     except FileNotFoundError:
         die(f"could not start {podman}")
     except subprocess.CalledProcessError as error:
