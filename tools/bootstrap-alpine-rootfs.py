@@ -275,6 +275,10 @@ def configure_openrc():
             "export XDG_CONFIG_HOME=/root/.config\n"
             "export XDG_CACHE_HOME=/root/.cache\n"
             "export PATH=/usr/bin:/bin:/usr/sbin:/sbin\n"
+            # weston-terminal starts busybox ash; an interactive ash gets its
+            # aliases from $ENV.  Export it here so the compositor and every
+            # terminal it launches inherit it.
+            "export ENV=/etc/profile.d/samsara-color.sh\n"
             # This image runs no udevd, so libudev has no property database and
             # libinput refuses every device without ID_INPUT.  Seed the two
             # evdev nodes' entries; the kernel side (sysfs + evdev ioctls)
@@ -393,11 +397,20 @@ def configure_network():
 def configure_shell():
     """Colourise the GNU tools by default.
 
-    GNU coreutils and grep make colour opt-in.  A login shell sources
-    /etc/profile, which sources every /etc/profile.d/*.sh, so an alias there
-    is the least surprising way to get `ls`, `dir`, `vdir`, `grep`, `egrep`,
-    `fgrep` and `diff` coloured without typing --color every time.  `auto`
-    still keeps pipes and redirects plain.
+    GNU ls makes colour opt-in, so the fix is an alias with --color=auto.
+    Getting that alias into every interactive shell the image can start takes
+    a little care:
+
+    - A login shell sources /etc/profile, which sources every
+      /etc/profile.d/*.sh, so the aliases live in one file there.
+    - weston-terminal starts busybox ash, not bash, and a non-login ash does
+      not read /etc/profile at all.  Busybox ash does read $ENV for an
+      interactive shell, so the same file exports ENV to point back at itself
+      and the probe script also exports it for the shell it spawns.
+    - A non-login interactive bash reads ~/.bashrc, so that sources the same
+      file too.
+
+    `auto` keeps pipes and redirects plain.
     """
     profile = STAGE / "etc" / "profile.d" / "samsara-color.sh"
     profile.parent.mkdir(parents=True, exist_ok=True)
@@ -406,12 +419,22 @@ def configure_shell():
         "alias ls='ls --color=auto'\n"
         "alias dir='dir --color=auto'\n"
         "alias vdir='vdir --color=auto'\n"
-        "alias grep='grep --color=auto'\n"
-        "alias egrep='egrep --color=auto'\n"
-        "alias fgrep='fgrep --color=auto'\n",
+        "# busybox ash reads $ENV for interactive shells; point it here so a\n"
+        "# non-login shell (weston-terminal) gets the same aliases\n"
+        "export ENV=/etc/profile.d/samsara-color.sh\n",
         encoding="utf-8",
     )
     profile.chmod(0o644)
+
+    bashrc = STAGE / "root" / ".bashrc"
+    bashrc.write_text(
+        "# a non-login interactive bash does not read /etc/profile; give it the\n"
+        "# same colour aliases the login shell gets\n"
+        "[ -r /etc/profile.d/samsara-color.sh ] && "
+        ". /etc/profile.d/samsara-color.sh\n",
+        encoding="utf-8",
+    )
+    bashrc.chmod(0o644)
 
 
 def install_fastfetch_config():
