@@ -11,20 +11,11 @@
 Samsara is a 64-bit, POSIX-compliant, microkernel-inspired monolithic kernel. It is also an author-written reference distro and operating system built around that kernel.
 
 - **Samsara** is the kernel.
-- **Nutcracker (NBD)** is the userspace. It lives in this tree under `NBD/`, next to the core software it is built from.
+- **Nutcracker (NBD)** is the in-tree userspace, implemented in Rust under `NBD/`.
 
-NBD is the stripped-down, consumer-facing release of Samsara. It is based on the Nutcracker userspace and is made to run out of the box on minimal resources, with performance as its main goal. Nutcracker itself is the dev release, where ports and new features get tried out first. If you want to clone and build on something, build on this branch. It is the most stable version of the Nutcracker userspace.
+The boot image contains the kernel, first-party boot userspace, and an Alpine package root assembled by Alpine's own APK. The build uses Podman and network access to install the configured upstream packages.
 
-Samsara borrows some extensions from Linux and BSD, runs a decent amount of real software, and ships its own TUI installer built on netbsd-curses and bsddialog.
-
-![Fastfetch running on a TTY terminal (FbTerm)](screenshots/screenshot2.jpg)
-*Fastfetch on a TTY terminal (FbTerm), 2026/6/24*
-
-![X11 session running TWM with xeyes, xclock and ST](screenshots/screenshot1.jpg)
-*An X11 session running TWM, alongside xeyes, xclock and ST (Suckless Terminal), 2026/8/20*
-
-![A basic "about" application running on GTK3](screenshots/screenshot3.jpg)
-*A basic "about" application running on GTK3, 2026/10/27*
+Build with `make`; use `make kernel` to build only the kernel or `make iso` to produce a bootable GRUB image.
 
 ---
 
@@ -41,7 +32,7 @@ That said, hardware is a wide field. If you try Samsara on your own machine and 
 - [x] USB drivers
 - [x] NVMe and Ext2 drivers
 - [x] A proper DRM driver
-- [ ] Audio drivers
+- [x] Audio drivers (AC'97 and Intel HDA)
 - [ ] AMDGPU port
 - [ ] I915 port
 - [ ] iwlwifi port
@@ -51,47 +42,63 @@ More will follow as time allows. Samsara is worked on whenever Harsh has time fo
 
 ---
 
-## Core software and the porting process
+## Base userspace
 
-The core software lives in-tree at `NBD/coresoftware/`:
+The first-party boot programs are built from the in-tree `NBD/` Cargo workspace. The build also installs APK (dynamic and static tools), musl, OpenRC, kmscon, GNU coreutils, Bash, and their Alpine dependencies into `target/alpine-rootfs`; the package files and APK database are copied into the boot image without rebuilding those packages. The bootstrap stages an OpenRC inittab and a default KMS console service. Edit `tools/alpine-packages.txt` to choose the package set.
 
-| Component | Role |
-| --- | --- |
-| mlibc | C library |
-| busybox | Core utilities |
-| bash | Shell |
-| fbterm | Framebuffer terminal |
-| netbsd-curses | Terminal UI library |
-| bsddialog | Dialog library for the installer |
-| fastfetch | System information |
-| lwip | Networking stack |
+Alpine packages are built for Linux, so Samsara implements the Linux x86-64 syscall ABI well enough to run them: dynamic ELF loading through `PT_INTERP`, musl, and the syscalls those binaries expect. `/sbin/init` hands off to `openrc-init`, OpenRC starts the default runlevel, and `kmscon` runs as the login console. The in-tree shell remains the fallback if the Alpine root is missing.
 
-Each port pins one upstream commit, applies its build-time patches, and builds against the Samsara ABI. Pinning keeps builds reproducible and makes it clear exactly what we are shipping.
-
-A note on timelines: porting software to a new kernel is slow, careful work, and large ports are the slowest. A big project can pull in hundreds of assumptions about the host system, from syscalls and threading to filesystem behavior and graphics stacks. Every gap has to be filled in the kernel, in mlibc, or in a patch. For complex ports (GTK3 and the X11 stack are good examples), expect the effort to take **several months**, not days or weeks. When a port you want is missing, that is usually the reason, not neglect.
-
-Beyond the core software, Samsara currently has around **100 ports** in its ports tree, and that number keeps growing.
-
-If you would like to maintain a port or help with one, you are very welcome to step up.
+The base image targets a VT-style console rather than a framebuffer-only terminal: the kernel provides real Linux virtual terminals (`/dev/tty0`, `/dev/tty1`..`/dev/tty63`) with the `VT_*`/`KD*` ioctls and keyboard modes, and evdev input reaches the console the same way it does on Linux.
 
 ---
 
-## Current work
+## Graphics and the desktop
 
-Right now we are deep in some of the biggest work Samsara has seen so far.
+The DRM driver exposes `/dev/dri/card0` as a modesetting KMS device with a GEM pool and atomic modesetting: universal planes, CRTC/connector/plane properties, property blobs, and page-flip events. This is what a modern compositor expects; legacy `drmModeSetCrtc` alone is not enough for Weston 16.
 
-We are still porting more software and desktop environments, XFCE included. XFCE is a messy one. It drags in a huge pile of dependencies, and each of them has its own surprises, so getting it running properly could easily take a few months on its own.
+**Weston runs on the DRM backend** (`--backend=drm --renderer=pixman`), launched through `seatd`/libseat, with no D-Bus or logind. Wayland clients share buffers through `memfd` and `wl_shm`, which are implemented in the kernel. `weston-terminal` and its helper processes run on top of it.
 
-Dynamic linking and Mesa are also in progress. Both touch the kernel, mlibc and the ports tree at the same time, which means they take a while before anything is ready to land.
+---
 
-One side effect: you might see the repository go quiet, or activity slow down over the coming months. That is expected. It happens because Samsara is being worked on heavily and the big changes need time to come together. The project is alive and busy.
+## Networking
+
+The `drivers/tcpd` crate is a non-blocking IPv4 stack (ARP, UDP, TCP, DHCP). The kernel wraps it as `AF_INET` sockets (`kernel/src/inet.rs`), parking tasks on the stack's readiness the same way the Unix-socket layer does. `AF_NETLINK` supports `NETLINK_KOBJECT_UEVENT` monitors so libudev can start, and the device core generates the `/sys` tree udev enumerates.
+
+---
+
+## Kernel subsystems
+
+Beyond the drivers, this tree includes the pieces a Linux-shaped userspace needs to boot:
+
+- `epoll` — readiness objects behind `epoll_create`/`epoll_ctl`/`epoll_wait`
+- `signalfd`, `timerfd`, and process interval timers (`setitimer`/`alarm`)
+- `memfd` — sealable anonymous files backing `wl_shm`
+- `sysfs` — the `/sys` kobject hierarchy libudev scans
+- Linux virtual terminals (`vt`)
+- An in-tree package manager, `npkg`, which reads `.npkg` (ustar + manifest) archives and verifies each payload with SHA-256
+
+---
+
+## Building and running
+
+| Target | What it does |
+| --- | --- |
+| `make` | Build the kernel, in-tree userspace, ISO and ext2 image |
+| `make kernel` | Build only the kernel |
+| `make iso` | Produce a bootable GRUB ISO |
+| `make run` | Boot the ISO in QEMU with serial on stdio |
+| `make debug` | QEMU with a GDB stub listening on `:1234` |
+| `make drm-test-iso` | Boot image that runs the libdrm/KMS and memfd/`wl_shm` probes before kmscon takes DRM master |
+| `make weston-test-iso` | Boot image that starts Weston, `weston-terminal`, and `fastfetch` instead of kmscon |
+
+The bring-up images are self-checking: they run to completion on the serial console and print a `PASS` line, which makes them suitable for headless QEMU verification.
 
 ---
 
 ## FAQ
 
 **Is Samsara a Linux-based operating system?**
-No. Samsara is a fully independent kernel. It occasionally implements Linux extensions so that software expecting a Linux-like layer can run, but it shares no lineage with Linux.
+No. Samsara is a fully independent kernel. It implements a Linux-compatible syscall and binary layer so that Linux software can run, but it shares no lineage with Linux.
 
 **What does "microkernel-inspired monolithic" mean?**
 Samsara has the isolation and IPC boundaries you would expect from a microkernel, but critical drivers still run in ring 0. Technically that keeps it monolithic.
@@ -99,8 +106,8 @@ Samsara has the isolation and IPC boundaries you would expect from a microkernel
 **What makes this project special?**
 Plenty of kernels aim for POSIX compliance, and Samsara is one of them. It also targets speed, reliability, and getting maximum performance out of minimal resources. Samsara puts the software first and the hardware second. At its heart it is a learning and research project that aims to deliver a modern OS experience.
 
-**Why does the NBD release ship so few ports? Why use it if it comes with less software?**
-Samsara was built with performance in mind, for servers and other places where you want to use every resource you have. In that sense it fills a role similar to FreeBSD and the BSDs in general. A lean base also means fewer moving parts to maintain, test and trust.
+**What is included in the boot image?**
+The kernel and first-party boot userspace, plus the configured Alpine package root. The Alpine package contents are installed by APK in a disposable `alpine:edge` container.
 
 **When did development begin?**
 The first closed-source version of Samsara started as a college project in 2023. Open-source development began on 2025/4/12.
