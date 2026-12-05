@@ -10,6 +10,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::abi::uapi_ioctl::FIONREAD;
+use core::sync::atomic::{AtomicU32, Ordering};
 use crate::sync::Spinlock;
 use crate::task::TaskId;
 use driver_common::{FsError, NodeKind, Vnode, VnodeRef};
@@ -42,6 +43,8 @@ pub enum SockAddr {
     UnixPath(String),
     /// `AF_UNIX` in the abstract namespace: a leading nul, then a name.
     UnixAbstract(Vec<u8>),
+    /// `AF_NETLINK`: a port id and a multicast group mask.
+    Netlink { pid: u32, groups: u32 },
 }
 
 impl SockAddr {
@@ -49,7 +52,7 @@ impl SockAddr {
     pub fn path(&self) -> Option<&str> {
         match self {
             SockAddr::UnixPath(p) => Some(p),
-            SockAddr::UnixAbstract(_) => None,
+            SockAddr::UnixAbstract(_) | SockAddr::Netlink { .. } => None,
         }
     }
 
@@ -64,6 +67,7 @@ impl SockAddr {
         match self {
             SockAddr::UnixPath(p) => p.is_empty(),
             SockAddr::UnixAbstract(n) => n.is_empty(),
+            SockAddr::Netlink { pid, groups } => *pid == 0 && *groups == 0,
         }
     }
 }
@@ -92,6 +96,16 @@ pub mod shut {
 
 // stream
 
+/// a set of descriptors the sender attached to one point in the stream, as
+/// `SCM_RIGHTS` does. they travel with the byte at `at`, so a read that
+/// covers it hands the descriptors to the reader and nothing else does.
+struct Ancillary {
+    /// stream offset of the byte the descriptors ride on.
+    at: u64,
+    /// the descriptors, held until the reader takes them.
+    fds: Vec<VnodeRef>,
+}
+
 /// bytes travelling one way between two connected endpoints.
 struct Direction {
     /// ring storage; only `[head, head + len)` holds live bytes.
@@ -100,6 +114,11 @@ struct Direction {
     head: usize,
     /// bytes currently buffered.
     len: usize,
+    /// bytes this direction has handed to its reader, so a descriptor set
+    /// can name the point it was attached to across ring wrap.
+    read_offset: u64,
+    /// descriptor sets waiting for the reader, oldest first.
+    ancillary: VecDeque<Ancillary>,
     /// the writing end is finished; a reader sees end-of-file.
     source_gone: bool,
     /// the reading end is finished; a writer gets `EPIPE`.
@@ -120,6 +139,8 @@ impl Direction {
             buf: vec![0; RING_ALLOC],
             head: 0,
             len: 0,
+            read_offset: 0,
+            ancillary: VecDeque::new(),
             source_gone: false,
             sink_gone: false,
             read_waiters: VecDeque::new(),
@@ -138,17 +159,62 @@ impl Direction {
     }
 
     /// copy up to `out.len()` bytes out in fifo order, advancing the read
-    /// cursor unless `peek` is set.
-    fn pop_into(&mut self, out: &mut [u8], peek: bool) -> usize {
+    /// cursor unless `peek` is set. returns the byte count and the descriptor
+    /// sets the consumed bytes carried; `want_control` false discards them, as
+    /// a plain `recv(2)` cannot report them and linux closes them instead.
+    fn pop_into(
+        &mut self,
+        out: &mut [u8],
+        peek: bool,
+        want_control: bool,
+        max_fds: usize,
+    ) -> (usize, Vec<VnodeRef>) {
         let n = self.len.min(out.len());
         for i in 0..n {
             out[i] = self.buf[(self.head + i) & RING_MASK];
         }
-        if !peek {
-            self.head = (self.head + n) & RING_MASK;
-            self.len -= n;
+        if peek {
+            return (n, Vec::new());
         }
-        n
+        self.head = (self.head + n) & RING_MASK;
+        self.len -= n;
+        self.read_offset += n as u64;
+        (n, self.take_control(want_control, max_fds))
+    }
+
+    /// attach `fds` to the next byte this direction sends.
+    fn attach(&mut self, fds: Vec<VnodeRef>) {
+        self.ancillary.push_back(Ancillary {
+            at: self.read_offset + self.len as u64,
+            fds,
+        });
+    }
+
+    /// a descriptor set is waiting at the read cursor with no data ahead of it.
+    fn control_ready(&self) -> bool {
+        self.ancillary
+            .front()
+            .is_some_and(|a| a.at <= self.read_offset)
+    }
+
+    /// take every descriptor set the consumed bytes covered, up to `max_fds`.
+    fn take_control(&mut self, want_control: bool, max_fds: usize) -> Vec<VnodeRef> {
+        let mut out = Vec::new();
+        while let Some(front) = self.ancillary.front() {
+            if front.at >= self.read_offset {
+                break;
+            }
+            let a = match self.ancillary.pop_front() {
+                Some(a) => a,
+                None => break,
+            };
+            if !want_control {
+                continue;
+            }
+            let room = max_fds.saturating_sub(out.len());
+            out.extend(a.fds.into_iter().take(room));
+        }
+        out
     }
 
     /// room before the high-water mark `limit` is reached.
@@ -158,7 +224,7 @@ impl Direction {
 
     /// can `recv` return without blocking?
     fn readable(&self) -> bool {
-        self.len > 0 || self.source_gone
+        self.len > 0 || self.source_gone || self.control_ready()
     }
 
     /// can `send` write something now?
@@ -221,6 +287,9 @@ fn drain_pair(a: &mut VecDeque<TaskId>, b: &mut VecDeque<TaskId>) -> Vec<TaskId>
 enum Step {
     /// finished; carries the byte count.
     Done(usize),
+    /// a `recvmsg` finished; carries the byte count and the descriptor sets
+    /// the read delivered.
+    DoneFds(usize, Vec<VnodeRef>),
     /// registered as a waiter. the caller checks for a signal and then parks.
     Parked,
 }
@@ -341,6 +410,9 @@ pub struct SocketCore {
 /// a socket endpoint as a vnode.
 struct SocketVnode {
     core: Arc<SocketCore>,
+    mode: AtomicU32,
+    uid: AtomicU32,
+    gid: AtomicU32,
 }
 
 /// a shareable reference to one endpoint, as the descriptor table stores it.
@@ -405,7 +477,14 @@ impl SocketCore {
     /// wrap `core` in a vnode and index the pair, so a node and its endpoint
     /// find each other.
     fn vnode(core: &SocketHandle) -> (VnodeRef, SocketHandle) {
-        let node: VnodeRef = Arc::new(SocketVnode { core: core.clone() });
+        let node: VnodeRef = Arc::new(SocketVnode {
+            core: core.clone(),
+            // a bound unix socket is reachable; the bind caller's umask
+            // narrows this through the ordinary create path.
+            mode: AtomicU32::new(0o777),
+            uid: AtomicU32::new(0),
+            gid: AtomicU32::new(0),
+        });
         register(&node, core);
         (node, core.clone())
     }
@@ -778,10 +857,28 @@ pub fn accept(listener: &SocketHandle) -> Result<(VnodeRef, SocketHandle), FsErr
 
 /// `recv(2)`.
 pub fn recv(core: &SocketHandle, buf: &mut [u8], flags: u32, nonblock: bool) -> Result<usize, FsError> {
-    recv_inner(core, buf, flags, nonblock)
+    recv_inner(core, buf, flags, nonblock, None).map(|(n, _)| n)
 }
 
-fn recv_inner(core: &SocketHandle, buf: &mut [u8], flags: u32, nonblock: bool) -> Result<usize, FsError> {
+/// `recvmsg(2)` with room for `max_fds` descriptors: returns the byte count
+/// and the descriptor sets the read delivered.
+pub fn recv_with_fds(
+    core: &SocketHandle,
+    buf: &mut [u8],
+    flags: u32,
+    nonblock: bool,
+    max_fds: usize,
+) -> Result<(usize, Vec<VnodeRef>), FsError> {
+    recv_inner(core, buf, flags, nonblock, Some(max_fds))
+}
+
+fn recv_inner(
+    core: &SocketHandle,
+    buf: &mut [u8],
+    flags: u32,
+    nonblock: bool,
+    control: Option<usize>,
+) -> Result<(usize, Vec<VnodeRef>), FsError> {
     let peek = flags & msg::PEEK != 0;
     let wait = !nonblock && flags & msg::DONTWAIT == 0;
 
@@ -802,14 +899,19 @@ fn recv_inner(core: &SocketHandle, buf: &mut [u8], flags: u32, nonblock: bool) -
                 Side::B => &mut s.ab,
             };
             if d.len > 0 {
-                let n = d.pop_into(buf, peek);
+                let (n, fds) = d.pop_into(buf, peek, control.is_some(), control.unwrap_or(0));
                 // space freed, so a blocked sender may proceed.
                 let woke = wake_batch(&mut d.write_waiters, &mut d.write_pollers);
-                (Step::Done(n), woke)
+                (Step::DoneFds(n, fds), woke)
+            } else if control.is_some() && d.control_ready() {
+                // a descriptor set queued with no payload: recvmsg returns
+                // zero bytes and the descriptors, as linux does.
+                let fds = d.take_control(true, control.unwrap_or(0));
+                (Step::DoneFds(0, fds), Vec::new())
             } else if d.source_gone {
                 // the peer will send nothing more. eof is a successful read
                 // of zero bytes, not an error.
-                return Ok(0);
+                return Ok((0, Vec::new()));
             } else if !wait {
                 return Err(FsError::WouldBlock);
             } else {
@@ -823,7 +925,8 @@ fn recv_inner(core: &SocketHandle, buf: &mut [u8], flags: u32, nonblock: bool) -
             crate::task::sched::wake(t);
         }
         match step {
-            Step::Done(n) => return Ok(n),
+            Step::Done(_) => return Ok((0, Vec::new())),
+            Step::DoneFds(n, fds) => return Ok((n, fds)),
             Step::Parked => {
                 if crate::sig::deliverable_now() {
                     remove_read_waiter(core, side_of(core));
@@ -837,16 +940,36 @@ fn recv_inner(core: &SocketHandle, buf: &mut [u8], flags: u32, nonblock: bool) -
 
 /// `send(2)`.
 pub fn send(core: &SocketHandle, buf: &[u8], flags: u32, nonblock: bool) -> Result<usize, FsError> {
-    send_inner(core, buf, flags, nonblock)
+    send_inner(core, buf, flags, nonblock, Vec::new())
 }
 
-fn send_inner(core: &SocketHandle, buf: &[u8], flags: u32, nonblock: bool) -> Result<usize, FsError> {
+/// `sendmsg(2)` carrying the descriptor set `fds`, as `SCM_RIGHTS` does.
+pub fn send_with_fds(
+    core: &SocketHandle,
+    buf: &[u8],
+    flags: u32,
+    nonblock: bool,
+    fds: Vec<VnodeRef>,
+) -> Result<usize, FsError> {
+    send_inner(core, buf, flags, nonblock, fds)
+}
+
+fn send_inner(
+    core: &SocketHandle,
+    buf: &[u8],
+    flags: u32,
+    nonblock: bool,
+    fds: Vec<VnodeRef>,
+) -> Result<usize, FsError> {
     let wait = !nonblock && flags & msg::DONTWAIT == 0;
     // an empty send transfers nothing and must not block or report a dead
     // peer: it is a request to send no bytes, satisfiable either way.
-    if buf.is_empty() {
+    if buf.is_empty() && fds.is_empty() {
         return Ok(0);
     }
+    // the descriptor set rides with the first bytes actually queued; waiting
+    // for room must not lose it.
+    let mut pending_fds = Some(fds);
 
     loop {
         // set when the peer will never read again, and acted on after the
@@ -870,6 +993,14 @@ fn send_inner(core: &SocketHandle, buf: &[u8], flags: u32, nonblock: bool) -> Re
             if d.sink_gone {
                 dead_peer = true;
                 (Step::Done(0), Vec::new())
+            } else if buf.is_empty() {
+                // a descriptor-only message needs no room: it queues at the
+                // stream cursor and wakes a reader parked for data.
+                if let Some(carry) = pending_fds.take() {
+                    d.attach(carry);
+                }
+                let woke = wake_batch(&mut d.read_waiters, &mut d.read_pollers);
+                (Step::Done(0), woke)
             } else {
                 let space = d.space_for(limit);
                 if space == 0 {
@@ -882,6 +1013,13 @@ fn send_inner(core: &SocketHandle, buf: &[u8], flags: u32, nonblock: bool) -> Re
                     (Step::Parked, Vec::new())
                 } else {
                     let n = space.min(buf.len());
+                    // the descriptors are anchored at the first byte of this
+                    // send, so attach before pushing, not after.
+                    if n == buf.len() {
+                        if let Some(carry) = pending_fds.take() {
+                            d.attach(carry);
+                        }
+                    }
                     d.push(&buf[..n]);
                     // bytes arrived, so a blocked receiver may proceed.
                     let woke = wake_batch(&mut d.read_waiters, &mut d.read_pollers);
@@ -900,7 +1038,7 @@ fn send_inner(core: &SocketHandle, buf: &[u8], flags: u32, nonblock: bool) -> Re
             return Err(FsError::BrokenPipe);
         }
         match step {
-            Step::Done(n) => return Ok(n),
+            Step::Done(n) | Step::DoneFds(n, _) => return Ok(n),
             Step::Parked => {
                 if crate::sig::deliverable_now() {
                     remove_write_waiter(core, side_of(core));
@@ -1359,6 +1497,33 @@ fn report_disconnected(core: &SocketHandle) -> Vec<TaskId> {
 impl Vnode for SocketVnode {
     fn kind(&self) -> NodeKind {
         NodeKind::Socket
+    }
+
+    fn mode(&self) -> u32 {
+        self.mode.load(Ordering::Acquire)
+    }
+
+    fn uid(&self) -> u32 {
+        self.uid.load(Ordering::Acquire)
+    }
+
+    fn gid(&self) -> u32 {
+        self.gid.load(Ordering::Acquire)
+    }
+
+    fn set_mode(&self, mode: u32) -> Result<(), FsError> {
+        self.mode.store(mode, Ordering::Release);
+        Ok(())
+    }
+
+    fn set_owner(&self, uid: u32, gid: u32) -> Result<(), FsError> {
+        if uid != u32::MAX {
+            self.uid.store(uid, Ordering::Release);
+        }
+        if gid != u32::MAX {
+            self.gid.store(gid, Ordering::Release);
+        }
+        Ok(())
     }
 
     /// `read(2)` on a socket.
