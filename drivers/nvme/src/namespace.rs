@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! NVMe namespace as a Samsara block device.
+//! nvme namespace as a samsara block device.
 
 #![allow(missing_docs)]
 
@@ -41,13 +41,12 @@ fn build_prps(dma: &DmaBuf, list_space: Option<DmaBuf>) -> DriverResult<PrpPlan>
     let pages = bytes.div_ceil(PRP_PAGE_SIZE);
 
     match pages {
-        // Whole transfer inside PRP1.
+        // whole transfer inside prp1.
         0 | 1 => Ok(PrpPlan { prp1: base, prp2: 0, _list: None }),
-        // Second page direct in PRP2.
+        // second page goes straight in prp2.
         2 => Ok(PrpPlan { prp1: base, prp2: base + PRP_PAGE_SIZE as u64, _list: None }),
         _ => {
-            // Two to 512 intermediate pages: one list page holds them as
-            // u64 entries, each the physical base of a following data page.
+            // 3+ pages: one list page of u64 phys addrs for pages 1..n.
             let mut list = match list_space {
                 Some(l) => l,
                 None => DmaBuf::new(PRP_PAGE_SIZE)?,
@@ -145,8 +144,8 @@ impl Namespace {
         if self.lba_count == 0 {
             return Ok(0);
         }
-        // Reads past the end are EOF-shaped: return what fits, report nothing
-        // read when nothing fits.
+        // reads past the end are eof-shaped: return what fits, report
+        // nothing read when nothing fits.
         let remaining_lbas = self.lba_count - lba.min(self.lba_count);
         let avail = (remaining_lbas.saturating_mul(bs as u64)).min(usize::MAX as u64) as usize;
         let len = buf.len().min(avail);
@@ -156,7 +155,8 @@ impl Namespace {
 
         let mut off = 0;
         while off < len {
-            // Chunking is always in whole-LBA units so successive transfers
+            // chunks are whole-lba units so successive transfers continue
+            // at an lba boundary.
             let remaining = len - off;
             let lbas = remaining
                 .div_ceil(bs)
@@ -185,7 +185,7 @@ impl Namespace {
 
         let mut off = 0;
         while off < buf.len() {
-            // Whole-LBA chunks, for the same continuation reason as reads:
+            // whole-lba chunks, same continuation rule as reads.
             let remaining = buf.len() - off;
             let lbas = remaining
                 .div_ceil(bs)
@@ -232,7 +232,7 @@ impl BlockDevice for Namespace {
     }
 
     fn flush(&self) -> DriverResult<()> {
-        // A flush command through the I/O queue: the controller commits every
+        // flush over the io queue: the controller commits all volatile writes.
         let completion = {
             let mut queue = self.controller.io_queue.lock();
             queue.submit_cmd(&FlushCommand { nsid: self.nsid })?;

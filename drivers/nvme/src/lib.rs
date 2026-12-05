@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! NVMe (Non-Volatile Memory Express) driver for Samsara.
+//! nvme driver for samsara.
 
 #![no_std]
 #![allow(missing_docs)]

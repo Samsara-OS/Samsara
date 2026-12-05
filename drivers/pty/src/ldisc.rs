@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! TTY line discipline for the PTY slave.
+//! tty line discipline for the pty slave.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -204,7 +204,7 @@ impl LineDiscipline {
     }
 
     pub fn hold_output(&mut self, data: &[u8]) {
-        // Bound the backlog: a peer that never resumes must not be able to make
+        // cap the backlog: a peer that never resumes can't wedge us here.
         const HELD_MAX: usize = 8192;
         for b in data {
             if self.held_output.len() >= HELD_MAX {
@@ -222,7 +222,7 @@ impl LineDiscipline {
         self.input_stopped = false;
     }
 
-    /// Bytes a reader can take right now. Zero means the reader must wait.
+    /// bytes a reader can take right now; zero means the reader must wait.
     pub fn available(&self) -> usize {
         self.read_buf.len()
     }
@@ -338,22 +338,22 @@ impl LineDiscipline {
 
     pub fn input_char(&mut self, byte: u8) -> (Vec<u8>, Option<u8>) {
         let mut echo = Vec::new();
-        // `IXOFF`: the far side asked us to stop sending, so drop input.
+        // ixoff: the far side asked us to stop sending, so drop input.
         if self.input_stopped {
             return (echo, None);
         }
         let mut byte = byte;
 
-        // `ISTRIP` masks the parity/high bit before anything else looks at it.
+        // istrip masks the parity/high bit before anything else looks at it.
         if self.is_istrip() {
             byte &= 0x7f;
         }
-        // `IUCLC`: fold upper case to lower on input.
+        // iuclc: fold upper case to lower on input.
         if self.is_iulcl() && byte.is_ascii_uppercase() {
             byte = byte.to_ascii_lowercase();
         }
 
-        // XON/XOFF flow control.
+        // xon/xoff flow control.
         if self.is_ixon() {
             let vstop = self.cc(VSTOP);
             let vstart = self.cc(VSTART);
@@ -370,7 +370,7 @@ impl LineDiscipline {
             }
         }
 
-        // `^V` (VLNEXT) makes the next byte literal: it bypasses every
+        // ^v (vlnext) makes the next byte literal: it bypasses every
         // interpretation below and is inserted as-is.
         if self.is_iexten() {
             let vlnext = self.cc(VLNEXT);
@@ -389,7 +389,7 @@ impl LineDiscipline {
             return (echo, None);
         }
 
-        // CR/NL input translation (ICRNL/INLCR/IGNCR).
+        // cr/nl input translation (icrnl/inlcr/igncr).
         if byte == b'\r' {
             if self.is_igncr() {
                 return (echo, None);
@@ -401,11 +401,10 @@ impl LineDiscipline {
             byte = b'\r';
         }
 
-        // `IGNPAR`/`PARMRK` exist for a real UART's framing errors. A pty
-        // cannot produce one, so there is no parity to ignore or mark.
+        // ignpar/parmrk are for real uarts; a pty can't raise framing errors.
         let _ = self.is_ignpar();
 
-        // Signal generation (ISIG): VINTR/VQUIT/VSUSP.
+        // signal generation (isig): vintr/vquit/vsusp.
         if self.is_isig() {
             let sig = if self.cc(VINTR) != 0 && byte == self.cc(VINTR) {
                 Some(SIGNAL_INT)
@@ -417,8 +416,8 @@ impl LineDiscipline {
                 None
             };
             if let Some(sig) = sig {
-                // Echo in caret notation, but only when ECHOCTL is also set:
-                // that is the flag that says "render control characters as ^X".
+                // caret echo only when echoctl is set: that's the
+                // "render control characters as ^x" flag.
                 if self.is_echo() && Self::is_set(self.termios.c_lflag, ECHOCTL) {
                     let label: &[u8] = match sig {
                         SIGNAL_INT => b"^C\n",
@@ -427,7 +426,7 @@ impl LineDiscipline {
                     };
                     echo.extend_from_slice(&self.process_output(label));
                 }
-                // A pending ^D is abandoned: the line is being interrupted.
+                // a pending ^d is abandoned: the line is being interrupted.
                 self.eof_pending = false;
                 return (echo, Some(sig));
             }
@@ -438,7 +437,8 @@ impl LineDiscipline {
         } else {
             self.input_raw(byte, &mut echo);
         }
-        // While output is stopped (`^S` or `TCXONC(TCOOFF)`) the terminal
+        // while output is stopped (^s or tcxonc(tcooff)) echo must not
+        // reach the terminal.
         if self.output_stopped {
             echo.clear();
         }
@@ -453,7 +453,7 @@ impl LineDiscipline {
             if self.is_echo() {
                 echo.extend_from_slice(&self.process_output(&[byte]));
             }
-            // A literal newline still ends the line.
+            // a literal newline still ends the line.
             if byte == b'\n' {
                 let flushed = core::mem::take(&mut self.canon_buf);
                 self.push_read(flushed);
@@ -467,7 +467,8 @@ impl LineDiscipline {
     }
 
     fn input_canon(&mut self, byte: u8, echo: &mut Vec<u8>) {
-        // Erase: the configured VERASE character, plus the two conventional
+        // erase: the configured verase character plus the conventional
+        // backspace and del.
         let erase = self.cc(VERASE);
         if (erase != 0 && byte == erase) || byte == 0x08 || byte == 0x7f {
             if self.canon_buf.pop().is_some() && self.is_echo() && self.is_echoe() {
@@ -477,8 +478,8 @@ impl LineDiscipline {
         }
 
         if self.cc(VKILL) != 0 && byte == self.cc(VKILL) {
-            // ^U erases the whole line. With ECHOKE set the display is
-            // corrected in one jump; otherwise it walks back a byte at a time.
+            // ^u erases the whole line. with echoke the display is corrected
+            // in one jump; otherwise it walks back a byte at a time.
             if self.is_echo() && self.is_echok() {
                 if Self::is_set(self.termios.c_lflag, ECHOKE) {
                     for _ in 0..self.canon_buf.len() {
@@ -495,13 +496,13 @@ impl LineDiscipline {
         }
 
         if self.is_iexten() {
-            // ^W erases the previous whitespace-delimited word.
+            // ^w erases the previous whitespace-delimited word.
             let werase = self.cc(VWERASE);
             if werase != 0 && byte == werase {
                 self.erase_word(echo);
                 return;
             }
-            // ^R reprints the pending line.
+            // ^r reprints the pending line.
             let reprint = self.cc(VREPRINT);
             if reprint != 0 && byte == reprint {
                 if self.is_echo() {
@@ -510,7 +511,7 @@ impl LineDiscipline {
                 }
                 return;
             }
-            // ^O discards the pending line without delivering it.
+            // ^o discards the pending line without delivering it.
             let discard = self.cc(VDISCARD);
             if discard != 0 && byte == discard {
                 if self.is_echo() && self.is_echok() {
@@ -524,11 +525,11 @@ impl LineDiscipline {
         }
 
         if self.cc(VEOF) != 0 && byte == self.cc(VEOF) {
-            // ^D on a line with content: deliver what is typed without waiting
-            // for a newline, which is what makes `cat` usable interactively.
+            // ^d with content: deliver the line without waiting for a
+            // newline -- what makes `cat` usable interactively.
             if self.canon_buf.is_empty() {
-                // ^D on an empty line is the end-of-file request. It is
-                // consumed by the next read, which returns 0.
+                // ^d on an empty line is the eof request, consumed by the
+                // next read, which returns 0.
                 self.eof_pending = true;
             } else {
                 let flushed = core::mem::take(&mut self.canon_buf);
@@ -538,8 +539,8 @@ impl LineDiscipline {
         }
 
         if self.is_echoe() && Self::is_set(self.termios.c_lflag, ECHOCTL) && byte < 0x20 && byte != b'\t' {
-            // Render a control character as ^X rather than letting it move the
-            // cursor somewhere unintended.
+            // render a control character as ^x rather than letting it move
+            // the cursor somewhere unintended.
             echo.extend_from_slice(&self.process_output(&[b'^', byte + b'@']));
         } else if self.is_echo() {
             echo.extend_from_slice(&self.process_output(&[byte]));
@@ -551,7 +552,7 @@ impl LineDiscipline {
         }
 
         if overflow {
-            // The line is full. POSIX says deliver it and ring the bell.
+            // line full: posix says deliver it and ring the bell.
             if self.is_imaxbel() && self.is_echo() {
                 echo.push(BELL);
             }
@@ -560,7 +561,7 @@ impl LineDiscipline {
             return;
         }
 
-        // Line terminator: newline, or whichever of VEOL/VEOL2 is configured.
+        // line terminator: newline, or whichever of veol/veol2 is configured.
         let veol = self.cc(VEOL);
         let veol2 = self.cc(VEOL2);
         let terminator = byte == b'\n'
@@ -570,7 +571,7 @@ impl LineDiscipline {
             let flushed = core::mem::take(&mut self.canon_buf);
             self.push_read(flushed);
             if byte == b'\n' && self.is_echonl() && !self.is_echo() {
-                // ECHONL echoes the newline even with ECHO off.
+                // echonl echoes the newline even with echo off.
                 echo.extend_from_slice(&self.process_output(b"\n"));
             }
         }
@@ -578,11 +579,11 @@ impl LineDiscipline {
 
     fn erase_word(&mut self, echo: &mut Vec<u8>) {
         let removed = self.canon_buf.len();
-        // Trailing spaces are not part of the word.
+        // trailing spaces are not part of the word.
         while self.canon_buf.last().map(|b| b.is_ascii_whitespace()) == Some(true) {
             self.canon_buf.pop();
         }
-        // Then the word itself.
+        // then the word itself.
         while self
             .canon_buf
             .last()

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! The in-memory ext2 superblock and every metadata operation: inode
+//! in-memory ext2 superblock and all metadata operations.
 
 #![allow(missing_docs)]
 
@@ -53,8 +53,7 @@ impl Ext2Super {
             return Err(FsError::Invalid);
         }
 
-        // The superblock sits at byte 1024. Read from LBA 0 enough bytes to
-        // cover it, whatever the device's LBA size is.
+        // the superblock lives at byte 1024; read enough lbas from 0 to cover it.
         let dbsz = device_block_size as usize;
         let read_bytes = 2048usize.max(dbsz);
         let read_lbas = read_bytes.div_ceil(dbsz);
@@ -77,8 +76,7 @@ impl Ext2Super {
             return Err(FsError::NotFound);
         }
 
-        // Refuse filesystems this driver would misparse. A wrong mount fails
-        // here, loudly, instead of corrupting later.
+        // refuse filesystems this driver would misparse, loudly, before any damage.
         let unsupported = raw.s_feature_incompat & !EXT2_SUPPORTED_INCOMPAT;
         if unsupported != 0 {
             kerror!("ext2: unsupported INCOMPAT features {:#x}", unsupported);
@@ -96,8 +94,8 @@ impl Ext2Super {
             return Err(FsError::NotSupported);
         }
 
-        // Geometry must be self-consistent or every block number derived
-        // below is fiction; the zero checks double as division guards.
+        // geometry must be sane or every block number below is fiction;
+        // the zero checks double as division guards.
         let group_count = raw.block_group_count();
         if group_count == 0 || raw.s_blocks_per_group == 0 || raw.s_inodes_per_group == 0 {
             kerror!("ext2: degenerate geometry, refusing to mount");
@@ -108,8 +106,8 @@ impl Ext2Super {
             return Err(FsError::Invalid);
         }
 
-        // Block group descriptor table, behind the first data block (fs
-        // block 1, or block 1 at 1 KiB where fs block 0 is only half used).
+        // bgdt sits just past the first data block (fs block 1; block 0 is
+        // only half used at 1 kib).
         let bgdt_block = raw.s_first_data_block as u64 + 1;
         let total_blocks = raw.s_blocks_count as u64;
         if bgdt_block >= total_blocks {
@@ -136,7 +134,7 @@ impl Ext2Super {
             groups.push(desc);
         }
 
-        // Every group descriptor must name blocks that exist; a truncated
+        // every group descriptor must name blocks that exist.
         let fs_blocks = total_blocks;
         for g in &groups {
             let lim = g.bg_block_bitmap.max(g.bg_inode_bitmap.max(g.bg_inode_table)) as u64;
@@ -468,7 +466,7 @@ impl Ext2Super {
                 }
                 for bit in 0..8u32 {
                     if bitmap[byte_idx] & (1 << bit) == 0 {
-                        // Found a free block: mark it, write the bitmap back,
+                        // mark it, write the bitmap back, drop both free counts.
                         bitmap[byte_idx] |= 1 << bit;
                         self.write_fs_block(bitmap_block, &bitmap)?;
 
@@ -505,8 +503,7 @@ impl Ext2Super {
         let byte_idx = index / 8;
         let bit = index % 8;
         if bitmap[byte_idx] & (1 << bit) == 0 {
-            // Freeing a block the bitmap says is free: on-media corruption,
-            // not a bug in this call. Refuse and keep everything else intact.
+            // double free: on-media corruption, not a bug here. refuse and bail.
             kerror!("ext2: double free of block {}", block);
             return Err(FsError::IoError);
         }
@@ -605,8 +602,8 @@ impl Ext2Super {
         let was_dir = inode.is_dir();
         let sectors_per_block = (self.block_size / 512) as u32;
 
-        // Fast symlinks keep their target inline in `i_block` and own no
-        // data blocks; clearing their pointers would destroy the target.
+        // fast symlinks keep their target inline in i_block and own no data
+        // blocks; clearing their pointers would destroy the target.
         if !inode.is_fast_symlink() {
             for i in 0..EXT2_NDIR_BLOCKS {
                 let block = inode.i_block[i] as u64;
@@ -671,8 +668,8 @@ impl Ext2Super {
         let preferred_group = (ino - 1) / self.inodes_per_group;
         let new_block = self.alloc_block_locked(preferred_group)?;
 
-        // Zero the new data block before anything points at it: a reader
-        // walking the tree concurrently must never see stale media data.
+        // zero before anything points at the block: a concurrent reader must
+        // never see stale media data.
         self.zero_block(new_block)?;
         let mut fresh_blocks: Vec<u64> = Vec::new();
         let added = match self.map_in_locked(
@@ -684,7 +681,7 @@ impl Ext2Super {
         ) {
             Ok(added) => added,
             Err(e) => {
-                // Roll back every block this allocation created: the tree
+                // roll back every block this allocation created, newest first.
                 for b in fresh_blocks.iter().rev() {
                     let _ = self.free_subtree_locked(*b, 0);
                 }
@@ -698,7 +695,7 @@ impl Ext2Super {
         Ok(new_block)
     }
 
-    /// Wire `new_block` into `inode`'s tree at `logical`.
+    /// wire `new_block` into `inode`'s tree at `logical`.
     fn map_in_locked(
         &self,
         inode: &mut Ext2Inode,
@@ -756,12 +753,12 @@ impl Ext2Super {
         fresh: &mut Vec<u64>,
     ) -> Result<usize, FsError> {
         if level == 1 {
-            // One level above data: this entry points straight at the block.
+            // one level above data: this entry points straight at the block.
             self.write_block_ptr(*slot as u64, offset as usize, new_block)?;
             return Ok(0);
         }
         let ptrs = (self.block_size / 4) as u64;
-        // Data blocks each child subtree of this level covers.
+        // data blocks covered by each child subtree at this level.
         let subtree = ptrs.pow(level - 1);
         let index = (offset / subtree) as usize;
 
@@ -815,7 +812,7 @@ impl Ext2Super {
         self.create_inode_no_lock(mode_type, perm, uid, gid, links)
     }
 
-    /// The body of `create_inode` without its own lock acquisition, for
+    /// body of `create_inode` without taking `meta`; caller holds it.
     fn create_inode_no_lock(
         &self,
         mode_type: u16,
@@ -907,8 +904,8 @@ impl Ext2Super {
         }
         let _guard = self.meta.lock();
         let (ino, mut inode) = self.create_inode_no_lock(S_IFLNK, 0o777, uid, gid, 1)?;
-        // The target rides where block pointers would; i_size carries its
-        // length, and i_blocks == 0 marks it fast.
+        // the target rides where block pointers would; i_size is its length,
+        // and i_blocks == 0 marks it fast.
         let bytes = unsafe {
             core::slice::from_raw_parts_mut(
                 inode.i_block.as_mut_ptr() as *mut u8,
@@ -952,8 +949,7 @@ impl Ext2Super {
                         buf.as_slice().as_ptr().add(pos) as *const Ext2DirEntry
                     )
                 };
-                // A zero rec_len is a corrupted directory — an infinite loop
-                // here would be worse than a wrong answer; stop.
+                // rec_len == 0 is corruption; stopping beats looping forever.
                 if entry.rec_len == 0 {
                     break;
                 }
@@ -992,7 +988,7 @@ impl Ext2Super {
         let header = core::mem::size_of::<Ext2DirEntry>();
         let needed = (header + name.len()).div_ceil(4) * 4;
 
-        // Scan existing blocks for a hole big enough.
+        // scan existing blocks for a hole big enough.
         for b in 0..num_blocks {
             let disk = self.resolve_block(&dir_inode, b as u64)?;
             if disk == 0 {
@@ -1015,7 +1011,7 @@ impl Ext2Super {
                 };
                 if entry.rec_len as usize - used >= needed {
                     if entry.inode != 0 {
-                        // Shrink the live entry and fit the new one after it.
+                        // shrink the live entry and fit the new one after it.
                         let new_rec_len = used as u16;
                         buf[pos + 4..pos + 6].copy_from_slice(&new_rec_len.to_le_bytes());
                         let new_pos = pos + used;
@@ -1030,7 +1026,7 @@ impl Ext2Super {
                         buf[new_pos + header..new_pos + header + name.len()]
                             .copy_from_slice(name);
                     } else {
-                        // A dead entry's whole rec_len is free space.
+                        // a dead entry's whole rec_len is free space.
                         let new_entry = Ext2DirEntry {
                             inode: child_ino,
                             rec_len: entry.rec_len,
@@ -1048,7 +1044,7 @@ impl Ext2Super {
             }
         }
 
-        // No space anywhere: grow the directory by one block.
+        // no space anywhere: grow the directory by one block.
         let new_logical = num_blocks as u64;
         let new_disk = self.grow_inode_nolock(dir_ino, &mut dir_inode, new_logical)?;
 
@@ -1064,7 +1060,7 @@ impl Ext2Super {
         buf[header..header + name.len()].copy_from_slice(name);
         self.write_fs_block(new_disk, &buf)?;
 
-        // The directory grew: size is now whole blocks.
+        // the directory grew: size is now whole blocks.
         let new_lba_size = (new_logical + 1) * sb_block_size as u64;
         dir_inode.i_size = new_lba_size as u32;
         if dir_inode.i_mode & S_IFMT == S_IFREG {
@@ -1112,8 +1108,8 @@ impl Ext2Super {
                                 buf[pp + 4..pp + 6].copy_from_slice(&merged.to_le_bytes());
                             }
                             None => {
-                                // Block-first entry: the merge target would be
-                                // a previous block's business; keep the hole.
+                                // first entry in the block: nothing before it to
+                                // merge into; keep the hole.
                                 buf[pos..pos + 4].copy_from_slice(&0u32.to_le_bytes());
                             }
                         }
@@ -1128,7 +1124,7 @@ impl Ext2Super {
         Err(FsError::NotFound)
     }
 
-    /// A directory's emptiness as the rmdir caller needs it: the `.` and
+    /// empty apart from `.` and `..`, as rmdir needs.
     pub fn dir_is_empty(&self, dir_ino: u32) -> Result<bool, FsError> {
         for (ino, _, name) in self.read_dir_entries(dir_ino)? {
             if name.as_slice() == b"." || name.as_slice() == b".." {
@@ -1141,7 +1137,7 @@ impl Ext2Super {
     }
 }
 
-/// Serialize a directory entry's header to bytes portable with the layout
+/// serialize a dirent header in the on-disk little-endian layout.
 fn entry_as_bytes(entry: &Ext2DirEntry) -> [u8; 8] {
     let mut out = [0u8; 8];
     out[0..4].copy_from_slice(&entry.inode.to_le_bytes());

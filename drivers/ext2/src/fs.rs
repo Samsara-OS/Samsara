@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! VFS vnodes over ext2.
+//! vfs vnodes over ext2.
 
 #![allow(missing_docs)]
 
@@ -35,8 +35,7 @@ pub struct DirVnode {
 
 impl DirVnode {
     fn kind_of(&self, ino: u32, file_type: u8) -> Result<NodeKind, FsError> {
-        // The dirent carries the type only when the filesystem declares the
-        // FILETYPE feature; fall back to the inode either way.
+        // dirent carries the type only with the filetype feature; fall back to the inode.
         match file_type {
             EXT2_FT_REG_FILE => return Ok(NodeKind::File),
             EXT2_FT_DIR => return Ok(NodeKind::Dir),
@@ -65,8 +64,7 @@ impl DirVnode {
         match self.sb.add_dir_entry(self.ino, ino, EXT2_FT_REG_FILE, name.as_bytes()) {
             Ok(()) => crate::fs::node_for(&self.sb, ino),
             Err(e) => {
-                // The entry never landed; the inode is a leak waiting to
-                // be discovered by fsck in every other outcome.
+                // the entry never landed; free the inode instead of leaking it.
                 let _ = self.sb.unlink_inode(ino);
                 Err(e)
             }
@@ -82,8 +80,8 @@ impl DirVnode {
     ) -> Result<VnodeRef, FsError> {
         let (ino, mut inode) = self.sb.create_inode(S_IFDIR, mode, uid, gid, 2)?;
         let result = (|| -> Result<(), FsError> {
-            // Dot and dotdot: two entries in the fresh block. Dot's rec_len
-            // is 12 (the canonical minimum), dotdot takes the rest.
+            // dot and dotdot fill the fresh block: dot takes the minimum
+            // 12 bytes, dotdot the rest.
             let block = self.sb.grow_inode_locked(ino, &mut inode, 0)?;
             let mut buf = alloc::vec![0u8; self.sb.block_size];
             let dotdot_rec = self.sb.block_size as u16 - 12;
@@ -104,8 +102,7 @@ impl DirVnode {
             self.sb.write_inode_full(ino, &inode)?;
 
             self.sb.add_dir_entry(self.ino, ino, EXT2_FT_DIR, name.as_bytes())?;
-            // The child's `..` points back here; the parent's link count must
-            // say that, or the tree's link model drifts until unlinking.
+            // the child's `..` points here; the parent's link count must match.
             self.sb.bump_dir_link(self.ino)?;
             Ok(())
         })();
@@ -128,7 +125,7 @@ fn entry_as_bytes(entry: &Ext2DirEntry) -> [u8; 8] {
     out
 }
 
-// Every `disk_identity` calls this for the filesystem half of the tuple.
+// every `disk_identity` calls this for the filesystem half of the tuple.
 fn fs_tag(sb: &Arc<Ext2Super>) -> u64 {
     core::ptr::from_ref(sb.as_ref()) as u64
 }
@@ -139,8 +136,7 @@ impl Vnode for DirVnode {
     }
 
     fn lookup(&self, name: &str) -> Result<VnodeRef, FsError> {
-        // An attached child is found first: a socket bound over a name means
-        // the name is the socket's, and there is no disk entry to shadow it.
+        // attached children win: a socket bound over a name has no disk entry to shadow.
         if let Some(node) = self.sb.linked_lookup(self.ino, name) {
             return Ok(node);
         }
@@ -155,8 +151,7 @@ impl Vnode for DirVnode {
     fn list(&self) -> Result<Vec<(String, NodeKind)>, FsError> {
         let mut out = Vec::new();
         for (ino, ft, ename) in self.sb.read_dir_entries(self.ino)? {
-            // Dot and dotdot are structural; the VFS has its own model for
-            // them and repeating them here shows every listing twice.
+            // dot and dotdot are structural; listing them again shows everything twice.
             if ename == b"." || ename == b".." {
                 continue;
             }
@@ -164,7 +159,7 @@ impl Vnode for DirVnode {
             out.push((String::from_utf8_lossy(&ename).into_owned(), kind));
         }
         for (name, node) in self.sb.linked_list(self.ino) {
-            // `attach_child` refused a name the disk already holds, so an
+            // attach_child refuses names the disk holds, so these can't collide.
             out.push((name, node.kind()));
         }
         Ok(out)
@@ -184,8 +179,7 @@ impl Vnode for DirVnode {
         if name.as_bytes() == b"." || name.as_bytes() == b".." {
             return Err(FsError::Exists);
         }
-        // A duplicate name must fail, never overwrite: create-or-clobber is
-        // exactly how hard links get severed out from under their owners.
+        // a duplicate must fail, not clobber -- that severs hard links.
         if self.lookup(name).is_ok() {
             return Err(FsError::Exists);
         }
@@ -197,11 +191,11 @@ impl Vnode for DirVnode {
     }
 
     fn remove_child(&self, name: &str) -> Result<(), FsError> {
-        // An attached child has no inode to release: removing the name is
+        // an attached child has no inode; removing the name is the whole job.
         if self.sb.linked_remove(self.ino, name) {
             return Ok(());
         }
-        // Find the child by name first; the kind decides the semantics.
+        // find the child by name first; the kind decides the semantics.
         let mut child_ino: u32 = 0;
         for (ino, _ft, ename) in self.sb.read_dir_entries(self.ino)? {
             if ename == name.as_bytes() {
@@ -220,7 +214,7 @@ impl Vnode for DirVnode {
         };
 
         if child_kind == NodeKind::Dir {
-            // Linux-compatible ENOTEMPTY: the name was fine and the
+            // enotempty, matching linux: the name was fine, the dir just isn't empty.
             if self.sb.linked_any(child_ino)
                 || !self.sb.dir_is_empty(child_ino)?
             {
@@ -230,12 +224,11 @@ impl Vnode for DirVnode {
 
         self.sb.remove_dir_entry(self.ino, name.as_bytes())?;
         if let Err(e) = self.sb.unlink_inode(child_ino) {
-            // The entry is gone but the inode could not be released. The
-            // name-space change already happened; report the follow-up error.
+            // the entry is gone; report the unlink failure that followed.
             return Err(e);
         }
         if child_kind == NodeKind::Dir {
-            // The child's `..` was pointing here and is now gone.
+            // the child's `..` pointed here and is now gone.
             self.sb.drop_dir_link(self.ino)?;
         }
         Ok(())
@@ -262,7 +255,7 @@ impl Vnode for DirVnode {
         let result: Result<u32, FsError> = if target.len() <= 60 {
             self.sb.create_fast_symlink_inode(target.as_bytes(), uid, gid).map(|(ino, _)| ino)
         } else {
-            // Slow symlink: target lives in one data block, length in i_size.
+            // slow symlink: target in one data block, length in i_size.
             if target.len() > self.sb.block_size {
                 return Err(FsError::Invalid);
             }
@@ -300,7 +293,7 @@ impl Vnode for DirVnode {
         }
     }
 
-    // Directory metadata rides on the trait: the resolver's search-permission
+    // directory metadata rides on the trait (resolver checks search perms).
     fn mode(&self) -> u32 {
         self.sb
             .read_inode(self.ino)
@@ -320,7 +313,7 @@ impl Vnode for DirVnode {
         let (tag, ino, ft) = match node.disk_identity() {
             Some(id) => id,
             None => {
-                // Same refusal a second `bind` meets for a name the disk
+                // no disk identity: same path as a bind over a disk-held name.
                 return self.sb.linked_attach(self.ino, name, node);
             }
         };
@@ -335,7 +328,7 @@ impl Vnode for DirVnode {
         {
             Ok(()) => Ok(()),
             Err(e) => {
-                // The count was raised but the entry did not land; put the
+                // link count was bumped but the entry didn't land; undo it.
                 let _ = self.sb.unlink_inode(ino);
                 Err(e)
             }
@@ -401,7 +394,7 @@ impl Vnode for FileVnode {
         }
         let want = (file_size - offset).min(buf.len() as u64) as usize;
 
-        // Fetching one fs block per transfer made megabyte reads I/O-latency
+        // one fs block per transfer made big reads io-bound; batch runs of 128.
         const RUN_BLOCKS: usize = 128;
         let bs = self.sb.block_size;
         let mut done = 0;
@@ -409,7 +402,7 @@ impl Vnode for FileVnode {
             let abs = offset + done as u64;
             let logical = abs / bs as u64;
             let within = ((abs % bs as u64) as usize);
-            // Bytes available in fs-block-carry: the inode's own end cap.
+            // bytes available: fs-block carry, capped by the inode's end.
             let chunk = (want - done)
                 .min(bs - within)
                 .min((file_size - abs) as usize);
@@ -419,8 +412,8 @@ impl Vnode for FileVnode {
                 done += chunk;
                 continue;
             }
-            // A chunk that starts a whole block can extend across block
-            // boundaries; earlier chunks (buffer/carry split) read singly.
+            // whole-block chunks may extend across a run of blocks; partial
+            // chunks (buffer/carry split) read one block at a time.
             if within == 0 {
                 let cap = RUN_BLOCKS
                     .min((want - done) / bs)
@@ -454,8 +447,7 @@ impl Vnode for FileVnode {
         if buf.is_empty() {
             return Ok(0);
         }
-        // End offset arithmetic with an explicit ceiling: a u64 wrap here
-        // would otherwise pretend a write past infinity must succeed.
+        // checked add: a u64 wrap would claim a write past infinity succeeded.
         let end = offset
             .checked_add(buf.len() as u64)
             .ok_or(FsError::Invalid)?;
@@ -467,8 +459,8 @@ impl Vnode for FileVnode {
             let within = ((offset + done as u64) % bs as u64) as usize;
             let chunk = (buf.len() - done).min(bs - within);
 
-            // Per-block re-read: an allocation in an earlier iteration moved
-            // the on-disk tree, and a stale copy would clobber it.
+            // re-read the inode each iteration: an earlier alloc may have
+            // moved the block tree, and a stale copy would clobber it.
             let mut inode = self.sb.read_inode(self.ino)?;
             let disk = self.sb.resolve_block(&inode, logical)?;
             let disk = if disk == 0 {
@@ -481,7 +473,7 @@ impl Vnode for FileVnode {
             if chunk == bs && within == 0 {
                 self.sb.write_fs_block(disk, &buf[done..done + chunk])?;
             } else {
-                // Write straddling a block edge: read-modify-write.
+                // write straddling a block edge: read-modify-write.
                 let mut scratch = alloc::vec![0u8; bs];
                 self.sb.read_block(disk, &mut scratch)?;
                 scratch[within..within + chunk].copy_from_slice(&buf[done..done + chunk]);
@@ -490,8 +482,7 @@ impl Vnode for FileVnode {
             done += chunk;
         }
 
-        // Grown writes must be advertised by the inode, or a later reader
-        // stops at the old size and sees nothing.
+        // publish the grown size, or later readers stop at the old one.
         let inode = self.sb.read_inode(self.ino)?;
         if end > inode.size() {
             let mut inode = inode;
@@ -505,7 +496,7 @@ impl Vnode for FileVnode {
     }
 
     fn truncate(&self) -> Result<(), FsError> {
-        // Zero length: free the whole tree, keep the inode and its links.
+        // zero length: free the whole tree, keep the inode and its links.
         self.sb.truncate_to_zero(self.ino)
     }
 
@@ -539,8 +530,8 @@ impl Vnode for SymlinkVnode {
         if inode.is_fast_symlink() {
             return Some(String::from_utf8_lossy(inode.fast_symlink_target()).into_owned());
         }
-        // Slow: the target sits in block 0, length i_size, null-free. A
-        // missing block is a broken link, not a readable empty one.
+        // slow: target in block 0, length i_size. a missing block is a
+        // broken link, not a readable empty one.
         let size = (inode.size() as usize).min(self.sb.block_size);
         if size == 0 {
             return Some(String::new());

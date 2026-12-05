@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! PCI device abstraction for NVMe driver using kernel PCI subsystem.
+//! pci plumbing for the nvme driver over the kernel pci subsystem.
 
 #![allow(missing_docs)]
 
@@ -105,14 +105,14 @@ impl PciDevice {
 
     pub fn enable_msi(&mut self, vector: u8) -> Result<(), ()> {
         if let Some(cap_ptr) = self.msi_cap_offset {
-            // Set message address (use APIC for now, simplified)
+            // message address (apic for now, simplified)
             self.write_config32(cap_ptr as u8 + 0x04, 0xFEE00000);
             self.write_config32(cap_ptr as u8 + 0x08, 0);
             
-            // Set message data
+            // message data
             self.write_config16(cap_ptr as u8 + 0x0C, vector as u16);
             
-            // Enable MSI
+            // enable msi
             let mut ctrl = self.read_config16(cap_ptr as u8);
             ctrl |= 1;
             self.write_config16(cap_ptr as u8, ctrl);

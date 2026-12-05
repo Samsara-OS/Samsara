@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! Generic virtio transport layer over PCI (virtio 1.0 modern).
+//! generic virtio transport over pci (virtio 1.0 modern).
 
 #![allow(missing_docs)]
 
@@ -18,7 +18,7 @@ use driver_common::{DriverError, DriverResult, map_device_mmio};
 
 use crate::pci::PciDevice;
 
-// Common config register offsets (virtio 1.0 specification).
+// common config register offsets (virtio 1.0 spec).
 
 pub mod reg {
     pub const DEVICE_FEATURE_SELECT: u64 = 0x00;
@@ -39,7 +39,7 @@ pub mod reg {
     pub const QUEUE_USED: u64 = 0x30;
 }
 
-// Device status values.
+// device status values.
 
 pub mod status {
     pub const ACKNOWLEDGE: u8 = 1;
@@ -49,7 +49,7 @@ pub mod status {
     pub const DRIVER_FAILED: u8 = 128;
 }
 
-// Feature bits.
+// feature bits.
 
 pub mod feature {
     pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;
@@ -57,14 +57,14 @@ pub mod feature {
     pub const VIRTIO_NET_F_MTU: u64 = 1 << 3;
 }
 
-// Descriptor flags.
+// descriptor flags.
 
 pub mod desc_flags {
     pub const NEXT: u16 = 0x1;
     pub const WRITE: u16 = 0x2;
 }
 
-// Virtqueue.
+// virtqueue.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DescChain(pub u16);
@@ -189,11 +189,11 @@ impl VirtQueue {
             self.set_desc(descs[i], addr, len as u32, flags, next);
         }
 
-        // Write the head descriptor index into the available ring.
+        // write the head descriptor index into the available ring.
         let avail_idx = self.read_avail_idx();
         self.write_avail_ring(avail_idx % queue_size, head);
 
-        // Descriptor writes must be visible before the index update.
+        // descriptor writes must be visible before the index update.
         fence(Ordering::SeqCst);
         unsafe {
             core::ptr::write_volatile(self.avail_idx_ptr(), avail_idx.wrapping_add(1));
@@ -246,7 +246,7 @@ impl VirtQueue {
     }
 }
 
-// Virtio device.
+// virtio device.
 
 pub struct VirtioDevice {
     common_regs: u64,
@@ -300,7 +300,7 @@ impl VirtioDevice {
     pub fn new(pci: &PciDevice) -> DriverResult<Self> {
         let caps = pci.parse_virtio_caps().ok_or(DriverError::NotFound)?;
 
-        // The device must be able to DMA and access its MMIO BARs.
+        // the device must be able to dma and access its mmio bars.
         let mut pci = pci.clone();
         pci.enable_dma_and_memory();
 
@@ -330,7 +330,7 @@ impl VirtioDevice {
             features: 0,
         };
 
-        // Reset the device and wait for it to settle.
+        // reset the device and wait for it to settle.
         dev.set_status(0);
         let mut spins = 0;
         while dev.read_status() != 0 {
@@ -354,7 +354,7 @@ impl VirtioDevice {
         let mut driver_lo = 0u32;
         let mut driver_hi = 0u32;
 
-        // VIRTIO_F_VERSION_1 is bit 0 of feature word 1.
+        // virtio_f_version_1 is bit 0 of feature word 1.
         if dev_hi & 1 != 0 {
             driver_hi |= 1;
         }
@@ -423,11 +423,11 @@ impl VirtioDevice {
             return Err(DriverError::NotFound);
         }
 
-        // Descriptor table: 16 bytes per entry.
+        // descriptor table: 16 bytes per entry.
         let desc_size = size as usize * 16;
-        // Available ring: flags + idx + ring + used_event.
+        // available ring: flags + idx + ring + used_event.
         let avail_size = 4 + 2 * size as usize + 2;
-        // Used ring: flags + idx + ring + avail_event.
+        // used ring: flags + idx + ring + avail_event.
         let used_size = 4 + 8 * size as usize + 2;
 
         let total = desc_size + avail_size + used_size;
@@ -435,7 +435,7 @@ impl VirtioDevice {
         let phys = unsafe { driver_common::alloc_dma_pages(pages) }
             .ok_or(DriverError::OutOfMemory)?;
 
-        // Zero the whole region before handing it to the device.
+        // zero the whole region before handing it to the device.
         let virt = unsafe { driver_common::phys_to_virt(phys) } as *mut u8;
         unsafe { core::ptr::write_bytes(virt, 0, pages * 4096) };
 
@@ -444,7 +444,7 @@ impl VirtioDevice {
         let used = phys + desc_size as u64 + avail_size as u64;
 
         unsafe {
-            // Queue size must be written before the addresses.
+            // queue size must be written before the addresses.
             core::ptr::write_volatile(
                 (self.common_regs + reg::QUEUE_SIZE) as *mut u16,
                 size,
@@ -493,7 +493,7 @@ impl VirtioDevice {
         }
     }
 
-    /// Mark the device as ready (DRIVER_OK). Must be called after all
+    /// driver_ok; only after queues are set up and buffers queued.
     pub fn mark_ready(&self) {
         self.add_status(status::DRIVER_OK);
     }

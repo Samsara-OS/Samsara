@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! NVMe controller bring-up and namespace discovery.
+//! nvme controller bring-up and namespace discovery.
 
 #![allow(missing_docs)]
 
@@ -79,18 +79,18 @@ impl Controller {
 
     pub fn bring_up(device: &PciDevice) -> DriverResult<Arc<Self>> {
         let bar0 = device.bar0_64();
-        // The register block runs into the doorbell area (0x1000 + 2 doors per
-        // queue); a smaller BAR is not the register map this code expects.
+        // the register map runs into the doorbell area (0x1000 + 2 doors per
+        // queue); a smaller bar isn't the map this code expects.
         if bar0 == 0 || device.bar0_size() < 0x2000 {
             return Err(DriverError::NotFound);
         }
-        // Registers — and above all the CSTS/MPS polling this sequence stands
+        // map the registers; every csts/cap poll below depends on this window.
         let regs = match unsafe { map_device_mmio(bar0, device.bar0_size()) } {
             Some(v) => v,
             None => return Err(DriverError::NotFound),
         };
 
-        // MMIO decoding and bus mastering must be on before any register
+        // mmio decode and bus mastering must be on before touching registers.
         let mut dev = device.clone();
         dev.enable_memory_space();
         dev.enable_bus_master();
@@ -136,30 +136,30 @@ impl Controller {
         Ok(controller)
     }
 
-    /// The whole disabled→enabled transition, in protocol order.
+    /// the whole disabled->enabled transition, in protocol order.
     fn reset(&self, caps: &Capabilities) -> DriverResult<()> {
-        // Disabled first: AQA/ASQ/ACQ and the CC configuration fields below
+        // disable first: config fields may only change while cc.en is 0.
         let cc0 = mmio_read32(self.regs, spec::REG_CC);
         if cc0 & 1 != 0 {
             mmio_write32(self.regs, spec::REG_CC, cc0 & !1);
         }
         self.wait_ready(false, caps.reset_timeout_ms)?;
 
-        // (Both queues were created with `caps`-permitted depths already when
+        // queues were created with caps-permitted depths before this runs.
 
         let admin_queue = self.admin_queue.lock();
 
-        // Admin queue attributes: both admin queues share one size.
+        // admin queue attributes: both admin queues share one size.
         let aqa = ((admin_queue.depth() as u32 - 1) << spec::AQA_ASQS_SHIFT)
             | ((admin_queue.depth() as u32 - 1) << spec::AQA_ACQS_SHIFT);
         mmio_write32(self.regs, spec::REG_AQA, aqa);
 
-        // Queue base addresses: what the controller DMAs through from now
-        // on. Write them before the enable, never after.
+        // queue base addresses: what the controller dmas through from now
+        // on. write before the enable, never after.
         mmio_write64(self.regs, spec::REG_ASQ, admin_queue.sq_addr());
         mmio_write64(self.regs, spec::REG_ACQ, admin_queue.cq_addr());
 
-        // Configuration minus the enable bit: page size, so the controller
+        // cc minus the enable bit: mps and entry sizes must match the queues.
         let mut cc = mmio_read32(self.regs, spec::REG_CC);
         cc &= !1; // CC.EN = 0
         cc &= !(spec::CC_MPS_MASK << spec::CC_MPS_SHIFT);
@@ -168,16 +168,17 @@ impl Controller {
         cc |= (spec::SQ_ENTRY_SIZE.ilog2() as u32) << spec::CC_IOSQES_SHIFT;
         mmio_write32(self.regs, spec::REG_CC, cc);
 
-        // The enable write comes last and alone: the transition 0→1 is the
+        // the enable write goes last and alone: the 0->1 edge is the reset
+        // point.
         let cc = mmio_read32(self.regs, spec::REG_CC) | 1;
         mmio_write32(self.regs, spec::REG_CC, cc);
         drop(admin_queue);
 
-        // Enable. This is the point after which the controller owns the
-        // memories registered above and admin commands may flow.
+        // from here the controller owns the queue memories and admin
+        // commands may flow.
         self.wait_ready(true, caps.reset_timeout_ms)?;
 
-        // Create the I/O completion queue, then the submission queue that
+        // create the io completion queue first, then the sq bound to it.
         let mut admin = self.admin_queue.lock();
         let io_queue = self.io_queue.lock();
 
@@ -245,7 +246,7 @@ impl Controller {
         Ok(())
     }
 
-    /// Identify the controller at CNS 1: fills the string fields, the
+    /// cns 1 identify: fills the strings, ns count and mdts.
     fn identify(&self) -> DriverResult<()> {
         let mut buffer = DmaBuf::new(0x1000)?;
         self.admin_identify(&mut buffer, spec::IDENT_CNS_CONTROLLER, 0)?;
@@ -268,7 +269,7 @@ impl Controller {
         ]);
         self.ns_count.store(nn, core::sync::atomic::Ordering::Release);
 
-        // MDTS is in pages of the controller's minimum supported page size.
+        // mdts is in pages of the controller's minimum supported page size.
         let mdts = bytes[spec::IDENT_MDTS_OFF] as u32;
         self.mdts.store(mdts, core::sync::atomic::Ordering::Release);
 
@@ -290,7 +291,7 @@ impl Controller {
         loop {
             self.admin_identify(&mut buffer, spec::IDENT_CNS_NS_LIST, nsid)?;
 
-            // The list is u32 ids in order, terminated by the first zero id.
+            // the list is u32 ids in order, terminated by the first zero id.
             let mut ids: Vec<u32> = Vec::new();
             for word in buffer.as_slice().chunks_exact(4) {
                 let id = u32::from_le_bytes(word.try_into().expect("list word"));
@@ -331,7 +332,7 @@ impl Controller {
             bytes[7],
         ]);
 
-        // FLBAS: low four bits pick the active LBA format descriptor; each
+        // flbas low 4 bits pick the active lba format descriptor (4 bytes each).
         let flbas = bytes[spec::IDENT_FLBAS_OFF] & 0xf;
         let desc_off = spec::IDENT_LBAF_OFF + (flbas as usize) * 4;
         if desc_off + 4 > bytes.len() {
@@ -344,14 +345,13 @@ impl Controller {
             bytes[desc_off + 3],
         ]);
         let mut lba_shift = ((desc >> spec::LBAF_LBADS_SHIFT) & 0xff) as u8;
-        // A descriptor that never got a data size written defaults to the
-        // traditional 512-byte LBA, same answer the hardware would assume.
+        // lbads == 0 defaults to 512-byte lbas, as the hardware would assume.
         if lba_shift == 0 {
             lba_shift = 9;
         }
         if lba_shift < 9 {
-            // Sub-512-byte LBAs cannot be expressed through the block
-            // interface (byte ranges smaller than one LBA):
+            // sub-512-byte lbas can't be expressed through the byte-addressed
+            // block interface.
             driver_common::kerror!("nvme: namespace {} reports unsupported {}-byte LBAs", nsid, 1usize << lba_shift);
             return Err(DriverError::NotSupported);
         }
@@ -389,7 +389,7 @@ impl Capabilities {
         let mps_max =
             1usize << (((cap >> spec::CAP_MPSMAX_SHIFT) & spec::CAP_MPSMAX_MASK) as u32 + 12);
 
-        // The host page size is fixed at 4 KiB; a controller that cannot
+        // host page size is fixed at 4 kib; a controller that can't do it is out.
         if HOST_PAGE_SIZE < mps_min || HOST_PAGE_SIZE > mps_max {
             driver_common::kerror!(
                 "nvme: host page size {} outside controller range {}-{}",
@@ -405,13 +405,13 @@ impl Capabilities {
             doorbell_stride: 4 << ((cap >> spec::CAP_DSTRD_SHIFT) & spec::CAP_DSTRD_MASK) as u32,
             mps_min,
             mps: (HOST_PAGE_SIZE.ilog2() as u8) - 12,
-            // `CAP.TO` is in 500 ms units, and a zero there is treated as one
+            // cap.to is in 500 ms units; zero counts as one unit.
             reset_timeout_ms: (((cap >> spec::CAP_TO_SHIFT) & spec::CAP_TO_MASK) as u64).max(1)
                 * 500,
         })
     }
 
-    /// Admin queue depth: the fixed choice, clamped to what the controller
+    /// admin depth: fixed choice clamped to mqes, at least 2.
     fn admin_depth(&self) -> usize {
         ADMIN_QUEUE_SIZE.min(self.mqes).max(2)
     }

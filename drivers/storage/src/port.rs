@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! SATA Port implementation - handles ATA command execution.
+//! sata port implementation — ata command execution.
 
 #![no_std]
 #![allow(missing_docs)]
@@ -27,8 +27,7 @@ pub struct SataPort {
 
 impl SataPort {
     pub fn new(port_num: u8) -> DriverResult<Self> {
-        // This is a placeholder - the actual AHCI port is created in ahci.rs
-        // This constructor is used for the block device interface
+        // placeholder; real ports come from ahci.rs via from_ahci_port.
         Err(DriverError::NotSupported)
     }
     
@@ -95,28 +94,23 @@ impl SataPort {
         
         let port_regs = self.port_regs();
         
-        // Get command header
         let clb = port_regs.clb.load(Ordering::Acquire) as u64 | 
                   ((port_regs.clbu.load(Ordering::Acquire) as u64) << 32);
         let cmd_header_ptr = unsafe { phys_to_virt(clb) } as *mut AhciCommandHeader;
         let cmd_header = unsafe { &mut *cmd_header_ptr.add(slot as usize) };
         
-        // Get command table
         let ctba = cmd_header.ctba as u64 | ((cmd_header.ctbau as u64) << 32);
         let cmd_table_ptr = unsafe { phys_to_virt(ctba) } as *mut CommandTable;
         let cmd_table = unsafe { &mut *cmd_table_ptr };
         
-        // Clear command table
         unsafe { core::ptr::write_bytes(cmd_table as *mut _ as *mut u8, 0, core::mem::size_of::<CommandTable>()) };
         
-        // Copy FIS
         cmd_table.cfis.copy_from_slice(&fis);
         
-        // Setup PRDT
-        // Command header flags: CFL = 5 dwords (64-byte register H2D FIS)
-        // and the W bit for host->device transfers. A command with CFL == 0
-        // is dropped by the controller without an error interrupt, leaving
-        // CI set and the wait below spinning until timeout.
+        // command header flags: cfl = 5 dwords (64-byte register h2d fis),
+        // plus the w bit for writes. a command with cfl == 0 is dropped by
+        // the controller without an error interrupt, leaving ci set and the
+        // wait below spinning to timeout.
         cmd_header.opts = AHCI_CMD_FIS_LEN | if is_write { AHCI_CMD_WRITE } else { 0 };
         cmd_header.prdtl = prdt.len() as u16;
         cmd_header.prdbc = 0;
@@ -127,24 +121,23 @@ impl SataPort {
             cmd_table.prdt[i] = *entry;
         }
         
-        // Clear interrupt status
+        // clear any stale interrupt status before issuing
         port_regs.is.store(0xFFFFFFFF, Ordering::Release);
         
-        // Issue command
         port_regs.ci.fetch_or(1u32 << slot, Ordering::Release);
         
-        // Wait for completion
+        // wait for completion
         self.wait_for_completion(slot, is_write)
     }
     
     fn wait_for_completion(&self, slot: u32, _is_write: bool) -> DriverResult<()> {
         let port_regs = self.port_regs();
-        let mut timeout = 10000000; // ~10 seconds
+        let mut timeout = 10000000; // ~10s
         
         loop {
             let is = port_regs.is.load(Ordering::Acquire);
             
-            // Check for errors
+            // error bits: tfes/hbfs/hbds/ifs/infs/rcs
             if is & ((1u32 << 30) | (1u32 << 26) | (1u32 << 25) | (1u32 << 24) | (1u32 << 23) | (1u32 << 22)) != 0 {
                 let serr = port_regs.serr.load(Ordering::Acquire);
                 let tfd = port_regs.tfd.load(Ordering::Acquire);
@@ -152,15 +145,14 @@ impl SataPort {
                     "sata: port {} error: is={:08x} serr={:08x} tfd={:08x}",
                     self.port_num, is, serr, tfd
                 );
-                // Clear error
+                // clear the error bits so the port stays usable
                 port_regs.is.store(is, Ordering::Release);
                 return Err(DriverError::IoError);
             }
             
-            // Check if command completed
             let ci = port_regs.ci.load(Ordering::Acquire);
             if (ci >> slot) & 1 == 0 {
-                // Command completed, check TFD for status
+                // ci cleared but tfd.err means the command failed
                 let tfd = port_regs.tfd.load(Ordering::Acquire);
                 if tfd & status::ERR != 0 {
                     return Err(DriverError::IoError);
@@ -177,21 +169,16 @@ impl SataPort {
     }
     
     pub fn identify(&mut self) -> DriverResult<IdentifyData> {
-        // Allocate buffer for identify data (512 bytes)
         let buf_pages = 1;
         let buf_phys = unsafe { alloc_dma_pages(buf_pages) }.ok_or(DriverError::OutOfMemory)?;
         let buf_virt = unsafe { phys_to_virt(buf_phys) } as *mut u8;
         
-        // Setup PRDT
         let prdt = [PrdtEntry::new(buf_phys, 512, true)];
         
-        // Build IDENTIFY command
         let fis = build_identify_fis();
         
-        // Execute
         self.execute_command(fis, &prdt, false)?;
         
-        // Read identify data
         let identify = IdentifyData::from_bytes(unsafe { core::slice::from_raw_parts(buf_virt, 512) })
             .ok_or(DriverError::IoError)?;
         
@@ -207,11 +194,9 @@ impl SataPort {
         
         let byte_count = count * 512;
 
-        // The caller's buffer is kernel-heap virtual memory, outside the
-        // physmap: virt_to_phys cannot translate it, and heap pages are
-        // not physically contiguous. Stage the transfer through DMA pages
-        // (physmap-resident) and copy, in chunks that fit one command's
-        // PRDT (64 entries x 4K).
+        // the caller's buffer is kernel-heap memory: outside the physmap
+        // (virt_to_phys can't map it) and not physically contiguous. stage
+        // through dma pages, chunked to one command's prdt (64 entries x 4k).
         const MAX_CHUNK: usize = 64 * 4096;
         let mut done = 0usize;
         let mut lba_cur = lba;
@@ -222,7 +207,6 @@ impl SataPort {
             let staging_virt = unsafe { phys_to_virt(staging_phys) } as *mut u8;
             let sectors = chunk_bytes / 512;
         
-        // Build PRDT and READ DMA EXT command for this chunk
         let prdt = [PrdtEntry::new(staging_phys, chunk_bytes as u32, true)];
         let fis = build_read_dma_ext_fis(lba_cur, sectors as u16);
 
@@ -251,8 +235,7 @@ impl SataPort {
         
         let byte_count = count * 512;
 
-        // Same staging discipline as read_sectors: heap buffers are not
-        // DMA-addressable, so copy through DMA pages per command chunk.
+        // same staging as read_sectors: heap buffers aren't dma-addressable.
         const MAX_CHUNK: usize = 64 * 4096;
         let mut done = 0usize;
         let mut lba_cur = lba;
@@ -266,10 +249,9 @@ impl SataPort {
             unsafe {
                 core::ptr::copy_nonoverlapping(buf.as_ptr().add(done), staging_virt, chunk_bytes);
             }
-        // Plain WRITE_DMA_EXT: FUA (0x3D) is only a write-ordering hint
-        // and FLUSH_CACHE covers the durability contract; some
-        // implementations (QEMU's IDE) do not implement FUA and abort
-        // every such write with ABRT.
+        // plain write_dma_ext: fua is only a write-ordering hint and
+        // flush_cache covers durability; some implementations (qemu's ide)
+        // don't do fua and abort every such write with abrt.
         let prdt = [PrdtEntry::new(staging_phys, chunk_bytes as u32, true)];
         let fis = build_write_dma_ext_fis(lba_cur, sectors as u16, false);
 

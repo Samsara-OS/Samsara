@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! PCI device abstraction for virtio devices using the kernel PCI subsystem.
+//! pci plumbing for virtio devices over the kernel pci subsystem.
 
 #![allow(missing_docs)]
 
@@ -138,14 +138,14 @@ impl PciDevice {
         self.bar_size[index]
     }
 
-    /// Physical address of `loc` within a BAR, if the BAR is a valid MMIO BAR.
+    /// physical address of `loc` within a bar, if the bar is mmio-mappable.
     pub fn bar_phys(&self, loc: &BarLoc) -> Option<u64> {
         let idx = loc.0 as usize;
         if idx >= 6 {
             return None;
         }
         let addr = self.bar[idx];
-        // Bit 0 set means an I/O-port BAR, which we cannot MMIO-map.
+        // bit 0 set means an io-port bar, which we can't mmio-map.
         if addr == 0 || addr & 1 != 0 {
             return None;
         }
@@ -159,9 +159,9 @@ impl PciDevice {
         let mut isr: Option<BarLoc> = None;
         let mut device: Option<BarLoc> = None;
 
-        // Capability list pointer lives at 0x34 for header type 0.
+        // capability list pointer lives at 0x34 for header type 0.
         if self.read_config8(0x34) == 0 && self.read_config16(0x06) & 0x0010 == 0 {
-            // No capability list (status register bit 4 clear).
+            // no capability list (status register bit 4 clear).
             return None;
         }
 
@@ -174,7 +174,7 @@ impl PciDevice {
                 continue;
             }
 
-            // VirtioPciCap layout:
+            // virtiopcicap: cfg_type at +3, bar at +4, offset at +8, length at +12.
             let cfg_type = self.read_config8(cap_offset + 3);
             let bar = self.read_config8(cap_offset + 4);
             let offset = self.read_config32(cap_offset + 8);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! Virtio-net network driver for Samsara.
+//! virtio-net driver for samsara.
 
 #![no_std]
 #![allow(missing_docs)]

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! Common infrastructure for Samsara device drivers.
+//! common infrastructure for samsara device drivers.
 
 #![no_std]
 #![warn(missing_docs)]
@@ -36,7 +36,7 @@ pub enum DriverError {
     AlignmentError = 15,
     AlreadyClaimed = 16,
     NotClaimed = 17,
-    /// Hardware fault
+    /// hardware fault
     HardwareFault = 18,
     UnsupportedFeature = 19,
     Cancelled = 20,
@@ -76,7 +76,7 @@ bitflags! {
         const IOCTL = 1 << 4;
         const POLL = 1 << 29;
         const MMAP = 1 << 5;
-        /// Lock capability
+        /// lock capability
         const LOCK = 1 << 6;
         const EXCLUSIVE = 1 << 7;
         const BLOCKING = 1 << 8;
@@ -84,7 +84,7 @@ bitflags! {
         const ASYNC = 1 << 10;
         const DMA = 1 << 11;
         const PIO = 1 << 12;
-        /// MMIO capability
+        /// mmio capability
         const MMIO = 1 << 13;
         const INTERRUPT = 1 << 14;
         const MSI = 1 << 15;
@@ -151,7 +151,7 @@ extern "Rust" {
 
     pub fn virt_to_phys(virt: u64) -> u64;
 
-    /// Map an MMIO register window with uncached semantics and return its
+    /// map an mmio window uncached; returns the virtual address.
     pub fn map_device_mmio(phys: u64, size: u64) -> Option<u64>;
 }
 
@@ -175,6 +175,15 @@ pub trait CharDevice: Send + Sync {
     fn has_data(&self) -> bool {
         false
     }
+    /// readiness mask for poll/epoll; devices with an end-of-file state (a
+    /// pty master whose slave closed) override this to report POLLHUP.
+    fn poll_events(&self, interest: u16) -> u16 {
+        let mut ready = POLLOUT;
+        if interest & POLLIN != 0 && self.has_data() {
+            ready |= POLLIN;
+        }
+        ready
+    }
     fn park(&self, _task: usize, _interest: u16) -> bool {
         false
     }
@@ -189,6 +198,13 @@ pub trait CharDevice: Send + Sync {
     fn mmap_phys(&self) -> Option<(u64, u64)> {
         None
     }
+    /// A new descriptor was opened on this device. Paired devices that keep
+    /// state per open descriptor (a pty slave, for example) count here.
+    fn on_open(&self) {}
+    /// The last reference to this device was closed. Users of a circular DMA
+    /// stream must stop it here, or the tail of the previous playback keeps
+    /// repeating after the player exits.
+    fn on_close(&self) {}
     fn name(&self) -> &'static str;
 }
 
@@ -329,7 +345,7 @@ impl core::fmt::Display for NodeKind {
     }
 }
 
-/// Filesystem error space. Values map 1:1 onto ABI errnos when returned
+/// filesystem errors; the values are ABI errnos (negative).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum FsError {
@@ -351,13 +367,12 @@ pub enum FsError {
     TooManyLinks = -40,
     DirectoryNotEmpty = -39,
 
-    // Socket errors, named after the POSIX error rather than after the internal
-    // cause: the name is the contract a caller branches on.
+    // socket errors, named for the posix error a caller branches on.
 
     NotASocket = -88,
     DestAddressRequired = -89,
     MessageTooLong = -90,
-    /// Protocol does not match the socket type (POSIX `EPROTOTYPE`).
+    /// posix EPROTOTYPE: protocol doesn't match the socket type.
     ProtocolType = -91,
     AddressFamilyNotSupported = -97,
     AddressInUse = -98,
@@ -365,6 +380,7 @@ pub enum FsError {
     OperationNotSupported = -95,
     AlreadyConnected = -106,
     NotConnected = -107,
+    ConnectionReset = -104,
     ConnectionRefused = -111,
     Already = -114,
     InProgress = -115,
@@ -408,10 +424,10 @@ pub const S_ACC_MASK: u32 = 0o777;
 
 pub const POLLIN: u16 = 0x001;
 pub const POLLOUT: u16 = 0x004;
-/// `poll` event: exceptional condition (a pipe write with no reader sets this
+/// `poll` event: exceptional condition (e.g. a pipe write with no reader).
 pub const POLLERR: u16 = 0x008;
 pub const POLLHUP: u16 = 0x010;
-/// `poll` event: the descriptor is not open in the calling process. Never
+/// `poll` event: fd not open; only ever a result, never an interest.
 pub const POLLNVAL: u16 = 0x020;
 
 pub type VnodeRef = Arc<dyn Vnode>;
@@ -424,20 +440,17 @@ pub trait Vnode: Send + Sync {
     fn write_at(&self, _offset: u64, _buf: &[u8]) -> Result<usize, FsError> {
         Err(FsError::NotSupported)
     }
-    /// Execute a device control request. `data` is a kernel-owned copy of the
+    /// device ioctl; `data` is a kernel-owned copy of the user buffer.
     fn ioctl(&self, _cmd: u32, _data: &mut [u8]) -> Result<(), FsError> {
         Err(FsError::NotSupported)
     }
-    /// `ioctl` with the caller's task id, for devices whose request answers
-    /// depend on *which descriptor* asked: a per-fd owner record, a
-    /// per-client handle namespace. Defaults to [`Vnode::ioctl`], which is
-    /// the right shape for everything that answers identically no matter
-    /// who called.
+    /// ioctl with the caller's task id, for devices whose answers depend on
+    /// which fd asked. defaults to [`Vnode::ioctl`].
     fn ioctl_as(&self, task: usize, cmd: u32, data: &mut [u8]) -> Result<(), FsError> {
         let _ = task;
         self.ioctl(cmd, data)
     }
-    /// The node's mappable physical range. Defaults to [`Vnode::mmap_phys`].
+    /// the node's mappable physical range. defaults to [`Vnode::mmap_phys`].
     fn mmap_phys_for(&self, task: usize, _offset: u64) -> Option<(u64, u64)> {
         let _ = task;
         self.mmap_phys()
@@ -480,15 +493,36 @@ pub trait Vnode: Send + Sync {
     fn set_mode(&self, _mode: u32) -> Result<(), FsError> {
         Err(FsError::NotSupported)
     }
-    /// Replace the owner uid/gid. An argument of `u32::MAX` leaves that
+    /// replace owner uid/gid; `u32::MAX` leaves that side unchanged.
     fn set_owner(&self, _uid: u32, _gid: u32) -> Result<(), FsError> {
         Err(FsError::NotSupported)
     }
     fn truncate(&self) -> Result<(), FsError> {
         Err(FsError::NotSupported)
     }
+    /// Resize a regular file to exactly `size` bytes, for `ftruncate(2)` and
+    /// `fallocate(2)`.  Nodes without a size concept leave this refused.
+    fn set_size(&self, _size: u64) -> Result<(), FsError> {
+        Err(FsError::NotSupported)
+    }
     fn mmap_phys(&self) -> Option<(u64, u64)> {
         None
+    }
+    /// If this node is a kernel shared-memory object, the handle that owns its
+    /// physical pages (see `memory::user_map`).  A `MAP_SHARED` mapping of
+    /// such a node aliases the same frames in every process, which is what
+    /// `wl_shm` buffers need.
+    fn shared_handle(&self) -> Option<u64> {
+        None
+    }
+    /// memfd sealing state, if this node supports `F_ADD_SEALS`.
+    fn seals(&self) -> Option<u32> {
+        None
+    }
+    /// Add memfd seals.  Only nodes created with `MFD_ALLOW_SEALING` accept
+    /// them.
+    fn add_seals(&self, _seals: u32) -> Result<(), FsError> {
+        Err(FsError::NotSupported)
     }
     fn list(&self) -> Result<Vec<(String, NodeKind)>, FsError> {
         Err(FsError::NotSupported)
@@ -522,9 +556,9 @@ pub trait Vnode: Send + Sync {
         }
         r
     }
-    /// Register `task` for a readiness wakeup (under this node's lock, so a
+    /// register `task` for a readiness wakeup, under this node's lock.
     fn poll_park(&self, _task: usize, interest: u16) -> bool {
-        // Only report ready for a direction the caller actually asked about.
+        // only report ready for a direction the caller asked about.
         let mut ready = 0u16;
         if interest & POLLIN != 0 && self.readable_now() {
             ready |= POLLIN;
@@ -535,17 +569,13 @@ pub trait Vnode: Send + Sync {
         ready & interest != 0
     }
     fn poll_cancel(&self, _task: usize) {}
-    /// Whether this node's own `read_at`/`write_at` block until I/O is
-    /// possible. Every node here except the eventfd blocks internally, which
-    /// is why `O_NONBLOCK` on the *fd* cannot be honoured for them: the fd's
-    /// status flags live in the fdtab, which a `Vnode` method never sees.
-    ///
-    /// A node that opts out (`false`) follows the fd-driven readiness
-    /// protocol instead: `fdtab::read`/`write` wait on `readable_now()` /
-    /// `writable_now()` themselves -- honouring the fd's `O_NONBLOCK`, its
-    /// signal state and `poll_park` -- and then call `read_at`/`write_at`,
-    /// which must complete immediately (returning `WouldBlock` if the state
-    /// raced away from them, never parking).
+    /// whether this node's own `read_at`/`write_at` block until io is
+    /// possible. most nodes block internally, and the fd's O_NONBLOCK is
+    /// invisible to them (it lives in the fdtab), so it can't be honoured.
+    /// a node returning false must instead complete immediately: fdtab
+    /// waits on readable_now()/writable_now() itself (honouring O_NONBLOCK,
+    /// signals and poll_park), then calls in; returning WouldBlock on a
+    /// race is fine, parking is not.
     fn waits_in_io(&self) -> bool {
         true
     }
@@ -557,14 +587,25 @@ pub trait Vnode: Send + Sync {
     fn is_seekable(&self) -> bool {
         false
     }
-    /// Current length in bytes, as `lseek(fd, 0, SEEK_END)` must report.
+    /// current length in bytes; what `lseek(fd, 0, SEEK_END)` must report.
     fn file_size(&self) -> u64 {
         0
     }
     fn inode(&self) -> u64 {
         0
     }
+    /// A kernel-unique identifier for nodes that syscalls reach indirectly
+    /// rather than through path lookup (for example an epoll instance).
+    /// Ordinary files have no special identity and return `None`.
+    fn special_id(&self) -> Option<u64> {
+        None
+    }
     fn device(&self) -> u32 {
+        0
+    }
+    /// Filesystem magic reported by `fstatfs`, such as `SYSFS_MAGIC` for
+    /// `/sys`.  Zero means the mount does not have a distinct filesystem.
+    fn fs_type(&self) -> u64 {
         0
     }
     fn mtime(&self) -> Option<(i64, u32)> {
@@ -590,7 +631,7 @@ pub fn register_char_device_in_dir(
     let raw = Box::into_raw(Box::new(dev)) as *mut ();
     let res = unsafe { vfs_devfs_register_in_dir(dir, name, raw) };
     if res.is_err() {
-        // SAFETY: `raw` came from `Box::into_raw` of a `Box<Arc<dyn CharDevice>>`.
+        // safety: `raw` came from `Box::into_raw` of a `Box<Arc<dyn CharDevice>>`.
         unsafe {
             let _ = *Box::from_raw(raw as *mut Arc<dyn CharDevice>);
         }
@@ -604,7 +645,7 @@ pub fn register_char_device(name: &str, dev: Arc<dyn CharDevice>) -> DriverResul
     let raw = Box::into_raw(Box::new(dev)) as *mut ();
     let res = unsafe { vfs_devfs_register(name, raw) };
     if res.is_err() {
-        // SAFETY: `raw` came from `Box::into_raw` of a `Box<Arc<dyn CharDevice>>`.
+        // safety: `raw` came from `Box::into_raw` of a `Box<Arc<dyn CharDevice>>`.
         unsafe {
             let _ = *Box::from_raw(raw as *mut Arc<dyn CharDevice>);
         }
@@ -618,7 +659,7 @@ pub fn register_block_device(name: &str, dev: Arc<dyn BlockDevice>) -> DriverRes
     let raw = Box::into_raw(Box::new(dev)) as *mut ();
     let res = unsafe { vfs_devfs_register_block(name, raw) };
     if res.is_err() {
-        // SAFETY: `raw` came from `Box::into_raw` of a `Box<Arc<dyn BlockDevice>>`.
+        // safety: `raw` came from `Box::into_raw` of a `Box<Arc<dyn BlockDevice>>`.
         unsafe {
             let _ = *Box::from_raw(raw as *mut Arc<dyn BlockDevice>);
         }
@@ -648,7 +689,7 @@ pub fn register_net_device(name: &str, dev: Arc<dyn NetDevice>) -> DriverResult<
     let raw = Box::into_raw(Box::new(dev)) as *mut ();
     let res = unsafe { vfs_devfs_register_net(name, raw) };
     if res.is_err() {
-        // SAFETY: `raw` came from `Box::into_raw` of a `Box<Arc<dyn NetDevice>>`.
+        // safety: `raw` came from `Box::into_raw` of a `Box<Arc<dyn NetDevice>>`.
         unsafe {
             let _ = *Box::from_raw(raw as *mut Arc<dyn NetDevice>);
         }

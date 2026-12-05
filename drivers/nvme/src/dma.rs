@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! Page-aligned, physically-contiguous DMA buffers for NVMe transfers.
+//! page-aligned, physically-contiguous dma buffers for nvme transfers.
 
 
 use driver_common::{DriverError, DriverResult, alloc_dma_pages, free_dma_pages, phys_to_virt};
@@ -20,7 +20,7 @@ impl DmaBuf {
         }
         let phys = unsafe { alloc_dma_pages(pages) }.ok_or(DriverError::OutOfMemory)?;
         let virt = unsafe { phys_to_virt(phys) } as *mut u8;
-        // SAFETY: `[virt, virt + pages*0x1000)` is kernel-mapped physical-map
+        // safety: the physmap window covers the whole allocation.
         unsafe { core::ptr::write_bytes(virt, 0, pages * 0x1000) };
         Ok(Self { phys, len, pages })
     }
@@ -34,13 +34,13 @@ impl DmaBuf {
     }
 
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: the buffer is kernel-mapped and only dropped after the
+        // safety: the buffer is kernel-mapped and only dropped after the
         // transfer it backs has completed.
         unsafe { core::slice::from_raw_parts(self.ptr(), self.len) }
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: the buffer is kernel-mapped and uniquely borrowed here.
+        // safety: the buffer is kernel-mapped and uniquely borrowed here.
         unsafe { core::slice::from_raw_parts_mut(self.ptr(), self.len) }
     }
 }

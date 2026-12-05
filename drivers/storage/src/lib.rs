@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! Storage driver for Samsara - AHCI/SATA controller driver.
+//! storage driver for samsara — ahci/sata controller driver.
 
 #![no_std]
 #![allow(missing_docs)]
@@ -34,8 +34,8 @@ static AHCI_CONTROLLER: Mutex<Option<Arc<AhciController>>> = Mutex::new(None);
 
 pub fn init() {
     driver_common::kinfo!("storage: init() started");
-    // Find AHCI controllers via PCI
-    let controllers = unsafe { pci_find_class(0x0106) }; // AHCI class code
+    // ahci controllers, class 0x0106.
+    let controllers = unsafe { pci_find_class(0x0106) }; // ahci class code
     driver_common::kinfo!("storage: pci_find_class(0x0106) -> {} controller(s)", controllers.len());
     
     for pci_dev in controllers {
@@ -46,11 +46,9 @@ pub fn init() {
             pci_dev.class_code, pci_dev.subclass, pci_dev.prog_if,
             pci_dev.bar.get(5)
         );
-        // prog_if 0x01 is AHCI 1.0, 0x02 is "AHCI 1.1 and above" -- QEMU's
-        // ICH9 (8086:2922) reports 0x02, real 1.0-era controllers report
-        // 0x01. Anything else in this class is not AHCI and is skipped out
-        // loud, so a mismatch shows up in the boot log instead of a silent
-        // no-disk mount failure.
+        // prog_if 0x01 is ahci 1.0, 0x02 "ahci 1.1 and above" (qemu's ich9
+        // reports 0x02). anything else is logged and skipped rather than
+        // failing silently later at mount.
         if pci_dev.prog_if == 0x01 || pci_dev.prog_if == 0x02 { // AHCI
             match AhciController::new(pci_dev) {
                 Ok(controller) => {
@@ -58,7 +56,7 @@ pub fn init() {
                     let controller_arc = Arc::new(controller);
                     *AHCI_CONTROLLER.lock() = Some(controller_arc.clone());
 
-                    // Initialize ports and register block devices
+                    // init ports and register the block devices
                     if let Err(e) = register_ports(&controller_arc) {
                         driver_common::kerror!("storage: register_ports failed: {:?}", e);
                         driver_common::kerror!("ahci: failed to register ports: {:?}", e);
@@ -119,20 +117,19 @@ impl SataDisk {
     pub fn new(port: Arc<Mutex<SataPort>>) -> DriverResult<Self> {
         let mut port_guard = port.lock();
         
-        // Identify the device
         let identify = port_guard.identify()?;
         
-        // `model`/`serial` live in a `#[repr(packed)]` struct; copy them out
-        // before taking references.
+        // model/serial sit in a repr(packed) struct; copy them out before
+        // taking references.
         let model_raw = identify.model;
         let serial_raw = identify.serial;
         let capacity = identify.max_48bit_lba;
-        let block_size = 512; // Default, can be 4096 for advanced format
+        let block_size = 512; // default; 4096 for advanced format
         
         let model = String::from_utf8_lossy(&model_raw).trim_end().to_string();
         let serial = String::from_utf8_lossy(&serial_raw).trim_end().to_string();
 
-        // Drop the port guard before moving `port` into `Self`.
+        // drop the port guard before moving `port` into `self`.
         drop(port_guard);
 
         Ok(Self {

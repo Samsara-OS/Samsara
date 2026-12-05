@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! NVMe submission/completion queue pair.
+//! nvme submission/completion queue pair.
 
 #![allow(missing_docs)]
 
@@ -21,7 +21,7 @@ pub const COMPLETION_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct Completion {
     pub result: u32,
     pub sq_id: u16,
-    /// Submission queue head pointer: how many SQ entries the controller has
+    /// sq head pointer: how many sq entries the controller has consumed.
     pub sq_head: u16,
     pub cid: u16,
     pub status: u16,
@@ -38,7 +38,7 @@ pub struct SqEntry {
 }
 
 impl SqEntry {
-    /// A fresh zeroed entry. Zeroing matters: fields a command does not set
+    /// fresh zeroed entry; zeroing matters, unset fields must stay zero.
     #[must_use]
     pub fn new() -> Self {
         SqEntry {
@@ -86,9 +86,9 @@ pub struct CreateCqCommand {
 impl Command for CreateCqCommand {
     fn fill(&self, entry: &mut SqEntry) {
         entry.cdw0(spec::ADMIN_CREATE_CQ, 0);
-        // CDW10: QID bits 0..15, QSIZE (entries - 1) bits 16..31.
+        // cdw10: qid bits 0..15, qsize (entries - 1) bits 16..31.
         entry.u32_at(0x28, (self.qid as u32) | (((self.depth as u32) - 1) << 16));
-        // CDW11: PC (physically contiguous) bit 0, IEN (interrupts enabled)
+        // cdw11: pc (physically contiguous) bit 0, ien bit 1.
         entry.u32_at(0x2c, (1 << 0) | (1 << 1));
         entry.u64_at(0x18, self.cq_addr); // DPTR0
     }
@@ -104,9 +104,9 @@ pub struct CreateSqCommand {
 impl Command for CreateSqCommand {
     fn fill(&self, entry: &mut SqEntry) {
         entry.cdw0(spec::ADMIN_CREATE_SQ, 0);
-        // CDW10: QID bits 0..15, QSIZE (entries - 1) bits 16..31.
+        // cdw10: qid bits 0..15, qsize (entries - 1) bits 16..31.
         entry.u32_at(0x28, (self.qid as u32) | (((self.depth as u32) - 1) << 16));
-        // CDW11: PC bit 0, QPRIO bits 1..2 (0 = urgent), CQID bits 16..31.
+        // cdw11: pc bit 0, qprio bits 1..2 (0 = urgent), cqid bits 16..31.
         entry.u32_at(0x2c, (1 << 0) | ((self.cqid as u32) << 16));
         entry.u64_at(0x18, self.sq_addr); // DPTR0
     }
@@ -123,7 +123,7 @@ impl Command for IdentifyCommand {
         entry.cdw0(spec::ADMIN_IDENTIFY, 0);
         entry.u32_at(0x04, self.nsid); // NSID
         entry.u64_at(0x18, self.buffer); // DPTR0
-        // CDW10: CNS bits 0..7.
+        // cdw10: cns bits 0..7.
         entry.u32_at(0x28, self.cns as u32);
     }
 }
@@ -148,15 +148,15 @@ impl Command for ReadWriteCommand {
         entry.u32_at(0x04, self.nsid); // NSID
         entry.u64_at(0x18, self.prp1); // DPTR0
         entry.u64_at(0x20, self.prp2); // DPTR1
-        // CDW10/CDW11: SLBA, full 64-bit span.
+        // cdw10/cdw11: slba, full 64-bit span.
         entry.u32_at(0x28, self.start_lba as u32);
         entry.u32_at(0x2c, (self.start_lba >> 32) as u32);
-        // CDW12: NLB (blocks - 1) in bits 0..15. FUA/LR/PRINFO all zero.
+        // cdw12: nlb (blocks - 1) in bits 0..15; fua/lr/prinfo all zero.
         entry.u32_at(0x30, (self.num_lbas as u16).wrapping_sub(1) as u32);
     }
 }
 
-/// Flush cached writes to non-volatile media (opcode 0x00), optionally
+/// flush cached writes to media (opcode 0x00).
 pub struct FlushCommand {
     pub nsid: u32,
 }
@@ -178,25 +178,25 @@ fn le32(bytes: &[u8], offset: usize) -> u32 {
     ])
 }
 
-/// Volatile 32-bit MMIO read from the physical-map window.
+/// volatile 32-bit mmio read from the physmap window.
 #[inline]
 pub(crate) fn mmio_read32(virt: u64, offset: usize) -> u32 {
     unsafe { core::ptr::read_volatile((virt + offset as u64) as *const u32) }
 }
 
-/// Volatile 32-bit MMIO write to the physical-map window.
+/// volatile 32-bit mmio write to the physmap window.
 #[inline]
 pub(crate) fn mmio_write32(virt: u64, offset: usize, value: u32) {
     unsafe { core::ptr::write_volatile((virt + offset as u64) as *mut u32, value) }
 }
 
-/// Volatile 64-bit MMIO read from the physical-map window (for CAP/ASQ/ACQ).
+/// volatile 64-bit mmio read (cap/asq/acq).
 #[inline]
 pub(crate) fn mmio_read64(virt: u64, offset: usize) -> u64 {
     unsafe { core::ptr::read_volatile((virt + offset as u64) as *const u64) }
 }
 
-/// Volatile 64-bit MMIO write to the physical-map window.
+/// volatile 64-bit mmio write to the physmap window.
 #[inline]
 pub(crate) fn mmio_write64(virt: u64, offset: usize, value: u64) {
     unsafe { core::ptr::write_volatile((virt + offset as u64) as *mut u64, value) }
@@ -207,7 +207,7 @@ fn deadline_from(secs: u64) -> u64 {
     millis().saturating_add(secs.saturating_mul(1000))
 }
 
-/// One submission/completion queue pair, used strictly blocking: never more
+/// one sq/cq pair, strictly blocking: one outstanding command at a time.
 pub struct Queue {
     depth: usize,
     #[allow(dead_code)]
@@ -231,8 +231,8 @@ impl Queue {
         let sq = DmaBuf::new(depth * spec::SQ_ENTRY_SIZE)?;
         let cq = DmaBuf::new(depth * spec::CQ_ENTRY_SIZE)?;
 
-        // Doorbells live past the register block, two per queue id, spaced by
-        // the controller's stride.
+        // doorbells live past the register block, two per queue id, spaced
+        // by the controller's stride.
         let doorbells = regs + (spec::DOORBELL_OFFSET + queue_id * 2 * doorbell_stride) as u64;
 
         Ok(Queue {
@@ -264,8 +264,8 @@ impl Queue {
         command.fill(&mut entry);
 
         let tail_off = self.sq_tail * spec::SQ_ENTRY_SIZE;
-        // SAFETY: the SQ DmaBuf holds `depth * SQ_ENTRY_SIZE` bytes and tail
-        // is always in `[0, depth)`, so the 64-byte copy stays inside it.
+        // safety: the sq dmabuf holds `depth * SQ_ENTRY_SIZE` bytes and tail
+        // is always in [0, depth), so the 64-byte copy stays inside it.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 entry.bytes.as_ptr(),
@@ -283,9 +283,9 @@ impl Queue {
     pub fn next_completion(&mut self) -> DriverResult<Completion> {
         let deadline = deadline_from(COMPLETION_TIMEOUT.as_secs());
 
-        // The phase tag in DW3 is the only field whose value is meaningful
+        // only the phase tag in dw3 is meaningful until the entry is ours.
         loop {
-            // SAFETY: head is in [0, depth) and the CQ DmaBuf holds
+            // safety: head is in [0, depth) and the cq dmabuf holds
             // `depth * CQ_ENTRY_SIZE` bytes.
             let dw3_bytes: &[u8; 4] = unsafe {
                 &*(

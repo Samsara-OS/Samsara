@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! ATA/ATAPI command definitions and structures.
+//! ata/atapi command definitions and structures.
 
 #![no_std]
 #![allow(missing_docs)]
@@ -176,18 +176,18 @@ pub mod device_control {
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 pub struct PrdtEntry {
-    pub dba: u32,       // Data Base Address
-    pub dbau: u32,      // Data Base Address Upper
-    pub rsv: u32,       // Reserved
-    pub dbc: u32,       // Data Byte Count (bit 31 = interrupt on completion)
+    pub dba: u32,       // data base address
+    pub dbau: u32,      // data base address upper
+    pub rsv: u32,       // reserved
+    pub dbc: u32,       // data byte count (bit 31 = interrupt on completion)
 }
 
 impl PrdtEntry {
     pub fn new(phys_addr: u64, byte_count: u32, ioc: bool) -> Self {
-        // DBC is zero-based: the field holds byte_count - 1 (QEMU's
-        // ahci_populate_sglist does the same +1). Storing the raw byte
-        // count made every sglist one byte larger than the transfer,
-        // which the emulated drive rejects with a task-file error.
+        // dbc is zero-based: the field holds byte_count - 1 (qemu's
+        // ahci_populate_sglist does the same +1). the raw byte count made
+        // every sglist one byte larger than the transfer, which the
+        // emulated drive rejects with a task-file error.
         let mut dbc = (byte_count - 1) & 0x3FFFFF;
         if ioc {
             dbc |= 1 << 31;
@@ -203,33 +203,33 @@ impl PrdtEntry {
 
 #[repr(C)]
 pub struct CommandTable {
-    pub cfis: [u8; 64],       // Command FIS
-    pub acmd: [u8; 16],       // ATAPI Command
-    pub rsv: [u8; 48],        // Reserved
-    pub prdt: [PrdtEntry; 64], // PRDT Entries (max 64)
+    pub cfis: [u8; 64],       // command fis
+    pub acmd: [u8; 16],       // atapi command
+    pub rsv: [u8; 48],        // reserved
+    pub prdt: [PrdtEntry; 64], // prdt entries (max 64)
 }
 
 pub fn build_read_dma_ext_fis(lba: u64, sector_count: u16) -> [u8; 64] {
     let mut fis = [0u8; 64];
-    fis[0] = 0x27; // FIS_TYPE_REG_H2D
-    fis[1] = 1 << 7; // C=1 (Command)
+    fis[0] = 0x27; // fis type reg h2d
+    fis[1] = 1 << 7; // c=1 (command)
     fis[2] = commands::READ_DMA_EXT;
-    fis[3] = 0; // Features
+    fis[3] = 0; // features
 
-    // Register FIS layout for LBA48: bytes 4..6 hold LBA bits 0..23,
-    // byte 7 is the device register (LBA bit 0x40, bit 6), bytes 8..10
-    // hold LBA bits 24..47 in the exponent registers, byte 11 the
-    // feature exponent, bytes 12..13 the sector count (low, exp).
+    // lba48 register fis: bytes 4..6 hold lba bits 0..23, byte 7 is the
+    // device register (lba bit 0x40, bit 6), bytes 8..10 hold lba bits
+    // 24..47 in the exponent registers, byte 11 the feature exponent,
+    // bytes 12..13 the sector count (low, exp).
     fis[4] = (lba >> 0) as u8;
     fis[5] = (lba >> 8) as u8;
     fis[6] = (lba >> 16) as u8;
-    fis[7] = 0x40; // Device: LBA addressing, master
+    fis[7] = 0x40; // device: lba addressing, master
     fis[8] = (lba >> 24) as u8;
     fis[9] = (lba >> 32) as u8;
     fis[10] = (lba >> 40) as u8;
-    fis[11] = 0; // Features exp
+    fis[11] = 0; // features exp
 
-    // Sector count
+    // sector count
     fis[12] = sector_count as u8;
     fis[13] = (sector_count >> 8) as u8;
 
@@ -238,25 +238,25 @@ pub fn build_read_dma_ext_fis(lba: u64, sector_count: u16) -> [u8; 64] {
 
 pub fn build_write_dma_ext_fis(lba: u64, sector_count: u16, fua: bool) -> [u8; 64] {
     let mut fis = [0u8; 64];
-    fis[0] = 0x27; // FIS_TYPE_REG_H2D
-    fis[1] = 1 << 7; // C=1 (Command)
+    fis[0] = 0x27; // fis type reg h2d
+    fis[1] = 1 << 7; // c=1 (command)
     fis[2] = if fua { commands::WRITE_DMA_FUA_EXT } else { commands::WRITE_DMA_EXT };
-    fis[3] = 0; // Features
+    fis[3] = 0; // features
     
-    // Register FIS layout for LBA48: bytes 4..6 hold LBA bits 0..23,
-    // byte 7 is the device register (LBA bit 0x40), bytes 8..10 hold
-    // LBA bits 24..47 in the exponent registers, byte 11 the feature
-    // exponent, bytes 12..13 the sector count (low, exp).
+    // lba48 register fis: bytes 4..6 hold lba bits 0..23, byte 7 is the
+    // device register (lba bit 0x40), bytes 8..10 hold lba bits 24..47
+    // in the exponent registers, byte 11 the feature exponent,
+    // bytes 12..13 the sector count (low, exp).
     fis[4] = (lba >> 0) as u8;
     fis[5] = (lba >> 8) as u8;
     fis[6] = (lba >> 16) as u8;
-    fis[7] = 0x40; // Device: LBA addressing, master
+    fis[7] = 0x40; // device: lba addressing, master
     fis[8] = (lba >> 24) as u8;
     fis[9] = (lba >> 32) as u8;
     fis[10] = (lba >> 40) as u8;
-    fis[11] = 0; // Features exp
+    fis[11] = 0; // features exp
 
-    // Sector count
+    // sector count
     fis[12] = sector_count as u8;
     fis[13] = (sector_count >> 8) as u8;
 
@@ -265,30 +265,30 @@ pub fn build_write_dma_ext_fis(lba: u64, sector_count: u16, fua: bool) -> [u8; 6
 
 pub fn build_flush_cache_ext_fis() -> [u8; 64] {
     let mut fis = [0u8; 64];
-    fis[0] = 0x27; // FIS_TYPE_REG_H2D
-    fis[1] = 1 << 7; // C=1 (Command)
+    fis[0] = 0x27; // fis type reg h2d
+    fis[1] = 1 << 7; // c=1 (command)
     fis[2] = commands::FLUSH_CACHE_EXT;
-    fis[10] = 0x40; // Device register (LBA mode)
+    fis[10] = 0x40; // device register (lba mode)
     fis
 }
 
 pub fn build_identify_fis() -> [u8; 64] {
     let mut fis = [0u8; 64];
-    fis[0] = 0x27; // FIS_TYPE_REG_H2D
-    fis[1] = 1 << 7; // C=1 (Command)
+    fis[0] = 0x27; // fis type reg h2d
+    fis[1] = 1 << 7; // c=1 (command)
     fis[2] = commands::IDENTIFY_DEVICE;
-    fis[10] = 0xA0; // Device register (LBA mode, DEV=0)
+    fis[10] = 0xA0; // device register (lba mode, dev=0)
     fis
 }
 
 pub fn build_set_features_fis(feature: u8, count: u16) -> [u8; 64] {
     let mut fis = [0u8; 64];
-    fis[0] = 0x27; // FIS_TYPE_REG_H2D
-    fis[1] = 1 << 7; // C=1 (Command)
+    fis[0] = 0x27; // fis type reg h2d
+    fis[1] = 1 << 7; // c=1 (command)
     fis[2] = commands::SET_FEATURES;
-    fis[3] = feature; // Features
+    fis[3] = feature; // features
     fis[12] = count as u8;
     fis[13] = (count >> 8) as u8;
-    fis[10] = 0x40; // Device register (LBA mode)
+    fis[10] = 0x40; // device register (lba mode)
     fis
 }

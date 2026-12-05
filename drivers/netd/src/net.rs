@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! Virtio-net network device driver.
+//! virtio-net device driver.
 
 #![allow(missing_docs)]
 
@@ -80,11 +80,11 @@ impl NetDeviceInner {
             1500
         };
 
-        // Queue 0 receives, queue 1 transmits.
+        // queue 0 receives, queue 1 transmits.
         let recv_queue = virtio.setup_queue(0)?;
         let send_queue = virtio.setup_queue(1)?;
 
-        // Pre-populate the RX queue with one page per descriptor.
+        // pre-populate the rx queue with one page per descriptor.
         let qs = recv_queue.lock().queue_size() as usize;
         let mut rx_buffers: Vec<RxBuf> = Vec::with_capacity(qs);
         {
@@ -92,17 +92,17 @@ impl NetDeviceInner {
             for _ in 0..qs {
                 let phys = unsafe { alloc_dma_pages(1) }.ok_or(DriverError::OutOfMemory)?;
                 let virt = unsafe { phys_to_virt(phys) } as *mut u8;
-                // Zero the buffer so the header starts clean.
+                // zero the buffer so the header starts clean.
                 unsafe { core::ptr::write_bytes(virt, 0, 4096) };
                 rxq.add_buffer(&[(phys, 4096, true)])?;
                 rx_buffers.push(RxBuf { phys, pages: 1 });
             }
         }
 
-        // DRIVER_OK only after queues are configured and buffers submitted.
+        // driver_ok only after queues are configured and buffers queued.
         virtio.mark_ready();
 
-        // Kick the receive queue so the device starts filling buffers.
+        // kick the receive queue so the device starts filling buffers.
         virtio.notify_queue(&recv_queue.lock());
 
         Ok(Self {            virtio: Mutex::new(virtio),
@@ -128,10 +128,10 @@ impl NetDeviceInner {
 
     pub fn run_selftest(&self) -> (bool, bool) {
         static ARP_REQUEST: [u8; 42] = [
-            // Ethernet: broadcast dst, our MAC src, ARP ethertype.
+            // ethernet: broadcast dst, our mac src, arp ethertype.
             0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x52, 0x54, 0x00, 0x12, 0x34,
             0x56, 0x08, 0x06,
-            // ARP: ethernet/IP, request, our MAC 10.0.2.15 -> 10.0.2.2.
+            // arp: ethernet/ip, request, our mac 10.0.2.15 -> 10.0.2.2.
             0x00, 0x01, 0x08, 0x00, 0x06, 0x04, 0x00, 0x01, 0x52, 0x54, 0x00,
             0x12, 0x34, 0x56, 10, 0, 2, 15, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 10, 0, 2, 2,
@@ -141,7 +141,7 @@ impl NetDeviceInner {
         let mut rx_done = false;
 
         if self.transmit(&ARP_REQUEST).is_ok() {
-            // Wait for the TX completion, bounded.
+            // wait for tx completion, bounded.
             let mut spins = 0;
             while spins < 5_000_000 {
                 let mut queue = self.send_queue.lock();
@@ -157,7 +157,7 @@ impl NetDeviceInner {
         }
 
         if tx_done {
-            // Wait for an ARP reply on the RX ring, bounded.
+            // wait for an arp reply on the rx ring, bounded.
             let mut spins = 0;
             let mut buf = [0u8; 1514];
             while spins < 5_000_000 {
@@ -183,7 +183,7 @@ impl NetDevice for NetDeviceInner {
             return Err(DriverError::InvalidArgument);
         }
 
-        // One page is enough for header + max frame.
+        // one page is enough for header + max frame.
         let phys = unsafe { alloc_dma_pages(1) }.ok_or(DriverError::OutOfMemory)?;
         let virt = unsafe { phys_to_virt(phys) } as *mut u8;
         unsafe {
@@ -219,7 +219,7 @@ impl NetDevice for NetDeviceInner {
         let slot = used.chain.head() as usize;
         let rx_buf = self.rx_buffers.get(slot).ok_or(DriverError::IoError)?;
 
-        // The first VIRTIO_NET_HDR_LEN bytes are the virtio-net header.
+        // the first virtio_net_hdr_len bytes are the virtio-net header.
         let total = (used.len as usize).min(4096);
         let payload_len = total.saturating_sub(VIRTIO_NET_HDR_LEN);
         let n = payload_len.min(buf.len());
@@ -231,7 +231,7 @@ impl NetDevice for NetDeviceInner {
             );
         }
 
-        // Re-add the same physical buffer so the queue stays full.
+        // re-add the same physical buffer so the queue stays full.
         let mut queue = self.recv_queue.lock();
         queue.release_used_chain(used.chain);
         queue.add_buffer(&[(rx_buf.phys, 4096, true)])?;

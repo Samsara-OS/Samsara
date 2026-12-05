@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! ext2 filesystem for Samsara.
+//! ext2 filesystem for samsara.
 
 #![no_std]
 #![allow(missing_docs)]
@@ -43,8 +43,7 @@ pub fn mount_first(
                 kinfo!("ext2: mounted {} at {}", name, path);
                 return Ok(());
             }
-            // Signature mismatch is the normal answer for a device that is
-            // not ext2; keep walking the list without the noise.
+            // signature mismatch is the normal answer for a non-ext2 device; move on.
             Err(FsError::NotFound) => continue,
             Err(e) => {
                 kerror!("ext2: {} refused as an ext2 mount: {:?}", name, e);

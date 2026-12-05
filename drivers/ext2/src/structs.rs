@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! On-disk ext2 data structures: superblock, block group descriptors, inodes
+//! on-disk ext2 structures: superblock, group descriptors, inodes, dirents.
 
 #![allow(missing_docs)]
 
@@ -24,17 +24,13 @@ pub const EXT2_FT_FIFO: u8 = 5;
 pub const EXT2_FT_SOCK: u8 = 6;
 pub const EXT2_FT_SYMLINK: u8 = 7;
 
-// ---- feature masks ---------------------------------------------------------
-
 pub const EXT2_SUPPORTED_INCOMPAT: u32 = 0x0002;
 pub const EXT2_FEATURE_INCOMPAT_FILETYPE: u32 = 0x0002;
 
-/// Read-only-required features this driver tolerates: sparse superblocks and
+/// ro-compat features tolerated: sparse superblocks + large files.
 pub const EXT2_SUPPORTED_RO_COMPAT: u32 = 0x0001 | 0x0002;
 pub const EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER: u32 = 0x0001;
 pub const EXT2_FEATURE_RO_COMPAT_LARGE_FILE: u32 = 0x0002;
-
-// ---- mode constants --------------------------------------------------------
 
 pub const S_IFMT: u16 = 0xF000;
 pub const S_IFSOCK: u16 = 0xC000;
@@ -73,7 +69,7 @@ pub struct Ext2SuperBlock {
     pub s_rev_level: u32,
     pub s_def_resuid: u16,
     pub s_def_resgid: u16,
-    // Revision 1 extended fields.
+    // revision 1 extended fields.
     pub s_first_ino: u32,
     pub s_inode_size: u16,
     pub s_block_group_nr: u16,
@@ -84,7 +80,7 @@ pub struct Ext2SuperBlock {
     pub s_volume_name: [u8; 16],
     pub s_last_mounted: [u8; 64],
     pub s_algo_bitmap: u32,
-    // Padding: the field block ends within the 1024-byte structure.
+    // padding: the struct must span the full 1024 bytes.
     pub _padding: [u8; 820 - 204],
 }
 
