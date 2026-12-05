@@ -10,6 +10,11 @@ pub const SNDCTL_DSP_GETBLKSIZE: u32 = 0x5004;
 pub const SNDCTL_DSP_SETFMT: u32 = 0x5005;
 pub const SNDCTL_DSP_CHANNELS: u32 = 0x5006;
 pub const SNDCTL_DSP_GETOSPACE: u32 = 0x5012;
+pub const SNDCTL_DSP_SETTRIGGER: u32 = 0x5010;
+pub const SNDCTL_DSP_GETFMTS: u32 = 0x500b;
+pub const SNDCTL_DSP_GETISPACE: u32 = 0x500d;
+pub const SNDCTL_DSP_GETERROR: u32 = 0x500e;
+pub const SNDCTL_DSP_NONBLOCK: u32 = 0x500f;
 
 #[derive(Clone, Copy)]
 pub struct Format {
@@ -59,12 +64,27 @@ pub fn handle_ioctl(cmd: u32, data: &mut [u8], fmt: &mut Format) -> Result<(), (
         }
         SNDCTL_DSP_SETFMT => {
             let v = word(data);
-            if v != 8 && v != 16 { return Err(()); }
-            fmt.bits = v;
+            fmt.bits = match v {
+                0x08 => 8,
+                0x10 => 16,
+                0x1000 => 32,
+                0x4000 => 32,
+                _ => return Err(()),
+            };
             set(data, v);
         }
         SNDCTL_DSP_GETBLKSIZE => set(data, 4096),
-        SNDCTL_DSP_GETOSPACE => set(data, 4096),
+        SNDCTL_DSP_GETOSPACE => {
+            if data.len() < 16 { return Err(()); }
+            set(data, 8);         // fragments
+            set(&mut data[4..], 8);  // fragstotal
+            set(&mut data[8..], 512); // fragsize
+            set(&mut data[12..], 4096); // bytes
+        }
+        SNDCTL_DSP_SETTRIGGER => set(data, 2),
+        SNDCTL_DSP_GETISPACE | SNDCTL_DSP_GETERROR | SNDCTL_DSP_NONBLOCK => set(data, 2),
+        SNDCTL_DSP_GETFMTS => set(data, 0x10), // AFMT_S16_LE
+        0x5017 => set(data, 2),
         _ => return Err(()),
     }
     Ok(())
@@ -119,12 +139,12 @@ pub unsafe fn pci_write32(bus: u8, dev: u8, func: u8, offset: u8, value: u32) {
 }
 
 #[inline(always)]
-unsafe fn outl(port: u16, value: u32) {
+pub unsafe fn outl(port: u16, value: u32) {
     core::arch::asm!("out dx, eax", in("dx") port, in("eax") value, options(nostack, preserves_flags));
 }
 
 #[inline(always)]
-unsafe fn inl(port: u16) -> u32 {
+pub unsafe fn inl(port: u16) -> u32 {
     let v: u32;
     core::arch::asm!("in eax, dx", in("dx") port, out("eax") v, options(nostack, preserves_flags));
     v
