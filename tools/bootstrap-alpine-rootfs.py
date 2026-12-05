@@ -410,8 +410,7 @@ def configure_shell():
         "alias vdir='vdir --color=auto'\n"
         "alias grep='grep --color=auto'\n"
         "alias egrep='egrep --color=auto'\n"
-        "alias fgrep='fgrep --color=auto'\n"
-        "alias diff='diff --color=auto'\n",
+        "alias fgrep='fgrep --color=auto'\n",
         encoding="utf-8",
     )
     profile.chmod(0o644)
