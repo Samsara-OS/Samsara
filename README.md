@@ -95,6 +95,8 @@ through `seatd`/libseat, with no D-Bus and no logind. Wayland clients share
 buffers through `memfd` and `wl_shm`, both implemented in the kernel.
 `weston-terminal` and the processes it starts run on top of that.
 
+<img src="screenshots/screenshot4.png" width="600" height="500" alt="Samsara Weston">
+
 ---
 
 ## Networking
@@ -107,38 +109,15 @@ core builds the `/sys` tree udev reads.
 
 ---
 
-## Kernel subsystems
-
-Beyond the drivers, the tree has the pieces a Linux-shaped userspace needs to
-get to a prompt:
-
-- `epoll`: readiness objects behind `epoll_create`/`epoll_ctl`/`epoll_wait`
-- `signalfd`, `timerfd` and process interval timers (`setitimer`/`alarm`)
-- `memfd`: sealable anonymous files, the backing store for `wl_shm`
-- `sysfs`: the `/sys` kobject tree libudev scans
-- Linux virtual terminals (`vt`)
-- an in-tree package manager, `npkg`, which reads `.npkg` archives (ustar plus a
-  manifest) and checks every payload with SHA-256
-
----
-
 ## Building and running
 
-| Target | What it does |
-| --- | --- |
-| `make` | Kernel, in-tree userspace, ISO and ext2 image |
-| `make kernel` | Kernel only |
-| `make iso` | Bootable GRUB ISO (`samsara.iso`) |
-| `make base-system` | `samsara-base.iso`: OpenRC, Bash, kmscon, coreutils and nano |
-| `make karma-system` | `samsara-karma.iso`: the full bootstrap set, Weston included |
-| `make run` | Boot the ISO in QEMU, serial on stdio |
-| `make debug` | QEMU with a GDB stub on `:1234` |
-| `make drm-test-iso` | Image that runs the libdrm/KMS and `memfd`/`wl_shm` probes before kmscon takes DRM master |
-| `make weston-test-iso` | Image that starts Weston and `weston-terminal` instead of kmscon |
+> WARNING !
+> Samsara is still under heavy development. It's considered still unstable and has a lot of issues to be fixed. Don't try to daily drive it. At least not yet :P.
 
-The two bring-up images check themselves. They run to the end on the serial
-console and print a `PASS` line, so they work well for headless QEMU runs.
+Two main commands to build which you will need:
 
+"make karma-system" which builds an entire consumer ready distro 
+"make base-system" fetched the absolute bare required packages for a distro experience
 ---
 
 ## FAQ
