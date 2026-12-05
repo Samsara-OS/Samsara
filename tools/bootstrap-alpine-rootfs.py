@@ -25,14 +25,14 @@ def die(message):
     raise SystemExit(1)
 
 
-def read_packages():
+def read_packages(path):
     packages = [
         line.strip()
-        for line in PACKAGES.read_text(encoding="utf-8").splitlines()
+        for line in path.read_text(encoding="utf-8").splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     ]
     if not packages or any(not re.fullmatch(r"[A-Za-z0-9+_.-]+", p) for p in packages):
-        die(f"{PACKAGES} contains no packages or an invalid package name")
+        die(f"{path} contains no packages or an invalid package name")
     return packages
 
 
@@ -454,15 +454,23 @@ def install_fastfetch_config():
 
 
 def main():
+    global STAGE
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", default="alpine:edge")
+    parser.add_argument("--packages", default=str(PACKAGES),
+                        help="package list to install (default: the full set)")
+    parser.add_argument("--stage", default=str(STAGE),
+                        help="rootfs staging directory (default: target/alpine-rootfs)")
     args = parser.parse_args()
+
+    STAGE = Path(args.stage).resolve()
 
     podman = shutil.which("podman")
     if podman is None:
         die("podman is required to run Alpine APK in a clean Alpine userspace")
 
-    packages = read_packages()
+    packages = read_packages(Path(args.packages))
     STAGE.parent.mkdir(parents=True, exist_ok=True)
     if STAGE.exists():
         shutil.rmtree(STAGE)

@@ -1,6 +1,6 @@
 # Build outputs.
 /target
-/isodir
+/isodir*
 /build
 *.iso
 *.o

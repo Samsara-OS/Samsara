@@ -17,5 +17,6 @@ weston-backend-drm
 weston-shell-desktop
 coreutils
 bash
+nano
 weston-terminal
 fastfetch

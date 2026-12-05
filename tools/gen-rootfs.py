@@ -3,6 +3,7 @@
 # Copyright (C) 2026 Harsh Nikarsa
 """Pack the Alpine package root and in-tree boot programs into a ustar image."""
 
+import argparse
 import io
 import os
 import sys
@@ -136,6 +137,21 @@ def add_busybox_applets(entries):
 
 
 def main():
+    global ALPINE_ROOT, OUT, MANIFEST
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--alpine-root", default=str(ALPINE_ROOT),
+                        help="packaged root to pack (default: target/alpine-rootfs)")
+    parser.add_argument("--output", default=str(OUT),
+                        help="tar image to write (default: target/rootfs.tar)")
+    parser.add_argument("--manifest", default=str(MANIFEST),
+                        help="manifest to write (default: target/rootfs-manifest.txt)")
+    args = parser.parse_args()
+
+    ALPINE_ROOT = Path(args.alpine_root).resolve()
+    OUT = Path(args.output).resolve()
+    MANIFEST = Path(args.manifest).resolve()
+
     TARGET.mkdir(parents=True, exist_ok=True)
     entries = {}
     collect_alpine(entries)
