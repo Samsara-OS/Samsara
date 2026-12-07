@@ -4255,6 +4255,9 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
             Ok(v) => v,
             Err(e) => return e,
         };
+        // inet sockets never carry descriptors; still report an empty
+        // control message rather than leaving the caller's capacity there.
+        set_msg_controllen(msg, 0);
         let nonblock = crate::vfs::fdtab::fd_nonblock(task, fd as usize).unwrap_or(false);
         let n = match crate::inet::recv_iov(id, &iov, nonblock) {
             Ok(n) => n,
@@ -4282,6 +4285,12 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
     if hdr.msg_iovlen < 0 {
         return errno::EINVAL;
     }
+    // recvmsg's control buffer is an out-parameter.  Clear the reported
+    // length up front so a read that carries no descriptors reports an
+    // empty control message; otherwise the caller keeps its requested
+    // capacity and parses uninitialized control-buffer bytes as a cmsghdr
+    // (libwayland walks the bogus `cmsg_len` and closes garbage fds).
+    set_msg_controllen(msg, 0);
     // peer name written back before the data, so a caller has it even at EOF.
     if hdr.msg_name != 0 {
         if let Ok(peer) = crate::socket::peername(&core) {
@@ -4362,17 +4371,18 @@ fn deliver_scm_rights(
     for node in fds {
         let fd = crate::vfs::fdtab::install_full_cloexec(
             task,
-            node,
+            node.clone(),
             crate::vfs::O_RDWR,
             0,
             cloexec,
         );
+        // The installed descriptor holds its own reference; the socket queue
+        // kept one more while the set was in flight, so release that now.
+        node.on_close();
         numbers.push(fd as i32);
     }
     if let Some(written) = write_scm_rights(hdr.msg_control, hdr.msg_controllen, &numbers) {
-        if let Some(bytes) = unsafe { user_bytes(msg + msghdr::MSG_CONTROLLEN, 8) } {
-            bytes.copy_from_slice(&written.to_le_bytes());
-        }
+        set_msg_controllen(msg, written);
     } else {
         // the caller has no room to report them, so linux closes them and
         // flags the truncation.
@@ -4383,6 +4393,13 @@ fn deliver_scm_rights(
             let flags_out = hdr.msg_flags | MSG_CTRUNC;
             bytes.copy_from_slice(&flags_out.to_le_bytes());
         }
+    }
+}
+
+/// write the control-message length `recvmsg` reports back to the caller.
+fn set_msg_controllen(msg: u64, written: u64) {
+    if let Some(bytes) = unsafe { user_bytes(msg + msghdr::MSG_CONTROLLEN, 8) } {
+        bytes.copy_from_slice(&written.to_le_bytes());
     }
 }
 

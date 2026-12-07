@@ -106,6 +106,17 @@ struct Ancillary {
     fds: Vec<VnodeRef>,
 }
 
+impl Drop for Ancillary {
+    fn drop(&mut self) {
+        // a set that never reaches a reader (the socket died, a plain recv
+        // discarded it, or the control buffer had no room) still has to
+        // release the reference `attach` took for each descriptor.
+        for node in &self.fds {
+            node.on_close();
+        }
+    }
+}
+
 /// bytes travelling one way between two connected endpoints.
 struct Direction {
     /// ring storage; only `[head, head + len)` holds live bytes.
@@ -184,6 +195,14 @@ impl Direction {
 
     /// attach `fds` to the next byte this direction sends.
     fn attach(&mut self, fds: Vec<VnodeRef>) {
+        // A descriptor queued on a socket is still open: it must keep its
+        // vnode's backing resources alive even after the sender closes its
+        // own descriptor.  Without this, a memfd whose region is freed on
+        // `close` reaches the reader as an empty file (the Wayland keymap
+        // handoff is exactly this shape).
+        for node in &fds {
+            node.on_open();
+        }
         self.ancillary.push_back(Ancillary {
             at: self.read_offset + self.len as u64,
             fds,
@@ -204,15 +223,20 @@ impl Direction {
             if front.at >= self.read_offset {
                 break;
             }
-            let a = match self.ancillary.pop_front() {
+            let mut a = match self.ancillary.pop_front() {
                 Some(a) => a,
                 None => break,
             };
             if !want_control {
+                // a plain recv cannot report them, so linux closes the set;
+                // dropping `a` releases the reference `attach` took.
                 continue;
             }
             let room = max_fds.saturating_sub(out.len());
-            out.extend(a.fds.into_iter().take(room));
+            let take = room.min(a.fds.len());
+            // Hand the first `take` descriptors to the reader; anything left
+            // over stays in `a` and is released by its Drop.
+            out.extend(a.fds.drain(..take));
         }
         out
     }
