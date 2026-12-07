@@ -617,6 +617,11 @@ pub fn spawn_user_ep(
     };
     let ep_id = task.endpoint;
     s.tasks.insert(id, task);
+    // a spawned process owns a fresh image; its break starts where the
+    // loader left it.  a spawned thread passes 0 and shares the parent's.
+    if brk_start != 0 {
+        init_brk(as_root, brk_start);
+    }
     let lvl = 0;
     s.queues[lvl].push(id);
     record_push(b'u', this_cpu(), id, State::Blocked);
@@ -643,11 +648,45 @@ pub fn current_uses_linux_abi() -> bool {
         .is_some_and(|task| task.linux_abi)
 }
 
+/// Program break, keyed by the address space's root page table.
+///
+/// Linux keeps `brk` on the mm, not on the task: CLONE_VM threads share one
+/// heap and must observe one break.  A per-task copy lets two threads grow
+/// the same heap range from different bases; the second `map_anon_at` then
+/// remaps pages the first already filled with malloc metadata.
+static BRK: Spinlock<BTreeMap<usize, (usize, usize)>> = Spinlock::new(BTreeMap::new());
+
+/// record the initial break of a fresh address space.
+pub fn init_brk(root: usize, start: usize) {
+    BRK.lock().insert(root, (start, start));
+}
+
+/// give a cloned address space its parent's current break.
+pub fn copy_brk(from: usize, to: usize) {
+    let value = BRK.lock().get(&from).copied();
+    if let Some(value) = value {
+        BRK.lock().insert(to, value);
+    }
+}
+
+/// the address space is gone; forget its break so a reused root starts clean.
+pub fn forget_brk(root: usize) {
+    BRK.lock().remove(&root);
+}
+
 pub fn current_brk() -> Option<(usize, usize)> {
     let id = current_raw();
-    let scheduler = SCHED.lock();
-    let task = scheduler.tasks.get(&TaskId(id))?;
-    Some((task.brk_start, task.brk_end))
+    let (root, local) = {
+        let scheduler = SCHED.lock();
+        let task = scheduler.tasks.get(&TaskId(id))?;
+        (task.as_root, (task.brk_start, task.brk_end))
+    };
+    if let Some(root) = root {
+        if let Some(&value) = BRK.lock().get(&root) {
+            return Some(value);
+        }
+    }
+    Some(local)
 }
 
 pub fn current_fs_base() -> Option<usize> {
@@ -668,13 +707,23 @@ pub fn set_current_fs_base(value: usize) -> bool {
 
 pub fn set_current_brk(value: usize) -> bool {
     let id = current_raw();
-    match SCHED.lock().tasks.get_mut(&TaskId(id)) {
-        Some(task) => {
-            task.brk_end = value;
-            true
+    let (root, start) = {
+        let mut scheduler = SCHED.lock();
+        match scheduler.tasks.get_mut(&TaskId(id)) {
+            Some(task) => {
+                task.brk_end = value;
+                (task.as_root, task.brk_start)
+            }
+            None => return false,
         }
-        None => false,
+    };
+    if let Some(root) = root {
+        let mut brk = BRK.lock();
+        // an existing entry is authoritative: `brk_start` is fixed at exec.
+        let start = brk.get(&root).map(|entry| entry.0).unwrap_or(start);
+        brk.insert(root, (start, value));
     }
+    true
 }
 
 /// run the scheduler loop forever.
@@ -1358,6 +1407,14 @@ pub fn clone_current(
         Some(root) => crate::memory::user_map::clone_user_as(root).map_err(|e| e)?,
         None => return Err(crate::abi::errno::EPERM),
     };
+    // `brk` belongs to the address space: a CLONE_VM thread shares the
+    // parent's break, while a copied space starts from the parent's value.
+    if share_memory {
+        let mut brk = BRK.lock();
+        brk.entry(cr3).or_insert((brk_start, brk_end));
+    } else if let Some(root) = as_root {
+        copy_brk(root, cr3);
+    }
 
     let mut g = SCHED.lock();
     let id = g.alloc_id();
@@ -1716,6 +1773,11 @@ pub fn fork_current_with_stack(child_stack: Option<usize>) -> Result<TaskId, i64
             return Err(crate::abi::errno::EPERM);
         }
     };
+    // the child's heap starts where the parent's is now; both break values
+    // then evolve independently because the address spaces are not shared.
+    if let Some(root) = as_root {
+        copy_brk(root, cr3);
+    }
 
     let mut g = SCHED.lock();
     let id = g.alloc_id();
@@ -1978,6 +2040,8 @@ fn exec_finish(
         t.linux_abi = loaded.linux_abi;
         t.brk_start = loaded.brk_start;
         t.brk_end = loaded.brk_start;
+        // the new image replaces the old address space's break.
+        init_brk(cr3, loaded.brk_start);
         // the exec'd image gets the new argv; cwd and envp carry across.
         t.args = args;
         // the task now runs the new image: log lines and well-known names

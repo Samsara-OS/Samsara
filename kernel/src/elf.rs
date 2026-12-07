@@ -748,7 +748,7 @@ fn map_thread_block(
         .ok_or(ENOMEM)?;
     let frames = total.div_ceil(PAGE);
 
-    let va = crate::memory::user_map::reserve_image_va(frames).ok_or(ENOMEM)?;
+    let va = crate::memory::user_map::reserve_image_va_in(aspace, frames).ok_or(ENOMEM)?;
     for i in 0..frames {
         let phys = match pmm::alloc_frame() {
             Some(p) => p,

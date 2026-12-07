@@ -65,8 +65,45 @@ fn device_range_authorized(phys: u64, frames: usize) -> bool {
 }
 
 fn alloc_va(frames: usize) -> Option<usize> {
-    let va = NEXT_ANON_VA.fetch_add(frames * FRAME_SIZE, Ordering::Relaxed);
-    Some(va)
+    let root = crate::task::sched::current_as_root()?;
+    let aspace = vmm::AddressSpace::from_root(root);
+    alloc_va_in(&aspace, frames)
+}
+
+/// whether every page of `va .. va + frames * PAGE` is unmapped in `aspace`.
+fn va_range_free(aspace: &vmm::AddressSpace, va: usize, frames: usize) -> bool {
+    (0..frames).all(|i| aspace.translate(va + i * FRAME_SIZE).is_none())
+}
+
+/// Reserve `frames` pages of anonymous virtual address space that are not
+/// already occupied in `aspace`.
+///
+/// The bump pointer is shared by every process, but virtual addresses are
+/// per address space: handing a process a range another process happens to
+/// use is fine, while handing it one *it* already uses silently rewrites its
+/// own image (ld-musl's text at `0x80000000` is the one this used to hit).
+/// So the bump only supplies a candidate, and the address space decides
+/// whether it is free.
+fn alloc_va_in(aspace: &vmm::AddressSpace, frames: usize) -> Option<usize> {
+    let len = frames.checked_mul(FRAME_SIZE)?;
+    if len == 0 {
+        return None;
+    }
+    // stay below the stacks parked near the top of the user window; once the
+    // sweep reaches the limit, resume from a high, empty base.
+    const LIMIT: usize = 0x0000_7000_0000_0000;
+    const RESTART: usize = 0x0000_1000_0000_0000;
+    for _ in 0..(1 << 20) {
+        let va = NEXT_ANON_VA.fetch_add(len, Ordering::Relaxed);
+        if va.checked_add(len).map_or(true, |end| end > LIMIT) {
+            NEXT_ANON_VA.store(RESTART, Ordering::Relaxed);
+            continue;
+        }
+        if va_range_free(aspace, va, frames) {
+            return Some(va);
+        }
+    }
+    None
 }
 
 fn reserve_above(end: usize) {
@@ -219,6 +256,15 @@ pub fn reserve_image_va(frames: usize) -> Option<usize> {
         return None;
     }
     alloc_va(frames)
+}
+
+/// `reserve_image_va` for an address space that is still being built and is
+/// not the caller's current one (the ELF loader's thread block).
+pub fn reserve_image_va_in(aspace: &vmm::AddressSpace, frames: usize) -> Option<usize> {
+    if frames == 0 {
+        return None;
+    }
+    alloc_va_in(aspace, frames)
 }
 
 fn flush(va: usize, frames: usize) {
@@ -1369,6 +1415,9 @@ pub fn reap_dead_user_roots(now: u64) {
 }
 
 fn teardown_user_space(root: usize, drop_root: bool) {
+    // the address space is going away, so its break goes with it; a later
+    // address space may reuse this root frame.
+    crate::task::sched::forget_brk(root);
     let shared: Vec<usize> = active_shared_map().values().copied().collect();
     let space = vmm::AddressSpace::from_root(root);
     let mut shared_leaf_vas: BTreeSet<usize> = BTreeSet::new();
