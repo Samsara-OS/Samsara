@@ -60,7 +60,8 @@ pub(super) fn dispatch(
         56 => linux_clone(a1, a2, a3, a4, a5),
         57 | 58 => super::sys_fork(0, 0, 0, 0, 0, 0),
         59 => linux_execve(a1, a2, a3),
-        60 | 231 => super::sys_proc_exit(a1, 0, 0, 0, 0, 0),
+        60 => super::sys_exit_thread(a1, 0, 0, 0, 0, 0),
+        231 => super::sys_exit_group(a1, 0, 0, 0, 0, 0),
         61 => super::sys_waitpid(a1, a2, a3, 0, 0, 0),
         62 => super::sys_kill(a1, a2, 0, 0, 0, 0),
         157 => linux_prctl(a1, a2, a3, a4, a5),
@@ -113,11 +114,11 @@ pub(super) fn dispatch(
         158 => linux_arch_prctl(a1, a2),
         165 => linux_mount(a1, a2, a3, a4, a5),
         169 => errno::EPERM,
-        186 => super::sys_get_pid(0, 0, 0, 0, 0, 0),
+        186 => super::sys_get_tid(0, 0, 0, 0, 0, 0),
         202 => super::sys_futex(a1, a2, a3, a4, a5, a6),
         204 => linux_sched_getaffinity(a1, a2, a3),
         217 => linux_getdents64(a1, a2, a3),
-        218 => linux_set_tid_address(),
+        218 => linux_set_tid_address(a1),
         228 => linux_clock_gettime(a1, a2),
         229 => linux_clock_getres(a1, a2),
         99 => linux_sysinfo(a1),
@@ -1658,11 +1659,19 @@ fn linux_getcwd(buf: u64, size: u64) -> i64 {
 
 fn linux_getppid() -> i64 {
     crate::task::sched::current_parent()
-        .map_or(0, |parent| parent.0 as i64)
+        .map_or(0, |parent| crate::task::sched::tgid_of(parent.0) as i64)
 }
 
-fn linux_set_tid_address() -> i64 {
-    super::sys_get_pid(0, 0, 0, 0, 0, 0)
+fn linux_set_tid_address(tidptr: u64) -> i64 {
+    // Linux records `tidptr` as the word to clear on exit and returns the
+    // calling thread's tid -- not the process id.  Returning the tgid here
+    // made musl store the group leader's id for a worker, so a later
+    // pthread_kill(tgkill) addressed the leader instead of the thread.
+    let Some(cur) = crate::task::sched::current_task_id() else {
+        return errno::EPERM;
+    };
+    crate::task::sched::set_clear_child_tid(cur, tidptr as usize);
+    cur.0 as i64
 }
 
 fn linux_arch_prctl(code: u64, addr: u64) -> i64 {

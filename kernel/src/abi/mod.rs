@@ -2395,6 +2395,16 @@ fn sys_nanosleep(ms: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i
 }
 
 fn sys_get_pid(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    // getpid(2) returns the thread-group id: every thread of a process must
+    // see the same pid, and signal/permission logic keys on it.
+    match crate::task::sched::current_task_id() {
+        Some(t) => crate::task::sched::tgid_of(t.0) as i64,
+        None => errno::EPERM,
+    }
+}
+
+fn sys_get_tid(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    // gettid(2) is the kernel task id, distinct from the group id.
     match crate::task::sched::current_task_id() {
         Some(t) => t.0 as i64,
         None => errno::EPERM,
@@ -2730,7 +2740,24 @@ fn sys_proc_exit(code: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) ->
     // are reserved for the terminating signal.  Storing the raw code makes
     // every small exit status decode as a signal (1 -> SIGHUP), which is
     // exactly the "Hangup"/"Unknown signal" spam OpenRC printed.
+    crate::task::sched::exit_group(((code as i32) & 0xff) << 8)
+}
+
+/// Linux `exit(2)`: terminate just the calling thread.  The process dies
+/// with its last thread, so a single-threaded caller is unchanged.
+fn sys_exit_thread(code: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     crate::task::sched::exit_current(((code as i32) & 0xff) << 8)
+}
+
+/// Linux `exit_group(2)`: terminate every thread of the calling process.
+fn sys_exit_group(code: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    crate::log::kinfo!(
+        "proc: {} pid {} exit_group (status {})",
+        crate::task::sched::current_name(),
+        crate::task::sched::current_task_id().map(|t| t.0).unwrap_or(0),
+        code as i32
+    );
+    crate::task::sched::exit_group(((code as i32) & 0xff) << 8)
 }
 
 fn sys_fork(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
@@ -2794,6 +2821,7 @@ fn sys_clone(
         tls as usize,
         flags & CLONE_VM != 0,
         flags & CLONE_FILES != 0,
+        flags & CLONE_THREAD != 0,
     ) {
         Ok(tid) => tid,
         Err(e) => return e,

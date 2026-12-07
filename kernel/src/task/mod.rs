@@ -38,6 +38,9 @@ fn clean_fpu() -> Box<[u8; 512]> {
 
 pub struct Task {
     pub id: TaskId,
+    /// thread-group id: the process id shared by every thread of a process.
+    /// Equal to `id` for a process leader; threads inherit their creator's.
+    pub tgid: usize,
     pub name: String,
     pub state: State,
     /// set when wake runs before the target has parked; consumed at park time.
@@ -121,6 +124,7 @@ impl Task {
         let saved_rsp = context::initial_saved_rsp(stack_end, entry, arg);
         Task {
             id,
+            tgid: id.0,
             name: String::from(name),
             state: State::Ready,
             wake_pending: false,
@@ -171,6 +175,7 @@ impl Task {
         let saved_rsp = context::initial_user_saved_rsp(stack_end, entry, stack_top, fs_base);
         Task {
             id,
+            tgid: id.0,
             name: String::from(name),
             state: State::Ready,
             wake_pending: false,
@@ -215,6 +220,7 @@ impl Task {
         let saved_rsp = context::initial_fork_saved_rsp(stack_end);
         Task {
             id,
+            tgid: id.0,
             name: String::from(name),
             state: State::Ready,
             wake_pending: false,

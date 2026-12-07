@@ -333,7 +333,10 @@ pub fn kill(pid: u64, sig: u32) -> i64 {
         None => return crate::abi::errno::EPERM,
     };
 
-    let alive = crate::task::sched::task_alive(pid as usize);
+    let alive = crate::task::sched::task_alive(pid as usize)
+        // The group leader may already have exited while worker threads are
+        // still running; its pid (the tgid) must stay a valid signal target.
+        || !crate::task::sched::thread_group(pid as usize).is_empty();
     let zombie = crate::task::sched::is_zombie(pid as usize);
     if !alive && !zombie {
         return crate::abi::errno::ESRCH;
@@ -357,11 +360,22 @@ pub fn kill(pid: u64, sig: u32) -> i64 {
     if kill_now {
         // wait(2) signal status: the signal number lives in the low 7 bits.
         let status = sig as i32;
-        if pid as usize == sender {
-            crate::task::sched::exit_current(status)
+        // An unhandled fatal signal is process-directed: it takes down the
+        // entire thread group, not just the tid that happened to be named.
+        if crate::task::sched::tgid_of(pid as usize)
+            == crate::task::sched::tgid_of(sender)
+        {
+            crate::task::sched::exit_group(status)
         }
-        crate::task::sched::terminate(pid as usize, status);
-        crate::log::kinfo!("sig: pid {} terminated by kill({}, {})", pid, pid, sig);
+        let tgid = crate::task::sched::tgid_of(pid as usize);
+        crate::task::sched::terminate_group(tgid, status);
+        crate::log::kinfo!(
+            "sig: pid {} (group {}) terminated by kill({}, {})",
+            pid,
+            tgid,
+            pid,
+            sig
+        );
         return 0;
     }
     if wake {
@@ -743,16 +757,17 @@ pub unsafe extern "C" fn samsara_post_syscall(frame: *mut TrapFrame) -> i64 {
         let bit = 1u64 << sig;
         match disposition(&st, sig) {
             Disposition::Default => {
-                // fatal default: the process dies here (never returns).
-                // wait(2) signal status: the signal number lives in the low 7 bits.
-        let status = sig as i32;
+                // fatal default: the whole thread group dies here (never
+                // returns).  wait(2) signal status: the signal number lives
+                // in the low 7 bits.
+                let status = sig as i32;
                 crate::log::kinfo!(
                     "sig: pid {} killed by sig {} (status {})",
                     cur,
                     sig,
                     status
                 );
-                crate::task::sched::exit_current(status)
+                crate::task::sched::exit_group(status)
             }
             Disposition::Ignore | Disposition::Stop => {
                 st.pending &= !bit;

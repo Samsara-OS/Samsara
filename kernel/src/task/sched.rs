@@ -416,13 +416,39 @@ fn do_switch(next: TaskId) {
 
             // fs belongs to the outgoing thread.
             if prev_id != SCHEDULER_ID {
-                if let Some(pt) = g.tasks.get_mut(&TaskId(prev_id)) {
+                let requeue = if let Some(pt) = g.tasks.get_mut(&TaskId(prev_id)) {
                     pt.fs_base = context::read_fs_base();
                     // Save the outgoing thread's SIMD/x87 state before the
                     // next thread's state is restored over these registers.
                     unsafe { context::save_fpu(pt.fpu.as_mut_ptr()) };
                     // dispatchers may publish this task once its context is saved.
                     pt.parked = true;
+
+                    // A wake that arrived between the caller marking itself
+                    // Blocked and this context save found `parked == false`,
+                    // so it could only record `wake_pending`; it could not
+                    // enqueue the task.  The saved context is complete now,
+                    // so honour that wake here.  Without this, the task stays
+                    // Blocked with no queue entry and no waker until some
+                    // unrelated deadline fires.
+                    if pt.state == State::Blocked && pt.wake_pending {
+                        pt.wake_pending = false;
+                        pt.state = State::Ready;
+                        pt.slice_used = 0;
+                        pt.enqueued_at = crate::time::ticks();
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if requeue {
+                    // stage rather than push: this thread's saved context is
+                    // complete now, but the shared queues must only be
+                    // published by the owning cpu's release pass.
+                    park_for_release(&mut g, TaskId(prev_id));
+                    record_push(b'w', cpu, TaskId(prev_id), State::Blocked);
                 }
             }
 
@@ -1198,7 +1224,11 @@ pub fn current_task_id() -> Option<TaskId> {
 
 pub fn current_parent() -> Option<TaskId> {
     let id = current_raw();
-    SCHED.lock().tasks.get(&TaskId(id)).and_then(|task| task.parent)
+    let g = SCHED.lock();
+    let t = g.tasks.get(&TaskId(id))?;
+    // A thread has no wait(2) parent of its own; its process's leader does.
+    t.parent
+        .or_else(|| g.tasks.get(&TaskId(t.tgid)).and_then(|leader| leader.parent))
 }
 
 /// whether pid is a live task.
@@ -1249,10 +1279,14 @@ pub fn terminate(pid: usize, status: i32) {
     if !is_thread(pid) {
         crate::itimer::clear(pid);
     }
-    // the user address space is reaped here too.
+    // The user address space is reaped here too, but only when this task is
+    // its last user.  CLONE_VM threads share the root: tearing it down because
+    // one thread was killed leaves its siblings walking freed page tables.
     if let Some(root) = as_root_of(pid) {
-        // deferred teardown: the target may still be scheduled on another cpu.
-        crate::memory::user_map::destroy_user_as_deferred_root(root);
+        if count_users_of_root(root) <= 1 {
+            // deferred teardown: the target may still be scheduled on another cpu.
+            crate::memory::user_map::destroy_user_as_deferred_root(root);
+        }
     }
 
     let mut g = SCHED.lock();
@@ -1302,6 +1336,40 @@ pub fn terminate(pid: usize, status: i32) {
     if let Some(p) = parent {
         crate::sig::child_exit(p.0, pid);
     }
+}
+
+/// terminate every task in `tgid`'s thread group, from another task.
+///
+/// Linux process-directed fatal signals (kill with an unhandled signal,
+/// SIGKILL, a fault) take down the whole thread group, not one thread.
+/// Terminating only the addressed tid is what left Thunar's worker threads
+/// and its Wayland connection alive after the launcher killed it.
+pub fn terminate_group(tgid: usize, status: i32) {
+    let cur = current_raw();
+    for id in thread_group(tgid) {
+        if id.0 == cur {
+            continue;
+        }
+        terminate(id.0, status);
+    }
+}
+
+/// exit the calling thread's whole thread group, then this thread.
+/// `exit_group(2)` and a fatal signal delivered to the running thread.
+pub fn exit_group(status: i32) -> ! {
+    let cur = current_raw();
+    assert!(cur != SCHEDULER_ID, "scheduler context cannot exit");
+    let tgid = tgid_of(cur);
+    // The leader's zombie is what waitpid() must observe.  exit_current on
+    // a worker records nothing (threads have no parent), so make sure a
+    // still-live leader is terminated even when a worker calls exit_group.
+    for id in thread_group(tgid) {
+        if id.0 == cur {
+            continue;
+        }
+        terminate(id.0, status);
+    }
+    exit_current(status)
 }
 
 /// name of the currently executing thread.
@@ -1364,6 +1432,28 @@ pub fn is_thread(task: usize) -> bool {
     SCHED.lock().tasks.get(&TaskId(task)).is_some_and(|t| t.is_thread)
 }
 
+/// thread-group id (the process id) of task.  A task that has never been
+/// recorded as a thread answers with its own id.
+pub fn tgid_of(task: usize) -> usize {
+    SCHED
+        .lock()
+        .tasks
+        .get(&TaskId(task))
+        .map(|t| t.tgid)
+        .unwrap_or(task)
+}
+
+/// every live task in tgid's thread group.
+pub fn thread_group(tgid: usize) -> Vec<TaskId> {
+    SCHED
+        .lock()
+        .tasks
+        .iter()
+        .filter(|(_, t)| t.tgid == tgid)
+        .map(|(id, _)| *id)
+        .collect()
+}
+
 /// the key task's descriptors live under. see fdtab_keys.
 pub fn fdtab_key(task: usize) -> usize {
     FDTAB_KEYS.lock().get(&task).copied().unwrap_or(task)
@@ -1375,13 +1465,14 @@ pub fn clone_current(
     tls: usize,
     share_memory: bool,
     share_files: bool,
+    is_thread: bool,
 ) -> Result<TaskId, i64> {
     let cur = current_raw();
     if cur == SCHEDULER_ID {
         return Err(crate::abi::errno::EPERM);
     }
 
-    let (name, as_root, io, args, env, cwd, pgid, sid, _fs, linux_abi, brk_start, brk_end) = {
+    let (name, as_root, io, args, env, cwd, pgid, sid, fs_base, linux_abi, brk_start, brk_end, tgid) = {
         let g = SCHED.lock();
         let t = g.tasks.get(&TaskId(cur)).expect("unknown running task");
         (
@@ -1397,6 +1488,7 @@ pub fn clone_current(
             t.linux_abi,
             t.brk_start,
             t.brk_end,
+            t.tgid,
         )
     };
 
@@ -1423,6 +1515,9 @@ pub fn clone_current(
         FDTAB_KEYS.lock().insert(id.0, cur);
     }
     let mut task = Task::new_forked(id, &name, cr3);
+    // Thread-group membership: a CLONE_THREAD child is another thread of
+    // the creator's process, a plain clone/fork child is a new process.
+    task.tgid = if is_thread { tgid } else { id.0 };
 
     // the child resumes by replaying a copy of this thread's own syscall
     // frame.
@@ -1456,14 +1551,35 @@ pub fn clone_current(
     // root-owned X socket, opening a device node) fails with EACCES while
     // the same call on the main thread succeeds.
     crate::cred::fork_creds(cur, id.0);
+    // Threads share signal dispositions with their process (CLONE_SIGHAND);
+    // this kernel keeps them per task, so a new thread starts with a copy of
+    // the creator's handlers rather than the default action.
+    crate::sig::fork_state(cur, id.0);
+    // A non-thread clone child that does not share CLONE_FILES gets its own
+    // descriptor table, exactly like fork.  Without this, posix_spawn/vfork
+    // children (CLONE_VM without CLONE_THREAD) had no fds at all.
+    if !is_thread && !share_files {
+        crate::vfs::fdtab::copy_table(cur, id.0);
+    }
 
     task.pgid = pgid;
     task.sid = sid;
     // the whole point of the extra arguments: a thread's stack is the
     // caller's, and its thread-local block is the caller's to name.
-    task.fs_base = tls;
+    // A process clone keeps the creator's TLS; only CLONE_SETTLS with
+    // CLONE_THREAD introduces a new thread pointer.
+    if is_thread {
+        task.fs_base = tls;
+    } else {
+        task.fs_base = fs_base;
+    }
     task.user_stack = Some(child_stack);
-    task.is_thread = true;
+    task.is_thread = is_thread;
+    // Only the group leader is a waitpid() target.  Threads are not children
+    // of their creator in the wait(2) sense.
+    if !is_thread {
+        task.parent = Some(TaskId(cur));
+    }
     g.tasks.insert(id, task);
     // runnable, and asking to be run now.
     g.queues[0].push(id);
@@ -1580,24 +1696,32 @@ pub fn exit_current(status: i32) -> ! {
         }
     }
 
-    // a thread owns neither the memory nor the descriptors it runs on.
-    if !is_thread(cur) {
+    // Process-wide resources (the descriptor table, credentials, signal
+    // dispositions and interval timers) belong to the thread group.  A
+    // thread that exits early must leave them for its siblings; only the
+    // last member of the group tears them down.  This is also what stops a
+    // dead process's Wayland/D-Bus descriptors from lingering after its
+    // leader was killed first.
+    let tgid = tgid_of(cur);
+    let last_in_group = thread_group(tgid).len() <= 1;
+    // per-task signal state and credential copy go away with every thread.
+    crate::sig::drop_state(cur);
+    crate::cred::drop_creds(cur);
+    if last_in_group {
         // release the open file descriptions before tearing down the process.
         crate::vfs::fdtab::close_all(cur);
-        crate::cred::drop_creds(cur);
-        crate::sig::drop_state(cur);
         crate::itimer::clear(cur);
     }
 
     // Tear down the user address space only when this is the last live task
     // using it.  CLONE_VM threads share the root, and a still-scheduled thread
     // must keep its page tables: freeing them here makes the next syscall's
-    // user-buffer check walk freed frames and fault in ring 0.
-    if !is_thread(cur) {
-        if let Some(root) = as_root_of(cur) {
-            if count_users_of_root(root) <= 1 {
-                crate::memory::user_map::destroy_user_as_deferred_root(root);
-            }
+    // user-buffer check walk freed frames and fault in ring 0.  The check is
+    // not limited to non-threads: if the main thread was terminated first,
+    // the last worker must still be the one to reap the space.
+    if let Some(root) = as_root_of(cur) {
+        if count_users_of_root(root) <= 1 {
+            crate::memory::user_map::destroy_user_as_deferred_root(root);
         }
     }
 
