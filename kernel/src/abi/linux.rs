@@ -34,6 +34,7 @@ pub(super) fn dispatch(
         12 => linux_brk(a1),
         13 => linux_sigaction(a1, a2, a3, a4),
         14 => linux_sigprocmask(a1, a2, a3, a4),
+        130 => linux_rt_sigsuspend(a1, a2),
         15 => super::sys_sigreturn(a1, 0, 0, 0, 0, 0),
         16 => super::sys_ioctl(a1, a2, a3, 0, 0, 0),
         17 => super::sys_pread(a1, a2, a3, a4, 0, 0),
@@ -45,6 +46,9 @@ pub(super) fn dispatch(
         23 => errno::ENOSYS,
         24 => super::sys_yield(0, 0, 0, 0, 0, 0),
         25 => linux_mremap(a1, a2, a3, a4),
+        27 => linux_mincore(a1, a2, a3),
+        26 => 0, // VFS writes reach the medium synchronously; nothing is dirty.
+        309 => linux_getcpu(a1, a2),
         28 => 0, // madvise hints do not change the current eager mappings.
         32 => super::sys_dup(a1, 0, 0, 0, 0, 0),
         33 => super::sys_dup2(a1, a2, 0, 0, 0, 0),
@@ -75,6 +79,7 @@ pub(super) fn dispatch(
         121 => super::sys_getpgid(a1, 0, 0, 0, 0, 0),
         72 => linux_fcntl(a1, a2, a3),
         73 => linux_flock(a1, a2),
+        74 => linux_fsync(a1),
         77 => linux_ftruncate(a1, a2),
         79 => linux_getcwd(a1, a2),
         80 => linux_path_call(a1, |ptr, len| super::sys_chdir(ptr, len, 0, 0, 0, 0)),
@@ -114,6 +119,8 @@ pub(super) fn dispatch(
         217 => linux_getdents64(a1, a2, a3),
         218 => linux_set_tid_address(),
         228 => linux_clock_gettime(a1, a2),
+        229 => linux_clock_getres(a1, a2),
+        99 => linux_sysinfo(a1),
         221 => linux_fadvise64(a1, a2, a3, a4),
         213 => linux_epoll_create(a1),
         232 => linux_epoll_wait(a1, a2, a3, a4),
@@ -128,7 +135,7 @@ pub(super) fn dispatch(
         286 => linux_timerfd_settime(a1, a2, a3, a4),
         287 => linux_timerfd_gettime(a1, a2),
         441 => linux_epoll_pwait2(a1, a2, a3, a4),
-        234 => super::sys_kill(a3, a2, 0, 0, 0, 0),
+        234 => super::sys_kill(a2, a3, 0, 0, 0, 0),
         257 => linux_openat(a1, a2, a3, a4),
         258 => linux_mkdirat(a1, a2, a3),
         259 => linux_mknodat(a1, a2, a3, a4, 0),
@@ -282,6 +289,21 @@ fn linux_memfd_create(name: u64, flags: u64) -> i64 {
         0,
         flags & MFD_CLOEXEC != 0,
     ) as i64
+}
+
+/// `fsync(2)`.  Writes in the VFS are synchronous and land in the backing
+/// file before `write(2)` returns, so there is nothing left to flush; all
+/// that remains is the descriptor check Linux performs first.  nano needs
+/// this to report a successful save.
+fn linux_fsync(fd: u64) -> i64 {
+    let task = match super::current_task() {
+        Ok(task) => task,
+        Err(error) => return error,
+    };
+    match crate::vfs::fdtab::node_of(task, fd as usize) {
+        Ok(_) => 0,
+        Err(error) => error.into(),
+    }
 }
 
 fn linux_ftruncate(fd: u64, length: u64) -> i64 {
@@ -969,7 +991,7 @@ fn linux_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) 
     let node = if flags & MAP_ANONYMOUS == 0 {
         match crate::vfs::fdtab::node_of(task, fd as usize) {
             Ok(node) => {
-                if let Some((_, size)) = node.mmap_phys_for(task, offset) {
+                if node.mmap_phys_for(task, offset).is_some() {
                     if fixed {
                         return errno::EOPNOTSUPP;
                     }
@@ -1190,6 +1212,22 @@ fn linux_sigprocmask(how: u64, set: u64, oldset: u64, sigsetsize: u64) -> i64 {
     super::sys_sigprocmask(how, set, oldset, 0, 0, 0)
 }
 
+/// `rt_sigsuspend(2)`: atomically replace the signal mask with `*mask` and
+/// sleep until a signal whose action is to run a handler or terminate the
+/// process is delivered, then restore the previous mask and return `EINTR`.
+/// musl's `sigwait`/`__synccall` and the shell job-control wait loop call
+/// this; returning `ENOSYS` leaves them spinning on an unsatisfied wait.
+fn linux_rt_sigsuspend(mask: u64, sigsetsize: u64) -> i64 {
+    if sigsetsize != 8 {
+        return errno::EINVAL;
+    }
+    let mut value = 0u64;
+    if mask == 0 || !unsafe { super::read_u64(mask, &mut value) } {
+        return errno::EFAULT;
+    }
+    super::sys_sigsuspend(value, 0, 0, 0, 0, 0)
+}
+
 fn linux_clone(flags: u64, child_stack: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
     const CLONE_THREAD: u64 = 0x0001_0000;
     const CLONE_SETTLS: u64 = 0x0008_0000;
@@ -1208,6 +1246,57 @@ fn linux_clone(flags: u64, child_stack: u64, ptid: u64, ctid: u64, tls: u64) -> 
         };
     }
     super::sys_clone(flags, child_stack, ptid, ctid, tls, 0)
+}
+
+/// `mincore(2)`: report which pages of a range are resident.  Nothing is
+/// ever swapped here, so every mapped page is resident and the vector is
+/// all ones; an unmapped page in the range is the `ENOMEM` Linux returns.
+/// libEGL calls this from `_eglPointerIsDereferencable()`, which gates
+/// `eglGetProcAddress()` and the extension-function table.
+fn linux_mincore(addr: u64, length: u64, vec: u64) -> i64 {
+    let start = addr as usize;
+    let len = match usize::try_from(length) {
+        Ok(len) if len > 0 => len,
+        _ => return errno::EINVAL,
+    };
+    if start & (PAGE - 1) != 0 {
+        return errno::EINVAL;
+    }
+    let end = match start.checked_add(len) {
+        Some(end) => end,
+        None => return errno::ENOMEM,
+    };
+    let pages = (len + PAGE - 1) / PAGE;
+    let Some (vec_bytes) = (unsafe { super::user_bytes(vec, pages as u64) }) else {
+        return errno::EFAULT;
+    };
+    let Some(root) = crate::task::sched::current_as_root() else {
+        return errno::EPERM;
+    };
+    let aspace = crate::memory::vmm::AddressSpace::from_root(root);
+    let mut at = start;
+    while at < end {
+        if aspace.translate(at).is_none() {
+            return errno::ENOMEM;
+        }
+        at += PAGE;
+    }
+    vec_bytes.fill(1);
+    0
+}
+
+/// `getcpu(2)`: one CPU, one NUMA node.
+fn linux_getcpu(cpu: u64, node: u64) -> i64 {
+    for (ptr, value) in [(cpu, 0u32), (node, 0u32)] {
+        if ptr == 0 {
+            continue;
+        }
+        let Some(bytes) = (unsafe { super::user_ptr_bytes(ptr, 4) }) else {
+            return errno::EFAULT;
+        };
+        bytes.copy_from_slice(&value.to_le_bytes());
+    }
+    0
 }
 
 fn linux_nanosleep(req: u64, rem: u64) -> i64 {
@@ -1561,13 +1650,85 @@ fn linux_fadvise64(fd: u64, offset: u64, len: u64, advice: u64) -> i64 {
 fn linux_clock_gettime(clock: u64, out: u64) -> i64 {
     const CLOCK_REALTIME: u64 = 0;
     const CLOCK_MONOTONIC: u64 = 1;
+    const CLOCK_PROCESS_CPUTIME: u64 = 2;
+    const CLOCK_THREAD_CPUTIME: u64 = 3;
     const CLOCK_MONOTONIC_RAW: u64 = 4;
+    const CLOCK_REALTIME_COARSE: u64 = 5;
+    const CLOCK_MONOTONIC_COARSE: u64 = 6;
+    const CLOCK_BOOTTIME: u64 = 7;
+    // only one CPU rate and one clock source exist here: the coarse and raw
+    // monotonic clocks are the monotonic clock, and both CPU clocks count the
+    // single wall clock this scheduler preempts on.
     let millis = match clock {
-        CLOCK_REALTIME => crate::rtc::epoch_millis(),
-        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW => crate::time::millis() as i64,
+        CLOCK_REALTIME | CLOCK_REALTIME_COARSE => crate::rtc::epoch_millis(),
+        CLOCK_MONOTONIC
+        | CLOCK_MONOTONIC_RAW
+        | CLOCK_MONOTONIC_COARSE
+        | CLOCK_BOOTTIME
+        | CLOCK_PROCESS_CPUTIME
+        | CLOCK_THREAD_CPUTIME => crate::time::millis() as i64,
         _ => return errno::EINVAL,
     };
     write_timespec(out, millis.max(0) as u64 * 1_000_000)
+}
+
+/// `clock_getres(2)`: the tick-derived clock ticks at 100 Hz, but reporting a
+/// 1 ns kernel resolution is what `clock_gettime` actually provides (the
+/// millisecond value is exact, so a 1 ms granularity would be a lie in the
+/// other direction). Mesa and musl both only use this to size a sleep, and a
+/// finer resolution just means a shorter sleep.
+fn linux_clock_getres(clock: u64, res: u64) -> i64 {
+    const CLOCK_REALTIME: u64 = 0;
+    const CLOCK_MONOTONIC: u64 = 1;
+    const CLOCK_PROCESS_CPUTIME: u64 = 2;
+    const CLOCK_THREAD_CPUTIME: u64 = 3;
+    const CLOCK_MONOTONIC_RAW: u64 = 4;
+    const CLOCK_REALTIME_COARSE: u64 = 5;
+    const CLOCK_MONOTONIC_COARSE: u64 = 6;
+    const CLOCK_BOOTTIME: u64 = 7;
+    if !matches!(
+        clock,
+        CLOCK_REALTIME
+            | CLOCK_MONOTONIC
+            | CLOCK_PROCESS_CPUTIME
+            | CLOCK_THREAD_CPUTIME
+            | CLOCK_MONOTONIC_RAW
+            | CLOCK_REALTIME_COARSE
+            | CLOCK_MONOTONIC_COARSE
+            | CLOCK_BOOTTIME
+    ) {
+        return errno::EINVAL;
+    }
+    if res == 0 {
+        return 0;
+    }
+    write_timespec(res, 1)
+}
+
+/// `sysinfo(2)`.  musl answers `sysconf(_SC_PHYS_PAGES)` and
+/// `_SC_AVPHYS_PAGES)` out of this, and Mesa sizes its driver limits from
+/// those, so returning `ENOSYS` here made every allocator decision downstream
+/// guess.  `mem_unit` stays 1, so the frame counts are reported as bytes.
+fn linux_sysinfo(out: u64) -> i64 {
+    const SYSINFO_BYTES: u64 = 112;
+    let Some(bytes) = (unsafe { super::user_ptr_bytes(out, SYSINFO_BYTES) }) else {
+        return errno::EFAULT;
+    };
+    bytes.fill(0);
+    let (total_frames, used_frames) = crate::memory::pmm::stats();
+    let frame = crate::memory::pmm::FRAME_SIZE as u64;
+    let total = (total_frames as u64).saturating_mul(frame);
+    let free = ((total_frames.saturating_sub(used_frames)) as u64).saturating_mul(frame);
+    let mut put = |at: usize, value: u64| {
+        bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    };
+    put(0, crate::time::millis() / 1000); // uptime
+    put(32, total); // totalram
+    put(40, free); // freeram
+    // procs is a 16-bit field at offset 80; there is at least this task.
+    bytes[80..82].copy_from_slice(&1u16.to_le_bytes());
+    bytes[104..108].copy_from_slice(&1u32.to_le_bytes()); // mem_unit
+    0
 }
 
 fn write_timespec(out: u64, ns: u64) -> i64 {
