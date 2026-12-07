@@ -49,7 +49,7 @@ pub(super) fn dispatch(
         27 => linux_mincore(a1, a2, a3),
         26 => 0, // VFS writes reach the medium synchronously; nothing is dirty.
         309 => linux_getcpu(a1, a2),
-        28 => 0, // madvise hints do not change the current eager mappings.
+        28 => linux_madvise(a1, a2, a3),
         32 => super::sys_dup(a1, 0, 0, 0, 0, 0),
         33 => super::sys_dup2(a1, a2, 0, 0, 0, 0),
         35 => linux_nanosleep(a1, a2),
@@ -1051,7 +1051,16 @@ fn linux_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) 
             return error;
         }
     }
-    if let Err(error) = crate::memory::user_map::map_anon_at(rounded / PAGE, base) {
+    let mapped = if node.is_some() {
+        // File-backed private mappings are still populated eagerly: the file
+        // bytes are copied into the fresh pages below.
+        crate::memory::user_map::map_anon_at(rounded / PAGE, base)
+    } else {
+        // Anonymous mappings reserve address space and fault pages in on
+        // first touch.
+        crate::memory::user_map::map_anon_at_lazy(rounded / PAGE, base)
+    };
+    if let Err(error) = mapped {
         return error;
     }
     if let Some(node) = node {
@@ -1092,21 +1101,7 @@ fn linux_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) 
 }
 
 fn range_is_free(base: usize, len: usize) -> bool {
-    let Some(end) = base.checked_add(len) else {
-        return false;
-    };
-    let Some(root) = crate::task::sched::current_as_root() else {
-        return false;
-    };
-    let aspace = crate::memory::vmm::AddressSpace::from_root(root);
-    let mut page = base;
-    while page < end {
-        if aspace.translate(page).is_some() {
-            return false;
-        }
-        page += PAGE;
-    }
-    true
+    crate::memory::user_map::range_is_free(base, len.div_ceil(PAGE))
 }
 
 fn copy_into_user_mapping(
@@ -1183,7 +1178,8 @@ fn linux_brk(requested: u64) -> i64 {
     let old_page = current.div_ceil(PAGE) * PAGE;
     let new_page = requested.div_ceil(PAGE) * PAGE;
     if new_page > old_page {
-        if crate::memory::user_map::map_anon_at((new_page - old_page) / PAGE, old_page).is_err() {
+        if crate::memory::user_map::map_anon_at_lazy((new_page - old_page) / PAGE, old_page).is_err()
+        {
             return current as i64;
         }
     } else if new_page < old_page {
@@ -1248,6 +1244,38 @@ fn linux_clone(flags: u64, child_stack: u64, ptid: u64, ctid: u64, tls: u64) -> 
     super::sys_clone(flags, child_stack, ptid, ctid, tls, 0)
 }
 
+/// `madvise(2)`: DONTNEED really drops lazily backed anonymous pages, WILLNEED
+/// prefaults them, and the other hints stay advisory no-ops as before.
+fn linux_madvise(addr: u64, len: u64, advice: u64) -> i64 {
+    const MADV_WILLNEED: u64 = 3;
+    const MADV_DONTNEED: u64 = 4;
+    let va = addr as usize;
+    let size = match usize::try_from(len) {
+        Ok(size) => size,
+        Err(_) => return errno::EINVAL,
+    };
+    if va & (PAGE - 1) != 0 || size == 0 {
+        return errno::EINVAL;
+    }
+    match advice {
+        MADV_WILLNEED => {
+            if crate::memory::user_map::ensure_user_range(va, size) {
+                0
+            } else {
+                errno::ENOMEM
+            }
+        }
+        MADV_DONTNEED => match crate::memory::user_map::madvise_dontneed(va, size) {
+            Ok(()) => 0,
+            Err(error) => error,
+        },
+        // MADV_FREE and the rest stay no-ops.  Freeing immediately would
+        // discard bytes the caller may still read, which is not what Linux's
+        // lazily reclaimed FREE promises.
+        _ => 0,
+    }
+}
+
 /// `mincore(2)`: report which pages of a range are resident.  Nothing is
 /// ever swapped here, so every mapped page is resident and the vector is
 /// all ones; an unmapped page in the range is the `ENOMEM` Linux returns.
@@ -1275,13 +1303,19 @@ fn linux_mincore(addr: u64, length: u64, vec: u64) -> i64 {
     };
     let aspace = crate::memory::vmm::AddressSpace::from_root(root);
     let mut at = start;
+    let mut i = 0;
     while at < end {
-        if aspace.translate(at).is_none() {
+        if aspace.translate(at).is_some() {
+            vec_bytes[i] = 1;
+        } else if crate::memory::user_map::range_has_mapping(at, 1) {
+            // reserved but not faulted in yet
+            vec_bytes[i] = 0;
+        } else {
             return errno::ENOMEM;
         }
         at += PAGE;
+        i += 1;
     }
-    vec_bytes.fill(1);
     0
 }
 

@@ -308,11 +308,16 @@ fn validate_range(ptr: usize, len: usize) -> usize {
     if len == 0 {
         return 0;
     }
+    let Some(end) = ptr.checked_add(len) else {
+        return 0;
+    };
     let first = ptr & !0xFFF;
-    let last = (ptr + len - 1) & !0xFFF;
+    let last = (end - 1) & !0xFFF;
     for page in (first..=last).step_by(0x1000) {
-        if crate::memory::vmm::translate_current(page).is_none() {
-            return page.saturating_sub(ptr).min(len);
+        let at = page.max(ptr);
+        let chunk = end.min(page + 0x1000) - at;
+        if !crate::memory::user_map::ensure_user_range(at, chunk) {
+            return at.saturating_sub(ptr).min(len);
         }
     }
     len
@@ -557,11 +562,11 @@ pub(crate) unsafe fn user_bytes(buf: u64, len: u64) -> Option<&'static mut [u8]>
         return Some(&mut []);
     }
     let ptr = buf as usize;
-    // validate every page of the range in the current address space.
-    let first = ptr & !0xFFF;
-    let last = (ptr + len - 1) & !0xFFF;
-    for page in (first..=last).step_by(0x1000) {
-        crate::memory::vmm::translate_current(page)?;
+    // Validate every page of the range, faulting in lazily reserved pages.
+    // A bare translation check would reject a fresh anonymous mmap, which is
+    // exactly the buffer `read(fd, buf, n)` is expected to accept.
+    if !crate::memory::user_map::ensure_user_range(ptr, len) {
+        return None;
     }
     Some(core::slice::from_raw_parts_mut(buf as *mut u8, len))
 }
@@ -4979,7 +4984,7 @@ fn sys_map_anon(frames: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -
 }
 
 fn sys_map_anon_at(frames: u64, va: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    match crate::memory::user_map::map_anon_at(frames as usize, va as usize) {
+    match crate::memory::user_map::map_anon_at_lazy(frames as usize, va as usize) {
         Ok(placed) => placed as i64,
         Err(e) => e,
     }

@@ -75,8 +75,11 @@ pub fn post_job(index: usize, f: JobFn, arg: usize) -> bool {
 /// ask every online ap to invlpg one page; false if some never ack.
 pub fn tlb_shootdown(page: usize) -> bool {
     let mut all = true;
+    let me = crate::smp::this_cpu();
     for idx in 0..crate::smp::cpu_count() {
-        if idx == 0 || !crate::smp::online(idx) {
+        // The caller has already done its own invlpg; an IPI to this cpu
+        // would wait on an interrupt it may not be able to take.
+        if idx == me || !crate::smp::online(idx) {
             continue;
         }
         let before = ACKS.load(Ordering::Acquire);

@@ -1568,10 +1568,13 @@ pub fn exit_current(status: i32) -> ! {
         .get(&id)
         .and_then(|task| task.clear_child_tid);
     if let Some(address) = clear_child_tid {
-        let phys = crate::memory::vmm::AddressSpace::current_user_aspace_phys(address);
+        // Touch the word first: a lazily reserved stack page has no
+        // translation until user_ptr_bytes faults it in, and the futex
+        // wake below needs the translation that access established.
         if let Some(bytes) = unsafe { crate::abi::user_ptr_bytes(address as u64, 4) } {
             bytes.fill(0);
         }
+        let phys = crate::memory::vmm::AddressSpace::current_user_aspace_phys(address);
         if let Some(phys) = phys {
             futex_wake(phys as u64, i64::MAX);
         }

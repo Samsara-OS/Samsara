@@ -13,6 +13,9 @@ pub const HUGE_PAGE: u64 = 1 << 7;
 pub const NO_EXECUTE: u64 = 1 << 63;
 pub const CACHE_DISABLE: u64 = 1 << 4;
 pub const WRITE_THROUGH: u64 = 1 << 3;
+/// Software bit in a leaf PTE: the page is shared read-only after fork and a
+/// write must copy it.  Bits 9-11 are available to the OS on x86-64.
+pub const COW: u64 = 1 << 9;
 
 #[repr(C, align(4096))]
 #[derive(Clone, Copy)]
@@ -87,7 +90,8 @@ impl AddressSpace {
             | PRESENT
             | (if flags & WRITABLE != 0 { WRITABLE } else { 0 })
             | (if flags & USER_ACCESSIBLE != 0 { USER_ACCESSIBLE } else { 0 })
-            | (if flags & NO_EXECUTE != 0 { NO_EXECUTE } else { 0 });
+            | (if flags & NO_EXECUTE != 0 { NO_EXECUTE } else { 0 })
+            | (flags & COW);
         pt.0[index] = entry;
     }
 
@@ -115,7 +119,10 @@ impl AddressSpace {
         Some(&mut *(super::phys_to_virt(pt_phys) as *mut Table))
     }
 
-    pub unsafe fn map_page(&mut self, virt: usize, phys: usize, flags: u64) {
+    /// map one page, reporting failure instead of panicking.  A false result
+    /// means the leaf was already present or a page-table frame could not be
+    /// allocated; the caller decides whether that is fatal.
+    pub unsafe fn try_map_page(&mut self, virt: usize, phys: usize, flags: u64) -> bool {
         debug_assert_eq!(virt & 0xFFF, 0);
         debug_assert_eq!(phys & 0xFFF, 0);
 
@@ -129,26 +136,41 @@ impl AddressSpace {
         // access to the leaf faults
         let mid = PRESENT | WRITABLE | if flags & USER_ACCESSIBLE != 0 { USER_ACCESSIBLE } else { 0 };
         if pml4.0[pml4_index] & PRESENT == 0 {
-            let f = pmm::alloc_frame().expect("pmm exhausted for PDPT");
+            let Some(f) = pmm::alloc_frame() else {
+                return false;
+            };
             *Self::table_at_mut(f) = Table::zeroed();
             pml4.0[pml4_index] = (f as u64) | mid;
         }
         let pdpt = Self::table_at(pml4.0[pml4_index]);
         if pdpt.0[pdpt_index] & PRESENT == 0 {
-            let f = pmm::alloc_frame().expect("pmm exhausted for PD");
+            let Some(f) = pmm::alloc_frame() else {
+                return false;
+            };
             *Self::table_at_mut(f) = Table::zeroed();
             pdpt.0[pdpt_index] = (f as u64) | mid;
         }
         let pd = Self::table_at(pdpt.0[pdpt_index]);
         if pd.0[pd_index] & PRESENT == 0 {
-            let f = pmm::alloc_frame().expect("pmm exhausted for PT");
+            let Some(f) = pmm::alloc_frame() else {
+                return false;
+            };
             *Self::table_at_mut(f) = Table::zeroed();
             pd.0[pd_index] = (f as u64) | mid;
         }
         let pt = Self::table_at(pd.0[pd_index]);
-        assert_eq!(pt.0[pt_index] & PRESENT, 0, "remap of {:#x}", virt);
+        if pt.0[pt_index] & PRESENT != 0 {
+            return false;
+        }
         // the leaf entry reflects the caller's flags: NX honoured only when
         pt.0[pt_index] = (phys as u64) | flags | PRESENT;
+        true
+    }
+
+    pub unsafe fn map_page(&mut self, virt: usize, phys: usize, flags: u64) {
+        if !self.try_map_page(virt, phys, flags) {
+            panic!("vmm: cannot map {:#x} (already mapped or out of frames)", virt);
+        }
     }
 
     fn table_at_mut(phys: usize) -> &'static mut Table {

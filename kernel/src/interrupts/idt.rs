@@ -241,6 +241,12 @@ extern "x86-interrupt" fn security(_: InterruptFrame, error: u64) {
 extern "x86-interrupt" fn page_fault(frame: InterruptFrame, error: u64) {
     let cr2: usize;
     unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack)) };
+    // A ring-3 not-present fault on a lazily reserved anonymous page is
+    // ordinary operation, not a crash: populate it and resume.  Keep this
+    // before the diagnostics so demand faults don't flood the serial log.
+    if error & (1 << 2) != 0 && crate::memory::user_map::handle_page_fault(cr2, error) {
+        return;
+    }
     raw_diag(b"PF", cr2, error as usize, frame.rip);
     // full register dump, straight into the static
     let dst = (&raw mut REG_DUMP) as *mut [usize; 15] as usize;

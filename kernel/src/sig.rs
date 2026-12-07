@@ -632,19 +632,9 @@ pub fn sigreturn() -> i64 {
 // delivery
 
 fn region_mapped(addr: usize, len: usize) -> bool {
-    if len == 0 {
-        return true;
-    }
-    let first = addr & !0xFFF;
-    let last = (addr + len - 1) & !0xFFF;
-    let mut page = first;
-    while page <= last {
-        if crate::memory::vmm::translate_current(page).is_none() {
-            return false;
-        }
-        page += 0x1000;
-    }
-    true
+    // Also brings in lazily reserved stack pages: signal delivery writes the
+    // frame directly, and a not-present page would fault in ring 0.
+    crate::memory::user_map::ensure_user_range(addr, len)
 }
 
 fn stack_slot(st: &SigState, frame: &TrapFrame, want_alt: bool) -> Option<(usize, bool)> {
