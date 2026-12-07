@@ -20,3 +20,12 @@ bash
 nano
 weston-terminal
 fastfetch
+# GTK3 desktop applications: Thunar and the toolkit it draws with.
+gtk+3.0
+thunar
+# D-Bus for GTK/Thunar's session and system buses.  GVfs is deliberately
+# separate: it needs a dbus:org.freedesktop.Secrets provider (gnome-keyring,
+# keepassxc, ...), so add it together with one when trash/mount/network
+# backends are wanted.
+dbus
+dbus-openrc
