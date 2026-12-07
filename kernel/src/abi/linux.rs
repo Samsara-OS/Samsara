@@ -135,12 +135,14 @@ pub(super) fn dispatch(
         286 => linux_timerfd_settime(a1, a2, a3, a4),
         287 => linux_timerfd_gettime(a1, a2),
         441 => linux_epoll_pwait2(a1, a2, a3, a4),
+        200 => super::sys_kill(a1, a2, 0, 0, 0, 0), // tkill(tid, sig)
         234 => super::sys_kill(a2, a3, 0, 0, 0, 0),
         257 => linux_openat(a1, a2, a3, a4),
         258 => linux_mkdirat(a1, a2, a3),
         259 => linux_mknodat(a1, a2, a3, a4, 0),
         260 => linux_fchownat(a1, a2, a3, a4, a5),
         262 => linux_newfstatat(a1, a2, a3, a4),
+        332 => linux_statx(a1, a2, a3, a4, a5),
         263 => linux_unlinkat(a1, a2, a3),
         264 => linux_renameat(a1, a2, a3, a4),
         266 => linux_symlinkat(a1, a2, a3),
@@ -150,7 +152,11 @@ pub(super) fn dispatch(
         270 => super::sys_pselect6(a1, a2, a3, a4, a5, a6),
         271 => linux_ppoll(a1, a2, a3),
         273 => 0, // robust-list bookkeeping is unused by this single-threaded init.
+        253 => linux_inotify_init(),
+        254 => linux_inotify_add_watch(a1, a2, a3),
+        255 => 0, // inotify_rm_watch: no watches are tracked, so nothing to drop.
         293 => linux_pipe2(a1, a2),
+        294 => linux_inotify_init1(a1),
         302 => linux_prlimit64(a1, a2, a3, a4),
         316 => linux_renameat2(a1, a2, a3, a4, a5),
         318 => super::sys_getrandom(a1, a2, a3, 0, 0, 0),
@@ -554,6 +560,47 @@ fn write_linux_stat(out: u64, node: &dyn crate::vfs::Vnode) -> i64 {
     0
 }
 
+// File monitoring is not implemented yet.  Rather than fail with ENOSYS,
+// which makes GLib disable monitoring and fall back to a polling timer, hand
+// back an eventfd that never fires.  Clients poll it like a real inotify
+// descriptor and simply see no changes, which matches a filesystem on which
+// nothing is being modified.  An eventfd is used because a bare pipe would
+// report POLLHUP once its write end closed and send the client into a spin.
+fn linux_inotify_init() -> i64 {
+    super::sys_eventfd2(0, 0, 0, 0, 0, 0)
+}
+
+fn linux_inotify_init1(flags: u64) -> i64 {
+    const IN_NONBLOCK: u64 = 0x800;
+    const IN_CLOEXEC: u64 = 0x80000;
+    if flags & !(IN_NONBLOCK | IN_CLOEXEC) != 0 {
+        return errno::EINVAL;
+    }
+    super::sys_eventfd2(0, flags, 0, 0, 0, 0)
+}
+
+fn linux_inotify_add_watch(fd: u64, path: u64, _mask: u64) -> i64 {
+    let task = match super::current_task() {
+        Ok(task) => task,
+        Err(error) => return error,
+    };
+    if crate::vfs::fdtab::node_of(task, fd as usize).is_err() {
+        return errno::EBADF;
+    }
+    let path_text = match read_cstring(path) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    // A stable, positive watch descriptor per path.  The value only has to be
+    // unique enough for the client's own path->wd bookkeeping.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in path_text.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    ((hash & 0x3fff_ffff) as i64) + 1
+}
+
 fn linux_fstat(fd: u64, out: u64) -> i64 {
     let task = match super::current_task() {
         Ok(task) => task,
@@ -610,6 +657,135 @@ fn linux_newfstatat(dirfd: u64, path: u64, out: u64, flags: u64) -> i64 {
         Err(error) => return error.into(),
     };
     write_linux_stat(out, node.as_ref())
+}
+
+#[repr(C)]
+struct LinuxStatxTimestamp {
+    sec: i64,
+    nsec: u32,
+    _reserved: u32,
+}
+
+#[repr(C)]
+struct LinuxStatx {
+    mask: u32,
+    blksize: u32,
+    attributes: u64,
+    nlink: u32,
+    uid: u32,
+    gid: u32,
+    mode: u16,
+    _spare0: u16,
+    ino: u64,
+    size: u64,
+    blocks: u64,
+    attributes_mask: u64,
+    atime: LinuxStatxTimestamp,
+    mtime: LinuxStatxTimestamp,
+    ctime: LinuxStatxTimestamp,
+    btime: LinuxStatxTimestamp,
+    rdev_major: u32,
+    rdev_minor: u32,
+    dev_major: u32,
+    dev_minor: u32,
+    mnt_id: u64,
+    dio_mem_align: u32,
+    dio_offset_align: u32,
+    _spare3: [u64; 12],
+}
+
+const STATX_BASIC_STATS: u32 = 0x7ff;
+
+// Split a kernel dev_t into the major/minor pair statx reports.  This is
+// Linux's new_encode_dev layout, matching what st_dev already carries above.
+fn dev_major(dev: u64) -> u32 {
+    (((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff)) as u32
+}
+
+fn dev_minor(dev: u64) -> u32 {
+    ((dev & 0xff) | ((dev >> 12) & !0xff)) as u32
+}
+
+fn to_linux_statx(node: &dyn crate::vfs::Vnode) -> LinuxStatx {
+    let stat = super::AbiStatEx::of(node);
+    let timestamp = |sec: i64, nsec: u32| LinuxStatxTimestamp {
+        sec,
+        nsec,
+        _reserved: 0,
+    };
+    LinuxStatx {
+        mask: STATX_BASIC_STATS,
+        blksize: stat.blksize,
+        attributes: 0,
+        attributes_mask: 0,
+        nlink: stat.nlink as u32,
+        uid: stat.uid,
+        gid: stat.gid,
+        mode: stat.mode as u16,
+        _spare0: 0,
+        ino: stat.ino,
+        size: stat.size,
+        blocks: stat.blocks,
+        atime: timestamp(stat.atime, stat.atime_nsec),
+        mtime: timestamp(stat.mtime, stat.mtime_nsec),
+        ctime: timestamp(stat.ctime, stat.ctime_nsec),
+        btime: timestamp(0, 0),
+        rdev_major: dev_major(stat.dev as u64),
+        rdev_minor: dev_minor(stat.dev as u64),
+        dev_major: dev_major(stat.dev as u64),
+        dev_minor: dev_minor(stat.dev as u64),
+        mnt_id: 0,
+        dio_mem_align: 0,
+        dio_offset_align: 0,
+        _spare3: [0; 12],
+    }
+}
+
+fn write_linux_statx(out: u64, node: &dyn crate::vfs::Vnode) -> i64 {
+    let Some(bytes) = (unsafe {
+        super::user_ptr_bytes(out, core::mem::size_of::<LinuxStatx>() as u64)
+    }) else {
+        return errno::EFAULT;
+    };
+    // SAFETY: LinuxStatx is repr(C) and exactly as large as the validated range.
+    unsafe {
+        (bytes.as_mut_ptr() as *mut LinuxStatx).write_unaligned(to_linux_statx(node));
+    }
+    0
+}
+
+fn linux_statx(dirfd: u64, path: u64, flags: u64, _mask: u64, out: u64) -> i64 {
+    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    let path_text = match read_cstring(path) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let task = match super::current_task() {
+        Ok(task) => task,
+        Err(error) => return error,
+    };
+    let node = if path_text.is_empty() && flags & AT_EMPTY_PATH != 0 {
+        match crate::vfs::fdtab::node_of(task, dirfd as usize) {
+            Ok(node) => node,
+            Err(error) => return error.into(),
+        }
+    } else {
+        let abs = match super::dirfd_abs_path(task, dirfd, &path_text) {
+            Ok(abs) => abs,
+            Err(error) => return error,
+        };
+        let cred = crate::cred::get(task);
+        match crate::vfs::resolve_with(
+            &abs,
+            flags & AT_SYMLINK_NOFOLLOW == 0,
+            Some(&cred),
+        ) {
+            Ok(node) => node,
+            Err(error) => return error.into(),
+        }
+    };
+    write_linux_statx(out, node.as_ref())
 }
 
 fn linux_readlinkat(dirfd: u64, path: u64, buf: u64, size: u64, _flags: u64) -> i64 {

@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import uuid
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -71,7 +72,7 @@ def extract_rootfs(stream):
                 die(f"unsupported Alpine archive member type: {member.name!r}")
 
 
-def configure_openrc():
+def configure_openrc(weston=False):
     initd = STAGE / "etc" / "init.d"
     if not (initd / "kmsconvt").is_file():
         die("the Alpine package set did not install the kmscon OpenRC service")
@@ -90,6 +91,22 @@ def configure_openrc():
     if default_theme.exists() or default_theme.is_symlink():
         default_theme.unlink()
     default_theme.symlink_to("capitaine-cursors-dark")
+
+    # D-Bus refuses to start a bus without a machine id, and Thunar's
+    # Xfconf/dconf initialisation aborts when it cannot reach a session bus.
+    # `apk --no-scripts` means OpenRC never ran Alpine's machine-id service,
+    # so seed the same 32-hex-character id here and give libdbus the legacy
+    # /var/lib/dbus path as an alias.
+    machine_id = STAGE / "etc" / "machine-id"
+    if not machine_id.is_file() or machine_id.stat().st_size == 0:
+        machine_id.write_text(uuid.uuid4().hex + "\n", encoding="utf-8")
+    machine_id.chmod(0o444)
+    dbus_state = STAGE / "var" / "lib" / "dbus"
+    dbus_state.mkdir(parents=True, exist_ok=True)
+    dbus_machine_id = dbus_state / "machine-id"
+    if dbus_machine_id.exists() or dbus_machine_id.is_symlink():
+        dbus_machine_id.unlink()
+    dbus_machine_id.symlink_to("/etc/machine-id")
 
     # seatd's package creates this group from its install script; apk is run
     # with --no-scripts here, so create the same system group explicitly.
@@ -242,12 +259,12 @@ def configure_openrc():
         if test_link.exists() or test_link.is_symlink():
             test_link.unlink()
         test_link.symlink_to("../../init.d/drmtest")
-        stale_weston = runlevel / "westontest"
-        if stale_weston.exists() or stale_weston.is_symlink():
-            stale_weston.unlink()
-        stale_seatd = runlevel / "seatd"
-        if stale_seatd.exists() or stale_seatd.is_symlink():
-            stale_seatd.unlink()
+        for stale in (runlevel / "westontest", runlevel / "seatd",
+                       runlevel / "samsara-weston",
+                       STAGE / "usr" / "bin" / "samsara-weston",
+                       initd / "samsara-weston"):
+            if stale.exists() or stale.is_symlink():
+                stale.unlink()
     elif os.environ.get("SAMSARA_WESTON_TEST") == "1":
         # Weston bring-up: start the compositor on the DRM backend with the
         # software renderer, print its log to the serial console, and hold so
@@ -356,13 +373,129 @@ def configure_openrc():
             seatd_link.unlink()
         seatd_link.symlink_to("../../init.d/seatd")
         for stale in (STAGE / "usr" / "bin" / "samsara-drm-test", initd / "drmtest",
-                      runlevel / "drmtest"):
+                      runlevel / "drmtest", runlevel / "samsara-weston",
+                      STAGE / "usr" / "bin" / "samsara-weston",
+                      initd / "samsara-weston"):
             if stale.exists() or stale.is_symlink():
                 stale.unlink()
+    elif weston:
+        # The karma image boots straight into a Weston session.  kmscon is
+        # never started: it would take DRM master before the compositor
+        # gets to it.  seatd is needed because Weston opens the DRM device
+        # through libseat.
+        session = STAGE / "usr" / "bin" / "samsara-weston"
+        session.write_text(
+            "#!/bin/sh\n"
+            "exec >/dev/console 2>&1\n"
+            # coreutils' `mkdir -p` drives gnulib's savewd machinery, which
+            # needs fchdir(2); the kernel does not implement it yet.  Create
+            # each level with a plain mkdir, which OpenRC's checkpath already
+            # proved works on the /run tmpfs.
+            "mkdir /run/user 2>/dev/null\n"
+            "mkdir /run/user/0 2>/dev/null\n"
+            "mkdir /root/.config 2>/dev/null\n"
+            "mkdir /root/.cache 2>/dev/null\n"
+            "chmod 700 /run/user/0\n"
+            "export XDG_RUNTIME_DIR=/run/user/0\n"
+            "export HOME=/root\n"
+            "export XDG_CONFIG_HOME=/root/.config\n"
+            "export XDG_CACHE_HOME=/root/.cache\n"
+            "export PATH=/usr/bin:/bin:/usr/sbin:/sbin\n"
+            # weston-terminal starts busybox ash; an interactive ash gets its
+            # aliases from $ENV, so export it for every shell it starts.
+            "export ENV=/etc/profile.d/samsara-color.sh\n"
+            # The image has no GPU driver Mesa can bind, so point every GL/EGL
+            # client at llvmpipe (Mesa's software rasteriser).
+            "export LIBGL_ALWAYS_SOFTWARE=1\n"
+            # There is no X server in this session; make GTK clients choose
+            # the Wayland backend even if a stale DISPLAY is inherited.
+            "export GDK_BACKEND=wayland\n"
+            # GTK, Thunar and XFCE settings all expect a session bus.  Alpine's
+            # `dbus` package does not ship dbus-launch (that lives in
+            # dbus-x11), so start dbus-daemon directly and export the address
+            # and pid it prints.  Without this Thunar starts Xfconf without a
+            # bus and the toolkit retries the autolaunch path repeatedly.
+            "dbus-daemon --session --fork --print-address=1 --print-pid=1 "
+            "> /run/dbus-session 2>/dev/null\n"
+            "if [ -s /run/dbus-session ]; then\n"
+            "    DBUS_SESSION_BUS_ADDRESS=$(sed -n '1p' /run/dbus-session)\n"
+            "    DBUS_SESSION_BUS_PID=$(sed -n '2p' /run/dbus-session)\n"
+            "    export DBUS_SESSION_BUS_ADDRESS DBUS_SESSION_BUS_PID\n"
+            "fi\n"
+            # Decide at boot whether Mesa can actually drive llvmpipe here:
+            # surfaceless EGL context, renderer query, and a real FBO clear +
+            # readback. No demo program and no compositor involved.
+            "echo '--- Mesa llvmpipe probe ---'\n"
+            "/usr/bin/egl-probe\n"
+            "mesa=$?\n"
+            "if [ \"$mesa\" = 0 ]; then echo ' MESA PHASE: PASS'; "
+            "else echo \" MESA PHASE: FAIL (rc=$mesa)\"; fi\n"
+            "echo '--- xkbcommon keymap probe ---'\n"
+            "/usr/bin/xkb-probe\n"
+            "xkb=$?\n"
+            "if [ \"$xkb\" = 0 ]; then echo ' XKB PHASE: PASS'; "
+            "else echo \" XKB PHASE: FAIL (rc=$xkb)\"; fi\n"
+            # This image runs no udevd, so libudev has no property database
+            # and libinput refuses every device without ID_INPUT.  Seed the
+            # two evdev nodes; the kernel side (sysfs + evdev ioctls) then
+            # supplies everything else libinput needs.
+            "mkdir /run/udev 2>/dev/null\n"
+            "mkdir /run/udev/data 2>/dev/null\n"
+            "printf 'I:1\\nE:ID_INPUT=1\\nE:ID_INPUT_MOUSE=1\\nE:ID_INPUT_KEY=1\\n' > /run/udev/data/c13:64\n"
+            "printf 'I:1\\nE:ID_INPUT=1\\nE:ID_INPUT_KEYBOARD=1\\nE:ID_INPUT_KEY=1\\n' > /run/udev/data/c13:65\n"
+            "weston --backend=drm --renderer=pixman --no-config \\\n"
+            "    --socket=wayland-0 --log=/tmp/weston.log &\n"
+            "wpid=$!\n"
+            # Wait for the compositor socket before opening a terminal on
+            # it, so the terminal does not race the compositor's startup.
+            "i=0\n"
+            "while [ ! -S /run/user/0/wayland-0 ] && [ \"$i\" -lt 20 ]; do\n"
+            "    sleep 1\n"
+            "    i=$((i+1))\n"
+            "done\n"
+            "export WAYLAND_DISPLAY=wayland-0\n"
+            "weston-terminal\n"
+            "wait \"$wpid\"\n"
+            "rc=$?\n"
+            "echo \"--- weston exited rc=$rc, log follows ---\"\n"
+            "cat /tmp/weston.log 2>&1\n"
+            "echo '--- end weston log ---'\n"
+            # hold the console on the dump so it survives to be read
+            "while :; do sleep 3600; done\n",
+            encoding="utf-8",
+        )
+        session.chmod(0o755)
+
+        session_service = initd / "samsara-weston"
+        session_service.write_text(
+            "#!/sbin/openrc-run\n"
+            "description=\"Samsara Weston desktop session\"\n"
+            "command=/usr/bin/samsara-weston\n"
+            "\n"
+            "depend() {\n"
+            "    need seatd\n"
+            "    after local seatd\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        session_service.chmod(0o755)
+
+        for stale in (STAGE / "usr" / "bin" / "samsara-drm-test", initd / "drmtest",
+                      STAGE / "usr" / "bin" / "samsara-weston-test", initd / "westontest",
+                      runlevel / "drmtest", runlevel / "westontest"):
+            if stale.exists() or stale.is_symlink():
+                stale.unlink()
+        for link, target in ((runlevel / "samsara-weston", "../../init.d/samsara-weston"),
+                              (runlevel / "seatd", "../../init.d/seatd")):
+            if link.exists() or link.is_symlink():
+                link.unlink()
+            link.symlink_to(target)
     else:
         for stale in (STAGE / "usr" / "bin" / "samsara-drm-test", initd / "drmtest",
                       STAGE / "usr" / "bin" / "samsara-weston-test", initd / "westontest",
-                      runlevel / "drmtest", runlevel / "westontest", runlevel / "seatd"):
+                      STAGE / "usr" / "bin" / "samsara-weston", initd / "samsara-weston",
+                      runlevel / "drmtest", runlevel / "westontest",
+                      runlevel / "samsara-weston", runlevel / "seatd"):
             if stale.exists() or stale.is_symlink():
                 stale.unlink()
         service.symlink_to("../../init.d/samsara-console")
@@ -462,6 +595,8 @@ def main():
                         help="package list to install (default: the full set)")
     parser.add_argument("--stage", default=str(STAGE),
                         help="rootfs staging directory (default: target/alpine-rootfs)")
+    parser.add_argument("--weston", action="store_true",
+                        help="boot into a Weston session instead of kmscon")
     args = parser.parse_args()
 
     STAGE = Path(args.stage).resolve()
@@ -513,6 +648,12 @@ def main():
             "cc -O2 -Wall -Wextra "
             "-o /tmp/rootfs/usr/bin/shm-probe /src/tools/shm-probe.c "
             ">/dev/stderr; "
+            # The Mesa probe resolves EGL/GL at run time with dlopen, so it
+            # needs no EGL/GL development headers in the build container.
+            "cc -O2 -Wall -Wextra -o /tmp/rootfs/usr/bin/egl-probe "
+            "/src/tools/egl-probe.c -ldl >/dev/stderr; "
+            "cc -O2 -Wall -Wextra -o /tmp/rootfs/usr/bin/xkb-probe "
+            "/src/tools/xkb-probe.c -ldl >/dev/stderr; "
             "tar -C /tmp/rootfs -cf - ."
         ),
     ]
@@ -521,7 +662,7 @@ def main():
             subprocess.run(command, cwd=ROOT, stdout=archive, check=True)
             archive.seek(0)
             extract_rootfs(archive)
-        configure_openrc()
+        configure_openrc(args.weston)
         configure_network()
         configure_shell()
         install_fastfetch_config()
