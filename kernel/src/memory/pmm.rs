@@ -113,8 +113,22 @@ impl FrameAllocator {
 
     fn free(&mut self, phys: usize) {
         debug_assert_eq!(phys % FRAME_SIZE, 0, "unaligned frame free");
+        if phys % FRAME_SIZE != 0 {
+            crate::log::kerror!("pmm: dropping unaligned free of {:#x}", phys);
+            return;
+        }
         let index = phys / FRAME_SIZE;
-        debug_assert!(self.test(index), "double free of frame {:#x}", phys);
+        if index >= self.total_frames {
+            crate::log::kerror!("pmm: dropping out-of-range free of {:#x}", phys);
+            return;
+        }
+        // A double free would wrap `used_frames` and hand the same frame to
+        // two owners, so it must be refused in release builds too, not just
+        // asserted in debug ones.
+        if !self.test(index) {
+            crate::log::kerror!("pmm: refusing double free of frame {:#x}", phys);
+            return;
+        }
         self.clear(index);
         self.used_frames -= 1;
         // a freed frame is the most attractive place for the next search
