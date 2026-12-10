@@ -23,6 +23,11 @@ fastfetch
 # GTK3 desktop applications: Thunar and the toolkit it draws with.
 gtk+3.0
 thunar
+# gdk-pixbuf 2.44 moved PNG/JPEG decoding into glycin, which needs a
+# sandboxed helper process.  The 2.42 build from Alpine 3.22 keeps those
+# decoders in-process, so GTK can load its symbolic icons without relying on
+# glycin's asynchronous helper (which currently never starts).
+gdk-pixbuf=2.42.12-r1
 # D-Bus for GTK/Thunar's session and system buses.  GVfs is deliberately
 # separate: it needs a dbus:org.freedesktop.Secrets provider (gnome-keyring,
 # keepassxc, ...), so add it together with one when trash/mount/network

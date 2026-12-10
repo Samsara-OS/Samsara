@@ -19,6 +19,11 @@ ROOT = Path(__file__).resolve().parent.parent
 STAGE = ROOT / "target" / "alpine-rootfs"
 PACKAGES = ROOT / "tools" / "alpine-packages.txt"
 TESTING_REPOSITORY = "https://dl-cdn.alpinelinux.org/alpine/edge/testing"
+# Alpine 3.22 still ships gdk-pixbuf 2.42, whose PNG/JPEG decoders live in
+# the library instead of glycin's helper process.  The karma image pins that
+# build (see tools/alpine-packages.txt), so its repository has to be visible
+# to the resolver.
+LEGACY_REPOSITORY = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main"
 
 
 def die(message):
@@ -32,7 +37,7 @@ def read_packages(path):
         for line in path.read_text(encoding="utf-8").splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     ]
-    if not packages or any(not re.fullmatch(r"[A-Za-z0-9+_.-]+", p) for p in packages):
+    if not packages or any(not re.fullmatch(r"[A-Za-z0-9+_.=-]+", p) for p in packages):
         die(f"{path} contains no packages or an invalid package name")
     return packages
 
@@ -627,14 +632,23 @@ def main():
             "apk --root /tmp/rootfs --initdb "
             "--repositories-file /etc/apk/repositories "
             "--keys-dir /etc/apk/keys add --no-cache --no-scripts "
+            f"--repository {LEGACY_REPOSITORY} "
             f"--repository {TESTING_REPOSITORY} -- "
             + " ".join(packages)
             + " >/dev/stderr; "
             "cp /etc/apk/repositories /tmp/rootfs/etc/apk/repositories; "
-            "printf '%s\\n' " + TESTING_REPOSITORY
+            "printf '%s\\n' " + LEGACY_REPOSITORY + " " + TESTING_REPOSITORY
             + " >> /tmp/rootfs/etc/apk/repositories; "
             "mkdir -p /tmp/rootfs/etc/apk/keys; "
             "cp -a /etc/apk/keys/. /tmp/rootfs/etc/apk/keys/; "
+            # The shared-mime-info and gdk-pixbuf caches are also built by
+            # post-install scripts.  Without mime.cache gdk-pixbuf cannot
+            # recognise PNG data at all, and GTK aborts the first time it
+            # tries to load a symbolic icon.
+            "chroot /tmp/rootfs /usr/bin/update-mime-database "
+            "/usr/share/mime >/dev/stderr; "
+            "chroot /tmp/rootfs /usr/bin/gdk-pixbuf-query-loaders "
+            "--update-cache >/dev/stderr; "
             # Build the DRM ioctl probe against the same musl the rootfs uses,
             # so it links against the rootfs libdrm at runtime.
             "apk add --no-cache gcc musl-dev libdrm-dev >/dev/stderr; "
