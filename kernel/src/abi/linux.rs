@@ -1758,21 +1758,24 @@ fn linux_prctl(option: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i64 {
             0
         }
         PR_GET_PDEATHSIG => write_user_u32(arg2, 0),
-        PR_GET_DUMPABLE => write_user_u32(arg2, 1),
+        // These getters return their value as the syscall result; they do
+        // not write through an argument.  Treating them as pointers made
+        // callers that pass a null second argument see EFAULT.
+        PR_GET_DUMPABLE => 1,
         PR_SET_DUMPABLE => {
             if !matches!(arg2, 0 | 1 | 2) {
                 return errno::EINVAL;
             }
             0
         }
-        PR_GET_KEEPCAPS => write_user_u32(arg2, 0),
+        PR_GET_KEEPCAPS => 0,
         PR_SET_KEEPCAPS => {
             if arg2 > 1 {
                 return errno::EINVAL;
             }
             0
         }
-        PR_GET_SECCOMP => write_user_u32(arg2, 0),
+        PR_GET_SECCOMP => 0,
         PR_SET_SECCOMP => errno::EINVAL,
         PR_CAPBSET_READ => {
             // Root's bounding set contains every capability ABI 0..=40.
@@ -1787,9 +1790,9 @@ fn linux_prctl(option: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i64 {
             }
             0
         }
-        PR_GET_SECUREBITS => write_user_u32(arg2, 0),
+        PR_GET_SECUREBITS => 0,
         PR_SET_SECUREBITS => 0,
-        PR_GET_TIMERSLACK => write_user_u64(arg2, 50_000),
+        PR_GET_TIMERSLACK => 50_000,
         PR_SET_TIMERSLACK => {
             if arg2 == 0 {
                 return errno::EINVAL;
@@ -1809,7 +1812,7 @@ fn linux_prctl(option: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i64 {
             }
             0
         }
-        PR_GET_NO_NEW_PRIVS => write_user_u32(arg2, 0),
+        PR_GET_NO_NEW_PRIVS => 0,
         PR_SET_VMA => {
             if arg2 != PR_SET_VMA_ANON_NAME
                 || arg3 as usize & (PAGE - 1) != 0
