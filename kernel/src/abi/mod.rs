@@ -43,6 +43,7 @@ pub mod errno {
     pub const ENOSYS: i64 = -38;
     pub const EIO: i64 = -5;
     pub const EAGAIN: i64 = -11;
+    pub const ETIMEDOUT: i64 = -110;
     pub const EBADF: i64 = -9;
     pub const EFAULT: i64 = -14;
     pub const ENODEV: i64 = -19;
@@ -2843,19 +2844,59 @@ fn sys_clone(
     tid.0 as i64
 }
 
+/// Convert a futex `timespec` argument into a monotonic deadline in timer
+/// ticks.  `absolute` selects `FUTEX_WAIT_BITSET` semantics, where the time
+/// is an absolute `CLOCK_MONOTONIC` value (or `CLOCK_REALTIME` when the
+/// caller set `FUTEX_CLOCK_REALTIME`).
+fn futex_deadline(timeout: u64, absolute: bool, realtime: bool) -> Result<Option<u64>, i64> {
+    if timeout == 0 {
+        return Ok(None);
+    }
+    let Some(bytes) = (unsafe { user_bytes(timeout, 16) }) else {
+        return Err(errno::EFAULT);
+    };
+    let sec = i64::from_le_bytes(bytes[0..8].try_into().unwrap());
+    let nsec = i64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+        return Err(errno::EINVAL);
+    }
+    let ns = sec as i128 * 1_000_000_000 + nsec as i128;
+    let mono_now = crate::time::ticks() as i128 * (1_000_000_000 / crate::time::TIMER_HZ as i128);
+    let target = if !absolute {
+        mono_now + ns
+    } else if realtime {
+        // Translate the absolute realtime value onto the monotonic clock.
+        let rt_now = crate::rtc::epoch_millis() as i128 * 1_000_000;
+        ns - (rt_now - mono_now)
+    } else {
+        ns
+    };
+    if target <= mono_now {
+        return Ok(Some(0));
+    }
+    let ticks = ((target as u128) * crate::time::TIMER_HZ as u128 + 999_999_999) / 1_000_000_000;
+    Ok(Some(ticks as u64))
+}
+
 fn sys_futex(
     uaddr: u64,
     op: u64,
     val: u64,
-    _timeout: u64,
+    timeout: u64,
     _uaddr2: u64,
     _val3: u64,
 ) -> i64 {
     const FUTEX_WAIT: u64 = 0;
     const FUTEX_WAKE: u64 = 1;
+    const FUTEX_WAIT_BITSET: u64 = 9;
+    const FUTEX_WAKE_BITSET: u64 = 10;
     const FUTEX_PRIVATE_FLAG: u64 = 128;
+    const FUTEX_CLOCK_REALTIME: u64 = 256;
 
-    let base_op = op & !(FUTEX_PRIVATE_FLAG | 0x7E0);
+    // Commands occupy the low seven bits; the private/realtime flags sit
+    // above them.  Masking the flags (rather than a fixed range of high
+    // bits) keeps every command number intact.
+    let base_op = op & 0x7f;
 
     // both directions need the futex word mapped.
     if unsafe { user_bytes(uaddr, 4) }.is_none() {
@@ -2867,21 +2908,37 @@ fn sys_futex(
     };
 
     match base_op {
-        FUTEX_WAIT => {
-            // linux's check, and it is not optional: re-checking before
-            // parking avoids a lost wake. the word is 32 bits but the ABI's
-            // val is a sign-extended register (a negative futex word arrives
-            // as 0xffff_ffff_8000_000b), so compare the word, not the register.
-            let current =
-                unsafe { (crate::memory::phys_to_virt(phys) as *const u32).read_volatile() };
-            if current != val as u32 {
+        FUTEX_WAIT | FUTEX_WAIT_BITSET => {
+            let deadline = match futex_deadline(
+                timeout,
+                base_op == FUTEX_WAIT_BITSET,
+                op & FUTEX_CLOCK_REALTIME != 0,
+            ) {
+                Ok(deadline) => deadline,
+                Err(error) => return error,
+            };
+            // The bitset (`val3`) only filters which waiters may be woken;
+            // waking a superset is permitted, so it is intentionally ignored.
+            if deadline == Some(0) {
+                // Already expired: the value check still takes precedence
+                // over the timeout, as it does on Linux.
+                let current = unsafe {
+                    (crate::memory::phys_to_virt(phys as usize) as *const u32).read_volatile()
+                };
+                return if current != val as u32 {
+                    errno::EAGAIN
+                } else {
+                    errno::ETIMEDOUT
+                };
+            }
+            // The word is 32 bits but `val` arrives sign-extended in a
+            // register, so compare against the low half.
+            if !crate::task::sched::futex_wait(phys as u64, val as u32, deadline) {
                 return errno::EAGAIN;
             }
-            // park rather than yield.
-            crate::task::sched::futex_wait(phys as u64);
             0
         }
-        FUTEX_WAKE => {
+        FUTEX_WAKE | FUTEX_WAKE_BITSET => {
             let n = crate::task::sched::futex_wake(phys as u64, val as i64);
             // linux returns the count woken; 0 or 1 here.
             n as i64

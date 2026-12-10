@@ -1594,15 +1594,26 @@ pub fn clone_current(
 static FUTEX_WAITS: Spinlock<BTreeMap<u64, Vec<TaskId>>> =
     Spinlock::new(BTreeMap::new());
 
-/// park the calling task on the futex word at phys until woken.
-pub fn futex_wait(phys: u64) {
+/// Park the calling task on the futex word at `phys` until woken or the
+/// monotonic deadline tick passes.  The expected-value check and the
+/// enqueue happen under the same lock the waker takes, so a wake that
+/// races the check cannot be lost.  Returns false if the word no longer
+/// holds `expected`.
+pub fn futex_wait(phys: u64, expected: u32, deadline: Option<u64>) -> bool {
     let cur_id = current_raw();
     if cur_id == SCHEDULER_ID {
-        return;
+        return false;
     }
     let cur = TaskId(cur_id);
-    FUTEX_WAITS.lock().entry(phys).or_default().push(cur);
-    block_until(None);
+    let mut waits = FUTEX_WAITS.lock();
+    let current =
+        unsafe { (crate::memory::phys_to_virt(phys as usize) as *const u32).read_volatile() };
+    if current != expected {
+        return false;
+    }
+    waits.entry(phys).or_default().push(cur);
+    drop(waits);
+    block_until(deadline);
     let mut g = FUTEX_WAITS.lock();
     if let Some(v) = g.get_mut(&phys) {
         v.retain(|t| *t != cur);
@@ -1610,6 +1621,7 @@ pub fn futex_wait(phys: u64) {
             g.remove(&phys);
         }
     }
+    true
 }
 
 /// wake up to count tasks waiting on the futex word at phys.
