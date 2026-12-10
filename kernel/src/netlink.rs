@@ -104,6 +104,10 @@ impl Vnode for NetlinkNode {
         NodeKind::Socket
     }
 
+    fn pollable(&self) -> bool {
+        true
+    }
+
     fn special_id(&self) -> Option<u64> {
         Some(self.id)
     }

@@ -75,6 +75,10 @@ impl Vnode for Eventfd {
         NodeKind::Pipe
     }
 
+    fn pollable(&self) -> bool {
+        true
+    }
+
     fn waits_in_io(&self) -> bool {
         // fd-driven readiness for real: nothing here parks, and an empty
         // counter must block (or EAGAIN by the fd's flags) in fdtab::read's

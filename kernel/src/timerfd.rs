@@ -169,6 +169,10 @@ impl Vnode for TimerfdNode {
         NodeKind::File
     }
 
+    fn pollable(&self) -> bool {
+        true
+    }
+
     fn special_id(&self) -> Option<u64> {
         Some(self.id)
     }

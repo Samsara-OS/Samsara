@@ -110,6 +110,10 @@ impl Vnode for PipeEnd {
         NodeKind::Pipe
     }
 
+    fn pollable(&self) -> bool {
+        true
+    }
+
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         if self.role != EndRole::Reader {
             return Err(FsError::BadDescriptor);

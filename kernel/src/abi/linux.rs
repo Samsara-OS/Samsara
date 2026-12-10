@@ -2309,9 +2309,10 @@ fn linux_epoll_ctl(epfd: u64, op: u64, fd: u64, event: u64) -> i64 {
         return errno::EINVAL;
     }
     // The target must be an open descriptor at registration time.
-    if let Err(error) = crate::vfs::fdtab::node_of(task, target as usize) {
-        return i64::from(error);
-    }
+    let node = match crate::vfs::fdtab::node_of(task, target as usize) {
+        Ok(node) => node,
+        Err(error) => return i64::from(error),
+    };
 
     match op {
         EPOLL_CTL_DEL => match state.delete(target) {
@@ -2319,6 +2320,11 @@ fn linux_epoll_ctl(epfd: u64, op: u64, fd: u64, event: u64) -> i64 {
             Err(error) => error.into(),
         },
         EPOLL_CTL_ADD | EPOLL_CTL_MOD => {
+            // Linux refuses descriptors without a poll method (regular files,
+            // directories, /dev/null, ...).  GLib probes pollability this way.
+            if !node.pollable() {
+                return errno::EPERM;
+            }
             let bytes = match unsafe { super::user_bytes(event, EPOLL_EVENT_SIZE as u64) } {
                 Some(bytes) => bytes,
                 None => return errno::EFAULT,

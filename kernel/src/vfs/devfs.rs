@@ -55,6 +55,10 @@ impl Vnode for CharDeviceNode {
         self.dev.is_terminal()
     }
 
+    fn pollable(&self) -> bool {
+        self.dev.pollable()
+    }
+
     fn acquire_session(&self, sid: u32) {
         self.dev.acquire_session(sid)
     }
@@ -558,6 +562,11 @@ impl CharDevice for StandardStream {
 
     fn has_data(&self) -> bool {
         // only the entropy devices ever have anything to say.
+        matches!(self.policy, StreamPolicy::Random | StreamPolicy::URandom)
+    }
+
+    fn pollable(&self) -> bool {
+        // null/zero/full have no poll method on Linux; the entropy devices do.
         matches!(self.policy, StreamPolicy::Random | StreamPolicy::URandom)
     }
 

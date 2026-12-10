@@ -303,6 +303,10 @@ impl Vnode for InetSocket {
         NodeKind::CharDevice
     }
 
+    fn pollable(&self) -> bool {
+        true
+    }
+
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         if buf.is_empty() {
             return Ok(0);

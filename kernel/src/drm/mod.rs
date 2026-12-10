@@ -1566,6 +1566,10 @@ impl Vnode for CardNode {
         NodeKind::CharDevice
     }
 
+    fn pollable(&self) -> bool {
+        true
+    }
+
     fn mode(&self) -> u32 {
         0o666
     }

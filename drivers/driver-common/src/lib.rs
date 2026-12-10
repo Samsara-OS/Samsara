@@ -175,6 +175,12 @@ pub trait CharDevice: Send + Sync {
     fn has_data(&self) -> bool {
         false
     }
+    /// Whether this device supports readiness notification.  Plain streams
+    /// such as `/dev/null` and `/dev/zero` have none on Linux, and epoll must
+    /// reject them.
+    fn pollable(&self) -> bool {
+        true
+    }
     /// readiness mask for poll/epoll; devices with an end-of-file state (a
     /// pty master whose slave closed) override this to report POLLHUP.
     fn poll_events(&self, interest: u16) -> u16 {
@@ -456,6 +462,14 @@ pub trait Vnode: Send + Sync {
         self.mmap_phys()
     }
     fn is_terminal(&self) -> bool {
+        false
+    }
+    /// Whether this node has a real readiness implementation, i.e. Linux's
+    /// `file_can_poll()`.  Regular files and directories do not: `poll(2)`
+    /// reports them ready, but `epoll_ctl(2)` refuses to add them with
+    /// `EPERM`.  Clients (notably GLib's `_g_fd_is_pollable`) probe with
+    /// epoll and depend on that refusal.
+    fn pollable(&self) -> bool {
         false
     }
     fn acquire_session(&self, _sid: u32) {}

@@ -1523,6 +1523,10 @@ impl Vnode for SocketVnode {
         NodeKind::Socket
     }
 
+    fn pollable(&self) -> bool {
+        true
+    }
+
     fn mode(&self) -> u32 {
         self.mode.load(Ordering::Acquire)
     }
