@@ -10,6 +10,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 pub const VIRTIO_VENDOR_ID: u16 = 0x1AF4;
+pub const INTEL_VENDOR_ID: u16 = 0x8086;
 
 pub mod device_id {
     pub const NET_LEGACY: u16 = 0x1000;
@@ -211,4 +212,42 @@ pub fn find_virtio_net_devices() -> Vec<PciDevice> {
         .filter(|info| info.vendor_id == VIRTIO_VENDOR_ID)
         .map(|info| PciDevice::from_kernel_device(&info))
         .collect()
+}
+
+/// the 8254x/8257x ethernet family.  qemu's default nic is a 82540EM.
+pub fn find_e1000_devices() -> Vec<PciDevice> {
+    unsafe { driver_common::pci_find_class(0x0200) }
+        .into_iter()
+        .filter(|info| info.vendor_id == INTEL_VENDOR_ID && is_e1000_device(info.device_id))
+        .map(|info| PciDevice::from_kernel_device(&info))
+        .collect()
+}
+
+fn is_e1000_device(device_id: u16) -> bool {
+    matches!(
+        device_id,
+        0x1000
+            | 0x1001
+            | 0x1004
+            | 0x1008
+            | 0x1009
+            | 0x100C
+            | 0x100D
+            | 0x100E
+            | 0x100F
+            | 0x1010
+            | 0x1011
+            | 0x1012
+            | 0x1013
+            | 0x1015
+            | 0x1016
+            | 0x1017
+            | 0x1018
+            | 0x1019
+            | 0x101A
+            | 0x1026
+            | 0x1027
+            | 0x1028
+            | 0x10D3
+    )
 }
