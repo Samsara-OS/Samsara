@@ -18,7 +18,10 @@ use driver_common::{
 
 use crate::virtio::{DescChain, VirtioDevice, VirtQueue};
 
-const VIRTIO_NET_HDR_LEN: usize = 12;
+/// the header in front of every frame.  the extra `num_buffers` word only
+/// exists when VIRTIO_NET_F_MRG_RXBUF is negotiated, and this driver does not
+/// negotiate it.
+const VIRTIO_NET_HDR_LEN: usize = 10;
 
 const MAX_FRAME_LEN: usize = 1518;
 
