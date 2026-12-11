@@ -1050,8 +1050,9 @@ pub fn on_timer_tick() {
     crate::vfs::nic::nudge();
 
     // the ipv4 stack has no interrupt of its own: move its wire on the tick.
+    // try-only, because this handler can interrupt a task inside tcpd.
     if cpu == 0 {
-        crate::inet::pump();
+        crate::inet::pump_irq();
     }
 
     // timers are tick-driven too: wake every reader whose deadline has

@@ -269,6 +269,23 @@ pub fn poll() {
     stack.poll();
 }
 
+/// run the stack only when no task is already inside it.  the timer
+/// interrupt calls this: the stack lock is a plain spinlock, so blocking on
+/// it from a handler would deadlock against the very task it interrupted and
+/// freeze the whole machine.
+pub fn poll_try() {
+    if !INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(mut g) = STACK.try_lock() else {
+        return;
+    };
+    let Some(stack) = g.as_mut() else {
+        return;
+    };
+    stack.poll();
+}
+
 /// configure the interface without dhcp.
 pub fn configure_static(ip: Ipv4Addr, mask: Ipv4Addr, gw: Ipv4Addr, dns: Option<Ipv4Addr>) {
     let mut g = lock();
@@ -1237,14 +1254,7 @@ pub fn shutdown(id: u32, how: u32) -> NetResult<()> {
     Ok(())
 }
 
-pub fn poll_events(id: u32, interest: u16) -> u16 {
-    let mut g = lock();
-    let Some(stack) = g.as_mut() else {
-        return POLLERR;
-    };
-    let Ok(s) = stack.find(id) else {
-        return POLLERR;
-    };
+fn events(s: &Socket, interest: u16) -> u16 {
     let mut r = 0u16;
     match s.kind {
         SockType::Dgram | SockType::Icmp => {
@@ -1282,6 +1292,26 @@ pub fn poll_events(id: u32, interest: u16) -> u16 {
     } else {
         r & (interest | POLLERR | POLLHUP)
     }
+}
+
+pub fn poll_events(id: u32, interest: u16) -> u16 {
+    let mut g = lock();
+    let Some(stack) = g.as_mut() else {
+        return POLLERR;
+    };
+    let Ok(s) = stack.find(id) else {
+        return POLLERR;
+    };
+    events(s, interest)
+}
+
+/// like `poll_events`, but returns `None` instead of waiting for the stack
+/// lock.  the timer interrupt uses this so it can never wedge the machine.
+pub fn poll_events_try(id: u32, interest: u16) -> Option<u16> {
+    let mut g = STACK.try_lock()?;
+    let stack = g.as_mut()?;
+    let s = stack.find(id).ok()?;
+    Some(events(s, interest))
 }
 
 pub fn local_addr(id: u32) -> NetResult<Addr> {

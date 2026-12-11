@@ -28,13 +28,26 @@ static NODES: Spinlock<Vec<(Weak<dyn Vnode>, u32)>> = Spinlock::new(Vec::new());
 /// tasks waiting for one endpoint's readiness.
 static WAITERS: Spinlock<Vec<(usize, u32, u16)>> = Spinlock::new(Vec::new());
 
-fn wake_ready() {
+fn wake_ready(irq: bool) {
     let ids = {
         let mut w = WAITERS.lock();
         let mut ready = Vec::new();
         let mut keep: Vec<(usize, u32, u16)> = Vec::new();
         for (task, id, interest) in w.drain(..) {
-            if tcpd::poll_events(id, interest) & interest != 0 {
+            // in interrupt context the stack may be busy in the interrupted
+            // task; leave the waiter for the next tick rather than spinning.
+            let events = if irq {
+                match tcpd::poll_events_try(id, interest) {
+                    Some(v) => v,
+                    None => {
+                        keep.push((task, id, interest));
+                        continue;
+                    }
+                }
+            } else {
+                tcpd::poll_events(id, interest)
+            };
+            if events & interest != 0 {
                 ready.push(task);
             } else {
                 keep.push((task, id, interest));
@@ -51,7 +64,15 @@ fn wake_ready() {
 /// run the stack and deliver the wakes it produced.
 pub fn pump() {
     crate::drivers::tcpd::poll();
-    wake_ready();
+    wake_ready(false);
+}
+
+/// pump from the timer interrupt.  every stack call here is try-only: the
+/// timer can arrive while a task is inside tcpd, and blocking on that lock
+/// from a handler freezes the machine.
+pub fn pump_irq() {
+    crate::drivers::tcpd::poll_try();
+    wake_ready(true);
 }
 
 /// pump from task context, where installing /etc/resolv.conf is allowed.
