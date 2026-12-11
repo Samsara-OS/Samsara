@@ -427,10 +427,12 @@ impl VirtioDevice {
         let desc_size = size as usize * 16;
         // available ring: flags + idx + ring + used_event.
         let avail_size = 4 + 2 * size as usize + 2;
+        // the used ring must start on a four-byte boundary.
+        let avail_space = (avail_size + 3) & !3;
         // used ring: flags + idx + ring + avail_event.
         let used_size = 4 + 8 * size as usize + 2;
 
-        let total = desc_size + avail_size + used_size;
+        let total = desc_size + avail_space + used_size;
         let pages = total.div_ceil(4096);
         let phys = unsafe { driver_common::alloc_dma_pages(pages) }
             .ok_or(DriverError::OutOfMemory)?;
@@ -441,7 +443,7 @@ impl VirtioDevice {
 
         let desc = phys;
         let avail = phys + desc_size as u64;
-        let used = phys + desc_size as u64 + avail_size as u64;
+        let used = phys + desc_size as u64 + avail_space as u64;
 
         unsafe {
             // queue size must be written before the addresses.
