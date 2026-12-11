@@ -928,11 +928,39 @@ pub fn sleep_ticks(ticks: u64) {
     let deadline = crate::time::ticks() + ticks.max(1);
     {
         let mut g = SCHED.lock();
-        g.tasks.get_mut(&TaskId(cur)).expect("unknown task").state = State::Blocked;
+        // drop any stale entry left by a previous sleep before re-arming.
+        g.sleepers.retain(|(t, _)| *t != TaskId(cur));
+        let t = g.tasks.get_mut(&TaskId(cur)).expect("unknown task");
+        // a wake that raced ahead of this park means work is already
+        // waiting; don't sleep through it.
+        if t.wake_pending {
+            t.wake_pending = false;
+            return;
+        }
+        t.state = State::Blocked;
         g.sleepers.push((TaskId(cur), deadline));
     }
     if let Some(n) = pick_next() {
         do_switch(n);
+    } else {
+        // nothing else is runnable.  syscalls execute with interrupts
+        // disabled, so returning here would spin with the clock frozen and
+        // hang the whole machine; wait for the timer with interrupts on so
+        // the deadline can actually fire.
+        unsafe {
+            core::arch::asm!("sti", options(nomem, nostack));
+            core::arch::asm!("hlt", options(nomem, nostack));
+            core::arch::asm!("cli", options(nomem, nostack));
+        }
+    }
+    // resumed by a wake or the deadline: clear the flag it left, and if we
+    // parked without ever switching away, put ourselves back on the cpu.
+    let mut g = SCHED.lock();
+    if let Some(t) = g.tasks.get_mut(&TaskId(cur)) {
+        t.wake_pending = false;
+        if t.state == State::Blocked && !t.parked {
+            t.state = State::Running;
+        }
     }
 }
 
