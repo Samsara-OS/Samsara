@@ -4390,62 +4390,68 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
     // room for the descriptors a message may carry, and whether the caller
     // wants them close-on-exec.
     let capacity = scm_rights_capacity(hdr.msg_control, hdr.msg_controllen);
-    let mut got = 0usize;
-    for i in 0..hdr.msg_iovlen as u64 {
-        let ent = hdr.msg_iov + i * 16;
-        let (Some(base), Some(len)) = (user_read_ptr(ent), user_read_u64(ent + 8)) else {
-            return if got > 0 { got as i64 } else { errno::EFAULT };
-        };
-        let mut left = len;
-        let mut at = base;
-        // only the first segment may block.
-        let may_block = got == 0;
-        while left > 0 {
-            let chunk = left.min(1 << 20) as u64;
-            let bytes = match unsafe { user_bytes(at, chunk) } {
-                Some(b) => b,
-                None => return if got > 0 { got as i64 } else { errno::EFAULT },
+    // One `recvmsg` can span several iovecs -- libwayland's read ring wraps
+    // mid-transfer -- and a descriptor set can ride with a byte in any of
+    // them.  Collect the sets the whole call consumed and report them once:
+    // taking only the first segment's set makes the later ones be popped with
+    // no room and silently dropped, so a request like `wl_shm.create_pool`
+    // reaches the compositor without its fd.
+    let (ret, scm) = 'done: {
+        let mut got = 0usize;
+        let mut scm: Vec<crate::vfs::VnodeRef> = Vec::new();
+        for i in 0..hdr.msg_iovlen as u64 {
+            let ent = hdr.msg_iov + i * 16;
+            let (Some(base), Some(len)) = (user_read_ptr(ent), user_read_u64(ent + 8)) else {
+                break 'done (if got > 0 { got as i64 } else { errno::EFAULT }, scm);
             };
-            // descriptor sets ride with the first segment's bytes.
-            let controlled = got == 0 && i == 0;
-            let (r, fds) = match with_restart(|| {
-                crate::socket::recv_with_fds(
-                    &core,
-                    bytes,
-                    flags as u32,
-                    // a non-peeking read past the first segment must not park.
-                    if may_block { nonblock } else { true },
-                    if controlled { capacity } else { 0 },
-                )
-            }) {
-                Ok(v) => v,
-                Err(e) => {
-                    // EAGAIN partway through just ends the transfer.
-                    if got > 0 && e == errno::EAGAIN {
-                        return got as i64;
+            let mut left = len;
+            let mut at = base;
+            // only the first segment may block.
+            let may_block = got == 0;
+            while left > 0 {
+                let chunk = left.min(1 << 20) as u64;
+                let bytes = match unsafe { user_bytes(at, chunk) } {
+                    Some(b) => b,
+                    None => break 'done (if got > 0 { got as i64 } else { errno::EFAULT }, scm),
+                };
+                let (r, fds) = match with_restart(|| {
+                    crate::socket::recv_with_fds(
+                        &core,
+                        bytes,
+                        flags as u32,
+                        // a non-peeking read past the first segment must not park.
+                        if may_block { nonblock } else { true },
+                        capacity.saturating_sub(scm.len()),
+                    )
+                }) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        // EAGAIN partway through just ends the transfer.
+                        break 'done (if got > 0 { got as i64 } else { e }, scm);
                     }
-                    return if got > 0 { got as i64 } else { e };
+                };
+                scm.extend(fds);
+                if r == 0 {
+                    break 'done (got as i64, scm);
                 }
-            };
-            if !fds.is_empty() {
-                deliver_scm_rights(task, msg, &hdr, fds, flags as u32 & MSG_CMSG_CLOEXEC != 0);
+                got += r;
+                at += r as u64;
+                left -= r as u64;
+                if (r as u64) < chunk || flags as u32 & MSG_PEEK != 0 {
+                    break 'done (got as i64, scm);
+                }
             }
-            if r == 0 {
-                return got as i64;
-            }
-            got += r;
-            at += r as u64;
-            left -= r as u64;
-            if (r as u64) < chunk || flags as u32 & MSG_PEEK != 0 {
-                return got as i64;
+            if flags as u32 & MSG_PEEK != 0 {
+                // peeking past one segment would repeat the same bytes.
+                break 'done (got as i64, scm);
             }
         }
-        if flags as u32 & MSG_PEEK != 0 {
-            // peeking past one segment would repeat the same bytes.
-            return got as i64;
-        }
+        (got as i64, scm)
+    };
+    if !scm.is_empty() {
+        deliver_scm_rights(task, msg, &hdr, scm, flags as u32 & MSG_CMSG_CLOEXEC != 0);
     }
-    got as i64
+    ret
 }
 
 /// install the descriptors a `recvmsg` carried into `task`, and report them in
