@@ -220,7 +220,13 @@ impl Direction {
     fn take_control(&mut self, want_control: bool, max_fds: usize) -> Vec<VnodeRef> {
         let mut out = Vec::new();
         while let Some(front) = self.ancillary.front() {
-            if front.at >= self.read_offset {
+            // a set rides with the byte at `at`, so it is ready once that
+            // byte has been consumed.  A descriptor-only message has no byte
+            // to wait for, so it is ready as soon as nothing is buffered
+            // ahead of it.
+            let ready = front.at < self.read_offset
+                || (front.at == self.read_offset && self.len == 0);
+            if !ready {
                 break;
             }
             let mut a = match self.ancillary.pop_front() {
@@ -1021,7 +1027,9 @@ fn send_inner(
                 // a descriptor-only message needs no room: it queues at the
                 // stream cursor and wakes a reader parked for data.
                 if let Some(carry) = pending_fds.take() {
-                    d.attach(carry);
+                    if !carry.is_empty() {
+                        d.attach(carry);
+                    }
                 }
                 let woke = wake_batch(&mut d.read_waiters, &mut d.read_pollers);
                 (Step::Done(0), woke)
@@ -1037,10 +1045,13 @@ fn send_inner(
                     (Step::Parked, Vec::new())
                 } else {
                     let n = space.min(buf.len());
-                    // the descriptors are anchored at the first byte of this
-                    // send, so attach before pushing, not after.
-                    if n == buf.len() {
-                        if let Some(carry) = pending_fds.take() {
+                    // Linux delivers the control data with the first byte of
+                    // the message even when the write is short.  Holding the
+                    // descriptors back until the whole buffer fits drops them
+                    // whenever only part of it does, and the peer then sees a
+                    // request whose fd never arrived.
+                    if let Some(carry) = pending_fds.take() {
+                        if !carry.is_empty() {
                             d.attach(carry);
                         }
                     }
