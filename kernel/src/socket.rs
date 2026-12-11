@@ -18,6 +18,10 @@ use driver_common::{FsError, NodeKind, Vnode, VnodeRef};
 /// default `SO_SNDBUF`: the buffered level at which `send` blocks.
 pub const DEFAULT_BUF: usize = 64 * 1024;
 
+/// smallest buffered level a stream can be told to use.  A zero high-water
+/// mark would make every `send` block forever.
+const MIN_BUF: usize = 4096;
+
 /// size of one direction's ring. independent of the high-water mark, so that
 /// `SO_SNDBUF` can change on a live connection without reallocating.
 const RING_ALLOC: usize = 256 * 1024;
@@ -1257,8 +1261,11 @@ pub fn setopt(core: &SocketHandle, level: u32, name: u32, value: &[u8]) -> Resul
     let mut g = core.inner.lock();
     match name {
         SO_REUSEADDR => g.options.reuse = v != 0,
-        SO_SNDBUF => g.options.sndbuf = v.max(0) as usize,
-        SO_RCVBUF => g.options.rcvbuf = v.max(0) as usize,
+        // The ring is a fixed allocation, so a high-water mark above it would
+        // let `push` wrap past unread bytes and corrupt the stream.  Linux
+        // clamps these options too, and a zero mark would stall every sender.
+        SO_SNDBUF => g.options.sndbuf = (v.max(0) as usize).clamp(MIN_BUF, RING_ALLOC),
+        SO_RCVBUF => g.options.rcvbuf = (v.max(0) as usize).clamp(MIN_BUF, RING_ALLOC),
         // setting `SO_ERROR` to clear it is not a thing; only reading clears
         // it, and a write here is refused rather than quietly ignored.
         SO_ERROR => return Err(FsError::OperationNotSupported),
