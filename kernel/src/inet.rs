@@ -81,6 +81,12 @@ pub fn pump_task() {
     install_resolver_once();
 }
 
+/// install the resolver once dhcp (or the static fallback) has produced one.
+/// the timer tick learns the address, but only a task may write the file.
+pub fn service_resolver() {
+    install_resolver_once();
+}
+
 /// wrap an existing stack endpoint as a vnode.
 pub fn wrap(id: u32) -> VnodeRef {
     let node: VnodeRef = Arc::new(InetSocket { id });

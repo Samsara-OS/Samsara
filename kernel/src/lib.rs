@@ -153,7 +153,13 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
     let nics = vfs::devfs::net_devices();
     if let Some((name, dev)) = nics.first() {
         match drivers::tcpd::init(dev.clone()) {
-            Ok(()) => log::kinfo!("tcpd: ipv4 stack on {}", name),
+            Ok(()) => {
+                log::kinfo!("tcpd: ipv4 stack on {}", name);
+                // dhcp completes on the timer tick, which cannot write
+                // /etc/resolv.conf; this task does it before the first name
+                // lookup reads the file.
+                task::sched::spawn("net-resolver", net_resolver_task, 0);
+            }
             Err(e) => log::kwarn!("tcpd: {} did not come up: {:?}", name, e),
         }
     } else {
@@ -220,6 +226,14 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
     // no idle task exists anymore: this loop context IS the bsp's idle, and
     // every ap parks the same way from `ap_entry` once its lapic is up.
     task::sched::enter_scheduler();
+}
+
+/// keep `/etc/resolv.conf` in step with the address the stack learned.
+fn net_resolver_task(_: usize) {
+    loop {
+        crate::inet::service_resolver();
+        crate::task::sched::sleep_ticks(10);
+    }
 }
 
 fn seed_userland(info: &multiboot2::BootInfo) -> usize {
