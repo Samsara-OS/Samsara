@@ -3429,6 +3429,7 @@ fn sys_rename(
 // linux's values, so a program computing them from its own headers agrees.
 const AF_UNIX: u64 = 1;
 const SOCK_STREAM: u64 = 1;
+const SOCK_RAW: u64 = 3;
 const SOCK_NONBLOCK: u64 = 0o4000;
 const SOCK_CLOEXEC: u64 = 0o2000000;
 
@@ -3624,15 +3625,14 @@ fn sys_socket(domain: u64, ty: u64, _protocol: u64, _a4: u64, _a5: u64, _a6: u64
         ) as i64;
     }
     if domain == AF_INET {
-        let kind = match base {
-            SOCK_STREAM => tcpd::SockType::Stream,
-            2 => tcpd::SockType::Dgram, // SOCK_DGRAM
+        // 0 lets the family choose; 6, 17 and 1 name the protocols it has.
+        let kind = match (base, _protocol) {
+            (SOCK_STREAM, 0 | 6) => tcpd::SockType::Stream,
+            (2, 0 | 17) => tcpd::SockType::Dgram, // SOCK_DGRAM
+            (SOCK_RAW, 1) => tcpd::SockType::Icmp,
+            (SOCK_RAW, _) => return errno::EPROTONOSUPPORT,
             _ => return errno::EPROTOTYPE,
         };
-        // 0 lets the family choose; 6 and 17 name the two protocols it has.
-        if !matches!(_protocol, 0 | 6 | 17) {
-            return errno::EPROTONOSUPPORT;
-        }
         let (node, _id) = match crate::inet::create(kind) {
             Ok(v) => v,
             Err(e) => return e.into(),

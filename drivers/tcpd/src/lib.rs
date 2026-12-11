@@ -83,6 +83,8 @@ pub type NetResult<T> = core::result::Result<T, NetError>;
 pub enum SockType {
     Stream,
     Dgram,
+    /// a raw ipv4/icmp endpoint, as `ping` opens it.
+    Icmp,
 }
 
 /// a layer-4 endpoint address.
@@ -642,6 +644,10 @@ impl Stack {
             return;
         }
         let payload = &data[ihl..total];
+        if proto == 1 {
+            // a raw icmp socket sees the ip header, as linux hands it over.
+            self.deliver_raw(src, &data[..total]);
+        }
         match proto {
             1 => ip::handle_icmp(self, src, dst, payload),
             6 => self.handle_tcp(src, dst, payload),
@@ -711,6 +717,18 @@ impl Stack {
                     local.ip = local_ip;
                 }
             }
+        }
+    }
+
+    fn deliver_raw(&mut self, src: Ipv4Addr, packet: &[u8]) {
+        for s in self.sockets.iter_mut() {
+            if s.kind != SockType::Icmp || s.closed || s.dgram.len() >= 64 {
+                continue;
+            }
+            if s.peer.map(|p| p.ip != src).unwrap_or(false) {
+                continue;
+            }
+            s.dgram.push_back((packet.to_vec(), Addr::new(src, 0)));
         }
     }
 
@@ -879,6 +897,12 @@ pub fn bind(id: u32, addr: Addr) -> NetResult<()> {
     } else {
         addr.ip
     };
+    // raw icmp has no ports; a bind only narrows the accepted source.
+    if stack.find(id)?.kind == SockType::Icmp {
+        let s = stack.find(id)?;
+        s.local = Some(Addr::new(local_ip, addr.port));
+        return Ok(());
+    }
     let port = if addr.port == 0 {
         stack.ephemeral_port()
     } else {
@@ -930,6 +954,16 @@ pub fn connect(id: u32, addr: Addr) -> NetResult<bool> {
                     let ip = stack.local_ip_or_unspecified();
                     let s = stack.find(id)?;
                     s.local = Some(Addr::new(ip, port));
+                }
+                let s = stack.find(id)?;
+                s.peer = Some(addr);
+                return Ok(true);
+            }
+            SockType::Icmp => {
+                if s.local.is_none() {
+                    let ip = stack.local_ip_or_unspecified();
+                    let s = stack.find(id)?;
+                    s.local = Some(Addr::new(ip, 0));
                 }
                 let s = stack.find(id)?;
                 s.peer = Some(addr);
@@ -995,6 +1029,11 @@ pub fn send(id: u32, data: &[u8]) -> NetResult<usize> {
             drop(g);
             sendto(id, data, peer)
         }
+        SockType::Icmp => {
+            let peer = s.peer.ok_or(NetError::NotConnected)?;
+            drop(g);
+            sendto(id, data, peer)
+        }
         SockType::Stream => {
             if s.tcp.state == tcp::State::Closed {
                 return Err(NetError::NotConnected);
@@ -1043,6 +1082,18 @@ pub fn sendto(id: u32, data: &[u8], addr: Addr) -> NetResult<usize> {
         return Err(NetError::NetworkUnreachable);
     }
     let s = stack.find(id)?;
+    if s.kind == SockType::Icmp {
+        if data.len() > 65515 {
+            return Err(NetError::MsgTooLong);
+        }
+        if addr.ip.is_unspecified() {
+            return Err(NetError::NetworkUnreachable);
+        }
+        // the caller supplies the whole icmp message, checksum included.
+        stack.emit(addr.ip, 1, data.to_vec());
+        stack.flush_pending();
+        return Ok(data.len());
+    }
     if s.kind != SockType::Dgram {
         return Err(NetError::NotSupported);
     }
@@ -1067,7 +1118,7 @@ pub fn recv(id: u32, out: &mut [u8]) -> NetResult<usize> {
     let stack = g.as_mut().ok_or(NetError::NetworkUnreachable)?;
     let s = stack.find(id)?;
     match s.kind {
-        SockType::Dgram => {
+        SockType::Dgram | SockType::Icmp => {
             let Some((data, _)) = s.dgram.pop_front() else {
                 return Err(NetError::WouldBlock);
             };
@@ -1101,7 +1152,7 @@ pub fn recvfrom(id: u32, out: &mut [u8]) -> NetResult<(usize, Addr)> {
     let stack = g.as_mut().ok_or(NetError::NetworkUnreachable)?;
     let s = stack.find(id)?;
     match s.kind {
-        SockType::Dgram => {
+        SockType::Dgram | SockType::Icmp => {
             let Some((data, from)) = s.dgram.pop_front() else {
                 return Err(NetError::WouldBlock);
             };
@@ -1196,7 +1247,7 @@ pub fn poll_events(id: u32, interest: u16) -> u16 {
     };
     let mut r = 0u16;
     match s.kind {
-        SockType::Dgram => {
+        SockType::Dgram | SockType::Icmp => {
             if !s.dgram.is_empty() {
                 r |= POLLIN;
             }
@@ -1310,7 +1361,7 @@ pub fn bytes_readable(id: u32) -> usize {
         return 0;
     };
     match s.kind {
-        SockType::Dgram => s.dgram.iter().map(|(d, _)| d.len()).sum(),
+        SockType::Dgram | SockType::Icmp => s.dgram.iter().map(|(d, _)| d.len()).sum(),
         SockType::Stream => s.tcp.recvq.len(),
     }
 }
