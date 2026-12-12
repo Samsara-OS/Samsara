@@ -242,15 +242,18 @@ pub fn init() -> bool {
 
     // arm the periodic tick; bigger divider if the count overflows 32 bits
     let mut dcr = DCR_DIV1;
-    let mut count = bus_hz / time::TIMER_HZ;
+    let mut count = (bus_hz / time::TIMER_HZ).max(1);
     if count > 0xFFFF_FFFF {
         dcr = DCR_DIV16;
-        count /= 16;
+        count = (count / 16).max(1);
     }
+    // A zero initial count stops the periodic timer forever, freezing the
+    // scheduler tick.  Clamp instead of trusting the division.
+    let count = count.min(0xFFFF_FFFF) as u32;
     write(REG_TIMER_DCR, dcr);
     // periodic, vector 0x20 (timer irq), unmasked
     write(REG_LVT_TIMER, 0x20 | LVT_TIMER_PERIODIC);
-    write(REG_TIMER_ICR, count as u32);
+    write(REG_TIMER_ICR, count);
 
     ONLINE.store(true, Ordering::Release);
     crate::log::kinfo!(
@@ -271,23 +274,31 @@ pub fn ap_arm_timer() -> bool {
         return false;
     }
     let mut dcr = DCR_DIV1;
-    let mut count = bus_hz / (crate::time::TIMER_HZ as usize);
+    let mut count = (bus_hz / (crate::time::TIMER_HZ as usize)).max(1);
     if count > 0xFFFF_FFFF {
         dcr = DCR_DIV16;
-        count /= 16;
+        count = (count / 16).max(1);
     }
+    let count = count.min(0xFFFF_FFFF) as u32;
     write(REG_TIMER_DCR, dcr);
     // same LVT shape the BSP wrote: periodic, vector 0x20, unmasked
     write(REG_LVT_TIMER, 0x20 | LVT_TIMER_PERIODIC);
-    write(REG_TIMER_ICR, count as u32);
+    write(REG_TIMER_ICR, count);
     true
 }
 
 pub fn send_ipi(target: u8, icr_low: u32) {
     write(REG_ICR_HI, (target as u32) << 24);
     write(REG_ICR_LO, icr_low);
-    // delivery status is read-only; poll until the send completes
+    // delivery status is read-only; poll until the send completes.  A dead
+    // or mis-addressed AP must not wedge the sending cpu forever.
+    let deadline = crate::io::tsc::rdtsc()
+        + 10 * (crate::io::tsc::hz() / 1000).max(1);
     while read(REG_ICR_LO) & (1 << 12) != 0 {
+        if crate::io::tsc::rdtsc() >= deadline {
+            crate::log::kwarn!("apic: IPI delivery to {} did not complete", target);
+            break;
+        }
         core::hint::spin_loop();
     }
 }
