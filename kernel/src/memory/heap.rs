@@ -68,8 +68,20 @@ impl HeapAllocator {
         debug_assert_eq!(base % HDR, 0);
         debug_assert!(size >= HDR * 4);
         set_total(base, size);
-        set_next(base, self.free_head);
-        self.free_head = base;
+        // The rest of the allocator assumes one ascending list.  New blocks
+        // are mapped above the previous ones, so append after the tail
+        // instead of prepending; prepending quietly broke coalescing.
+        if self.free_head == 0 {
+            set_next(base, 0);
+            self.free_head = base;
+        } else {
+            let mut cur = self.free_head;
+            while next_of(cur) != 0 && next_of(cur) < base {
+                cur = next_of(cur);
+            }
+            set_next(base, next_of(cur));
+            set_next(cur, base);
+        }
         self.total_bytes += size;
     }
 
