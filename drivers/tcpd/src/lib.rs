@@ -1314,6 +1314,13 @@ pub fn poll_events_try(id: u32, interest: u16) -> Option<u16> {
     Some(events(s, interest))
 }
 
+/// the endpoint's socket kind, for callers that need to pick a receive path.
+pub fn kind(id: u32) -> NetResult<SockType> {
+    let mut g = lock();
+    let stack = g.as_mut().ok_or(NetError::NetworkUnreachable)?;
+    Ok(stack.find(id)?.kind)
+}
+
 pub fn local_addr(id: u32) -> NetResult<Addr> {
     let mut g = lock();
     let stack = g.as_mut().ok_or(NetError::NetworkUnreachable)?;

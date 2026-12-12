@@ -284,6 +284,52 @@ pub fn recv_iov(id: u32, iov: &[(u64, u64)], nonblock: bool) -> Result<usize, i6
     Ok(total)
 }
 
+/// scatter/gather receive for recvmsg that also reports the sender.
+///
+/// a datagram's source is per-message, not the connected peer: musl's resolver
+/// opens an unconnected UDP socket, binds it, and rejects replies whose
+/// `msg_name` does not match a configured nameserver.  returning the peer
+/// address here left `msg_name` untouched and made every DNS answer look
+/// spoofed.
+pub fn recv_iov_from(
+    id: u32,
+    iov: &[(u64, u64)],
+    nonblock: bool,
+) -> Result<(usize, Option<Addr>), i64> {
+    let kind = tcpd::kind(id).map_err(errno)?;
+    if kind == SockType::Stream {
+        let n = recv_iov(id, iov, nonblock)?;
+        return Ok((n, tcpd::peer_addr(id).ok()));
+    }
+    let total = iov.iter().fold(0usize, |acc, &(_, len)| {
+        acc.saturating_add(usize::try_from(len).unwrap_or(usize::MAX))
+    });
+    if total == 0 {
+        return Ok((0, None));
+    }
+    let mut buf = alloc::vec![0u8; total.min(65535)];
+    let Some((n, from)) = recvfrom(id, &mut buf, nonblock)? else {
+        return Ok((0, None));
+    };
+    let mut done = 0usize;
+    for &(base, len) in iov {
+        if done == n {
+            break;
+        }
+        let take = (n - done).min(usize::try_from(len).unwrap_or(usize::MAX));
+        let Some(dst) = (unsafe { crate::abi::user_bytes(base, take as u64) }) else {
+            return if done > 0 {
+                Ok((done, Some(from)))
+            } else {
+                Err(-14)
+            };
+        };
+        dst[..take].copy_from_slice(&buf[done..done + take]);
+        done += take;
+    }
+    Ok((done, Some(from)))
+}
+
 pub fn shutdown(id: u32, how: u32) -> Result<(), i64> {
     tcpd::shutdown(id, how).map_err(errno)
 }

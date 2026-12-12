@@ -4349,13 +4349,20 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
         // control message rather than leaving the caller's capacity there.
         set_msg_controllen(msg, 0);
         let nonblock = crate::vfs::fdtab::fd_nonblock(task, fd as usize).unwrap_or(false);
-        let n = match crate::inet::recv_iov(id, &iov, nonblock) {
-            Ok(n) => n,
+        let (n, from) = match crate::inet::recv_iov_from(id, &iov, nonblock) {
+            Ok(v) => v,
             Err(e) => return e,
         };
         if hdr.msg_name != 0 {
-            if let Ok(peer) = tcpd::peer_addr(id) {
-                let _ = write_inet_addr(hdr.msg_name, hdr.msg_namelen as u64, peer);
+            if let Some(from) = from {
+                // `msg_namelen` is the field itself, not a pointer to it.
+                if let Err(e) = write_inet_addr(
+                    hdr.msg_name,
+                    msg + msghdr::MSG_NAMELEN,
+                    from,
+                ) {
+                    return e;
+                }
             }
         }
         return n as i64;
