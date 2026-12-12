@@ -1785,6 +1785,62 @@ pub fn futex_wake(phys: u64, count: i64) -> usize {
     woken
 }
 
+/// Move waiters from one futex word to another, waking at most `wake` of
+/// them first.  Returns the number woken, or None when `expected` does not
+/// match the source word (FUTEX_CMP_REQUEUE).  Both lists are edited under
+/// one lock so no waiter is lost between the wake and the move.
+pub fn futex_requeue(
+    src: u64,
+    dst: u64,
+    wake_count: i64,
+    requeue_count: i64,
+    expected: Option<u32>,
+) -> Option<usize> {
+    if wake_count <= 0 && requeue_count <= 0 {
+        return Some(0);
+    }
+    let wake_n = if wake_count <= 0 { 0 } else { wake_count as usize };
+    let move_n = if requeue_count <= 0 {
+        0
+    } else {
+        requeue_count as usize
+    };
+    let (wakers, moved) = {
+        let mut g = FUTEX_WAITS.lock();
+        if let Some(want) = expected {
+            let current = unsafe {
+                (crate::memory::phys_to_virt(src as usize) as *const u32).read_volatile()
+            };
+            if current != want {
+                return None;
+            }
+        }
+        let mut wakers = Vec::new();
+        let mut moved = Vec::new();
+        if let Some(v) = g.get_mut(&src) {
+            let n = wake_n.min(v.len());
+            wakers.extend(v.drain(..n));
+            if src != dst {
+                let m = move_n.min(v.len());
+                moved.extend(v.drain(..m));
+            }
+            if v.is_empty() {
+                g.remove(&src);
+            }
+        }
+        if src != dst && !moved.is_empty() {
+            g.entry(dst).or_default().extend(moved.iter().copied());
+        }
+        (wakers, moved)
+    };
+    let _ = moved;
+    let n = wakers.len();
+    for t in wakers {
+        wake(t);
+    }
+    Some(n)
+}
+
 /// stub; kept for api shape, wakes nobody.
 pub fn wake_futex_waiters(_phys: usize) -> usize {
     0

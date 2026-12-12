@@ -2881,11 +2881,13 @@ fn sys_futex(
     op: u64,
     val: u64,
     timeout: u64,
-    _uaddr2: u64,
-    _val3: u64,
+    uaddr2: u64,
+    val3: u64,
 ) -> i64 {
     const FUTEX_WAIT: u64 = 0;
     const FUTEX_WAKE: u64 = 1;
+    const FUTEX_REQUEUE: u64 = 3;
+    const FUTEX_CMP_REQUEUE: u64 = 4;
     const FUTEX_WAIT_BITSET: u64 = 9;
     const FUTEX_WAKE_BITSET: u64 = 10;
     const FUTEX_PRIVATE_FLAG: u64 = 128;
@@ -2947,6 +2949,27 @@ fn sys_futex(
             let n = crate::task::sched::futex_wake(phys as u64, val as i64);
             // linux returns the count woken; 0 or 1 here.
             n as i64
+        }
+        FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
+            if uaddr2 & 3 != 0 || unsafe { user_bytes(uaddr2, 4) }.is_none() {
+                return errno::EINVAL;
+            }
+            let Some(dst) =
+                crate::memory::vmm::AddressSpace::current_user_aspace_phys(uaddr2 as usize)
+            else {
+                return errno::EFAULT;
+            };
+            let expected = (base_op == FUTEX_CMP_REQUEUE).then_some(val3 as u32);
+            match crate::task::sched::futex_requeue(
+                phys as u64,
+                dst as u64,
+                val as i64,
+                timeout as i64,
+                expected,
+            ) {
+                Some(n) => n as i64,
+                None => errno::EAGAIN,
+            }
         }
         _ => {
             crate::log::kwarn!("futex: operation {base_op:#x} is not implemented");
