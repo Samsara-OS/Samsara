@@ -469,19 +469,39 @@ pub fn init() {
     ACTIVE_SPACE.get().unwrap().lock().switch_to();
 }
 
-pub fn map_range(virt: usize, size: usize, flags: u64) {
+/// Map `size` bytes at `virt`, returning false instead of panicking when the
+/// PMM runs dry or part of the range is already present.  On failure every
+/// page mapped by this call is unmapped and its frame returned, so the caller
+/// (the heap) can report OOM without leaving a half-mapped range behind.
+pub fn map_range(virt: usize, size: usize, flags: u64) -> bool {
     let mut guard = match ACTIVE_SPACE.get() {
         Some(l) => l.lock(),
         None => panic!("vmm used before initialization"),
     };
     let pages = size.div_ceil(pmm::FRAME_SIZE);
+    let mut mapped = 0usize;
     for i in 0..pages {
-        let frame = pmm::alloc_frame().expect("pmm exhausted while mapping range");
+        let Some(frame) = pmm::alloc_frame() else {
+            break;
+        };
         // SAFETY: range reserved exclusively by the caller
-        unsafe {
-            guard.map_page(virt + i * pmm::FRAME_SIZE, frame, flags);
+        if unsafe { guard.try_map_page(virt + i * pmm::FRAME_SIZE, frame, flags) } {
+            mapped += 1;
+        } else {
+            pmm::free_frame(frame);
+            break;
         }
     }
+    if mapped != pages {
+        for i in 0..mapped {
+            // SAFETY: these leaves were installed by this call.
+            if let Some(frame) = unsafe { guard.unmap_page(virt + i * pmm::FRAME_SIZE) } {
+                pmm::free_frame(frame);
+            }
+        }
+        return false;
+    }
+    true
 }
 
 pub fn map_physical(virt: usize, phys: usize, frames: usize, flags: u64) {

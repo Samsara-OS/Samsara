@@ -151,7 +151,9 @@ impl HeapAllocator {
         if span > region_end - base {
             return false;
         }
-        vmm::map_range(base, span, vmm::WRITABLE | vmm::NO_EXECUTE);
+        if !vmm::map_range(base, span, vmm::WRITABLE | vmm::NO_EXECUTE) {
+            return false;
+        }
         self.grow(base, span);
         self.mapped_end = base + span;
         true
