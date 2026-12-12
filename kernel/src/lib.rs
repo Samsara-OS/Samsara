@@ -150,15 +150,16 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
     vfs::nic::publish();
 
     // ---- tcp/ip over the first registered nic --------------------------------
+    let mut spawn_resolver = false;
     let nics = vfs::devfs::net_devices();
     if let Some((name, dev)) = nics.first() {
         match drivers::tcpd::init(dev.clone()) {
             Ok(()) => {
                 log::kinfo!("tcpd: ipv4 stack on {}", name);
                 // dhcp completes on the timer tick, which cannot write
-                // /etc/resolv.conf; this task does it before the first name
-                // lookup reads the file.
-                task::sched::spawn("net-resolver", net_resolver_task, 0);
+                // /etc/resolv.conf; a task does it before the first name
+                // lookup reads the file.  Deferred until after init, below.
+                spawn_resolver = true;
             }
             Err(e) => log::kwarn!("tcpd: {} did not come up: {:?}", name, e),
         }
@@ -222,6 +223,11 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
 
     // ---- scheduler takes over ----------------------------------------------
     crate::user::start_first_user();
+    // Linux init programs require PID 1, so no kernel task may take the first
+    // process id.  Spawn the resolver only after init has claimed it.
+    if spawn_resolver {
+        task::sched::spawn("net-resolver", net_resolver_task, 0);
+    }
     log::kinfo!("scheduler online; handing over CPU");
     // no idle task exists anymore: this loop context IS the bsp's idle, and
     // every ap parks the same way from `ap_entry` once its lapic is up.
