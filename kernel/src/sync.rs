@@ -140,7 +140,8 @@ pub struct OnceCell<T> {
 }
 
 const ONCE_UNSET: u8 = 0;
-const ONCE_READY: u8 = 1;
+const ONCE_INITIALIZING: u8 = 1;
+const ONCE_READY: u8 = 2;
 
 unsafe impl<T: Send + Sync> Sync for OnceCell<T> {}
 
@@ -155,21 +156,36 @@ impl<T> OnceCell<T> {
 
     /// set `value`; err(value) if already initialized.
     pub fn set(&self, value: T) -> Result<(), T> {
-        match self.state.compare_exchange(
-            ONCE_UNSET,
-            ONCE_READY,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => {
-                // safety: state transition gives exclusive init rights.
-                unsafe {
-                    (*self.value.get()).write(value);
+        // Claim the cell before writing.  Publishing READY first would let a
+        // concurrent get() observe the state while the value is still
+        // uninitialized; a third INITIALIZING state keeps that window closed.
+        loop {
+            match self.state.load(Ordering::Acquire) {
+                ONCE_READY => return Err(value),
+                ONCE_INITIALIZING => core::hint::spin_loop(),
+                _ => {
+                    if self
+                        .state
+                        .compare_exchange(
+                            ONCE_UNSET,
+                            ONCE_INITIALIZING,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        break;
+                    }
                 }
-                Ok(())
             }
-            Err(_) => Err(value),
         }
+        // safety: the INITIALIZING claim gives this thread exclusive init
+        // rights until READY is published.
+        unsafe {
+            (*self.value.get()).write(value);
+        }
+        self.state.store(ONCE_READY, Ordering::Release);
+        Ok(())
     }
 
     /// stored value, or `None` until init.
