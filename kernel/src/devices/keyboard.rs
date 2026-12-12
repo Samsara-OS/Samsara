@@ -22,6 +22,9 @@ struct KbdState {
     modifiers: u8,
     extended_pending: bool,
     caps_led_on: bool,
+    /// true between the make and break of the caps-lock key, so typematic
+    /// repeats do not toggle the latch over and over.
+    caps_pressed: bool,
 }
 
 static STATE: Spinlock<KbdState> = Spinlock::new(KbdState {
@@ -30,6 +33,7 @@ static STATE: Spinlock<KbdState> = Spinlock::new(KbdState {
     modifiers: 0,
     extended_pending: false,
     caps_led_on: false,
+    caps_pressed: false,
 });
 
 const KEYMAP: &[(u8, u8)] = &[
@@ -108,6 +112,15 @@ fn sync_caps_led(on: bool) {
     }
 }
 
+/// Queue a modifier-only change.  Without this a released Ctrl/Shift/Alt
+/// stayed logically down until the next printable key, which left clients
+/// seeing sticky modifiers and broke copy/paste shortcuts.
+fn push_modifiers(s: &mut KbdState) {
+    let event = [s.modifiers, 0];
+    s.queue.push(&event);
+    s.inbox.push(&event);
+}
+
 fn handle_scancode(code: u8) {
     let mut s = STATE.lock();
 
@@ -121,47 +134,46 @@ fn handle_scancode(code: u8) {
     let make = code & 0x7F;
 
     // modifier transitions
-    match make {
-        0x2A | 0x36 if !extended => {
-            if is_break {
-                s.modifiers &= !mods::SHIFT;
-            } else {
-                s.modifiers |= mods::SHIFT;
-            }
+    if make == 0x3A && !extended {
+        if is_break {
+            s.caps_pressed = false;
             return;
         }
-        0x1D => {
-            // left ctrl plain, right ctrl as E0 1D; both toggle CTRL
-            if is_break {
-                s.modifiers &= !mods::CTRL;
-            } else {
-                s.modifiers |= mods::CTRL;
-            }
+        // A held key sends make codes repeatedly; only the first one latches.
+        if s.caps_pressed {
             return;
         }
-        0x38 => {
-            // left alt plain, right alt (altgr) as E0 38
-            if is_break {
-                s.modifiers &= !mods::ALT;
-            } else {
-                s.modifiers |= mods::ALT;
-            }
-            return;
+        s.caps_pressed = true;
+        s.caps_led_on = !s.caps_led_on;
+        let led_on = s.caps_led_on;
+        if led_on {
+            s.modifiers |= mods::CAPS;
+        } else {
+            s.modifiers &= !mods::CAPS;
         }
-        0x3A if !extended && !is_break => {
-            // capslock latches on make only
-            s.caps_led_on = !s.caps_led_on;
-            let led_on = s.caps_led_on;
-            if led_on {
-                s.modifiers |= mods::CAPS;
+        push_modifiers(&mut s);
+        drop(s);
+        sync_caps_led(led_on);
+        return;
+    }
+    let bit = match make {
+        0x2A | 0x36 if !extended => Some(mods::SHIFT),
+        0x1D => Some(mods::CTRL),
+        0x38 => Some(mods::ALT),
+        _ => None,
+    };
+    if let Some(bit) = bit {
+        let was = s.modifiers & bit != 0;
+        let now = !is_break;
+        if was != now {
+            if now {
+                s.modifiers |= bit;
             } else {
-                s.modifiers &= !mods::CAPS;
+                s.modifiers &= !bit;
             }
-            drop(s);
-            sync_caps_led(led_on);
-            return;
+            push_modifiers(&mut s);
         }
-        _ => {}
+        return;
     }
 
     if is_break {
