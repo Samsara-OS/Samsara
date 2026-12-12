@@ -427,19 +427,6 @@ def configure_openrc(weston=False):
             "    DBUS_SESSION_BUS_PID=$(sed -n '2p' /run/dbus-session)\n"
             "    export DBUS_SESSION_BUS_ADDRESS DBUS_SESSION_BUS_PID\n"
             "fi\n"
-            # Decide at boot whether Mesa can actually drive llvmpipe here:
-            # surfaceless EGL context, renderer query, and a real FBO clear +
-            # readback. No demo program and no compositor involved.
-            "echo '--- Mesa llvmpipe probe ---'\n"
-            "/usr/bin/egl-probe\n"
-            "mesa=$?\n"
-            "if [ \"$mesa\" = 0 ]; then echo ' MESA PHASE: PASS'; "
-            "else echo \" MESA PHASE: FAIL (rc=$mesa)\"; fi\n"
-            "echo '--- xkbcommon keymap probe ---'\n"
-            "/usr/bin/xkb-probe\n"
-            "xkb=$?\n"
-            "if [ \"$xkb\" = 0 ]; then echo ' XKB PHASE: PASS'; "
-            "else echo \" XKB PHASE: FAIL (rc=$xkb)\"; fi\n"
             # This image runs no udevd, so libudev has no property database
             # and libinput refuses every device without ID_INPUT.  Seed the
             # two evdev nodes; the kernel side (sysfs + evdev ioctls) then
@@ -662,12 +649,6 @@ def main():
             "cc -O2 -Wall -Wextra "
             "-o /tmp/rootfs/usr/bin/shm-probe /src/tools/shm-probe.c "
             ">/dev/stderr; "
-            # The Mesa probe resolves EGL/GL at run time with dlopen, so it
-            # needs no EGL/GL development headers in the build container.
-            "cc -O2 -Wall -Wextra -o /tmp/rootfs/usr/bin/egl-probe "
-            "/src/tools/egl-probe.c -ldl >/dev/stderr; "
-            "cc -O2 -Wall -Wextra -o /tmp/rootfs/usr/bin/xkb-probe "
-            "/src/tools/xkb-probe.c -ldl >/dev/stderr; "
             "tar -C /tmp/rootfs -cf - ."
         ),
     ]
