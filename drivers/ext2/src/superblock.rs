@@ -349,6 +349,23 @@ impl Ext2Super {
         self.write_inode_locked(ino, &inode)
     }
 
+    pub fn write_inode_times(
+        &self,
+        ino: u32,
+        atime: Option<(i64, u32)>,
+        mtime: Option<(i64, u32)>,
+    ) -> Result<(), FsError> {
+        let _guard = self.meta.lock();
+        let mut inode = self.read_inode(ino)?;
+        if let Some((secs, _nanos)) = atime {
+            inode.i_atime = secs as u32;
+        }
+        if let Some((secs, _nanos)) = mtime {
+            inode.i_mtime = secs as u32;
+        }
+        self.write_inode_locked(ino, &inode)
+    }
+
     // ---- indirect trees ----------------------------------------------------
 
     fn read_block_ptr(&self, block: u64, index: usize) -> Result<u64, FsError> {

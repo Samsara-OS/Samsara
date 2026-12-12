@@ -43,6 +43,8 @@ struct Meta {
     mode: u32,
     uid: u32,
     gid: u32,
+    /// Access time, as (seconds, nanoseconds) since the Unix epoch.
+    atime: (i64, u32),
     /// Creation and content-change time, as (seconds, nanoseconds) since the
     /// Unix epoch. Stamped from the RTC so `ls -l` shows a real date.
     mtime: (i64, u32),
@@ -63,9 +65,16 @@ pub struct RamNode {
 
 impl RamNode {
     fn new(inner: Inner, uid: u32, gid: u32, mode: u32) -> VnodeRef {
+        let stamp = now();
         Arc::new(RamNode {
             inner,
-            meta: Spinlock::new(Meta { mode, uid, gid, mtime: now() }),
+            meta: Spinlock::new(Meta {
+                mode,
+                uid,
+                gid,
+                atime: stamp,
+                mtime: stamp,
+            }),
             ino: NEXT_INODE.fetch_add(1, Ordering::Relaxed),
         })
     }
@@ -346,6 +355,21 @@ impl Vnode for RamNode {
 
     fn mtime(&self) -> Option<(i64, u32)> {
         Some(self.meta.lock().mtime)
+    }
+
+    fn set_times(
+        &self,
+        atime: Option<(i64, u32)>,
+        mtime: Option<(i64, u32)>,
+    ) -> Result<(), FsError> {
+        let mut meta = self.meta.lock();
+        if let Some(stamp) = atime {
+            meta.atime = stamp;
+        }
+        if let Some(stamp) = mtime {
+            meta.mtime = stamp;
+        }
+        Ok(())
     }
 }
 

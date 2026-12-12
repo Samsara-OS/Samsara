@@ -130,6 +130,21 @@ fn fs_tag(sb: &Arc<Ext2Super>) -> u64 {
     core::ptr::from_ref(sb.as_ref()) as u64
 }
 
+fn node_mtime(sb: &Arc<Ext2Super>, ino: u32) -> Option<(i64, u32)> {
+    sb.read_inode(ino)
+        .ok()
+        .map(|inode| (inode.i_mtime as i64, 0))
+}
+
+fn set_node_times(
+    sb: &Arc<Ext2Super>,
+    ino: u32,
+    atime: Option<(i64, u32)>,
+    mtime: Option<(i64, u32)>,
+) -> Result<(), FsError> {
+    sb.write_inode_times(ino, atime, mtime)
+}
+
 impl Vnode for DirVnode {
     fn kind(&self) -> NodeKind {
         NodeKind::Dir
@@ -307,6 +322,18 @@ impl Vnode for DirVnode {
 
     fn gid(&self) -> u32 {
         self.sb.read_inode(self.ino).map(|i| i.gid()).unwrap_or(0)
+    }
+
+    fn mtime(&self) -> Option<(i64, u32)> {
+        node_mtime(&self.sb, self.ino)
+    }
+
+    fn set_times(
+        &self,
+        atime: Option<(i64, u32)>,
+        mtime: Option<(i64, u32)>,
+    ) -> Result<(), FsError> {
+        set_node_times(&self.sb, self.ino, atime, mtime)
     }
 
     fn attach_child(&self, name: &str, node: VnodeRef) -> Result<(), FsError> {
@@ -507,6 +534,18 @@ impl Vnode for FileVnode {
     fn set_owner(&self, uid: u32, gid: u32) -> Result<(), FsError> {
         self.sb.write_inode_metadata(self.ino, None, Some(uid), Some(gid))
     }
+
+    fn mtime(&self) -> Option<(i64, u32)> {
+        node_mtime(&self.sb, self.ino)
+    }
+
+    fn set_times(
+        &self,
+        atime: Option<(i64, u32)>,
+        mtime: Option<(i64, u32)>,
+    ) -> Result<(), FsError> {
+        set_node_times(&self.sb, self.ino, atime, mtime)
+    }
 }
 
 // symlink
@@ -558,5 +597,17 @@ impl Vnode for SymlinkVnode {
 
     fn gid(&self) -> u32 {
         self.sb.read_inode(self.ino).map(|i| i.gid()).unwrap_or(0)
+    }
+
+    fn mtime(&self) -> Option<(i64, u32)> {
+        node_mtime(&self.sb, self.ino)
+    }
+
+    fn set_times(
+        &self,
+        atime: Option<(i64, u32)>,
+        mtime: Option<(i64, u32)>,
+    ) -> Result<(), FsError> {
+        set_node_times(&self.sb, self.ino, atime, mtime)
     }
 }

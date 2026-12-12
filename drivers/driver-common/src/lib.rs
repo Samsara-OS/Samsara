@@ -625,6 +625,15 @@ pub trait Vnode: Send + Sync {
     fn mtime(&self) -> Option<(i64, u32)> {
         None
     }
+    /// Set access and/or modification times.  `None` leaves that timestamp
+    /// unchanged, which is how `UTIME_OMIT` reaches the filesystem.
+    fn set_times(
+        &self,
+        _atime: Option<(i64, u32)>,
+        _mtime: Option<(i64, u32)>,
+    ) -> Result<(), FsError> {
+        Err(FsError::NotSupported)
+    }
 }
 
 extern "Rust" {

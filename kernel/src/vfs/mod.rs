@@ -729,7 +729,39 @@ pub fn remove_checked(
     Ok((dir,))
 }
 
-/// Move the entry at `old` to `new`, keeping the node it names.
+/// Whether two directory entries name the same underlying file.
+fn same_file(a: &VnodeRef, b: &VnodeRef) -> bool {
+    match (a.disk_identity(), b.disk_identity()) {
+        (Some(x), Some(y)) => x == y,
+        _ => a.inode() != 0 && a.inode() == b.inode() && a.device() == b.device(),
+    }
+}
+
+/// Permission to add or remove an entry in `dir`.  A sticky directory also
+/// reserves that right to the entry's owner.
+fn may_change_entry(
+    dir: &dyn Vnode,
+    victim: &dyn Vnode,
+    cred: &crate::cred::Credentials,
+) -> bool {
+    if !crate::cred::may_access(
+        cred,
+        dir.uid(),
+        dir.gid(),
+        dir.mode(),
+        crate::cred::Access::Write,
+    ) {
+        return false;
+    }
+    if dir.mode() & S_ISVTX != 0 && !cred.is_privileged() {
+        return victim.uid() == cred.fsuid;
+    }
+    true
+}
+
+/// Move the entry at `old` to `new`, keeping the node it names.  When `new`
+/// already exists it is replaced atomically, which is what POSIX rename (and
+/// package managers writing their database) require.
 pub fn rename_checked(
     old: &str,
     new: &str,
@@ -739,21 +771,63 @@ pub fn rename_checked(
     let (new_parent, new_name) = split_entry(new)?;
     let from = resolve_checked(&old_parent, cred)?;
     let to = resolve_checked(&new_parent, cred)?;
-    if to.kind() != NodeKind::Dir {
+    if from.kind() != NodeKind::Dir || to.kind() != NodeKind::Dir {
         return Err(FsError::NotADirectory);
     }
     let node = from.lookup(&old_name)?;
-    // A caller that replaces a file must be able to, and must have said so with
-    if to.lookup(&new_name).is_ok() {
-        return Err(FsError::Exists);
+    if !may_change_entry(from.as_ref(), node.as_ref(), cred) {
+        return Err(FsError::AccessDenied);
     }
-    to.attach_child(&new_name, node.clone())?;
+
+    // Two names for the same file (or the same name twice) are already right.
+    let existing = to.lookup(&new_name).ok();
+    if let Some(ref victim) = existing {
+        if same_file(&node, victim) {
+            return Ok((from, to));
+        }
+        if !may_change_entry(to.as_ref(), victim.as_ref(), cred) {
+            return Err(FsError::AccessDenied);
+        }
+        if node.kind() == NodeKind::Dir {
+            if victim.kind() != NodeKind::Dir {
+                return Err(FsError::NotADirectory);
+            }
+            if !victim.list()?.is_empty() {
+                return Err(FsError::DirectoryNotEmpty);
+            }
+        } else if victim.kind() == NodeKind::Dir {
+            return Err(FsError::IsADirectory);
+        }
+    } else if !crate::cred::may_access(
+        cred,
+        to.uid(),
+        to.gid(),
+        to.mode(),
+        crate::cred::Access::Write,
+    ) {
+        return Err(FsError::AccessDenied);
+    }
+
+    // Take the destination name out first: attach_child refuses to clobber,
+    // and the removed node is held so a later failure can put it back.
+    if existing.is_some() {
+        to.remove_child(&new_name)?;
+    }
+    if let Err(e) = to.attach_child(&new_name, node.clone()) {
+        if let Some(victim) = existing {
+            let _ = to.attach_child(&new_name, victim);
+        }
+        return Err(e);
+    }
     match from.remove_child(&old_name) {
         Ok(()) => Ok((from, to)),
         Err(e) => {
-            // The new name is in place but the old one could not be taken back.
-            // Undo, so a failed rename leaves nothing half-done.
+            // Undo both steps: drop the new name and restore whatever it
+            // replaced, so a failed rename leaves nothing half-done.
             let _ = to.remove_child(&new_name);
+            if let Some(victim) = existing {
+                let _ = to.attach_child(&new_name, victim);
+            }
             Err(e)
         }
     }
@@ -773,6 +847,38 @@ pub fn link_checked(
     // `resolve` follows a final symlink, which is right for "the file this name
     let node = resolve_checked(old, cred)?;
     if node.kind() == NodeKind::Dir {
+        return Err(FsError::AccessDenied);
+    }
+    if to.lookup(&new_name).is_ok() {
+        return Err(FsError::Exists);
+    }
+    to.attach_child(&new_name, node.clone())?;
+    Ok((node, to))
+}
+
+/// Give an already-resolved node a second name at `new`.  `linkat` needs this
+/// for `AT_EMPTY_PATH`, where the source is the descriptor itself and there is
+/// no path to resolve again.
+pub fn link_node_checked(
+    node: VnodeRef,
+    new: &str,
+    cred: &crate::cred::Credentials,
+) -> Result<(VnodeRef, VnodeRef), FsError> {
+    let (new_parent, new_name) = split_entry(new)?;
+    let to = resolve_checked(&new_parent, cred)?;
+    if to.kind() != NodeKind::Dir {
+        return Err(FsError::NotADirectory);
+    }
+    if node.kind() == NodeKind::Dir {
+        return Err(FsError::AccessDenied);
+    }
+    if !crate::cred::may_access(
+        cred,
+        to.uid(),
+        to.gid(),
+        to.mode(),
+        crate::cred::Access::Write,
+    ) {
         return Err(FsError::AccessDenied);
     }
     if to.lookup(&new_name).is_ok() {
