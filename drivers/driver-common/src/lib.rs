@@ -560,6 +560,13 @@ pub trait Vnode: Send + Sync {
     fn writable_now(&self) -> bool {
         true
     }
+
+    /// Whether a write of exactly `buf` can succeed right now.  Nodes whose
+    /// readiness depends on the payload (eventfd's counter) override this;
+    /// the default keeps the old "space exists" meaning.
+    fn writable_for(&self, _buf: &[u8]) -> bool {
+        self.writable_now()
+    }
     fn poll_events(&self, _interest: u16) -> u16 {
         let mut r = 0;
         if self.readable_now() {

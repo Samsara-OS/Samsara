@@ -180,6 +180,22 @@ impl Vnode for Eventfd {
         self.state.lock().counter < EVENTFD_MAX
     }
 
+    fn writable_for(&self, buf: &[u8]) -> bool {
+        // A malformed write must reach write_at so it can return EINVAL.
+        if buf.len() < OP_SIZE {
+            return true;
+        }
+        let add = u64::from_le_bytes(buf[..OP_SIZE].try_into().expect("slice fits u64"));
+        if add == u64::MAX {
+            return true;
+        }
+        let g = self.state.lock();
+        // The counter has room for this particular add, not merely some room;
+        // otherwise wait_writable returned success and write_at returned
+        // WouldBlock in a tight, CPU-burning loop.
+        g.counter <= EVENTFD_MAX - add
+    }
+
     fn poll_events(&self, _interest: u16) -> u16 {
         let g = self.state.lock();
         let mut r = 0;

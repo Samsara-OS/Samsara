@@ -466,9 +466,9 @@ fn wait_readable(task: usize, node: &VnodeRef, status: u32) -> Result<(), FsErro
 /// block until node reports writable, or wouldblock if o_nonblock. fd-driven
 /// mirror of wait_readable: re-check via poll_park, honour signals, park only
 /// when registered.
-fn wait_writable(task: usize, node: &VnodeRef, status: u32) -> Result<(), FsError> {
+fn wait_writable(task: usize, node: &VnodeRef, status: u32, buf: &[u8]) -> Result<(), FsError> {
     loop {
-        if node.writable_now() {
+        if node.writable_for(buf) {
             return Ok(());
         }
         if status & super::O_NONBLOCK != 0 {
@@ -514,7 +514,7 @@ pub fn write(task: usize, fd: usize, buf: &[u8]) -> Result<usize, FsError> {
         // granted wait is a race with another writer of the same description:
         // restart the wait rather than eagain out of nowhere.
         loop {
-            wait_writable(task, &node, status)?;
+            wait_writable(task, &node, status, buf)?;
             match node.write_at(offset, buf) {
                 Ok(n) => break n,
                 Err(FsError::WouldBlock) => continue,
