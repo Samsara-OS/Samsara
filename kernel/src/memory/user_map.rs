@@ -1919,10 +1919,14 @@ pub fn destroy_user_as(root: usize) {
 static DEFERRED_ROOTS: Spinlock<Vec<(usize, u64)>> = Spinlock::new(Vec::new());
 
 pub fn destroy_user_as_deferred_root(root: usize) {
-    teardown_user_space(root, false);
-    DEFERRED_ROOTS
-        .lock()
-        .push((root, crate::time::ticks()));
+    // Do not touch the page tables here.  The task that owned this root may
+    // still be executing on another cpu (terminate does not stop it), so
+    // walking or freeing its leaves now is a use-after-free.  Queue the whole
+    // teardown; reap_dead_user_roots runs it once no cpu is using the root.
+    let mut q = DEFERRED_ROOTS.lock();
+    if !q.iter().any(|(r, _)| *r == root) {
+        q.push((root, crate::time::ticks()));
+    }
 }
 
 pub fn reap_dead_user_roots(now: u64) {
@@ -1943,7 +1947,7 @@ pub fn reap_dead_user_roots(now: u64) {
     }
     *DEFERRED_ROOTS.lock() = keep;
     for root in dead {
-        pmm::free_frame(root);
+        teardown_user_space(root, true);
     }
 }
 
