@@ -73,7 +73,9 @@ impl Scheduler {
             while !q.is_empty() {
                 let id = q.remove(0);
                 if let Some(t) = self.tasks.get(&id) {
-                    if matches!(t.state, State::Ready) {
+                    // Ready and not live on a cpu.  The second half is the
+                    // invariant that stops two cpus resuming one context.
+                    if matches!(t.state, State::Ready) && t.on_cpu.is_none() {
                         return Some(id);
                     }
                 }
@@ -144,7 +146,7 @@ fn park_for_release(g: &mut Scheduler, id: TaskId) {
 /// release body: push every id that is now ready, keep the rest.
 fn release_one_locked(g: &mut Scheduler, id: TaskId, now: u64) {
     let state = g.tasks.get_mut(&id).map(|t| {
-        if t.state == State::Ready {
+        if t.state == State::Ready && t.on_cpu.is_none() {
             t.slice_used = 0;
             t.enqueued_at = now;
             let lvl = t.level.min(LEVELS - 1);
@@ -431,7 +433,9 @@ fn do_switch(next: TaskId) {
                     // Save the outgoing thread's SIMD/x87 state before the
                     // next thread's state is restored over these registers.
                     unsafe { context::save_fpu(pt.fpu.as_mut_ptr()) };
-                    // dispatchers may publish this task once its context is saved.
+                    // This cpu no longer owns the task; dispatchers may
+                    // publish it once its saved context is complete.
+                    pt.on_cpu = None;
                     pt.parked = true;
 
                     // A wake that arrived between the caller marking itself
@@ -464,7 +468,11 @@ fn do_switch(next: TaskId) {
 
             let (rsp, top, next_fpu) = {
                 let nt = g.tasks.get_mut(&next).expect("switch to unknown task");
+                // dequeue_best refuses a task that is already live, so the
+                // only writer of this field here is the cpu taking it.
+                debug_assert!(nt.on_cpu.is_none());
                 nt.last_cpu = cpu;
+                nt.on_cpu = Some(cpu);
                 (nt.saved_rsp, nt.kstack_top(), nt.fpu.as_ptr())
             };
             // next is live once selected.
@@ -816,11 +824,15 @@ pub fn yield_now() {
             t.enqueued_at = crate::time::ticks();
             TaskId(cur)
         };
-        // cur is still executing right now; stage it rather than push it
-        // straight onto a shared queue.
-        park_for_release(&mut g, id);
         match g.dequeue_best() {
-            Some(n) => Some(n),
+            Some(n) => {
+                // cur is still executing right now; stage it rather than
+                // push it straight onto a shared queue.  Only do this when
+                // another task will actually run: parking it and then
+                // keeping the cpu leaves a stale release behind.
+                park_for_release(&mut g, id);
+                Some(n)
+            }
             None => {
                 // nobody else runnable: this thread keeps the cpu.
                 let t = g.tasks.get_mut(&id).expect("unknown task");
@@ -910,14 +922,14 @@ pub fn block_until(deadline: Option<u64>) {
             core::arch::asm!("cli", options(nomem, nostack));
         }
     }
-    // resumed by a wake: drop the flag it set, so the next park in this
-    // loop can actually block.
-    SCHED
-        .lock()
-        .tasks
-        .get_mut(&TaskId(cur))
-        .expect("unknown task")
-        .wake_pending = false;
+    // Resumed by a wake or the deadline: drop the flag and drop the sleeper
+    // entry.  Keeping a stale deadline makes the next unrelated park return
+    // spuriously when it eventually fires.
+    let mut g = SCHED.lock();
+    if let Some(t) = g.tasks.get_mut(&TaskId(cur)) {
+        t.wake_pending = false;
+    }
+    g.sleepers.retain(|(t, _)| *t != TaskId(cur));
 }
 
 /// drop the current thread's pending timeout-sleeper entry, if any.
@@ -1003,6 +1015,16 @@ pub fn sleep_ticks_interruptible(ticks: u64) -> bool {
                 core::arch::asm!("sti", options(nomem, nostack));
                 core::arch::asm!("hlt", options(nomem, nostack));
                 core::arch::asm!("cli", options(nomem, nostack));
+            }
+        }
+        // Have to clear the flag before the next iteration re-parks; do_switch
+        // may have re-queued us because wake_pending was still set, which
+        // turns the loop into a busy ping-pong with the other tasks.
+        let mut g = SCHED.lock();
+        if let Some(t) = g.tasks.get_mut(&TaskId(cur)) {
+            t.wake_pending = false;
+            if t.state == State::Blocked && !t.parked {
+                t.state = State::Running;
             }
         }
     }
@@ -1141,18 +1163,25 @@ pub fn on_timer_tick() {
         }
         for id in due {
             let ready = if let Some(t) = s.tasks.get_mut(&id) {
-                // the sleeper may already be runnable (a wake raced the tick);
-                // the wake won via wake_pending, preserved here.
-                t.wake_pending = true;
-                if t.state == State::Blocked && t.parked {
-                    t.state = State::Ready;
-                    t.slice_used = 0;
-                    t.enqueued_at = now;
-                    true
+                if t.state == State::Blocked {
+                    // the sleeper may already be runnable (a wake raced the
+                    // tick); the wake won via wake_pending, preserved here.
+                    t.wake_pending = true;
+                    if t.parked {
+                        t.state = State::Ready;
+                        t.slice_used = 0;
+                        t.enqueued_at = now;
+                        true
+                    } else {
+                        // blocked but never parked: the context save is still
+                        // in flight, and its sleeper entry was kept for the
+                        // next tick to fire.
+                        false
+                    }
                 } else {
-                    // blocked but never parked: the context save is still in
-                    // flight, and its sleeper entry was kept for the next
-                    // tick to fire.
+                    // already running or ready: a stale deadline must not
+                    // poison the next genuine park, and must not re-enqueue
+                    // a live context.
                     false
                 }
             } else {
@@ -1195,10 +1224,13 @@ pub fn on_timer_tick() {
                 t.enqueued_at = now;
                 let lvl = t.level.min(LEVELS - 1);
                 let _ = lvl;
-                // Preempt WITHOUT the old `s.queues[lvl].push(cur)`: the
-                park_for_release(&mut s, TaskId(cur));
+                // Preempt WITHOUT the old `s.queues[lvl].push(cur)`.
                 match s.dequeue_best() {
                     Some(i) => {
+                        // Stage only when another thread will actually run;
+                        // a stale parked entry would later publish cur while
+                        // it is still live here.
+                        park_for_release(&mut s, TaskId(cur));
                         s.tasks.get_mut(&i).expect("dequeued unknown").state =
                             State::Running;
                         switch_to = Some(i);
