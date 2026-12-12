@@ -1038,9 +1038,9 @@ pub fn parked_wait(id: TaskId) -> bool {
 
 /// wake a blocked thread into its level's queue and request a reschedule.
 pub fn wake(id: TaskId) {
-    let staged = {
+    let mut owner = None;
+    {
         let mut s = SCHED.lock();
-        let mut staged = false;
         if let Some(t) = s.tasks.get_mut(&id) {
             // record the wake even if the target has not parked yet: the
             // ensuing block_current observes it and returns instead of sleeping.
@@ -1052,19 +1052,25 @@ pub fn wake(id: TaskId) {
                     t.enqueued_at = crate::time::ticks();
                     // not a shared-queue push: the target may still be mid-save
                     // on its cpu.
+                    // That cpu has to publish the staged task; an idle-only
+                    // kick left a wake sitting until the owner's next tick
+                    // even when the owner was busy running someone else.
+                    owner = Some(t.last_cpu);
                     park_for_release(&mut s, id);
-                    staged = true;
                 }
                 // parked == false: the target is still mid-block; wake_pending
                 // covers the race.
             }
         }
-        staged
-    };
-    let _ = staged;
+    }
     // holding the lock across the send is fine (the handler never takes
     // sched): a parked cpu must hear about the queue before its next tick.
     kick_idle();
+    if let Some(cpu) = owner {
+        if cpu != this_cpu() && cpu < crate::smp::cpu_count() {
+            crate::smp::kick(cpu);
+        }
+    }
 }
 
 /// try_wake: never spins on a contended sched lock; false then.
