@@ -29,7 +29,7 @@ struct Scheduler {
     /// (task, deadline tick) pairs for sleeping threads.
     sleepers: Vec<(TaskId, u64)>,
     /// dead children awaiting waitpid: child -> (parent, status).
-    zombies: BTreeMap<TaskId, (TaskId, i32)>,
+    zombies: BTreeMap<TaskId, (TaskId, i32, u32)>,
     /// (waiter, target) pairs for processes blocked in waitpid.
     waiters: Vec<(TaskId, TaskId)>,
     next_id: usize,
@@ -1382,7 +1382,11 @@ pub fn terminate(pid: usize, status: i32) {
     if !g.tasks.contains_key(&id) {
         return; // already gone (raced a concurrent exit or another kill)
     }
-    let parent = g.tasks.get(&id).and_then(|t| t.parent);
+    let (parent, pgid) = g
+        .tasks
+        .get(&id)
+        .map(|t| (t.parent, t.pgid))
+        .unwrap_or((None, 0));
     // the target may still be executing on another cpu, on this very kstack;
     // leak it rather than free under someone's feet.
     if let Some(t) = g.tasks.remove(&id) {
@@ -1392,9 +1396,10 @@ pub fn terminate(pid: usize, status: i32) {
     // the victim can no longer be waiting on anyone.
     g.waiters.retain(|(waiter, _)| *waiter != id);
 
-    // zombie record, for a possibly later waitpid.
+    // zombie record, for a possibly later waitpid.  Keep the process group
+    // so waitpid(0)/waitpid(-pgid) can find it after the task is gone.
     if let Some(p) = parent {
-        g.zombies.insert(id, (p, status));
+        g.zombies.insert(id, (p, status, pgid));
     }
     // wake waiters on this pid, and any-child waiters parked on usize::MAX.
     let woken: Vec<TaskId> = {
@@ -1968,7 +1973,11 @@ pub fn exit_current(status: i32) -> ! {
     // release this cpu's staged threads before picking the successor: a
     // thread this cpu yielded or preempted may be the one to run next.
     release_parked_locked(&mut g, crate::time::ticks());
-    let parent = g.tasks.get(&id).and_then(|t| t.parent);
+    let (parent, pgid) = g
+        .tasks
+        .get(&id)
+        .map(|t| (t.parent, t.pgid))
+        .unwrap_or((None, 0));
     if let Some(t) = g.tasks.remove(&id) {
         // we are still executing on this very stack; freeing it here would
         // pull the floor out.
@@ -1976,9 +1985,10 @@ pub fn exit_current(status: i32) -> ! {
     }
     g.sleepers.retain(|(t, _)| *t != id);
 
-    // zombie record, for a possibly later waitpid.
+    // zombie record, for a possibly later waitpid.  Keep the process group
+    // so waitpid(0)/waitpid(-pgid) can find it after the task is gone.
     if let Some(p) = parent {
-        g.zombies.insert(id, (p, status));
+        g.zombies.insert(id, (p, status, pgid));
     }
     // wake waiters on this pid, and any-child waiters parked on usize::MAX.
     let woken: Vec<TaskId> = {
@@ -2245,55 +2255,74 @@ pub fn waitpid(cpid: usize, no_hang: bool) -> WaitResult {
     // A child belongs to the creator's whole thread group.  Any thread may
     // therefore wait for it, even though only the calling thread parks.
     let self_tgid = TaskId(tgid_of(cur));
-    let any_child = cpid == usize::MAX; // -1: any child, as posix spells it.
+    // pid > 0: one child.  pid == 0: children in the caller's group.
+    // pid == -1: any child.  pid < -1: children in process group -pid.
+    let signed = cpid as isize;
+    let any_child = signed == -1;
+    let group_child = if signed == 0 {
+        Some(current_pgid())
+    } else if signed < -1 {
+        Some((-signed) as u32)
+    } else {
+        None
+    };
+    let specific = !any_child && group_child.is_none();
     let target = TaskId(cpid);
+    let matches = |tid: &TaskId, t: &crate::task::Task| {
+        if t.parent != Some(self_tgid) {
+            return false;
+        }
+        if any_child {
+            true
+        } else if let Some(pg) = group_child {
+            t.pgid == pg
+        } else {
+            *tid == target
+        }
+    };
 
     let mut g = SCHED.lock();
-    if let Some(&(owner, status)) = g.zombies.get(&target) {
-        if owner == self_tgid {
-            g.zombies.remove(&target);
-            return WaitResult::Reaped(target, status);
+    if specific {
+        if let Some(&(owner, status, _)) = g.zombies.get(&target) {
+            if owner == self_tgid {
+                g.zombies.remove(&target);
+                return WaitResult::Reaped(target, status);
+            }
+            return WaitResult::Err(crate::abi::errno::ECHILD);
         }
-        return WaitResult::Err(crate::abi::errno::ECHILD);
+        let wants_child = g
+            .tasks
+            .get(&target)
+            .map(|t| t.parent == Some(self_tgid))
+            .unwrap_or(false);
+        if !wants_child {
+            return if cpid == cur {
+                WaitResult::Err(crate::abi::errno::ECHILD)
+            } else {
+                WaitResult::Err(crate::abi::errno::ESRCH)
+            };
+        }
     }
 
-    let wants_child = g
-        .tasks
-        .get(&target)
-        .map(|t| t.parent == Some(self_tgid))
-        .unwrap_or(false);
-    if !wants_child && !any_child {
-        return if cpid == cur {
-            WaitResult::Err(crate::abi::errno::ECHILD)
-        } else {
-            WaitResult::Err(crate::abi::errno::ESRCH)
-        };
-    }
-
-    // reap an existing zombie before blocking for any child.
-    if any_child {
-        if let Some((&tid, &(owner, status))) = g
+    // reap an existing zombie before blocking for any/group child.
+    if !specific {
+        let zombie = g
             .zombies
             .iter()
-            .find(|(_t, &(owner, _))| owner == self_tgid)
-        {
+            .find(|(_, &(owner, _, zpgid))| {
+                owner == self_tgid && (any_child || group_child == Some(zpgid))
+            })
+            .map(|(&tid, &(_, status, _))| (tid, status));
+        if let Some((tid, status)) = zombie {
             g.zombies.remove(&tid);
             return WaitResult::Reaped(tid, status);
         }
     }
-    let child = if any_child {
-        g.tasks
-            .iter()
-            .find_map(|(&tid, t)| (t.parent == Some(self_tgid)).then_some(tid))
-    } else {
-        g.tasks
-            .get(&target)
-            .map(|t| t.parent == Some(self_tgid))
-            .unwrap_or(false)
-            .then_some(target)
-    };
+    let child = g
+        .tasks
+        .iter()
+        .find_map(|(&tid, t)| matches(&tid, t).then_some(tid));
 
-    // usize::MAX marks a wait for any child.
     let Some(child) = child else {
         return WaitResult::Err(crate::abi::errno::ECHILD);
     };
@@ -2301,7 +2330,11 @@ pub fn waitpid(cpid: usize, no_hang: bool) -> WaitResult {
     if no_hang {
         return WaitResult::StillRunning;
     }
-    let parked_on = if any_child { TaskId(usize::MAX) } else { child };
+    let parked_on = if specific {
+        child
+    } else {
+        TaskId(usize::MAX)
+    };
     g.tasks.get_mut(&self_id).expect("unknown task").state = State::Blocked;
     // a task can have only one active wait entry.
     g.waiters.retain(|&(w, _)| w != self_id);
@@ -2333,7 +2366,6 @@ pub fn waitpid(cpid: usize, no_hang: bool) -> WaitResult {
     WaitResult::Wait
 }
 
-/// supply argv[0] when the caller passed no arguments.
 fn with_program_name(name: &str, args: Vec<String>) -> Vec<String> {
     if args.is_empty() {
         alloc::vec![String::from(name)]
