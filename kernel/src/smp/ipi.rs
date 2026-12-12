@@ -4,7 +4,7 @@
 //! Inter-processor interrupts.
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// resched vector, in the 0xf0..0xff local-apic reserved range.
 pub const RESCHED_VECTOR: u8 = 0xFB;
@@ -25,19 +25,61 @@ pub(crate) struct InterruptFrame {
 struct Job {
     function: AtomicU64,
     argument: AtomicU64,
+    /// claimed by the sender so two posters cannot overwrite one slot.
+    busy: AtomicBool,
     /// bumped by the target cpu after the job returns; the sender's proof.
     done: AtomicUsize,
 }
 
 static JOBS: [Job; crate::smp::MAX_CPUS] = [
-    Job { function: AtomicU64::new(0), argument: AtomicU64::new(0), done: AtomicUsize::new(0) },
-    Job { function: AtomicU64::new(0), argument: AtomicU64::new(0), done: AtomicUsize::new(0) },
-    Job { function: AtomicU64::new(0), argument: AtomicU64::new(0), done: AtomicUsize::new(0) },
-    Job { function: AtomicU64::new(0), argument: AtomicU64::new(0), done: AtomicUsize::new(0) },
-    Job { function: AtomicU64::new(0), argument: AtomicU64::new(0), done: AtomicUsize::new(0) },
-    Job { function: AtomicU64::new(0), argument: AtomicU64::new(0), done: AtomicUsize::new(0) },
-    Job { function: AtomicU64::new(0), argument: AtomicU64::new(0), done: AtomicUsize::new(0) },
-    Job { function: AtomicU64::new(0), argument: AtomicU64::new(0), done: AtomicUsize::new(0) },
+    Job {
+        function: AtomicU64::new(0),
+        argument: AtomicU64::new(0),
+        busy: AtomicBool::new(false),
+        done: AtomicUsize::new(0),
+    },
+    Job {
+        function: AtomicU64::new(0),
+        argument: AtomicU64::new(0),
+        busy: AtomicBool::new(false),
+        done: AtomicUsize::new(0),
+    },
+    Job {
+        function: AtomicU64::new(0),
+        argument: AtomicU64::new(0),
+        busy: AtomicBool::new(false),
+        done: AtomicUsize::new(0),
+    },
+    Job {
+        function: AtomicU64::new(0),
+        argument: AtomicU64::new(0),
+        busy: AtomicBool::new(false),
+        done: AtomicUsize::new(0),
+    },
+    Job {
+        function: AtomicU64::new(0),
+        argument: AtomicU64::new(0),
+        busy: AtomicBool::new(false),
+        done: AtomicUsize::new(0),
+    },
+    Job {
+        function: AtomicU64::new(0),
+        argument: AtomicU64::new(0),
+        busy: AtomicBool::new(false),
+        done: AtomicUsize::new(0),
+    },
+    Job {
+        function: AtomicU64::new(0),
+        argument: AtomicU64::new(0),
+        busy: AtomicBool::new(false),
+        done: AtomicUsize::new(0),
+    },
+    Job {
+        function: AtomicU64::new(0),
+        argument: AtomicU64::new(0),
+        busy: AtomicBool::new(false),
+        done: AtomicUsize::new(0),
+    },
 ];
 
 // -- shootdown mailbox -------------------------------------------------------
@@ -45,6 +87,10 @@ static JOBS: [Job; crate::smp::MAX_CPUS] = [
 /// shared one-slot mailbox: the shootdown posts the page then fires the ipi.
 static PAGE: AtomicU64 = AtomicU64::new(0);
 static ACKS: AtomicUsize = AtomicUsize::new(0);
+
+/// Serialise shootdowns so one target's ack cannot be mistaken for another
+/// request's, and so two senders cannot overwrite the single PAGE slot.
+static SHOOTDOWN_LOCK: crate::sync::Spinlock<()> = crate::sync::Spinlock::new(());
 
 /// posted-job shape: one word arg, no return; completion comes via the ack
 /// counter, not the call itself.
@@ -55,6 +101,13 @@ pub fn post_job(index: usize, f: JobFn, arg: usize) -> bool {
     let Some(job) = JOBS.get(index) else {
         return false;
     };
+    if job
+        .busy
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
     let before = job.done.load(Ordering::Acquire);
     job.argument.store(arg as u64, Ordering::Release);
     job.function.store(f as usize as u64, Ordering::Release);
@@ -62,18 +115,24 @@ pub fn post_job(index: usize, f: JobFn, arg: usize) -> bool {
     // tsc-bounded wait: a fresh ap may not answer in time.
     let deadline =
         crate::io::tsc::rdtsc() + 100 * (crate::io::tsc::hz() / 1000).max(1);
+    let mut ok = false;
     while crate::io::tsc::rdtsc() < deadline {
         if job.done.load(Ordering::Acquire) != before {
-            return true;
+            ok = true;
+            break;
         }
         core::hint::spin_loop();
     }
-    crate::log::kwarn!("smp: job to ap {} unacked", index);
-    false
+    if !ok {
+        crate::log::kwarn!("smp: job to ap {} unacked", index);
+    }
+    job.busy.store(false, Ordering::Release);
+    ok
 }
 
 /// ask every online ap to invlpg one page; false if some never ack.
 pub fn tlb_shootdown(page: usize) -> bool {
+    let _serial = SHOOTDOWN_LOCK.lock();
     let mut all = true;
     let me = crate::smp::this_cpu();
     for idx in 0..crate::smp::cpu_count() {
@@ -119,8 +178,10 @@ pub extern "x86-interrupt" fn resched_ipi(_frame: InterruptFrame) {
             // the job runs before the ack, so an ack is proof, not a promise
             // that something merely started.
             unsafe { f(arg as usize) };
+            // A bare resched IPI has no function and must not look like a
+            // completed posted job to a concurrent poster.
+            job.done.fetch_add(1, Ordering::AcqRel);
         }
-        job.done.fetch_add(1, Ordering::AcqRel);
     }
     crate::interrupts::apic::end_of_interrupt();
 }
