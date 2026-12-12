@@ -40,6 +40,23 @@ impl FrameAllocator {
         }
     }
 
+    /// Mark a range free again.  Used to turn the bitmap from "everything
+    /// reserved" into "everything in a usable range is free"; unlike free()
+    /// it accepts a range and ignores frames that were already free.
+    fn free_range(&mut self, start: usize, size: usize) {
+        let first = start / FRAME_SIZE;
+        let last = (start + size + FRAME_SIZE - 1) / FRAME_SIZE;
+        for i in first..last.min(self.total_frames) {
+            if self.test(i) {
+                self.clear(i);
+                self.used_frames -= 1;
+                if i < self.hint {
+                    self.hint = i;
+                }
+            }
+        }
+    }
+
     fn alloc(&mut self) -> Option<usize> {
         for _ in 0..self.total_frames {
             let i = self.hint % self.total_frames;
@@ -144,7 +161,11 @@ pub fn init(regions: &[MemRegion], kernel_start: usize, kernel_end: usize) {
     // clamp every usable region to what the physical map addresses
     let mut usable: [(u64, u64); 16] = [(0, 0); 16];
     let mut usable_count = 0usize;
-    let mut total_bytes = 0u64;
+    // The bitmap is indexed by absolute frame number, so its size must cover
+    // the highest usable frame, not the sum of usable bytes.  With a hole in
+    // the memory map those differ and the old count left high frames
+    // unallocatable.
+    let mut max_end = 0u64;
 
     for r in regions {
         if r.kind != RegionKind::Usable {
@@ -158,12 +179,12 @@ pub fn init(regions: &[MemRegion], kernel_start: usize, kernel_end: usize) {
         if usable_count == usable.len() {
             break;
         }
-        total_bytes += end - start;
+        max_end = max_end.max(end);
         usable[usable_count] = (start, end);
         usable_count += 1;
     }
 
-    let total_frames = (total_bytes / FRAME_SIZE as u64) as usize;
+    let total_frames = (max_end.div_ceil(FRAME_SIZE as u64)) as usize;
     assert!(
         total_frames > 0,
         "no usable physical memory below the physmap window"
@@ -194,12 +215,24 @@ pub fn init(regions: &[MemRegion], kernel_start: usize, kernel_end: usize) {
     let fa = FrameAllocator {
         bitmap: bitmap_slice,
         total_frames,
-        used_frames: 0,
+        // Start with every frame reserved, then free only the ranges firmware
+        // actually called Usable.  Zeroing the bitmap treated memory-mapped
+        // devices, ACPI tables and the holes between usable ranges as
+        // allocatable frames.
+        used_frames: total_frames,
         hint: 0,
     };
 
     if PMM.set(Spinlock::new(fa)).is_err() {
         panic!("pmm initialized twice");
+    }
+
+    {
+        let mut guard = lock();
+        guard.bitmap.fill(0xFF);
+        for &(start, end) in &usable[..usable_count] {
+            guard.free_range(start as usize, (end - start) as usize);
+        }
     }
 
     // reserve the kernel image and the bitmap itself
