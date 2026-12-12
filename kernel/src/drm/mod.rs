@@ -1498,16 +1498,24 @@ fn atomic_commit(
         }
     }
 
+    // A commit that disables the plane (DPMS off, output disable) carries
+    // FB_ID/CRTC_ID/ACTIVE of 0 and clears every source/destination
+    // rectangle. Weston sends exactly that shape, so the geometry checks only
+    // apply while the plane is actually being kept enabled.
+    let plane_enabled = plane_fb.map_or(true, |f| f != 0)
+        && plane_crtc.map_or(true, |c| c != 0)
+        && crtc_active.map_or(true, |a| a != 0);
     let width = d.mode.hdisplay as u64;
     let height = d.mode.vdisplay as u64;
-    if src_x.unwrap_or(0) != 0
-        || src_y.unwrap_or(0) != 0
-        || src_w.map_or(false, |w| w != width << 16)
-        || src_h.map_or(false, |h| h != height << 16)
-        || crtc_x.unwrap_or(0) != 0
-        || crtc_y.unwrap_or(0) != 0
-        || crtc_w.map_or(false, |w| w != width)
-        || crtc_h.map_or(false, |h| h != height)
+    if plane_enabled
+        && (src_x.unwrap_or(0) != 0
+            || src_y.unwrap_or(0) != 0
+            || src_w.map_or(false, |w| w != width << 16)
+            || src_h.map_or(false, |h| h != height << 16)
+            || crtc_x.unwrap_or(0) != 0
+            || crtc_y.unwrap_or(0) != 0
+            || crtc_w.map_or(false, |w| w != width)
+            || crtc_h.map_or(false, |h| h != height))
     {
         return Err(FsError::Invalid);
     }
