@@ -248,8 +248,10 @@ extern "x86-interrupt" fn page_fault(frame: InterruptFrame, error: u64) {
         return;
     }
     raw_diag(b"PF", cr2, error as usize, frame.rip);
-    // full register dump, straight into the static
-    let dst = (&raw mut REG_DUMP) as *mut [usize; 15] as usize;
+    // Full register dump, one slot per cpu: a concurrent fault on another
+    // cpu used to tear the shared dump used to diagnose this one.
+    let cpu = crate::smp::this_cpu().min(crate::smp::MAX_CPUS - 1);
+    let dst = unsafe { (&raw mut REG_DUMP[cpu]) as *mut [usize; 15] as usize };
     unsafe {
         asm!(
             "mov [{out} + 0x00], rax",
@@ -274,7 +276,7 @@ extern "x86-interrupt" fn page_fault(frame: InterruptFrame, error: u64) {
     crate::log::kerror!(
         "#PF rip={:#x} cr2={:#x} err={:#x} rsp={:#x} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x}",
         frame.rip, cr2, error, frame.rsp,
-        unsafe{REG_DUMP[0]}, unsafe{REG_DUMP[1]}, unsafe{REG_DUMP[2]}, unsafe{REG_DUMP[3]},
+        unsafe{REG_DUMP[cpu][0]}, unsafe{REG_DUMP[cpu][1]}, unsafe{REG_DUMP[cpu][2]}, unsafe{REG_DUMP[cpu][3]},
     );
     // context dump
     crate::log::kerror!(
@@ -285,7 +287,7 @@ extern "x86-interrupt" fn page_fault(frame: InterruptFrame, error: u64) {
             Some(a) => a,
             None => 0,
         },
-        unsafe{REG_DUMP[6]}, unsafe{REG_DUMP[13]}, unsafe{REG_DUMP[12]},
+        unsafe{REG_DUMP[cpu][6]}, unsafe{REG_DUMP[cpu][13]}, unsafe{REG_DUMP[cpu][12]},
     );
     // trap-frame forensics
     let ktop = crate::task::sched::current_kstack_top();
@@ -368,7 +370,8 @@ fn read_cr3() -> usize {
     v
 }
 
-static mut REG_DUMP: [usize; 15] = [0; 15];
+static mut REG_DUMP: [[usize; 15]; crate::smp::MAX_CPUS] =
+    [[0; 15]; crate::smp::MAX_CPUS];
 
 extern "x86-interrupt" fn timer(_frame: InterruptFrame) {
     // EOI first: the scheduler may switch away mid-handler
@@ -430,10 +433,13 @@ pub fn bind_irq(irq: u8, ep: crate::ipc::EndpointId) -> Result<(), ()> {
     if irq == 0 || irq as usize >= IRQ_BINDINGS.len() || !crate::ipc::endpoint_alive(ep) {
         return Err(());
     }
-    let prev = IRQ_BINDINGS[irq as usize].swap(ep, Ordering::AcqRel);
-    if prev != 0 {
-        // someone else held it; restore and refuse
-        IRQ_BINDINGS[irq as usize].store(prev, Ordering::Release);
+    // Check-and-claim in one atomic step.  swap-then-restore briefly
+    // published the new endpoint even when the line was already taken, so a
+    // concurrent interrupt could be delivered to the wrong endpoint.
+    if IRQ_BINDINGS[irq as usize]
+        .compare_exchange(0, ep, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
         return Err(());
     }
     // the ps2 probe can leave a stray byte in the i8042 output buffer; flush it
