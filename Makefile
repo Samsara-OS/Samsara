@@ -47,7 +47,7 @@ target/alpine-rootfs-base/.installed: tools/bootstrap-alpine-rootfs.py tools/drm
 
 target/alpine-rootfs-karma/.installed: tools/bootstrap-alpine-rootfs.py tools/drm-smoke.c tools/drm-flip.c tools/shm-probe.c $(APK_PACKAGES_KARMA)
 	@python3 tools/bootstrap-alpine-rootfs.py --image "$(APK_IMAGE)" \
-	    --packages $(APK_PACKAGES_KARMA) --stage $(KARMA_ROOTFS)
+	    --packages $(APK_PACKAGES_KARMA) --stage $(KARMA_ROOTFS) --weston
 
 alpine-rootfs: target/alpine-rootfs-karma/.installed
 
