@@ -333,6 +333,32 @@ pub fn kill(pid: u64, sig: u32) -> i64 {
         None => return crate::abi::errno::EPERM,
     };
 
+    // A zero or negative pid addresses a process group, not one task.
+    // Shells and job control use this for Ctrl-C and SIGTERM forwarding.
+    let signed = pid as i64;
+    if signed == 0 || signed < -1 {
+        let pgid = if signed == 0 {
+            crate::task::sched::current_pgid()
+        } else {
+            (-signed) as u32
+        };
+        let members = crate::task::sched::tasks_in_group(pgid);
+        if members.is_empty() {
+            return crate::abi::errno::ESRCH;
+        }
+        let mut delivered = 0;
+        for member in members {
+            if kill(member as u64, sig) == 0 {
+                delivered += 1;
+            }
+        }
+        return if delivered > 0 {
+            0
+        } else {
+            crate::abi::errno::ESRCH
+        };
+    }
+
     let alive = crate::task::sched::task_alive(pid as usize)
         // The group leader may already have exited while worker threads are
         // still running; its pid (the tgid) must stay a valid signal target.
