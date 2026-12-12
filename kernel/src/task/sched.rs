@@ -123,12 +123,22 @@ static SCHED_ONLINE: core::sync::atomic::AtomicBool =
 /// threads staged until their owner cpu finishes saving context.
 static PARKED: Spinlock<Vec<(u8, TaskId, u64)>> = Spinlock::new(Vec::new());
 
-/// stage a thread for release on this cpu's next tick. sched must be held.
+/// stage a thread for release on the cpu it last ran on. sched must be held.
 fn park_for_release(g: &mut Scheduler, id: TaskId) {
     let before = g.tasks.get(&id).map(|t| t.state).unwrap_or(State::Blocked);
     record_park(b'S', this_cpu(), id, before);
+    // do_switch sets `parked` before switch_raw has actually written the
+    // outgoing context.  Release must therefore happen on the cpu that is
+    // doing the save: its next tick (or scheduler loop) is guaranteed to run
+    // after switch_raw returned, so the queue never publishes a stale frame.
+    let owner = g
+        .tasks
+        .get(&id)
+        .map(|t| t.last_cpu)
+        .unwrap_or_else(this_cpu)
+        .min(crate::smp::MAX_CPUS - 1);
     // don't publish until its saved context is complete.
-    PARKED.lock().push((this_cpu() as u8, id, crate::time::ticks()));
+    PARKED.lock().push((owner as u8, id, crate::time::ticks()));
     let _ = g;
 }
 /// release body: push every id that is now ready, keep the rest.
@@ -454,6 +464,7 @@ fn do_switch(next: TaskId) {
 
             let (rsp, top, next_fpu) = {
                 let nt = g.tasks.get_mut(&next).expect("switch to unknown task");
+                nt.last_cpu = cpu;
                 (nt.saved_rsp, nt.kstack_top(), nt.fpu.as_ptr())
             };
             // next is live once selected.
@@ -1129,26 +1140,29 @@ pub fn on_timer_tick() {
                 .retain(|(id, at)| *at > now || deferred.contains(id));
         }
         for id in due {
-            if let Some(t) = s.tasks.get_mut(&id) {
+            let ready = if let Some(t) = s.tasks.get_mut(&id) {
                 // the sleeper may already be runnable (a wake raced the tick);
                 // the wake won via wake_pending, preserved here.
                 t.wake_pending = true;
-                if t.state == State::Blocked {
-                    if t.parked {
-                        let lvl_wake = t.level.min(LEVELS - 1);
-                        t.state = State::Ready;
-                        t.slice_used = 0;
-                        t.enqueued_at = now;
-                        // deadline wake: the sleeper parked a tick or more ago,
-                        // so its context save is complete.
-                        s.queues[lvl_wake].push(id);
-                        record_push(b'd', cpu, id, State::Blocked);
-                    } else {
-                        // blocked but never parked: the context save is still
-                        // in flight, and its sleeper entry was kept for the
-                        // next tick to fire.
-                    }
+                if t.state == State::Blocked && t.parked {
+                    t.state = State::Ready;
+                    t.slice_used = 0;
+                    t.enqueued_at = now;
+                    true
+                } else {
+                    // blocked but never parked: the context save is still in
+                    // flight, and its sleeper entry was kept for the next
+                    // tick to fire.
+                    false
                 }
+            } else {
+                false
+            };
+            if ready {
+                // same publication rule as wake: let the cpu that owns the
+                // saved context release it after switch_raw has finished.
+                park_for_release(&mut s, id);
+                record_push(b'd', cpu, id, State::Blocked);
             }
         }
 
@@ -1165,6 +1179,13 @@ pub fn on_timer_tick() {
                     return;
                 }
             };
+            // only a thread that is actually running may be preempted.  a
+            // blocked thread can still be `current` while it halts between
+            // wakeups; publishing it from here would let another cpu resume
+            // it on top of its live kernel stack.
+            if t.state != State::Running {
+                return;
+            }
             t.slice_used += 1;
             if t.slice_used >= SLICES[t.level.min(LEVELS - 1)] {
                 if t.level < LEVELS - 1 {

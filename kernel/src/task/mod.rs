@@ -63,6 +63,9 @@ pub struct Task {
     pub entry: Option<(fn(usize), usize)>,
     /// true once saved_rsp is a live context, not a fabricated first-run frame.
     pub started: bool,
+    /// cpu this thread last ran on; wakes stage their release there so the
+    /// context save that switch_raw is finishing cannot be raced.
+    pub last_cpu: usize,
     /// XMM/x87 state (FXSAVE image, 512 bytes) saved across context switches.
     /// SIMD code in user threads uses these registers; without per-task save
     /// and restore, switching between mpv's threads corrupts every in-flight
@@ -137,6 +140,7 @@ impl Task {
             fpu: clean_fpu(),
             entry: Some((entry, arg)),
             started: false,
+            last_cpu: 0,
             as_root: None,
             fs_base: 0,
             linux_abi: false,
@@ -188,6 +192,7 @@ impl Task {
             fpu: clean_fpu(),
             entry: None,
             started: false,
+            last_cpu: 0,
             as_root: Some(as_root),
             fs_base,
             linux_abi,
@@ -234,6 +239,7 @@ impl Task {
             entry: None,
             // load-bearing: the fork child resumes straight into its trampoline.
             started: true,
+            last_cpu: 0,
             as_root: Some(as_root),
             fs_base: 0,
             linux_abi: false,
