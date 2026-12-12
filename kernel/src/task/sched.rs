@@ -1549,6 +1549,7 @@ pub fn clone_current(
     share_memory: bool,
     share_files: bool,
     is_thread: bool,
+    clear_child_tid: Option<usize>,
 ) -> Result<TaskId, i64> {
     let cur = current_raw();
     if cur == SCHEDULER_ID {
@@ -1616,8 +1617,11 @@ pub fn clone_current(
         );
         // zero is what the child sees as the result of the call.
         *(frame as *mut usize) = 0;
-        // and the thread starts on the stack its creator gave it.
-        *((frame + context::USER_RSP_SLOT * 8) as *mut usize) = child_stack;
+        // A zero stack with fork-like clone means "use the caller's stack",
+        // which is exactly the value already in the copied frame.
+        if child_stack != 0 {
+            *((frame + context::USER_RSP_SLOT * 8) as *mut usize) = child_stack;
+        }
     }
 
     task.io_allow = io;
@@ -1658,10 +1662,17 @@ pub fn clone_current(
     }
     task.user_stack = Some(child_stack);
     task.is_thread = is_thread;
+    // Record this before the task is queued: a child that exits immediately
+    // must not be able to outrun the parent's bookkeeping and lose the tid
+    // pthread_join is about to wait on.
+    task.clear_child_tid = clear_child_tid;
     // Only the group leader is a waitpid() target.  Threads are not children
     // of their creator in the wait(2) sense.
     if !is_thread {
-        task.parent = Some(TaskId(cur));
+        // wait(2) is a process-level operation: any thread in the creator's
+        // group may reap the child, so the parent is the group leader, not
+        // the particular thread that happened to call clone.
+        task.parent = Some(TaskId(tgid));
     }
     g.tasks.insert(id, task);
     // runnable, and asking to be run now.

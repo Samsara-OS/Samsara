@@ -2804,16 +2804,12 @@ fn sys_clone(
         | CLONE_PARENT_SETTID
         | CLONE_CHILD_CLEARTID
         | CLONE_DETACHED
-        | CLONE_CHILD_SETTID;
+        | CLONE_CHILD_SETTID
+        // low byte is the exit signal, not a CLONE_* flag
+        | 0xff;
     if flags & !known != 0 {
         // logged, not just refused: the caller wants to know which flag.
         crate::log::kwarn!("clone: refused unsupported flags {:#x}", flags & !known);
-        return errno::EINVAL;
-    }
-
-    // no child stack given: refused.
-    if child_stack == 0 {
-        crate::log::kwarn!("clone: no child stack given");
         return errno::EINVAL;
     }
 
@@ -2823,6 +2819,11 @@ fn sys_clone(
         flags & CLONE_VM != 0,
         flags & CLONE_FILES != 0,
         flags & CLONE_THREAD != 0,
+        if flags & CLONE_CHILD_CLEARTID != 0 {
+            Some(ctid as usize)
+        } else {
+            None
+        },
     ) {
         Ok(tid) => tid,
         Err(e) => return e,
@@ -2837,9 +2838,6 @@ fn sys_clone(
         if let Some(bytes) = unsafe { user_bytes(ctid, 4) } {
             bytes.copy_from_slice(&(tid.0 as u32).to_le_bytes());
         }
-    }
-    if flags & CLONE_CHILD_CLEARTID != 0 {
-        crate::task::sched::set_clear_child_tid(tid, ctid as usize);
     }
     tid.0 as i64
 }
