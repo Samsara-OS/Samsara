@@ -127,7 +127,12 @@ pub fn prepare(ap_count: usize) -> usize {
             let area = &raw mut CPU_AREAS[idx];
             let tss_addr = (&raw mut (*area).tss) as usize;
             (*area).tss.rsp[0] = (IDLE_STACKS[idx].as_mut_ptr() as usize) + IDLE_STACK_SIZE;
-            (*area).tss.ist[0] = (DF_STACKS[idx].as_mut_ptr() as usize) + IDLE_STACK_SIZE;
+            // idt::set_entry routes every fault through IST 1.  Leaving that
+            // slot zero on an AP sends the first exception through a null
+            // stack and triple-faults the machine.
+            let df_top = (DF_STACKS[idx].as_mut_ptr() as usize) + IDLE_STACK_SIZE;
+            (*area).tss.ist[0] = df_top;
+            (*area).tss.ist[1] = df_top;
             crate::interrupts::gdt::build_cpu_gdt(&mut (*area).gdt, tss_addr);
         }
 
