@@ -2898,6 +2898,12 @@ fn sys_futex(
     // bits) keeps every command number intact.
     let base_op = op & 0x7f;
 
+    // A futex word is a naturally aligned u32; an unaligned address is EINVAL
+    // before any mapping work, exactly as on Linux.
+    if uaddr & 3 != 0 {
+        return errno::EINVAL;
+    }
+
     // both directions need the futex word mapped.
     if unsafe { user_bytes(uaddr, 4) }.is_none() {
         return errno::EFAULT;
@@ -2933,10 +2939,11 @@ fn sys_futex(
             }
             // The word is 32 bits but `val` arrives sign-extended in a
             // register, so compare against the low half.
-            if !crate::task::sched::futex_wait(phys as u64, val as u32, deadline) {
-                return errno::EAGAIN;
+            match crate::task::sched::futex_wait(phys as u64, val as u32, deadline) {
+                crate::task::sched::FutexWait::ValueChanged => errno::EAGAIN,
+                crate::task::sched::FutexWait::TimedOut => errno::ETIMEDOUT,
+                crate::task::sched::FutexWait::Woken => 0,
             }
-            0
         }
         FUTEX_WAKE | FUTEX_WAKE_BITSET => {
             let n = crate::task::sched::futex_wake(phys as u64, val as i64);

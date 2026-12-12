@@ -1354,6 +1354,7 @@ pub fn terminate(pid: usize, status: i32) {
         return; // self-termination goes through exit_current
     }
 
+    purge_futex(id);
     crate::vfs::fdtab::close_all(pid);
     crate::cred::drop_creds(pid);
     crate::sig::drop_state(pid);
@@ -1676,34 +1677,65 @@ pub fn clone_current(
 static FUTEX_WAITS: Spinlock<BTreeMap<u64, Vec<TaskId>>> =
     Spinlock::new(BTreeMap::new());
 
+/// Result of a futex wait.  A boolean could not tell a genuine wake from the
+/// deadline expiring, which made every timed wait report success.
+pub enum FutexWait {
+    Woken,
+    TimedOut,
+    ValueChanged,
+}
+
 /// Park the calling task on the futex word at `phys` until woken or the
 /// monotonic deadline tick passes.  The expected-value check and the
 /// enqueue happen under the same lock the waker takes, so a wake that
-/// races the check cannot be lost.  Returns false if the word no longer
-/// holds `expected`.
-pub fn futex_wait(phys: u64, expected: u32, deadline: Option<u64>) -> bool {
+/// races the check cannot be lost.
+pub fn futex_wait(phys: u64, expected: u32, deadline: Option<u64>) -> FutexWait {
     let cur_id = current_raw();
     if cur_id == SCHEDULER_ID {
-        return false;
+        return FutexWait::ValueChanged;
     }
     let cur = TaskId(cur_id);
     let mut waits = FUTEX_WAITS.lock();
     let current =
         unsafe { (crate::memory::phys_to_virt(phys as usize) as *const u32).read_volatile() };
     if current != expected {
-        return false;
+        return FutexWait::ValueChanged;
     }
     waits.entry(phys).or_default().push(cur);
     drop(waits);
     block_until(deadline);
-    let mut g = FUTEX_WAITS.lock();
-    if let Some(v) = g.get_mut(&phys) {
-        v.retain(|t| *t != cur);
-        if v.is_empty() {
-            g.remove(&phys);
+    // If the entry is still here, no waker removed it: either the deadline
+    // fired or a signal woke us.  Distinguish the deadline from a spurious
+    // wake so EAGAIN/ETIMEDOUT match Linux.
+    let still_waiting = {
+        let mut g = FUTEX_WAITS.lock();
+        let mut present = false;
+        if let Some(v) = g.get_mut(&phys) {
+            present = v.contains(&cur);
+            v.retain(|t| *t != cur);
+            if v.is_empty() {
+                g.remove(&phys);
+            }
         }
+        present
+    };
+    if still_waiting
+        && deadline.is_some_and(|at| crate::time::ticks() >= at)
+    {
+        FutexWait::TimedOut
+    } else {
+        FutexWait::Woken
     }
-    true
+}
+
+/// Forget every futex on which `id` is waiting.  Called when a task exits or
+/// is killed so a dead id cannot absorb a later wake meant for a live waiter.
+pub fn purge_futex(id: TaskId) {
+    let mut g = FUTEX_WAITS.lock();
+    g.retain(|_, v| {
+        v.retain(|t| *t != id);
+        !v.is_empty()
+    });
 }
 
 /// wake up to count tasks waiting on the futex word at phys.
@@ -1763,6 +1795,8 @@ pub fn exit_current(status: i32) -> ! {
     let cur = current_raw();
     assert!(cur != SCHEDULER_ID, "scheduler context cannot exit");
     let id = TaskId(cur);
+    // No later futex wake should find this id in a wait list.
+    purge_futex(id);
 
     // pthread_join waits on the word named by CLONE_CHILD_CLEARTID: zero it
     // and wake the waiters before the address space can go away.
