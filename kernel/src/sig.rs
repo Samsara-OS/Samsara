@@ -509,12 +509,22 @@ pub fn sigaction(
         *old = cur.actions[idx];
     }
     if let Some(a) = act {
+        // CLONE_SIGHAND: a disposition installed by one thread is the whole
+        // process's.  Updating only the caller left sibling threads running
+        // the old handler, including the default action for SIGSEGV.
+        let tgid = crate::task::sched::tgid_of(task);
+        let mut group = crate::task::sched::thread_group(tgid);
+        if !group.iter().any(|t| t.0 == task) {
+            group.push(TaskId(task));
+        }
         let mut s = STATES.lock();
-        let st = s.entry(task).or_insert_with(default_state);
-        st.actions[idx] = *a;
-        if a.sa_handler == SIG_IGN {
-            // posix: ignoring a signal discards its pending occurrences.
-            st.pending &= !(1u64 << sig);
+        for id in group {
+            let st = s.entry(id.0).or_insert_with(default_state);
+            st.actions[idx] = *a;
+            if a.sa_handler == SIG_IGN {
+                // posix: ignoring a signal discards its pending occurrences.
+                st.pending &= !(1u64 << sig);
+            }
         }
     }
     0
