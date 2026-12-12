@@ -267,8 +267,8 @@ pub const PROP_ID_PLANE_CRTC_ID: u32 = 15;
 pub const DPMS_ON: u64 = 0;
 
 /// `enum drm_plane_type`: the raw values carried by the `type` property.
-pub const PLANE_TYPE_PRIMARY: u64 = 0;
-pub const PLANE_TYPE_OVERLAY: u64 = 1;
+pub const PLANE_TYPE_OVERLAY: u64 = 0;
+pub const PLANE_TYPE_PRIMARY: u64 = 1;
 pub const PLANE_TYPE_CURSOR: u64 = 2;
 
 /// `DRM_MODE_PROP_*` flag bits used by the property objects above.
