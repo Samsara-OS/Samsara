@@ -8,6 +8,7 @@ import os
 import posixpath
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -578,6 +579,111 @@ def install_fastfetch_config():
             shutil.copyfile(entry, destination / entry.name)
 
 
+def patch_weston_null_surface(stage):
+    """Make weston_surface_is_desktop_surface() tolerate a NULL surface.
+
+    Weston 16 dereferences the argument unconditionally, so a NULL reached the
+    ``committed`` comparison at offset 0x320 and took the compositor down with
+    a user page fault after a DPMS sleep/wake cycle under load.  The helper is
+    only a few bytes, so append a guarded copy in the executable padding after
+    the library's text segment and redirect the exported symbol to it.
+    """
+    library = stage / "usr" / "lib" / "libweston-16.so.0.0.0"
+    if not library.exists():
+        return
+    data = bytearray(library.read_bytes())
+
+    def u16(offset):
+        return struct.unpack_from("<H", data, offset)[0]
+
+    def u32(offset):
+        return struct.unpack_from("<I", data, offset)[0]
+
+    def u64(offset):
+        return struct.unpack_from("<Q", data, offset)[0]
+
+    e_shoff, e_shentsize = u64(0x28), u16(0x3A)
+    e_shnum, e_shstrndx = u16(0x3C), u16(0x3E)
+    sections = []
+    for index in range(e_shnum):
+        offset = e_shoff + index * e_shentsize
+        sections.append({
+            "name": u32(offset),
+            "offset": u64(offset + 24),
+            "size": u64(offset + 32),
+            "link": u32(offset + 40),
+        })
+    strings = sections[e_shstrndx]["offset"]
+    for section in sections:
+        end = data.index(b"\0", strings + section["name"])
+        section["name"] = data[strings + section["name"]:end].decode()
+
+    symbols = next(s for s in sections if s["name"] == ".dynsym")
+    strings = sections[symbols["link"]]["offset"]
+    function = None
+    for index in range(symbols["size"] // 24):
+        offset = symbols["offset"] + index * 24
+        end = data.index(b"\0", strings + u32(offset))
+        if data[strings + u32(offset):end] == b"weston_surface_is_desktop_surface":
+            function = {"value": u64(offset + 8), "size": u64(offset + 16)}
+            break
+    if function is None:
+        die("libweston is missing weston_surface_is_desktop_surface")
+
+    e_phoff, e_phentsize = u64(0x20), u16(0x36)
+    e_phnum = u16(0x38)
+    loads = []
+    for index in range(e_phnum):
+        offset = e_phoff + index * e_phentsize
+        if u32(offset) != 1:
+            continue
+        loads.append({
+            "header": offset,
+            "flags": u32(offset + 4),
+            "file_offset": u64(offset + 8),
+            "vaddr": u64(offset + 16),
+            "filesz": u64(offset + 32),
+            "memsz": u64(offset + 40),
+        })
+
+    value, size = function["value"], function["size"]
+    text = next((s for s in loads
+                 if s["flags"] & 1 and s["vaddr"] <= value < s["vaddr"] + s["memsz"]),
+                None)
+    if text is None or not 5 <= size <= 256:
+        die("unexpected libweston layout; cannot install the NULL-surface guard")
+    func_offset = text["file_offset"] + value - text["vaddr"]
+    if data[func_offset:func_offset + 3] != b"\x48\x8d\x05":
+        die("unexpected weston_surface_is_desktop_surface prologue")
+
+    target = value + 7 + struct.unpack_from("<i", data, func_offset + 3)[0]
+    segment_end = text["vaddr"] + text["memsz"]
+    page_end = (segment_end + 0xFFF) & ~0xFFF
+    cave = (segment_end + 15) & ~15
+    length = 7 + size
+    if cave + length > page_end:
+        die("no executable padding for the weston NULL-surface guard")
+
+    cave_offset = text["file_offset"] + cave - text["vaddr"]
+    if len(data) < cave_offset + length:
+        data.extend(b"\0" * (cave_offset + length - len(data)))
+    disp = (target - (cave + 14)) & 0xFFFFFFFF
+    code = bytearray(b"\x85\xff\x75\x03\x31\xc0\xc3")
+    code += b"\x48\x8d\x05" + struct.pack("<i", struct.unpack("<i",
+                                                               struct.pack("<I", disp))[0])
+    code += data[func_offset + 7:func_offset + size]
+    data[cave_offset:cave_offset + length] = code
+
+    rel = (cave - (value + 5)) & 0xFFFFFFFF
+    data[func_offset:func_offset + size] = (
+        b"\xe9" + struct.pack("<I", rel) + b"\x90" * (size - 5)
+    )
+    new_size = cave + length - text["vaddr"]
+    struct.pack_into("<Q", data, text["header"] + 32, new_size)
+    struct.pack_into("<Q", data, text["header"] + 40, new_size)
+    library.write_bytes(data)
+
+
 def main():
     global STAGE
 
@@ -658,6 +764,7 @@ def main():
             archive.seek(0)
             extract_rootfs(archive)
         configure_openrc(args.weston)
+        patch_weston_null_surface(STAGE)
         configure_network()
         configure_shell()
         install_fastfetch_config()
