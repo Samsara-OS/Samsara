@@ -27,6 +27,11 @@ static ONLINE: AtomicBool = AtomicBool::new(false);
 
 static MAX_GSI: AtomicUsize = AtomicUsize::new(15);
 
+/// The IO-APIC has one indirect index/data window.  Concurrent register
+/// accesses from two cpus can otherwise select one register and write
+/// another, so every access is serialised.
+static IOAPIC_LOCK: crate::sync::Spinlock<()> = crate::sync::Spinlock::new(());
+
 pub fn online() -> bool {
     ONLINE.load(Ordering::Relaxed)
 }
@@ -40,16 +45,26 @@ fn select(index: u32) {
     unsafe { ptr::write_volatile(base(), index) }
 }
 
-fn reg(index: u32) -> u32 {
+fn reg_raw(index: u32) -> u32 {
     select(index);
     // SAFETY: see select
     unsafe { ptr::read_volatile(base().add(IOWIN_OFFSET / 4)) }
 }
 
-fn set_reg(index: u32, value: u32) {
+fn set_reg_raw(index: u32, value: u32) {
     select(index);
     // SAFETY: see select
     unsafe { ptr::write_volatile(base().add(IOWIN_OFFSET / 4), value) }
+}
+
+fn reg(index: u32) -> u32 {
+    let _guard = IOAPIC_LOCK.lock();
+    reg_raw(index)
+}
+
+fn set_reg(index: u32, value: u32) {
+    let _guard = IOAPIC_LOCK.lock();
+    set_reg_raw(index, value)
 }
 
 fn redir_low(gsi: u32) -> u32 {
@@ -121,8 +136,9 @@ pub fn mask(irq: u8) {
     if gsi > MAX_GSI.load(Ordering::Relaxed) {
         return;
     }
-    let low = redir_low(gsi as u32);
-    set_redir_low(gsi as u32, low | REDIR_MASKED);
+    let _guard = IOAPIC_LOCK.lock();
+    let low = reg_raw(REDIR_BASE + 2 * gsi as u32);
+    set_reg_raw(REDIR_BASE + 2 * gsi as u32, low | REDIR_MASKED);
 }
 
 pub fn unmask(irq: u8) {
@@ -133,6 +149,7 @@ pub fn unmask(irq: u8) {
     if gsi > MAX_GSI.load(Ordering::Relaxed) {
         return;
     }
-    let low = redir_low(gsi as u32);
-    set_redir_low(gsi as u32, low & !REDIR_MASKED);
+    let _guard = IOAPIC_LOCK.lock();
+    let low = reg_raw(REDIR_BASE + 2 * gsi as u32);
+    set_reg_raw(REDIR_BASE + 2 * gsi as u32, low & !REDIR_MASKED);
 }
