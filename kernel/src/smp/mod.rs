@@ -46,9 +46,31 @@ pub fn online(index: usize) -> bool {
 }
 
 /// scheduler slot of the cpu physically running this code.
+///
+/// The AP trampoline programs IA32_GS_BASE to point at that cpu's area, whose
+/// first field is its index.  The BSP leaves the base at zero, which maps to
+/// slot 0.  Looking the index up by LAPIC id on every call was both slow and
+/// wrong during AP bring-up, when the id table is not populated yet.
 pub fn this_cpu() -> usize {
-    let id = crate::interrupts::apic::local_id();
-    index_of(id).unwrap_or(0)
+    // SAFETY: reading a fixed architectural MSR has no side effects.  A
+    // nonzero base points at a static CpuArea that outlives every caller.
+    unsafe {
+        let lo: u32;
+        let hi: u32;
+        core::arch::asm!(
+            "rdmsr",
+            in("ecx") 0xC000_0101u32, // IA32_GS_BASE
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack),
+        );
+        let base = ((hi as u64) << 32) | lo as u64;
+        if base == 0 {
+            0
+        } else {
+            *(base as *const u64) as usize
+        }
+    }
 }
 
 /// kick cpu index with a bare resched ipi (no posted job).

@@ -48,6 +48,8 @@ type Stack = [u8; IDLE_STACK_SIZE];
 /// only by the target cpu after that: no locks, because no sharing.
 #[repr(C, align(16))]
 struct CpuArea {
+    /// this cpu's index, first so IA32_GS_BASE can point straight at it.
+    index: u64,
     /// gdt: null | kernel code 0x08 | kernel data 0x10 | user data 0x18 | tss 0x28.
     gdt: [u64; 8],
     /// the tss the 0x28 descriptor names.
@@ -57,6 +59,7 @@ struct CpuArea {
 impl CpuArea {
     const fn new() -> Self {
         Self {
+            index: 0,
             gdt: [0; 8],
             tss: crate::interrupts::gdt::TaskStateSegment::fresh(),
         }
@@ -65,6 +68,11 @@ impl CpuArea {
 
 static mut CPU_AREAS: [CpuArea; MAX_CPUS] = [const { CpuArea::new() }; MAX_CPUS];
 static mut IDLE_STACKS: [Stack; MAX_CPUS] = [[0; IDLE_STACK_SIZE]; MAX_CPUS];
+
+/// base address of cpu idx's area; stored in IA32_GS_BASE.
+pub fn area_base(idx: usize) -> usize {
+    unsafe { (&raw const CPU_AREAS[idx]) as usize }
+}
 
 /// raw pointer to cpu idx's per-cpu tss.
 pub fn cpu_tss(idx: usize) -> *mut crate::interrupts::gdt::TaskStateSegment {
@@ -125,6 +133,7 @@ pub fn prepare(ap_count: usize) -> usize {
         // its own without taking a lock.
         for idx in 1..MAX_CPUS {
             let area = &raw mut CPU_AREAS[idx];
+            (*area).index = idx as u64;
             let tss_addr = (&raw mut (*area).tss) as usize;
             (*area).tss.rsp[0] = (IDLE_STACKS[idx].as_mut_ptr() as usize) + IDLE_STACK_SIZE;
             // idt::set_entry routes every fault through IST 1.  Leaving that
@@ -236,6 +245,17 @@ unsafe extern "C" fn ap_entry(apic_id: u8) -> ! {
             tmp = out(reg) _,
             dptr = in(reg) &data_sel,
             tptr = in(reg) &tss_sel,
+            options(nostack),
+        );
+
+        // Publish this cpu's index: smp::this_cpu reads it through GS from
+        // here on, including inside the timer and scheduler paths.
+        let area_base = super::startup::area_base(idx) as u64;
+        asm!(
+            "wrmsr",
+            in("ecx") 0xC000_0101u32, // IA32_GS_BASE
+            in("eax") area_base as u32,
+            in("edx") (area_base >> 32) as u32,
             options(nostack),
         );
     }
