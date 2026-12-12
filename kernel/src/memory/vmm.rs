@@ -231,7 +231,9 @@ impl AddressSpace {
             return None;
         }
         if e & HUGE_PAGE != 0 {
-            return Some(((e as usize & 0x3F_FFFF_C000_0000) | (virt & 0x3FFF_FFFF), e));
+            // physical address bits only: the old mask carried the
+            // reserved/NX bits back into the translation.
+            return Some(((e as usize & 0x000F_FFFF_C000_0000) | (virt & 0x3FFF_FFFF), e));
         }
         let pd = Self::table_at(e);
         let e = pd.0[(virt >> 21) & 0x1FF];
@@ -239,7 +241,7 @@ impl AddressSpace {
             return None;
         }
         if e & HUGE_PAGE != 0 {
-            return Some(((e as usize & 0xFFFF_FFFF_E000_0000) | (virt & 0x1F_FFFF), e));
+            return Some(((e as usize & 0x000F_FFFF_FFE0_0000) | (virt & 0x1F_FFFF), e));
         }
         let pt = Self::table_at(e);
         let e = pt.0[(virt >> 12) & 0x1FF];
