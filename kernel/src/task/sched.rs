@@ -1548,6 +1548,13 @@ pub fn fdtab_key(task: usize) -> usize {
     FDTAB_KEYS.lock().get(&task).copied().unwrap_or(task)
 }
 
+/// Forget the fd-table sharing bookkeeping for a task and its group key.
+pub fn forget_fdtab_key(task: usize, group: usize) {
+    FDTAB_KEYS
+        .lock()
+        .retain(|&t, &mut owner| t != task && owner != group);
+}
+
 /// clone(2): create a task sharing this one's memory and/or descriptors.
 pub fn clone_current(
     child_stack: usize,

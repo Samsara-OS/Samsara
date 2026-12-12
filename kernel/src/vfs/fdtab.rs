@@ -559,16 +559,34 @@ pub fn read_offset(task: usize, fd: usize, buf: &mut [u8], offset: i64) -> Resul
 
 /// Copy the whole descriptor table (with open file offsets) from `src` to
 pub fn copy_table(src: usize, dst: usize) {
-    let mut tables = TABLES.lock();
-    let snapshot = match tables.get(&src) {
-        Some(f) => f.fork(),
-        None => return,
+    let (replaced, opened) = {
+        let mut tables = TABLES.lock();
+        let snapshot = match tables.get(&src) {
+            Some(f) => f.fork(),
+            None => return,
+        };
+        // A destination that somehow already has a table must not lose its
+        // descriptors without a matching on_close: that leaks the node.
+        let replaced: Vec<VnodeRef> = tables
+            .remove(&dst)
+            .map(|t| t.fds.iter().flatten().map(|h| h.node.clone()).collect())
+            .unwrap_or_default();
+        let opened: Vec<VnodeRef> = snapshot
+            .fds
+            .iter()
+            .flatten()
+            .map(|h| h.node.clone())
+            .collect();
+        tables.insert(dst, Box::new(snapshot));
+        (replaced, opened)
     };
-    let slot = tables.entry(dst).or_default();
-    **slot = snapshot;
+    for node in replaced {
+        node.on_close();
+    }
     // Every duplicated open file description is one more reference to its
-    for h in slot.fds.iter().flatten() {
-        h.node.on_open();
+    // vnode.
+    for node in opened {
+        node.on_open();
     }
 }
 
@@ -576,7 +594,12 @@ pub fn copy_table(src: usize, dst: usize) {
 pub fn close_all(task: usize) {
     let table = {
         let mut tables = TABLES.lock();
-        tables.remove(&key(task))
+        let k = key(task);
+        let table = tables.remove(&k);
+        // Drop this group's sharing map entries too; they would otherwise
+        // pin dead task ids forever and misroute a recycled id.
+        crate::task::sched::forget_fdtab_key(task, k);
+        table
     };
     if let Some(t) = table {
         for h in t.fds.iter().flatten() {
