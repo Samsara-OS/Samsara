@@ -639,7 +639,6 @@ pub fn sigreturn() -> i64 {
             st.suspended = false;
         }
     }
-    crate::log::kdebug!("sig: sigreturn restored pid {}", cur);
     saved_rax as i64
 }
 
@@ -721,13 +720,6 @@ fn deliver(st: &mut SigState, frame: &mut TrapFrame, sig: u32, handler: usize) -
     frame.rdi = sig as u64;
     frame.rip = handler as u64;
     frame.rsp = (fbase - 8) as u64;
-    crate::log::kdebug!(
-        "sig: delivering sig {} to pid {} (handler {:#x}, rsp {:#x})",
-        sig,
-        current_id_msg(),
-        handler,
-        fbase - 8
-    );
     true
 }
 
