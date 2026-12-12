@@ -3097,6 +3097,12 @@ fn sys_execve(path: u64, path_len: u64, argv: u64, envp: u64, _a5: u64, _a6: u64
 
 fn sys_waitpid(pid: u64, status_ptr: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     const WNOHANG: u64 = 1;
+    // Validate the status buffer before reaping: faulting afterwards threw
+    // away the exit status of a child that was already removed from the
+    // zombie table.
+    if status_ptr != 0 && unsafe { user_bytes(status_ptr, 4) }.is_none() {
+        return errno::EFAULT;
+    }
     loop {
         // a deliverable signal interrupts (or restarts) the wait.
         if crate::sig::deliverable_now() {
