@@ -66,6 +66,7 @@ pub(super) fn dispatch(
         62 => super::sys_kill(a1, a2, 0, 0, 0, 0),
         157 => linux_prctl(a1, a2, a3, a4, a5),
         133 => linux_mknodat(AT_FDCWD as u64, a1, a2, a3, 0),
+        132 => linux_utime(a1, a2),
         137 => linux_path_call(a1, |path, _len| linux_statfs(path, a2)),
         138 => linux_fstatfs(a1, a2),
         82 => linux_rename(a1, a2),
@@ -84,6 +85,7 @@ pub(super) fn dispatch(
         77 => linux_ftruncate(a1, a2),
         79 => linux_getcwd(a1, a2),
         80 => linux_path_call(a1, |ptr, len| super::sys_chdir(ptr, len, 0, 0, 0, 0)),
+        81 => linux_fchdir(a1),
         84 => linux_path_call(a1, |path, len| {
             super::sys_rmdir(AT_FDCWD as u64, path, len, 0, 0, 0)
         }),
@@ -126,6 +128,7 @@ pub(super) fn dispatch(
         213 => linux_epoll_create(a1),
         232 => linux_epoll_wait(a1, a2, a3, a4),
         233 => linux_epoll_ctl(a1, a2, a3, a4),
+        280 => linux_utimensat(a1, a2, a3, a4),
         281 => linux_epoll_wait(a1, a2, a3, a4),
         291 => linux_epoll_create1(a1),
         290 => super::sys_eventfd2(a1, a2, 0, 0, 0, 0),
@@ -138,14 +141,17 @@ pub(super) fn dispatch(
         441 => linux_epoll_pwait2(a1, a2, a3, a4),
         200 => super::sys_kill(a1, a2, 0, 0, 0, 0), // tkill(tid, sig)
         234 => super::sys_kill(a2, a3, 0, 0, 0, 0),
+        235 => linux_utimes(a1, a2),
         257 => linux_openat(a1, a2, a3, a4),
         258 => linux_mkdirat(a1, a2, a3),
         259 => linux_mknodat(a1, a2, a3, a4, 0),
         260 => linux_fchownat(a1, a2, a3, a4, a5),
+        261 => linux_futimesat(a1, a2, a3),
         262 => linux_newfstatat(a1, a2, a3, a4),
         332 => linux_statx(a1, a2, a3, a4, a5),
         263 => linux_unlinkat(a1, a2, a3),
         264 => linux_renameat(a1, a2, a3, a4),
+        265 => linux_linkat(a1, a2, a3, a4, a5),
         266 => linux_symlinkat(a1, a2, a3),
         267 => linux_readlinkat(a1, a2, a3, a4, a5),
         268 => linux_fchmodat(a1, a2, a3, a4),
@@ -424,6 +430,217 @@ fn linux_fchownat(dirfd: u64, path: u64, uid: u64, gid: u64, flags: u64) -> i64 
         Err(error) => return error.into(),
     };
     super::chown_node(&cred, node.as_ref(), uid as u32, gid as u32)
+}
+
+fn linux_fchdir(fd: u64) -> i64 {
+    let task = match super::current_task() {
+        Ok(task) => task,
+        Err(error) => return error,
+    };
+    let node = match crate::vfs::fdtab::node_of(task, fd as usize) {
+        Ok(node) => node,
+        Err(error) => return error.into(),
+    };
+    if node.kind() != crate::vfs::NodeKind::Dir {
+        return errno::ENOTDIR;
+    }
+    let path = match crate::vfs::fdtab::path_of(task, fd as usize) {
+        Ok(path) => path,
+        Err(error) => return error.into(),
+    };
+    crate::task::sched::set_current_cwd(crate::vfs::normalize_abs(&path));
+    0
+}
+
+const UTIME_NOW: i64 = 0x3fff_ffff;
+const UTIME_OMIT: i64 = 0x3fff_fffe;
+
+#[derive(Clone, Copy)]
+enum TimeValue {
+    Omit,
+    Now,
+    At(i64, u32),
+}
+
+fn decode_time(secs: i64, sub: i64, timeval: bool) -> Result<TimeValue, i64> {
+    if timeval {
+        if !(0..1_000_000).contains(&sub) {
+            return Err(errno::EINVAL);
+        }
+        return Ok(TimeValue::At(secs, (sub * 1000) as u32));
+    }
+    if sub == UTIME_NOW {
+        return Ok(TimeValue::Now);
+    }
+    if sub == UTIME_OMIT {
+        return Ok(TimeValue::Omit);
+    }
+    if !(0..1_000_000_000).contains(&sub) {
+        return Err(errno::EINVAL);
+    }
+    Ok(TimeValue::At(secs, sub as u32))
+}
+
+/// Read the two-element `times` array shared by utimensat and its older
+/// timeval-based siblings.  A NULL pointer means "set both to now".
+fn read_times(ptr: u64, timeval: bool) -> Result<(TimeValue, TimeValue), i64> {
+    if ptr == 0 {
+        return Ok((TimeValue::Now, TimeValue::Now));
+    }
+    let bytes = match unsafe { super::user_ptr_bytes(ptr, 32) } {
+        Some(bytes) => bytes,
+        None => return Err(errno::EFAULT),
+    };
+    let sec0 = i64::from_le_bytes(bytes[0..8].try_into().unwrap());
+    let sub0 = i64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    let sec1 = i64::from_le_bytes(bytes[16..24].try_into().unwrap());
+    let sub1 = i64::from_le_bytes(bytes[24..32].try_into().unwrap());
+    Ok((decode_time(sec0, sub0, timeval)?, decode_time(sec1, sub1, timeval)?))
+}
+
+fn apply_times(
+    task: usize,
+    node: &crate::vfs::VnodeRef,
+    atime: TimeValue,
+    mtime: TimeValue,
+) -> i64 {
+    let cred = crate::cred::get(task);
+    let explicit = matches!(atime, TimeValue::At(..)) || matches!(mtime, TimeValue::At(..));
+    let owner = cred.is_privileged() || node.uid() == cred.fsuid;
+    // Explicit timestamps need ownership; "now" is also allowed to a caller
+    // with write permission, the way touch(1) relies on.
+    if !owner {
+        if explicit {
+            return errno::EACCES;
+        }
+        if !crate::cred::may_access(
+            &cred,
+            node.uid(),
+            node.gid(),
+            node.mode(),
+            crate::cred::Access::Write,
+        ) {
+            return errno::EACCES;
+        }
+    }
+    let stamp = (crate::rtc::epoch_secs(), 0);
+    let at = match atime {
+        TimeValue::Omit => None,
+        TimeValue::Now => Some(stamp),
+        TimeValue::At(secs, nanos) => Some((secs, nanos)),
+    };
+    let mt = match mtime {
+        TimeValue::Omit => None,
+        TimeValue::Now => Some(stamp),
+        TimeValue::At(secs, nanos) => Some((secs, nanos)),
+    };
+    match node.set_times(at, mt) {
+        Ok(()) => 0,
+        Err(error) => error.into(),
+    }
+}
+
+fn at_node(
+    task: usize,
+    dirfd: u64,
+    path: u64,
+    follow: bool,
+) -> Result<crate::vfs::VnodeRef, i64> {
+    let text = read_cstring(path)?;
+    let abs = super::dirfd_abs_path(task, dirfd, &text)?;
+    let cred = crate::cred::get(task);
+    crate::vfs::resolve_with(&abs, follow, Some(&cred)).map_err(Into::into)
+}
+
+fn linux_utimensat(dirfd: u64, path: u64, times: u64, flags: u64) -> i64 {
+    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return errno::EINVAL;
+    }
+    let task = match super::current_task() {
+        Ok(task) => task,
+        Err(error) => return error,
+    };
+    let (atime, mtime) = match read_times(times, false) {
+        Ok(pair) => pair,
+        Err(error) => return error,
+    };
+    let empty_path = path == 0 || (flags & AT_EMPTY_PATH != 0 && read_cstring(path) == Ok(String::new()));
+    let node = if empty_path {
+        match crate::vfs::fdtab::node_of(task, dirfd as usize) {
+            Ok(node) => node,
+            Err(error) => return error.into(),
+        }
+    } else {
+        match at_node(task, dirfd, path, flags & AT_SYMLINK_NOFOLLOW == 0) {
+            Ok(node) => node,
+            Err(error) => return error,
+        }
+    };
+    apply_times(task, &node, atime, mtime)
+}
+
+fn linux_utimes(path: u64, times: u64) -> i64 {
+    let task = match super::current_task() {
+        Ok(task) => task,
+        Err(error) => return error,
+    };
+    let (atime, mtime) = match read_times(times, true) {
+        Ok(pair) => pair,
+        Err(error) => return error,
+    };
+    let node = match at_node(task, AT_FDCWD as u64, path, true) {
+        Ok(node) => node,
+        Err(error) => return error,
+    };
+    apply_times(task, &node, atime, mtime)
+}
+
+fn linux_futimesat(dirfd: u64, path: u64, times: u64) -> i64 {
+    let task = match super::current_task() {
+        Ok(task) => task,
+        Err(error) => return error,
+    };
+    let (atime, mtime) = match read_times(times, true) {
+        Ok(pair) => pair,
+        Err(error) => return error,
+    };
+    let node = if path == 0 {
+        match crate::vfs::fdtab::node_of(task, dirfd as usize) {
+            Ok(node) => node,
+            Err(error) => return error.into(),
+        }
+    } else {
+        match at_node(task, dirfd, path, true) {
+            Ok(node) => node,
+            Err(error) => return error,
+        }
+    };
+    apply_times(task, &node, atime, mtime)
+}
+
+fn linux_utime(path: u64, times: u64) -> i64 {
+    let task = match super::current_task() {
+        Ok(task) => task,
+        Err(error) => return error,
+    };
+    let pair = if times == 0 {
+        (TimeValue::Now, TimeValue::Now)
+    } else {
+        let bytes = match unsafe { super::user_ptr_bytes(times, 16) } {
+            Some(bytes) => bytes,
+            None => return errno::EFAULT,
+        };
+        let at = i64::from_le_bytes(bytes[0..8].try_into().unwrap());
+        let mt = i64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        (TimeValue::At(at, 0), TimeValue::At(mt, 0))
+    };
+    let node = match at_node(task, AT_FDCWD as u64, path, true) {
+        Ok(node) => node,
+        Err(error) => return error,
+    };
+    apply_times(task, &node, pair.0, pair.1)
 }
 
 fn linux_mount(source: u64, target: u64, filesystem: u64, _flags: u64, _data: u64) -> i64 {
@@ -865,6 +1082,67 @@ fn linux_link(old_path: u64, new_path: u64) -> i64 {
         new_path,
         new_text.len() as u64,
     )
+}
+
+fn linux_linkat(
+    old_dirfd: u64,
+    old_path: u64,
+    new_dirfd: u64,
+    new_path: u64,
+    flags: u64,
+) -> i64 {
+    const AT_SYMLINK_FOLLOW: u64 = 0x400;
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
+        return errno::EINVAL;
+    }
+    let old_text = match read_cstring(old_path) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let new_text = match read_cstring(new_path) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let task = match super::current_task() {
+        Ok(task) => task,
+        Err(error) => return error,
+    };
+    let cred = crate::cred::get(task);
+    let node = if old_text.is_empty() && flags & AT_EMPTY_PATH != 0 {
+        // The descriptor itself is the source, the way apk can link a
+        // just-written temporary file into its final place.
+        match crate::vfs::fdtab::node_of(task, old_dirfd as usize) {
+            Ok(node) => node,
+            Err(error) => return error.into(),
+        }
+    } else if old_text.is_empty() {
+        return errno::ENOENT;
+    } else {
+        let old_abs = match super::dirfd_abs_path(task, old_dirfd, &old_text) {
+            Ok(abs) => abs,
+            Err(error) => return error,
+        };
+        match crate::vfs::resolve_with(
+            &old_abs,
+            flags & AT_SYMLINK_FOLLOW != 0,
+            Some(&cred),
+        ) {
+            Ok(node) => node,
+            Err(error) => return error.into(),
+        }
+    };
+    if node.kind() == crate::vfs::NodeKind::Dir {
+        return errno::EPERM;
+    }
+    let new_abs = match super::dirfd_abs_path(task, new_dirfd, &new_text) {
+        Ok(abs) => abs,
+        Err(error) => return error,
+    };
+    match crate::vfs::link_node_checked(node, &new_abs, &cred) {
+        Ok(_) => 0,
+        Err(error) => error.into(),
+    }
 }
 
 fn linux_symlink(target: u64, link_path: u64) -> i64 {
@@ -1496,9 +1774,9 @@ fn linux_mincore(addr: u64, length: u64, vec: u64) -> i64 {
     0
 }
 
-/// `getcpu(2)`: one CPU, one NUMA node.
+/// `getcpu(2)`: the CPU this thread is running on, one NUMA node.
 fn linux_getcpu(cpu: u64, node: u64) -> i64 {
-    for (ptr, value) in [(cpu, 0u32), (node, 0u32)] {
+    for (ptr, value) in [(cpu, crate::smp::this_cpu() as u32), (node, 0u32)] {
         if ptr == 0 {
             continue;
         }
@@ -2474,17 +2752,27 @@ fn linux_prlimit64(pid: u64, resource: u64, new_limit: u64, old_limit: u64) -> i
 }
 
 fn linux_sched_getaffinity(pid: u64, size: u64, mask: u64) -> i64 {
-    if pid != 0 && crate::task::sched::current_task_id().is_some_and(|current| current.0 as u64 != pid)
-    {
-        return errno::ESRCH;
+    if pid != 0 {
+        let Some(current) = crate::task::sched::current_task_id() else {
+            return errno::ESRCH;
+        };
+        // getpid in a worker returns the thread-group id, not the tid this
+        // call is running on; both name the same affinity set here.
+        let tgid = crate::task::sched::tgid_of(current.0);
+        if pid != current.0 as u64 && pid != tgid as u64 {
+            return errno::ESRCH;
+        }
     }
     let size = (size as usize).min(128);
     let Some(bytes) = (unsafe { super::user_ptr_bytes(mask, size as u64) }) else {
         return errno::EFAULT;
     };
     bytes.fill(0);
-    if size > 0 {
-        bytes[0] = 1;
+    // every online CPU is fair game: libc and Mesa size their worker pools
+    // from this mask, so claiming CPU 0 alone makes llvmpipe single-threaded.
+    let cpus = crate::smp::cpu_count().max(1).min(size * 8);
+    for cpu in 0..cpus {
+        bytes[cpu / 8] |= 1 << (cpu % 8);
     }
     size as i64
 }
