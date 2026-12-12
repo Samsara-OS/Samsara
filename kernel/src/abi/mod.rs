@@ -2923,8 +2923,14 @@ fn sys_futex(
                 Ok(deadline) => deadline,
                 Err(error) => return error,
             };
-            // The bitset (`val3`) only filters which waiters may be woken;
-            // waking a superset is permitted, so it is intentionally ignored.
+            let bitset = if base_op == FUTEX_WAIT_BITSET {
+                if val3 as u32 == 0 {
+                    return errno::EINVAL;
+                }
+                val3 as u32
+            } else {
+                !0
+            };
             if deadline == Some(0) {
                 // Already expired: the value check still takes precedence
                 // over the timeout, as it does on Linux.
@@ -2939,14 +2945,22 @@ fn sys_futex(
             }
             // The word is 32 bits but `val` arrives sign-extended in a
             // register, so compare against the low half.
-            match crate::task::sched::futex_wait(phys as u64, val as u32, deadline) {
+            match crate::task::sched::futex_wait(phys as u64, val as u32, deadline, bitset) {
                 crate::task::sched::FutexWait::ValueChanged => errno::EAGAIN,
                 crate::task::sched::FutexWait::TimedOut => errno::ETIMEDOUT,
                 crate::task::sched::FutexWait::Woken => 0,
             }
         }
         FUTEX_WAKE | FUTEX_WAKE_BITSET => {
-            let n = crate::task::sched::futex_wake(phys as u64, val as i64);
+            let bitset = if base_op == FUTEX_WAKE_BITSET {
+                if val3 as u32 == 0 {
+                    return errno::EINVAL;
+                }
+                val3 as u32
+            } else {
+                !0
+            };
+            let n = crate::task::sched::futex_wake(phys as u64, val as i64, bitset);
             // linux returns the count woken; 0 or 1 here.
             n as i64
         }

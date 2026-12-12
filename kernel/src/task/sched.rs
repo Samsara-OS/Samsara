@@ -1697,8 +1697,16 @@ pub fn clone_current(
     Ok(id)
 }
 
+/// One parked futex waiter.  The bitset is FUTEX_WAIT_BITSET's filter: a
+/// wake with a disjoint bitset must leave this task asleep.
+#[derive(Clone, Copy)]
+struct FutexWaiter {
+    task: TaskId,
+    bitset: u32,
+}
+
 /// futex waiters, keyed by the word's physical address.
-static FUTEX_WAITS: Spinlock<BTreeMap<u64, Vec<TaskId>>> =
+static FUTEX_WAITS: Spinlock<BTreeMap<u64, Vec<FutexWaiter>>> =
     Spinlock::new(BTreeMap::new());
 
 /// Result of a futex wait.  A boolean could not tell a genuine wake from the
@@ -1713,7 +1721,7 @@ pub enum FutexWait {
 /// monotonic deadline tick passes.  The expected-value check and the
 /// enqueue happen under the same lock the waker takes, so a wake that
 /// races the check cannot be lost.
-pub fn futex_wait(phys: u64, expected: u32, deadline: Option<u64>) -> FutexWait {
+pub fn futex_wait(phys: u64, expected: u32, deadline: Option<u64>, bitset: u32) -> FutexWait {
     let cur_id = current_raw();
     if cur_id == SCHEDULER_ID {
         return FutexWait::ValueChanged;
@@ -1725,7 +1733,10 @@ pub fn futex_wait(phys: u64, expected: u32, deadline: Option<u64>) -> FutexWait 
     if current != expected {
         return FutexWait::ValueChanged;
     }
-    waits.entry(phys).or_default().push(cur);
+    waits
+        .entry(phys)
+        .or_default()
+        .push(FutexWaiter { task: cur, bitset });
     drop(waits);
     block_until(deadline);
     // If the entry is still here, no waker removed it: either the deadline
@@ -1735,8 +1746,8 @@ pub fn futex_wait(phys: u64, expected: u32, deadline: Option<u64>) -> FutexWait 
         let mut g = FUTEX_WAITS.lock();
         let mut present = false;
         if let Some(v) = g.get_mut(&phys) {
-            present = v.contains(&cur);
-            v.retain(|t| *t != cur);
+            present = v.iter().any(|w| w.task == cur);
+            v.retain(|w| w.task != cur);
             if v.is_empty() {
                 g.remove(&phys);
             }
@@ -1757,13 +1768,13 @@ pub fn futex_wait(phys: u64, expected: u32, deadline: Option<u64>) -> FutexWait 
 pub fn purge_futex(id: TaskId) {
     let mut g = FUTEX_WAITS.lock();
     g.retain(|_, v| {
-        v.retain(|t| *t != id);
+        v.retain(|w| w.task != id);
         !v.is_empty()
     });
 }
 
 /// wake up to count tasks waiting on the futex word at phys.
-pub fn futex_wake(phys: u64, count: i64) -> usize {
+pub fn futex_wake(phys: u64, count: i64, bitset: u32) -> usize {
     if count <= 0 {
         return 0;
     }
@@ -1772,8 +1783,20 @@ pub fn futex_wake(phys: u64, count: i64) -> usize {
         let Some(v) = g.get_mut(&phys) else {
             return 0;
         };
-        let n = (count as usize).min(v.len());
-        v.drain(..n).collect()
+        let want = count as usize;
+        let mut wakers = Vec::new();
+        let mut i = 0;
+        while i < v.len() && wakers.len() < want {
+            if v[i].bitset & bitset != 0 {
+                wakers.push(v.remove(i).task);
+            } else {
+                i += 1;
+            }
+        }
+        if v.is_empty() {
+            g.remove(&phys);
+        }
+        wakers
     };
     if wakers.is_empty() {
         return 0;
@@ -1819,7 +1842,7 @@ pub fn futex_requeue(
         let mut moved = Vec::new();
         if let Some(v) = g.get_mut(&src) {
             let n = wake_n.min(v.len());
-            wakers.extend(v.drain(..n));
+            wakers.extend(v.drain(..n).map(|w| w.task));
             if src != dst {
                 let m = move_n.min(v.len());
                 moved.extend(v.drain(..m));
@@ -1900,7 +1923,7 @@ pub fn exit_current(status: i32) -> ! {
         }
         let phys = crate::memory::vmm::AddressSpace::current_user_aspace_phys(address);
         if let Some(phys) = phys {
-            futex_wake(phys as u64, i64::MAX);
+            futex_wake(phys as u64, i64::MAX, !0);
         }
     }
 
