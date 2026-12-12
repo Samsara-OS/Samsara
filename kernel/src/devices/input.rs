@@ -24,6 +24,7 @@ const SYN_REPORT: u16 = 0;
 const REL_X: u16 = 0x00;
 const REL_Y: u16 = 0x01;
 const REL_WHEEL: u16 = 0x08;
+const REL_WHEEL_HI_RES: u16 = 0x0b;
 
 mod key {
     pub const ESC: u16 = 1;
@@ -73,9 +74,14 @@ const KEY_LEFTBRACE: u16 = 26;
 const KEY_RIGHTBRACE: u16 = 27;
 const KEY_BACKSLASH: u16 = 43;
 
+// keep in step with devices::keyboard::mods
 const MOD_SHIFT: u8 = 1 << 0;
+const MOD_CAPS: u8 = 1 << 1;
 const MOD_CTRL: u8 = 1 << 2;
 const MOD_ALT: u8 = 1 << 3;
+
+/// An unread event stream must not be able to exhaust the kernel heap.
+const MAX_OUTBOX: usize = 1024;
 
 struct Channel {
     outbox: VecDeque<[u8; INPUT_EVENT_SIZE]>,
@@ -95,12 +101,15 @@ struct State {
     mouse: Channel,
     keyboard: Channel,
     mods: u8,
+    /// current caps-lock latch, mirrored from the keyboard driver.
+    caps: bool,
 }
 
 static STATE: Spinlock<State> = Spinlock::new(State {
     mouse: Channel::new(),
     keyboard: Channel::new(),
     mods: 0,
+    caps: false,
 });
 
 impl State {
@@ -126,6 +135,11 @@ fn emit(source: Source, kind: u16, code: u16, value: i32) {
     ev[20..24].copy_from_slice(&value.to_ne_bytes());
     let woken = {
         let ch = s.channel(source);
+        if ch.outbox.len() >= MAX_OUTBOX {
+            // Drop the oldest event: a stuck client should lose history,
+            // not grow the kernel heap without bound.
+            ch.outbox.pop_front();
+        }
         ch.outbox.push_back(ev);
         // wake every waiter: a task not registered here when its event
         // arrives never gets woken
@@ -217,6 +231,24 @@ fn punctuation(ch: u8, shift: bool) -> Option<u16> {
     })
 }
 
+/// Forward a caps-lock latch transition as a real key event, so clients and
+/// libinput can update their modifier state instead of only seeing the
+/// shifted letter that follows.
+fn set_caps(on: bool) {
+    let changed = {
+        let mut s = STATE.lock();
+        let changed = s.caps != on;
+        if changed {
+            s.caps = on;
+        }
+        changed
+    };
+    if changed {
+        emit(Source::Keyboard, EV_KEY, key::CAPSLOCK, 1);
+        emit(Source::Keyboard, EV_KEY, key::CAPSLOCK, 0);
+    }
+}
+
 fn set_modifier(code: u16, on: bool) {
     let bit = match code {
         key::LEFTSHIFT | key::RIGHTSHIFT => MOD_SHIFT,
@@ -261,10 +293,10 @@ fn translate_keyboard(bytes: &[u8]) {
     }
 
     // evdev wants modifiers as key events of their own, not inferred
+    set_caps(mods & MOD_CAPS != 0);
     set_modifier(key::LEFTSHIFT, mods & MOD_SHIFT != 0);
     set_modifier(key::LEFTCTRL, mods & MOD_CTRL != 0);
     set_modifier(key::LEFTALT, mods & MOD_ALT != 0);
-    set_modifier(key::CAPSLOCK, false);
 
     for &ch in &bytes[2..2 + len] {
         if let Some(code) = keycode_for(ch, mods) {
@@ -307,7 +339,16 @@ fn translate_mouse(bytes: &[u8]) {
             emit(Source::Mouse, EV_REL, REL_Y, dy as i32);
         }
         if wheel != 0 {
+            // Linux wheel devices advertise both the discrete and the
+            // high-resolution axis; libinput prefers the latter for smooth
+            // scrolling and ignores the low-res one once it is present.
             emit(Source::Mouse, EV_REL, REL_WHEEL, i32::from(wheel));
+            emit(
+                Source::Mouse,
+                EV_REL,
+                REL_WHEEL_HI_RES,
+                i32::from(wheel) * 120,
+            );
         }
         // full button state every time, not just the buttons that changed
         emit(Source::Mouse, EV_KEY, key::BTN_LEFT, i32::from(buttons & 1 != 0));
@@ -636,7 +677,7 @@ fn ev_bits(ev: u16, source: Source) -> Vec<u8> {
         }
         0x02 => {
             if source == Source::Mouse {
-                for code in [REL_X, REL_Y, REL_WHEEL] {
+                for code in [REL_X, REL_Y, REL_WHEEL, REL_WHEEL_HI_RES] {
                     set(&mut out, code);
                 }
             }
