@@ -810,6 +810,12 @@ fn page_flip(
 }
 
 fn queue_flip_event(d: &mut Device, user_data: u64) {
+    // A compositor that stops draining KMS events must not grow this queue
+    // without bound; keep the newest completions and drop the oldest.
+    const MAX_EVENTS: usize = 256;
+    if d.events.len() >= MAX_EVENTS {
+        d.events.pop_front();
+    }
     d.sequence = d.sequence.wrapping_add(1);
     let millis = crate::time::millis() as u64;
     d.events.push_back(uapi::DrmEventVblank {
