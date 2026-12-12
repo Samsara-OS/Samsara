@@ -118,6 +118,9 @@ impl Vnode for PipeEnd {
         if self.role != EndRole::Reader {
             return Err(FsError::BadDescriptor);
         }
+        if buf.is_empty() {
+            return Ok(0);
+        }
         loop {
             // decide under the lock, park outside it (mirrors the ipc
             // recv_wait pattern: a wake re-checks the state that caused it).
@@ -169,6 +172,11 @@ impl Vnode for PipeEnd {
     fn write_at(&self, _offset: u64, buf: &[u8]) -> Result<usize, FsError> {
         if self.role != EndRole::Writer {
             return Err(FsError::BadDescriptor);
+        }
+        // A zero-length write is a successful no-op even when the pipe is
+        // full; checking space first made it block forever.
+        if buf.is_empty() {
+            return Ok(0);
         }
         let atomic = buf.len() <= PIPE_BUF;
         loop {
