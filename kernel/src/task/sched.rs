@@ -1393,16 +1393,22 @@ pub fn terminate(pid: usize, status: i32) {
     // wake waiters on this pid, and any-child waiters parked on usize::MAX.
     let woken: Vec<TaskId> = {
         let mut w = Vec::new();
-        g.waiters.retain(|&(waiter, target)| {
-            if target == id
-                || (target == TaskId(usize::MAX) && parent == Some(waiter))
+        let pending: Vec<(TaskId, TaskId)> = g.waiters.clone();
+        g.waiters.clear();
+        for (waiter, target) in pending {
+            let waiter_tgid = g
+                .tasks
+                .get(&waiter)
+                .map(|t| TaskId(t.tgid))
+                .unwrap_or(waiter);
+            if (target == id || target == TaskId(usize::MAX))
+                && parent == Some(waiter_tgid)
             {
                 w.push(waiter);
-                false
             } else {
-                true
+                g.waiters.push((waiter, target));
             }
-        });
+        }
         w
     };
     for waiter in woken {
@@ -1885,16 +1891,22 @@ pub fn exit_current(status: i32) -> ! {
     // wake waiters on this pid, and any-child waiters parked on usize::MAX.
     let woken: Vec<TaskId> = {
         let mut w = Vec::new();
-        g.waiters.retain(|&(waiter, target)| {
-            if target == id
-                || (target == TaskId(usize::MAX) && parent == Some(waiter))
+        let pending: Vec<(TaskId, TaskId)> = g.waiters.clone();
+        g.waiters.clear();
+        for (waiter, target) in pending {
+            let waiter_tgid = g
+                .tasks
+                .get(&waiter)
+                .map(|t| TaskId(t.tgid))
+                .unwrap_or(waiter);
+            if (target == id || target == TaskId(usize::MAX))
+                && parent == Some(waiter_tgid)
             {
                 w.push(waiter);
-                false
             } else {
-                true
+                g.waiters.push((waiter, target));
             }
-        });
+        }
         w
     };
     for waiter in woken {
@@ -2138,12 +2150,15 @@ pub fn waitpid(cpid: usize, no_hang: bool) -> WaitResult {
         return WaitResult::Err(crate::abi::errno::EPERM);
     }
     let self_id = TaskId(cur);
+    // A child belongs to the creator's whole thread group.  Any thread may
+    // therefore wait for it, even though only the calling thread parks.
+    let self_tgid = TaskId(tgid_of(cur));
     let any_child = cpid == usize::MAX; // -1: any child, as posix spells it.
     let target = TaskId(cpid);
 
     let mut g = SCHED.lock();
     if let Some(&(owner, status)) = g.zombies.get(&target) {
-        if owner == self_id {
+        if owner == self_tgid {
             g.zombies.remove(&target);
             return WaitResult::Reaped(target, status);
         }
@@ -2153,7 +2168,7 @@ pub fn waitpid(cpid: usize, no_hang: bool) -> WaitResult {
     let wants_child = g
         .tasks
         .get(&target)
-        .map(|t| t.parent == Some(self_id))
+        .map(|t| t.parent == Some(self_tgid))
         .unwrap_or(false);
     if !wants_child && !any_child {
         return if cpid == cur {
@@ -2168,7 +2183,7 @@ pub fn waitpid(cpid: usize, no_hang: bool) -> WaitResult {
         if let Some((&tid, &(owner, status))) = g
             .zombies
             .iter()
-            .find(|(_t, &(owner, _))| owner == self_id)
+            .find(|(_t, &(owner, _))| owner == self_tgid)
         {
             g.zombies.remove(&tid);
             return WaitResult::Reaped(tid, status);
@@ -2177,11 +2192,11 @@ pub fn waitpid(cpid: usize, no_hang: bool) -> WaitResult {
     let child = if any_child {
         g.tasks
             .iter()
-            .find_map(|(&tid, t)| (t.parent == Some(self_id)).then_some(tid))
+            .find_map(|(&tid, t)| (t.parent == Some(self_tgid)).then_some(tid))
     } else {
         g.tasks
             .get(&target)
-            .map(|t| t.parent == Some(self_id))
+            .map(|t| t.parent == Some(self_tgid))
             .unwrap_or(false)
             .then_some(target)
     };
