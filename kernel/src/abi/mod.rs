@@ -2888,6 +2888,7 @@ fn sys_futex(
     const FUTEX_WAKE: u64 = 1;
     const FUTEX_REQUEUE: u64 = 3;
     const FUTEX_CMP_REQUEUE: u64 = 4;
+    const FUTEX_WAKE_OP: u64 = 5;
     const FUTEX_WAIT_BITSET: u64 = 9;
     const FUTEX_WAKE_BITSET: u64 = 10;
     const FUTEX_PRIVATE_FLAG: u64 = 128;
@@ -2984,6 +2985,50 @@ fn sys_futex(
                 Some(n) => n as i64,
                 None => errno::EAGAIN,
             }
+        }
+        FUTEX_WAKE_OP => {
+            if uaddr2 & 3 != 0 || unsafe { user_bytes(uaddr2, 4) }.is_none() {
+                return errno::EINVAL;
+            }
+            let Some(dst) =
+                crate::memory::vmm::AddressSpace::current_user_aspace_phys(uaddr2 as usize)
+            else {
+                return errno::EFAULT;
+            };
+            // FUTEX_WAKE_OP evaluates an atomic operation on uaddr2 and wakes
+            // waiters on both words when its comparison succeeds.  glibc's
+            // semaphores use it; refusing it turned a wake into ENOSYS.
+            let encoded = val3 as u32;
+            let op = (encoded >> 28) & 0xf;
+            let cmp = (encoded >> 24) & 0xf;
+            let oparg = (encoded >> 12) & 0xfff;
+            let cmparg = encoded & 0xfff;
+            let word = crate::memory::phys_to_virt(dst) as *mut u32;
+            let old = unsafe { word.read_volatile() };
+            let new = match op {
+                0 => oparg,                    // FUTEX_OP_SET
+                1 => old.wrapping_add(oparg),  // FUTEX_OP_ADD
+                2 => old | oparg,              // FUTEX_OP_OR
+                3 => old & !oparg,             // FUTEX_OP_ANDN
+                4 => old ^ oparg,              // FUTEX_OP_XOR
+                _ => return errno::EINVAL,
+            };
+            let take = match cmp {
+                0 => old == cmparg, // CMP_EQ
+                1 => old != cmparg, // CMP_NE
+                2 => old < cmparg,  // CMP_LT
+                3 => old <= cmparg, // CMP_LE
+                4 => old > cmparg,  // CMP_GT
+                5 => old >= cmparg, // CMP_GE
+                _ => return errno::EINVAL,
+            };
+            if take {
+                // SAFETY: aligned, mapped, user-owned word.
+                unsafe { word.write_volatile(new) };
+            }
+            let first = crate::task::sched::futex_wake(phys as u64, val as i64, !0);
+            let second = crate::task::sched::futex_wake(dst as u64, timeout as i64, !0);
+            (first + second) as i64
         }
         _ => {
             crate::log::kwarn!("futex: operation {base_op:#x} is not implemented");
