@@ -24,6 +24,22 @@ KARMA_ISO  := samsara-karma.iso
 # RAM to give the machine, in megabytes.
 MEM       ?= 2048
 
+# Guest vCPUs.  Mesa sizes llvmpipe's worker pool from the affinity mask, so
+# one vCPU means one software-rasteriser thread no matter how fast the host is.
+SMP       ?= 4
+
+# Host acceleration.  KVM is roughly an order of magnitude faster than TCG;
+# use TCG only when /dev/kvm is not usable.  Override with ACCEL=tcg or
+# ACCEL=kvm if the autodetect guesses wrong.
+ACCEL     ?= $(shell test -c /dev/kvm && echo kvm || echo tcg)
+ifeq ($(ACCEL),kvm)
+QEMU_ACCEL := -enable-kvm
+QEMU_CPU   := -cpu host
+else
+QEMU_ACCEL :=
+QEMU_CPU   := -cpu qemu64,+rdseed,+rdrand
+endif
+
 LLD := ld.lld
 
 # Prefer the rustup-managed toolchain over any distro rustc.
@@ -148,7 +164,9 @@ weston-test-iso:
 run: iso
 	qemu-system-x86_64 \
 	    -cdrom $(ISO) \
-	    -cpu qemu64,+rdseed,+rdrand \
+	    $(QEMU_ACCEL) \
+	    $(QEMU_CPU) \
+	    -smp $(SMP) \
 	    -m $(MEM) \
 	    -serial stdio \
 	    -display none \
@@ -157,7 +175,9 @@ run: iso
 debug: iso
 	qemu-system-x86_64 \
 	    -cdrom $(ISO) \
-	    -cpu qemu64,+rdseed,+rdrand \
+	    $(QEMU_ACCEL) \
+	    $(QEMU_CPU) \
+	    -smp $(SMP) \
 	    -m $(MEM) \
 	    -serial stdio \
 	    -display none \
