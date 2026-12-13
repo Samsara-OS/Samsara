@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 
 use super::ps2::{self, DATA_PORT};
 use super::queue::ByteQueue;
-use crate::io::{inb, outb};
+use crate::io::outb;
 use crate::sync::Spinlock;
 
 mod cmd {
@@ -273,8 +273,8 @@ fn push_event(buttons: u8, wheel: u8, dx: i16, dy: i16) {
 }
 
 pub fn poll() {
-    while ps2::status_has_output() && ps2::status_is_aux() {
-        feed(inb(DATA_PORT));
+    while let Some(b) = ps2::take_data(true) {
+        feed(b);
         crate::devices::input::notify_driver_input();
     }
 }
@@ -294,8 +294,8 @@ pub fn report() {
 }
 
 pub(crate) fn irq_handler() {
-    while ps2::status_has_output() && ps2::status_is_aux() {
-        feed(inb(DATA_PORT));
+    while let Some(b) = ps2::take_data(true) {
+        feed(b);
         STATE.lock().irqs += 1;
         // wakes readers parked on the input device
         crate::devices::input::notify_driver_input();

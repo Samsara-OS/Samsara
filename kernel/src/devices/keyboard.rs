@@ -6,7 +6,7 @@
 use super::ps2::{self, DATA_PORT};
 use super::queue::ByteQueue;
 use alloc::vec::Vec;
-use crate::io::{inb, outb};
+use crate::io::outb;
 use crate::sync::Spinlock;
 
 pub mod mods {
@@ -225,9 +225,8 @@ fn handle_scancode(code: u8) {
 }
 
 pub(crate) fn irq_handler() {
-    // only bytes from the first port
-    if ps2::status_has_output() && !ps2::status_is_aux() {
-        let code = inb(DATA_PORT);
+    // only bytes from the first port, and only ours
+    if let Some(code) = ps2::take_data(false) {
         handle_scancode(code);
         // wakes readers parked on the input device
         crate::devices::input::notify_driver_input();
@@ -235,8 +234,7 @@ pub(crate) fn irq_handler() {
 }
 
 pub fn poll() {
-    while ps2::status_has_output() && !ps2::status_is_aux() {
-        let code = inb(DATA_PORT);
+    while let Some(code) = ps2::take_data(false) {
         handle_scancode(code);
         crate::devices::input::notify_driver_input();
     }

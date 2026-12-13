@@ -1104,10 +1104,14 @@ pub fn on_timer_tick() {
     let cpu = this_cpu();
     let now = crate::time::ticks();
 
-    // drain the legacy input controllers, cpu 0 only.
+    // drain the legacy input controllers, cpu 0 only, and only when their
+    // irqs are not routed: polling alongside an irq handler put two readers
+    // on one port and they raced each other's bytes.
     if cpu == 0 {
-        crate::devices::mouse::poll();
-        if !crate::interrupts::idt::irq_is_bound(1) {
+        if !crate::interrupts::idt::irq_routed(12) {
+            crate::devices::mouse::poll();
+        }
+        if !crate::interrupts::idt::irq_routed(1) {
             crate::devices::keyboard::poll();
         }
     }

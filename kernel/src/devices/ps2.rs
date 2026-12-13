@@ -4,6 +4,7 @@
 //! i8042 ps/2 controller driver.
 
 use crate::io::{inb, io_wait, outb};
+use crate::sync::Spinlock;
 
 const STATUS: u16 = 0x64;
 const COMMAND: u16 = 0x64;
@@ -117,6 +118,27 @@ pub fn read_data() -> Option<u8> {
 
 pub fn status_is_aux() -> bool {
     inb(STATUS) & STATUS_AUX_DATA != 0
+}
+
+/// One thread of control per controller byte.  A status check followed by a
+/// separate data read is not atomic: if the keyboard and mouse interrupt
+/// handlers run on two cpus, the byte one of them checked for can be taken by
+/// the other and the first then reads -- and misroutes -- the next one.  That
+/// is how a mouse packet byte became the digit `8` in the terminal.
+static PORT_LOCK: Spinlock<()> = Spinlock::new(());
+
+/// Read one byte only if it belongs to the requested port.  Returns `None`
+/// when the controller has no data, or has data for the other port.
+pub fn take_data(aux: bool) -> Option<u8> {
+    let _guard = PORT_LOCK.lock();
+    let status = inb(STATUS);
+    if status & STATUS_OUTPUT_FULL == 0 {
+        return None;
+    }
+    if (status & STATUS_AUX_DATA != 0) != aux {
+        return None;
+    }
+    Some(inb(DATA_PORT))
 }
 
 pub fn status_has_output() -> bool {
