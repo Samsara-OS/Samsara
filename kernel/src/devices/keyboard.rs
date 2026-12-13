@@ -261,6 +261,13 @@ pub fn has_pending() -> bool {
     s.queue.has_data() || s.inbox.has_data()
 }
 
+/// evdev consumes `inbox`, not the char-device `queue`; reporting the other
+/// copy as readable made libinput poll/read in a loop for events it could
+/// never see.
+pub fn has_inbox() -> bool {
+    STATE.lock().inbox.has_data()
+}
+
 pub struct KbdDevice;
 
 impl driver_common::CharDevice for KbdDevice {

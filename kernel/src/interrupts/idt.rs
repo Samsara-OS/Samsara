@@ -451,6 +451,14 @@ pub fn bind_irq(irq: u8, ep: crate::ipc::EndpointId) -> Result<(), ()> {
     Ok(())
 }
 
+/// Whether a legacy driver route is installed for this line.  Distinct from
+/// `irq_is_bound`, which answers the IRQ-as-IPC endpoint case.
+pub fn irq_routed(irq: u8) -> bool {
+    use core::sync::atomic::Ordering;
+    (irq as usize) < IRQ_ROUTES.len()
+        && IRQ_ROUTES[irq as usize].load(Ordering::Acquire) != 0
+}
+
 pub fn irq_is_bound(irq: u8) -> bool {
     use core::sync::atomic::Ordering;
     (irq as usize) < IRQ_BINDINGS.len()

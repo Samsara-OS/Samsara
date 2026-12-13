@@ -17,6 +17,7 @@ mod cmd {
     pub const DISABLE_REPORTING: u8 = 0xF5;
     pub const SET_DEFAULTS: u8 = 0xF6;
     pub const SET_SAMPLE_RATE: u8 = 0xF3;
+    pub const SET_SCALING_1_1: u8 = 0xE6;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,6 +209,11 @@ fn probe_once() -> Option<Kind> {
     if !command(cmd::SET_DEFAULTS) {
         return None;
     }
+    // A PS/2 mouse can power up with 2:1 scaling; without this the cursor
+    // travels twice as far as the physical motion.
+    if !command(cmd::SET_SCALING_1_1) {
+        return None;
+    }
 
     let before = identify();
     crate::log::kdebug!("mouse: identifies as {:?}", before);
@@ -355,6 +361,10 @@ fn sign_extend(value: u8, negative: bool) -> i16 {
 
 pub fn take_events(buf: &mut [u8]) -> usize {
     STATE.lock().inbox.try_read_records(buf, RECORD_LEN)
+}
+
+pub fn has_inbox() -> bool {
+    STATE.lock().inbox.has_data()
 }
 
 pub fn has_pending() -> bool {

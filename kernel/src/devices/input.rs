@@ -399,8 +399,8 @@ pub enum Source {
 impl Source {
     fn driver_pending(self) -> bool {
         match self {
-            Source::Keyboard => crate::devices::keyboard::has_pending(),
-            Source::Mouse => crate::devices::mouse::has_pending(),
+            Source::Keyboard => crate::devices::keyboard::has_inbox(),
+            Source::Mouse => crate::devices::mouse::has_inbox(),
         }
     }
 
@@ -442,20 +442,20 @@ impl CharDevice for InputDevice {
 
     fn has_data(&self) -> bool {
         // drain the controller before answering
-        if !crate::interrupts::idt::irq_is_bound(12) {
+        if !crate::interrupts::idt::irq_routed(12) {
             crate::devices::mouse::poll();
         }
-        if !crate::interrupts::idt::irq_is_bound(1) {
+        if !crate::interrupts::idt::irq_routed(1) {
             crate::devices::keyboard::poll();
         }
         device_has_data(self.source)
     }
 
     fn park(&self, task: usize, interest: u16) -> bool {
-        if !crate::interrupts::idt::irq_is_bound(12) {
+        if !crate::interrupts::idt::irq_routed(12) {
             crate::devices::mouse::poll();
         }
-        if !crate::interrupts::idt::irq_is_bound(1) {
+        if !crate::interrupts::idt::irq_routed(1) {
             crate::devices::keyboard::poll();
         }
         device_park(self.source, task, interest)
