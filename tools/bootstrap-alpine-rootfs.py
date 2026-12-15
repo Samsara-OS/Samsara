@@ -326,7 +326,7 @@ def install_installer(version):
     version_file.chmod(0o644)
 
 
-def configure_network():
+def configure_network(include_legacy_repository=True):
     """Make `apk add` usable from inside Samsara.
 
     The kernel has no TLS stack, so the image's repositories are rewritten to
@@ -337,10 +337,13 @@ def configure_network():
     """
     repositories = STAGE / "etc" / "apk" / "repositories"
     if repositories.is_file():
-        text = repositories.read_text(encoding="utf-8")
-        rewritten = text.replace("https://", "http://")
-        if rewritten != text:
-            repositories.write_text(rewritten, encoding="utf-8")
+        lines = repositories.read_text(encoding="utf-8").splitlines()
+        legacy_http = LEGACY_REPOSITORY.replace("https://", "http://")
+        rewritten = [line.replace("https://", "http://") for line in lines]
+        if not include_legacy_repository:
+            rewritten = [line for line in rewritten if line.strip() != legacy_http]
+        text = "\n".join(rewritten) + "\n"
+        repositories.write_text(text, encoding="utf-8")
 
     resolver = STAGE / "etc" / "resolv.conf"
     if not resolver.exists():
@@ -587,6 +590,8 @@ def main():
                         help="Samsara version written into /etc/samsara-version")
     parser.add_argument("--refresh", action="store_true",
                         help="refresh Samsara configuration in an existing staged rootfs without installing packages")
+    parser.add_argument("--no-legacy-repository", action="store_true",
+                        help="use only the image's release repositories and edge testing")
     args = parser.parse_args()
 
     STAGE = Path(args.stage).resolve()
@@ -597,7 +602,7 @@ def main():
         configure_openrc()
         install_plymouth()
         install_installer(args.version)
-        configure_network()
+        configure_network(not args.no_legacy_repository)
         configure_shell()
         configure_motd(args.version)
         print(f"bootstrap-alpine: refreshed configuration in {STAGE} (no APK install)")
@@ -608,6 +613,13 @@ def main():
         die("podman is required to run Alpine APK in a clean Alpine userspace")
 
     packages = read_packages(Path(args.packages))
+    extra_repositories = [TESTING_REPOSITORY]
+    if not args.no_legacy_repository:
+        extra_repositories.insert(0, LEGACY_REPOSITORY)
+    repository_options = " ".join(
+        f"--repository {repository}" for repository in extra_repositories
+    )
+    repository_lines = " ".join(extra_repositories)
     STAGE.parent.mkdir(parents=True, exist_ok=True)
     if STAGE.exists():
         shutil.rmtree(STAGE)
@@ -629,8 +641,7 @@ def main():
             "apk --root /tmp/rootfs --initdb "
             "--repositories-file /etc/apk/repositories "
             "--keys-dir /etc/apk/keys add --no-cache --no-scripts "
-            f"--repository {LEGACY_REPOSITORY} "
-            f"--repository {TESTING_REPOSITORY} -- "
+            f"{repository_options} -- "
             + " ".join(packages)
             + " >/dev/stderr; "
             # apk was told --no-scripts so a package trigger could not run;
@@ -638,7 +649,7 @@ def main():
             # sed, awk, adduser, cryptpw, ...).  Create them explicitly.
             "chroot /tmp/rootfs /bin/busybox --install -s; "
             "cp /etc/apk/repositories /tmp/rootfs/etc/apk/repositories; "
-            "printf '%s\\n' " + LEGACY_REPOSITORY + " " + TESTING_REPOSITORY
+            "printf '%s\\n' " + repository_lines
             + " >> /tmp/rootfs/etc/apk/repositories; "
             "mkdir -p /tmp/rootfs/etc/apk/keys; "
             "cp -a /etc/apk/keys/. /tmp/rootfs/etc/apk/keys/; "
@@ -653,7 +664,7 @@ def main():
         configure_openrc()
         install_plymouth()
         install_installer(args.version)
-        configure_network()
+        configure_network(not args.no_legacy_repository)
         configure_shell()
         configure_motd(args.version)
     except FileNotFoundError:

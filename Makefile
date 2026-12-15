@@ -57,12 +57,13 @@ PLYMOUTH_FILES  := $(wildcard NBD/plymouth/samsara/*)
 
 $(ROOTFS)/.installed: $(APK_PACKAGES)
 	@python3 tools/bootstrap-alpine-rootfs.py --image "$(APK_IMAGE)" \
-	    --packages $(APK_PACKAGES) --stage $(ROOTFS) --version "$(VERSION)"
+	    --packages $(APK_PACKAGES) --stage $(ROOTFS) --version "$(VERSION)" \
+	    --no-legacy-repository
 
 $(ROOTFS)/.configured: $(ROOTFS)/.installed tools/bootstrap-alpine-rootfs.py \
 					   kernel/Cargo.toml $(INSTALLER_FILES) $(PLYMOUTH_FILES)
 	@python3 tools/bootstrap-alpine-rootfs.py --refresh --stage $(ROOTFS) \
-	    --version "$(VERSION)"
+	    --version "$(VERSION)" --no-legacy-repository
 	@touch $@
 
 alpine-rootfs: $(ROOTFS)/.configured
