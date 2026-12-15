@@ -85,12 +85,13 @@ $(TEST_ROOTFS)/.installed: $(APK_PACKAGES) $(TEST_APK_PACKAGES) tools/bootstrap-
 	@python3 tools/bootstrap-alpine-rootfs.py --image "$(APK_IMAGE)" \
 	    --packages $(APK_PACKAGES) --extra-packages $(TEST_APK_PACKAGES) \
 	    --stage $(TEST_ROOTFS) --version "$(VERSION)" --test-profile \
-	    --no-legacy-repository
+	    --no-legacy-repository --no-testing-repository
 
 $(TEST_ROOTFS)/.configured: $(TEST_ROOTFS)/.installed tools/bootstrap-alpine-rootfs.py \
 	                              kernel/Cargo.toml $(TEST_APK_PACKAGES)
 	@python3 tools/bootstrap-alpine-rootfs.py --refresh --stage $(TEST_ROOTFS) \
-	    --version "$(VERSION)" --test-profile --no-legacy-repository
+	    --version "$(VERSION)" --test-profile --no-legacy-repository \
+	    --no-testing-repository
 	@touch $@
 
 $(TEST_ROOTFS_TAR): $(TEST_ROOTFS)/.configured $(KERNEL_ELF) tools/gen-rootfs.py

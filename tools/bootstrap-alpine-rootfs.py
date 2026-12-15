@@ -509,7 +509,7 @@ def install_installer(version):
     version_file.chmod(0o644)
 
 
-def configure_network(include_legacy_repository=True):
+def configure_network(include_legacy_repository=True, include_testing_repository=True):
     """Make `apk add` usable from inside Samsara.
 
     The kernel has no TLS stack, so the image's repositories are rewritten to
@@ -522,9 +522,12 @@ def configure_network(include_legacy_repository=True):
     if repositories.is_file():
         lines = repositories.read_text(encoding="utf-8").splitlines()
         legacy_http = LEGACY_REPOSITORY.replace("https://", "http://")
+        testing_http = TESTING_REPOSITORY.replace("https://", "http://")
         rewritten = [line.replace("https://", "http://") for line in lines]
         if not include_legacy_repository:
             rewritten = [line for line in rewritten if line.strip() != legacy_http]
+        if not include_testing_repository:
+            rewritten = [line for line in rewritten if line.strip() != testing_http]
         text = "\n".join(rewritten) + "\n"
         repositories.write_text(text, encoding="utf-8")
 
@@ -777,6 +780,8 @@ def main():
                         help="refresh Samsara configuration in an existing staged rootfs without installing packages")
     parser.add_argument("--no-legacy-repository", action="store_true",
                         help="use only the image's release repositories and edge testing")
+    parser.add_argument("--no-testing-repository", action="store_true",
+                        help="do not add Alpine edge/testing to the package resolver or staged repositories")
     parser.add_argument("--test-profile", action="store_true",
                         help="configure this rootfs for the SDDM/Weston/audio/Firefox test image")
     args = parser.parse_args()
@@ -789,7 +794,10 @@ def main():
         configure_openrc()
         install_plymouth()
         install_installer(args.version)
-        configure_network(not args.no_legacy_repository)
+        configure_network(
+            not args.no_legacy_repository,
+            not args.no_testing_repository,
+        )
         configure_shell()
         configure_motd(args.version)
         if args.test_profile:
@@ -804,7 +812,9 @@ def main():
     packages = read_packages(Path(args.packages))
     for package_file in args.extra_packages:
         packages.extend(read_packages(Path(package_file)))
-    extra_repositories = [TESTING_REPOSITORY]
+    extra_repositories = []
+    if not args.no_testing_repository:
+        extra_repositories.append(TESTING_REPOSITORY)
     if not args.no_legacy_repository:
         extra_repositories.insert(0, LEGACY_REPOSITORY)
     repository_options = " ".join(
@@ -855,7 +865,10 @@ def main():
         configure_openrc()
         install_plymouth()
         install_installer(args.version)
-        configure_network(not args.no_legacy_repository)
+        configure_network(
+            not args.no_legacy_repository,
+            not args.no_testing_repository,
+        )
         configure_shell()
         configure_motd(args.version)
         if args.test_profile:
