@@ -77,11 +77,14 @@ disk_list=()
 for dev in /dev/sd* /dev/vd* /dev/xvd* /dev/nvme*; do
     name="${dev#/dev/}"
     [[ "$name" =~ ^(sd[0-9]+|sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)$ ]] || continue
-    bytes="$(stat -c '%s' "$dev" 2>/dev/null)" || continue
-    [[ "$bytes" =~ ^[0-9]+$ ]] && [ "$bytes" -gt 0 ] || continue
-    mib=$((bytes / 1024 / 1024))
+    bytes="$(blockdev --getsize64 "$dev" 2>/dev/null || stat -c '%s' "$dev" 2>/dev/null || true)"
+    if [[ "$bytes" =~ ^[0-9]+$ ]] && [ "$bytes" -gt 0 ]; then
+        size_label="$((bytes / 1024 / 1024)) MiB"
+    else
+        size_label="capacity unavailable"
+    fi
     model="$(cat "/sys/block/${name}/device/model" 2>/dev/null)"
-    disk_list+=("$dev" "${dev}  ${mib} MiB  ${model:-Block device}")
+    disk_list+=("$dev" "${dev}  ${size_label}  ${model:-Block device}")
 done
 
 if [ "${#disk_list[@]}" -eq 0 ]; then
@@ -94,11 +97,15 @@ disk="$(dialog --backtitle "$BACKTITLE" --title "Target disk" --menu \
     "Select the disk that will become the Samsara system disk." 0 76 12 \
     "${disk_list[@]}" 3>&1 1>&2 2>&3)" || exit 0
 
-disk_size="$(stat -c '%s' "$disk" 2>/dev/null || echo 0)"
-disk_mib=$((disk_size / 1024 / 1024))
+disk_size="$(blockdev --getsize64 "$disk" 2>/dev/null || stat -c '%s' "$disk" 2>/dev/null || echo 0)"
+if [[ "$disk_size" =~ ^[0-9]+$ ]] && [ "$disk_size" -gt 0 ]; then
+    disk_size_label="$((disk_size / 1024 / 1024)) MiB"
+else
+    disk_size_label="capacity unavailable"
+fi
 
 confirm="$(dialog --backtitle "$BACKTITLE" --title "Erase $disk" --inputbox \
-    "ALL DATA on $disk (${disk_mib} MiB) will be destroyed.\n\nType ERASE to confirm." \
+    "ALL DATA on $disk (${disk_size_label}) will be destroyed.\n\nType ERASE to confirm." \
     12 72 3>&1 1>&2 2>&3)" || exit 0
 [ "$confirm" = "ERASE" ] || exit 0
 
