@@ -244,7 +244,7 @@ fi
 
 package_summary="base system only"
 [ "${#selected[@]}" -gt 0 ] && package_summary="${selected[*]}"
-summary="Disk:        $disk (${disk_mib} MiB, all data erased)\nHostname:    $hostname\nRoot:        password set\nUser:        $([ "$want_user" -eq 1 ] && echo "$username" || echo "none")\nPackages:    $package_summary\n\nProceed with the installation?"
+summary="Disk:        $disk (${disk_size_label}, all data erased)\nHostname:    $hostname\nRoot:        password set\nUser:        $([ "$want_user" -eq 1 ] && echo "$username" || echo "none")\nPackages:    $package_summary\n\nProceed with the installation?"
 dialog --backtitle "$BACKTITLE" --title "Ready to install" --defaultno --yesno \
     "$summary" 0 76 || exit 0
 
