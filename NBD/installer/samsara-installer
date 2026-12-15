@@ -62,7 +62,6 @@ apk_progress_stream() {
     next_tip_time=$((SECONDS + 3))
     phase_label="Waiting for package manager"
     detail=""
-    printf 'Preparing package installation...\n\nTIPS & FACTS\n%s\n' "${tips[$tip_index]}" || return 0
     while :; do
         record=""
         if IFS= read -r -t 1 record; then
@@ -86,10 +85,6 @@ apk_progress_stream() {
                         detail=""
                         ;;
                 esac
-                printf '%s: %d%%\n' "$phase_label" "$percent" || return 0
-                if [ -n "$detail" ]; then
-                    printf '%s\n' "$detail" || return 0
-                fi
             fi
         else
             read_status=$?
@@ -99,8 +94,13 @@ apk_progress_stream() {
         if [ "$SECONDS" -ge "$next_tip_time" ]; then
             tip_index=$(((tip_index + 1) % ${#tips[@]}))
             next_tip_time=$((SECONDS + 3))
-            printf '\nTIPS & FACTS\n%s\n' "${tips[$tip_index]}" || return 0
         fi
+
+        printf 'XXX\n%d\n%s' "$percent" "$phase_label" || return 0
+        if [ -n "$detail" ]; then
+            printf '\n%s' "$detail" || return 0
+        fi
+        printf '\n\nTIPS & FACTS\n%s\nXXX\n' "${tips[$tip_index]}" || return 0
     done
 }
 
@@ -377,8 +377,7 @@ if [ "${#selected[@]}" -gt 0 ]; then
         "${selected[@]}" 3>&1 >>"$LOG" 2>&1 \
         | apk_progress_stream \
         | dialog --backtitle "$BACKTITLE" --title "Installing software" \
-            --progressbox "Selected packages are being applied." \
-            14 76
+            --gauge "Waiting for package manager" 14 76 0
     apk_statuses=("${PIPESTATUS[@]}")
     set +o pipefail
     umount "$STAGE/proc" >>"$LOG" 2>&1 || true
