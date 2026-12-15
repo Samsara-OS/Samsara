@@ -46,6 +46,33 @@ step() {
     dialog --backtitle "$BACKTITLE" --infobox "$1" 7 74
 }
 
+apk_progress_stream() {
+    local current total phase phase_percent percent tip_index
+    local -a tips=(
+        "Unix systems grew from small tools connected with pipes."
+        "Linux is a kernel; distributions combine it with userland tools."
+        "Open-source licenses let people study and improve the source."
+        "POSIX helps programs work across many Unix-like systems."
+        "A shell pipeline connects one program's output to another's input."
+    )
+
+    while IFS='/ ' read -r current total phase; do
+        [[ "$current" =~ ^[0-9]+$ && "$total" =~ ^[0-9]+$ && "$total" -gt 0 ]] || continue
+        phase_percent=$((current * 100 / total))
+        if [ "$phase_percent" -gt 100 ]; then
+            phase_percent=100
+        fi
+        case "$phase" in
+            download) percent=$((phase_percent * 70 / 100)); phase="Downloading packages" ;;
+            install) percent=$((70 + phase_percent * 30 / 100)); phase="Applying packages" ;;
+            *) percent=$phase_percent; phase="Preparing packages" ;;
+        esac
+        tip_index=$((percent / 10 % ${#tips[@]}))
+        printf 'XXX\n%d\nXXX\n%s\n\nTIPS & FACTS\n%s\nXXX\n' \
+            "$percent" "$phase" "${tips[$tip_index]}"
+    done
+}
+
 trap 'clear' EXIT
 
 need_dialog
@@ -314,9 +341,18 @@ fi
 if [ "${#selected[@]}" -gt 0 ]; then
     step "Installing selected packages from Alpine..."
     mount -t proc proc "$STAGE/proc" >>"$LOG" 2>&1 || true
-    chroot "$STAGE" /sbin/apk add --no-cache --no-progress "${selected[@]}" \
-        >>"$LOG" 2>&1 || fatal "apk could not install: ${selected[*]}"
+    set -o pipefail
+    chroot "$STAGE" /sbin/apk --progress-fd=3 add --no-cache --no-progress \
+        "${selected[@]}" 3>&1 >>"$LOG" 2>&1 \
+        | apk_progress_stream \
+        | dialog --backtitle "$BACKTITLE" --title "Installing software" \
+            --gauge "Preparing package installation...\n\nTIPS & FACTS\nUnix systems grew from small tools connected with pipes." \
+            14 76 0
+    apk_statuses=("${PIPESTATUS[@]}")
+    set +o pipefail
     umount "$STAGE/proc" >>"$LOG" 2>&1 || true
+    [ "${apk_statuses[0]:-1}" -eq 0 ] \
+        || fatal "apk could not install: ${selected[*]}"
 fi
 
 # --------------------------------------------------------------------------
