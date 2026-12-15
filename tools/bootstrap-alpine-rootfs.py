@@ -4,7 +4,6 @@
 """Install Alpine packages into the build root using Alpine's own APK."""
 
 import argparse
-import colorsys
 import os
 import posixpath
 import re
@@ -414,13 +413,11 @@ def configure_motd(version):
     The first screen after the splash is a shell, so this text has to do the
     job the old auto-started installer did: say what the image is, warn that
     packages live in RAM until Samsara is installed, and name the command
-    that starts the install.  The colour plates at the end are the terminal
-    palette (two rows of eight cells, as fastfetch draws it) followed by a
-    24-bit hue sweep, so a screenshot shows exactly which colours the console
-    renders.
+    that starts the install.  The colour plates at the end are the terminal's
+    standard 16-color palette, in the two-row layout used by fastfetch.
     """
     reset = "\x1b[0m"
-    title = f"\x1b[1;38;2;199;160;255mNBD/Samsara {version}" + reset
+    title = f"\x1b[1;31mNBD/Samsara {version}" + reset
     body = (
         "Welcome to the Samsara x84_64 installation medium. You can explore "
         "the operating system and initially install stuff with APK. Note that "
@@ -442,14 +439,6 @@ def configure_motd(version):
         f"\x1b[{40 + i}m   " for i in range(8)) + reset)
     plates.append("  " + "".join(
         f"\x1b[{100 + i}m   " for i in range(8)) + reset)
-    gradient = []
-    for i in range(24):
-        red, green, blue = colorsys.hsv_to_rgb(i / 24.0, 0.9, 1.0)
-        gradient.append(
-            f"\x1b[48;2;{round(red * 255)};{round(green * 255)};"
-            f"{round(blue * 255)}m   ")
-    plates.append("  " + "".join(gradient) + reset)
-
     motd = "\n".join([
         title,
         wrapped,
