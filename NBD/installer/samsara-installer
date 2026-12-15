@@ -46,61 +46,22 @@ step() {
     dialog --backtitle "$BACKTITLE" --infobox "$1" 7 74
 }
 
-apk_progress_stream() {
-    local current total phase record read_status phase_percent percent tip_index
-    local next_tip_time phase_label detail
-    local -a tips=(
-        "Unix systems grew from small tools connected with pipes."
-        "Linux is a kernel; distributions combine it with userland tools."
-        "Open-source licenses let people study and improve the source."
-        "POSIX helps programs work across many Unix-like systems."
-        "A shell pipeline connects one program's output to another's input."
-    )
-
-    percent=0
-    tip_index=0
-    next_tip_time=$((SECONDS + 3))
-    phase_label="Waiting for package manager"
-    detail=""
-    while :; do
-        record=""
-        if IFS= read -r -t 1 record; then
-            IFS='/ ' read -r current total phase <<< "$record"
-            if [[ "$current" =~ ^[0-9]+$ && "$total" =~ ^[0-9]+$ && "$total" -gt 0 ]]; then
-                phase_percent=$((10#$current * 100 / 10#$total))
-                [ "$phase_percent" -le 100 ] || phase_percent=100
-                case "$phase" in
-                    download)
-                        percent=$phase_percent
-                        phase_label="Downloading packages"
-                        detail=""
-                        ;;
-                    install)
-                        percent=$phase_percent
-                        phase_label="Applying packages"
-                        detail="Package $current of $total"
-                        ;;
-                    *)
-                        phase_label="Preparing packages"
-                        detail=""
-                        ;;
-                esac
+apk_output_stream() {
+    local line current total phase percent
+    while IFS= read -r line || [ -n "$line" ]; do
+        printf '%s\n' "$line" >>"$LOG"
+        if [[ "$line" =~ ^([0-9]+)/([0-9]+)[[:space:]]+(download|install)$ ]]; then
+            current="${BASH_REMATCH[1]}"
+            total="${BASH_REMATCH[2]}"
+            phase="${BASH_REMATCH[3]}"
+            if [ "$((10#$total))" -gt 0 ]; then
+                percent=$((10#$current * 100 / 10#$total))
+                [ "$percent" -le 100 ] || percent=100
+                printf 'APK %s: %d%% (%s/%s)\n' "$phase" "$percent" "$current" "$total" || return 0
             fi
         else
-            read_status=$?
-            [ "$read_status" -gt 128 ] || break
+            printf '%s\n' "$line" || return 0
         fi
-
-        if [ "$SECONDS" -ge "$next_tip_time" ]; then
-            tip_index=$(((tip_index + 1) % ${#tips[@]}))
-            next_tip_time=$((SECONDS + 3))
-        fi
-
-        printf 'XXX\n%d\n%s' "$percent" "$phase_label" || return 0
-        if [ -n "$detail" ]; then
-            printf '\n%s' "$detail" || return 0
-        fi
-        printf '\n\nTIPS & FACTS\n%s\nXXX\n' "${tips[$tip_index]}" || return 0
     done
 }
 
@@ -374,10 +335,11 @@ if [ "${#selected[@]}" -gt 0 ]; then
     mount -t proc proc "$STAGE/proc" >>"$LOG" 2>&1 || true
     set -o pipefail
     chroot "$STAGE" /sbin/apk --progress-fd=3 add --no-cache --no-progress \
-        "${selected[@]}" 3>&1 >>"$LOG" 2>&1 \
-        | apk_progress_stream \
-        | dialog --backtitle "$BACKTITLE" --title "Installing software" \
-            --gauge "Waiting for package manager" 14 76 0
+        "${selected[@]}" 3>&1 2>&1 \
+        | apk_output_stream \
+        | dialog --backtitle "$BACKTITLE" \
+            --title "Installing software" \
+            --programbox "Live APK output and phase progress" 20 78
     apk_statuses=("${PIPESTATUS[@]}")
     set +o pipefail
     umount "$STAGE/proc" >>"$LOG" 2>&1 || true
