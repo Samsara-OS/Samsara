@@ -223,44 +223,12 @@ def configure_openrc():
 
     for stale in (initd / "drmtest", initd / "westontest",
                   initd / "samsara-weston", initd / "samsara-plymouth",
+                  STAGE / "usr" / "bin" / "samsara-splash-start",
                   STAGE / "usr" / "bin" / "samsara-drm-test",
                   STAGE / "usr" / "bin" / "samsara-weston-test",
                   STAGE / "usr" / "bin" / "samsara-weston"):
         if stale.exists() or stale.is_symlink():
             stale.unlink()
-
-    # Plymouth daemonizes itself; the wrapper below starts it in the
-    # background and waits until its abstract socket answers.  The service
-    # must not set output_log/error_log without command_background: OpenRC
-    # passes --output to start-stop-daemon, which then refuses to start.
-    splash_start = STAGE / "usr" / "bin" / "samsara-splash-start"
-    splash_start.write_text(
-        "#!/bin/sh\n"
-        "mkdir -p /run/plymouth 2>/dev/null\n"
-        "log=/run/plymouth/plymouth.log\n"
-        ": > \"$log\"\n"
-        "/usr/sbin/plymouthd --mode=boot --graphical-boot --no-daemon "
-        "--debug --debug-file=\"$log\" --pid-file=/run/plymouth/pid "
-        ">>\"$log\" 2>&1 &\n"
-        # plymouthd loads the theme and opens its socket asynchronously; on
-        # this kernel the first frame can take most of ten seconds.  Wait
-        # long enough that the sysinit attempt itself shows the splash
-        # instead of relying on a later runlevel to retry it.
-        "i=0\n"
-        "while ! /usr/bin/plymouth --ping 2>/dev/null && [ \"$i\" -lt 300 ]; do\n"
-        "    i=$((i + 1))\n"
-        "    sleep 0.1\n"
-        "done\n"
-        "if /usr/bin/plymouth --ping 2>/dev/null; then\n"
-        "    /usr/bin/plymouth show-splash 2>/dev/null || true\n"
-        "else\n"
-        "    echo \"samsara-splash: plymouthd did not answer; log follows\" >/dev/console\n"
-        "    cat \"$log\" >/dev/console 2>&1 || true\n"
-        "    exit 1\n"
-        "fi\n",
-        encoding="utf-8",
-    )
-    splash_start.chmod(0o755)
 
     splash_service = initd / "samsara-plymouth"
     splash_service.write_text(
@@ -282,6 +250,19 @@ def configure_openrc():
         "start_pre() {\n"
         "    mkdir -p /run/plymouth\n"
         "    rm -f /run/plymouth/pid\n"
+        "}\n"
+        "\n"
+        "start_post() {\n"
+        "    i=0\n"
+        "    while ! /usr/bin/plymouth --ping 2>/dev/null && [ \"$i\" -lt 150 ]; do\n"
+        "        i=$((i + 1))\n"
+        "        sleep 0.1\n"
+        "    done\n"
+        "    if /usr/bin/plymouth --ping 2>/dev/null; then\n"
+        "        /usr/bin/plymouth show-splash 2>/dev/null || true\n"
+        "    else\n"
+        "        echo \"samsara-plymouth: daemon socket did not become ready\" >/dev/console\n"
+        "    fi\n"
         "}\n"
         "\n"
         "stop() {\n"
