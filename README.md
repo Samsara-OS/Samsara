@@ -99,6 +99,7 @@ Common targets:
 
 - `make kernel` builds the kernel only
 - `make iso` builds `samsara-<version>.iso`
+- `make test` builds a separate `samsara-test-<version>.iso` with SDDM, Weston, PipeWire/WirePlumber, ALSA, and Firefox
 - `make alpine-rootfs` stages the Alpine package root
 - `make run` builds and starts the ISO in QEMU
 - `make debug` starts QEMU with GDB listening on port 1234

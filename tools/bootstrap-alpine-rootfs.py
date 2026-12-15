@@ -284,6 +284,189 @@ def configure_openrc():
     (sysinit / "samsara-plymouth").symlink_to("../../init.d/samsara-plymouth")
 
 
+def configure_test_profile():
+    """Configure the test image to boot through SDDM into Weston."""
+    etc = STAGE / "etc"
+    default = etc / "runlevels" / "default"
+    initd = etc / "init.d"
+    (STAGE / "etc" / "runlevels" / "default" / "samsara-console").unlink(missing_ok=True)
+    (etc / "samsara-live").unlink(missing_ok=True)
+
+    passwd = etc / "passwd"
+    group = etc / "group"
+    shadow = etc / "shadow"
+    passwd_lines = passwd.read_text(encoding="utf-8").splitlines()
+    group_lines = group.read_text(encoding="utf-8").splitlines()
+    account = next((line.split(":") for line in passwd_lines
+                    if line.split(":", 1)[0] == "samsara"), None)
+    samsara_group = next((line.split(":") for line in group_lines
+                          if line.split(":", 1)[0] == "samsara"), None)
+    used_gids = {int(fields[2]) for fields in (line.split(":") for line in group_lines)
+                 if len(fields) > 2 and fields[2].isdigit()}
+    if samsara_group is None:
+        test_gid = 1000
+        while test_gid in used_gids:
+            test_gid += 1
+        samsara_group = ["samsara", "x", str(test_gid), ""]
+        group_lines.append(":".join(samsara_group))
+    test_gid = int(samsara_group[2])
+    if account is None:
+        used_uids = {int(fields[2]) for fields in (line.split(":") for line in passwd_lines)
+                     if len(fields) > 2 and fields[2].isdigit()}
+        test_uid = 1000
+        while test_uid in used_uids:
+            test_uid += 1
+        account = ["samsara", "x", str(test_uid), str(test_gid),
+                   "Samsara Test", "/home/samsara", "/bin/bash"]
+        passwd_lines.append(":".join(account))
+        passwd.write_text("\n".join(passwd_lines) + "\n", encoding="utf-8")
+    test_uid = int(account[2])
+    for group_name in ("audio", "video", "input", "wheel"):
+        for index, line in enumerate(group_lines):
+            fields = line.split(":")
+            if fields[0] == group_name:
+                members = fields[3].split(",") if fields[3] else []
+                if "samsara" not in members:
+                    members.append("samsara")
+                    fields[3] = ",".join(members)
+                    group_lines[index] = ":".join(fields)
+                break
+    group.write_text("\n".join(group_lines) + "\n", encoding="utf-8")
+    if shadow.is_file() and not any(line.startswith("samsara:") for line in shadow.read_text(encoding="utf-8").splitlines()):
+        with shadow.open("a", encoding="utf-8") as output:
+            output.write("samsara:!:0:0:99999:7:::\n")
+    home = STAGE / "home" / "samsara"
+    home.mkdir(parents=True, exist_ok=True)
+    home.chmod(0o755)
+
+    sddm_config = etc / "sddm.conf.d" / "samsara-test.conf"
+    sddm_config.parent.mkdir(parents=True, exist_ok=True)
+    sddm_config.write_text(
+        "[General]\n"
+        "DisplayServer=x11\n"
+        "\n"
+        "[Wayland]\n"
+        "SessionDir=/usr/share/wayland-sessions\n"
+        "\n"
+        "[Autologin]\n"
+        "User=samsara\n"
+        "Session=samsara-weston.desktop\n"
+        "Relogin=true\n"
+        "\n"
+        "[Users]\n"
+        "MinimumUid=1000\n"
+        "MaximumUid=60000\n",
+        encoding="utf-8",
+    )
+
+    session_dir = STAGE / "usr" / "share" / "wayland-sessions"
+    session_dir.mkdir(parents=True, exist_ok=True)
+    (session_dir / "samsara-weston.desktop").write_text(
+        "[Desktop Entry]\n"
+        "Name=Samsara Weston Test\n"
+        "Comment=Weston with PipeWire audio and Firefox test settings\n"
+        "Exec=/usr/bin/samsara-test-session\n"
+        "Type=Application\n",
+        encoding="utf-8",
+    )
+
+    test_session = STAGE / "usr" / "bin" / "samsara-test-session"
+    test_session.write_text(
+        "#!/bin/sh\n"
+        "session_uid=$(id -u)\n"
+        "export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$session_uid}\n"
+        "mkdir -p \"$XDG_RUNTIME_DIR\"\n"
+        "chmod 700 \"$XDG_RUNTIME_DIR\"\n"
+        "export MOZ_DISABLE_CONTENT_SANDBOX=1\n"
+        "export MOZ_DISABLE_GMP_SANDBOX=1\n"
+        "export MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1\n"
+        "export MOZ_WEBRENDER=1\n"
+        "exec dbus-run-session -- /usr/bin/samsara-test-weston\n",
+        encoding="utf-8",
+    )
+    test_session.chmod(0o755)
+
+    weston_session = STAGE / "usr" / "bin" / "samsara-test-weston"
+    weston_session.write_text(
+        "#!/bin/sh\n"
+        "pipewire >/tmp/samsara-pipewire.log 2>&1 &\n"
+        "i=0\n"
+        "while [ ! -S \"$XDG_RUNTIME_DIR/pipewire-0\" ] && [ \"$i\" -lt 50 ]; do\n"
+        "    i=$((i + 1)); sleep 0.1\n"
+        "done\n"
+        "wireplumber >/tmp/samsara-wireplumber.log 2>&1 &\n"
+        "pipewire-pulse >/tmp/samsara-pipewire-pulse.log 2>&1 &\n"
+        "exec /usr/bin/weston --backend=drm-backend.so --tty=1 --idle-time=0\n",
+        encoding="utf-8",
+    )
+    weston_session.chmod(0o755)
+
+    firefox_policy = STAGE / "usr" / "lib" / "firefox" / "distribution" / "policies.json"
+    firefox_policy.parent.mkdir(parents=True, exist_ok=True)
+    firefox_policy.write_text(
+        '{"policies":{"Preferences":{'
+        '"security.sandbox.content.level":{"Value":0,"Status":"locked"},'
+        '"security.sandbox.gpu.level":{"Value":0,"Status":"locked"},'
+        '"security.sandbox.rdd.level":{"Value":0,"Status":"locked"},'
+        '"security.sandbox.socket.process.level":{"Value":0,"Status":"locked"},'
+        '"security.sandbox.utility.level":{"Value":0,"Status":"locked"},'
+        '"gfx.webrender.all":{"Value":true,"Status":"locked"},'
+        '"gfx.webrender.software":{"Value":true,"Status":"locked"},'
+        '"layers.acceleration.disabled":{"Value":true,"Status":"locked"}'
+        '}}}\n',
+        encoding="utf-8",
+    )
+
+    handoff = initd / "samsara-test-display"
+    handoff.write_text(
+        "#!/sbin/openrc-run\n"
+        "description=\"Release Plymouth display for SDDM test session\"\n"
+        "depend() { need localmount; before sddm; }\n"
+        "start() {\n"
+        "    /usr/bin/plymouth quit 2>/dev/null || true\n"
+        "    i=0\n"
+        "    while /usr/bin/plymouth --ping 2>/dev/null && [ \"$i\" -lt 20 ]; do\n"
+        "        i=$((i + 1)); sleep 0.1\n"
+        "    done\n"
+        "    if /usr/bin/plymouth --ping 2>/dev/null; then\n"
+        "        pid=$(cat /run/plymouth/pid 2>/dev/null || true)\n"
+        "        [ -n \"$pid\" ] && kill \"$pid\" 2>/dev/null || true\n"
+        "    fi\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    handoff.chmod(0o755)
+
+    sddm_service = initd / "sddm"
+    sddm_service.write_text(
+        "#!/sbin/openrc-run\n"
+        "description=\"SDDM desktop-test display manager\"\n"
+        "command=/usr/bin/sddm\n"
+        "command_background=true\n"
+        "pidfile=/run/sddm.pid\n"
+        "output_log=/var/log/sddm.log\n"
+        "error_log=/var/log/sddm.log\n"
+        "start_pre() { mkdir -p /run/sddm; chmod 755 /run/sddm; }\n"
+        "depend() { need localmount dbus elogind; after samsara-test-display; }\n",
+        encoding="utf-8",
+    )
+    sddm_service.chmod(0o755)
+    for name in ("samsara-test-display", "elogind", "dbus", "sddm", "alsasound"):
+        service = initd / name
+        if service.is_file():
+            link = default / name
+            link.unlink(missing_ok=True)
+            link.symlink_to(f"../../init.d/{name}")
+
+    firefox_env = etc / "profile.d" / "samsara-test-firefox.sh"
+    firefox_env.parent.mkdir(parents=True, exist_ok=True)
+    firefox_env.write_text(
+        "export MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_WEBRENDER=1\n",
+        encoding="utf-8",
+    )
+    firefox_env.chmod(0o644)
+
+
 def install_plymouth():
     """Copy the Samsara theme and make it Plymouth's default."""
     source = ROOT / "NBD" / "plymouth" / "samsara"
@@ -584,6 +767,8 @@ def main():
     parser.add_argument("--image", default="alpine:edge")
     parser.add_argument("--packages", default=str(PACKAGES),
                         help="package list to install (default: the full set)")
+    parser.add_argument("--extra-packages", action="append", default=[],
+                        help="additional package list; may be supplied more than once")
     parser.add_argument("--stage", default=str(STAGE),
                         help="rootfs staging directory (default: target/alpine-rootfs)")
     parser.add_argument("--version", default="0.1.0",
@@ -592,6 +777,8 @@ def main():
                         help="refresh Samsara configuration in an existing staged rootfs without installing packages")
     parser.add_argument("--no-legacy-repository", action="store_true",
                         help="use only the image's release repositories and edge testing")
+    parser.add_argument("--test-profile", action="store_true",
+                        help="configure this rootfs for the SDDM/Weston/audio/Firefox test image")
     args = parser.parse_args()
 
     STAGE = Path(args.stage).resolve()
@@ -605,6 +792,8 @@ def main():
         configure_network(not args.no_legacy_repository)
         configure_shell()
         configure_motd(args.version)
+        if args.test_profile:
+            configure_test_profile()
         print(f"bootstrap-alpine: refreshed configuration in {STAGE} (no APK install)")
         return
 
@@ -613,6 +802,8 @@ def main():
         die("podman is required to run Alpine APK in a clean Alpine userspace")
 
     packages = read_packages(Path(args.packages))
+    for package_file in args.extra_packages:
+        packages.extend(read_packages(Path(package_file)))
     extra_repositories = [TESTING_REPOSITORY]
     if not args.no_legacy_repository:
         extra_repositories.insert(0, LEGACY_REPOSITORY)
@@ -667,6 +858,8 @@ def main():
         configure_network(not args.no_legacy_repository)
         configure_shell()
         configure_motd(args.version)
+        if args.test_profile:
+            configure_test_profile()
     except FileNotFoundError:
         die(f"could not start {podman}")
     except subprocess.CalledProcessError as error:

@@ -4,6 +4,7 @@
 # Samsara build orchestration.
 #
 #   make        - build the kernel, minimal userspace and versioned ISO
+#   make test   - build a separate desktop/audio/browser test ISO
 #   make kernel - build only the kernel
 #   make iso    - produce the bootable installer ISO
 #   make run    - boot the ISO in QEMU with serial on stdio
@@ -43,7 +44,7 @@ LLD := ld.lld
 # Prefer the rustup-managed toolchain over any distro rustc.
 export PATH := $(HOME)/.cargo/bin:$(PATH)
 
-.PHONY: all kernel iso run debug clean alpine-rootfs
+.PHONY: all kernel iso test run debug clean alpine-rootfs
 
 # Alpine's APK installs the upstream x86_64 packages into a disposable root.
 # The APK database, musl runtime, and installed files are carried into rootfs.
@@ -51,9 +52,14 @@ APK_IMAGE ?= alpine:edge
 APK_PACKAGES := tools/alpine-packages-samsara.txt
 ROOTFS       := target/alpine-rootfs-samsara
 ROOTFS_TAR   := target/rootfs-samsara.tar
+TEST_ROOTFS  := target/alpine-rootfs-test
+TEST_ROOTFS_TAR := target/rootfs-test.tar
+TEST_ISO     := samsara-test-$(VERSION).iso
+TEST_ISODIR  := isodir-samsara-test
 
 INSTALLER_FILES := $(wildcard NBD/installer/*)
 PLYMOUTH_FILES  := $(wildcard NBD/plymouth/samsara/*)
+TEST_APK_PACKAGES := tools/alpine-packages-test.txt
 
 $(ROOTFS)/.installed: $(APK_PACKAGES)
 	@python3 tools/bootstrap-alpine-rootfs.py --image "$(APK_IMAGE)" \
@@ -72,6 +78,25 @@ target/rootfs.tar: $(ROOTFS)/.configured $(KERNEL_ELF) tools/gen-rootfs.py
 	@python3 tools/gen-rootfs.py --alpine-root $(ROOTFS) \
 	    --output target/rootfs.tar \
 	    --manifest target/rootfs-manifest.txt \
+	    --kernel $(KERNEL_ELF) \
+	    --grub-config grub/installed-grub.cfg
+
+$(TEST_ROOTFS)/.installed: $(APK_PACKAGES) $(TEST_APK_PACKAGES) tools/bootstrap-alpine-rootfs.py
+	@python3 tools/bootstrap-alpine-rootfs.py --image "$(APK_IMAGE)" \
+	    --packages $(APK_PACKAGES) --extra-packages $(TEST_APK_PACKAGES) \
+	    --stage $(TEST_ROOTFS) --version "$(VERSION)" --test-profile \
+	    --no-legacy-repository
+
+$(TEST_ROOTFS)/.configured: $(TEST_ROOTFS)/.installed tools/bootstrap-alpine-rootfs.py \
+	                              kernel/Cargo.toml $(TEST_APK_PACKAGES)
+	@python3 tools/bootstrap-alpine-rootfs.py --refresh --stage $(TEST_ROOTFS) \
+	    --version "$(VERSION)" --test-profile --no-legacy-repository
+	@touch $@
+
+$(TEST_ROOTFS_TAR): $(TEST_ROOTFS)/.configured $(KERNEL_ELF) tools/gen-rootfs.py
+	@python3 tools/gen-rootfs.py --alpine-root $(TEST_ROOTFS) \
+	    --output $(TEST_ROOTFS_TAR) \
+	    --manifest target/rootfs-test-manifest.txt \
 	    --kernel $(KERNEL_ELF) \
 	    --grub-config grub/installed-grub.cfg
 
@@ -100,6 +125,15 @@ iso: $(KERNEL_ELF) target/rootfs.tar
 	grub-mkrescue -o $(ISO) $(ISODIR) 2>/dev/null
 	@echo "created $(ISO)"
 
+test: $(KERNEL_ELF) $(TEST_ROOTFS_TAR) grub/test-grub.cfg
+	rm -rf $(TEST_ISODIR)
+	mkdir -p $(TEST_ISODIR)/boot/grub
+	cp $(KERNEL_ELF) $(TEST_ISODIR)/boot/samsara.bin
+	cp $(TEST_ROOTFS_TAR) $(TEST_ISODIR)/boot/rootfs.tar
+	cp grub/test-grub.cfg $(TEST_ISODIR)/boot/grub/grub.cfg
+	grub-mkrescue -o $(TEST_ISO) $(TEST_ISODIR) 2>/dev/null
+	@echo "created $(TEST_ISO)"
+
 run: iso
 	qemu-system-x86_64 \
 	    -cdrom $(ISO) \
@@ -125,11 +159,12 @@ debug: iso
 
 clean:
 	cargo clean 2>/dev/null || true
-	rm -rf $(ROOTFS) target/boot.o target/ap_boot.o $(ISODIR)
-	rm -f $(ISO) samsara.iso samsara-base.iso samsara-karma.iso \
+	rm -rf $(ROOTFS) $(TEST_ROOTFS) target/boot.o target/ap_boot.o $(ISODIR) $(TEST_ISODIR)
+	rm -f $(ISO) $(TEST_ISO) samsara.iso samsara-base.iso samsara-karma.iso \
 	      isodir isodir-base isodir-karma \
-	      target/rootfs.tar target/rootfs-samsara.tar target/rootfs-base.tar \
+	      target/rootfs.tar target/rootfs-samsara.tar $(TEST_ROOTFS_TAR) target/rootfs-base.tar \
 	      target/rootfs-karma.tar target/rootfs-manifest.txt \
 	      target/rootfs-base-manifest.txt target/rootfs-karma-manifest.txt \
+	      target/rootfs-test-manifest.txt \
 	      target/ext2.img target/user-consoled.elf target/user-inputd.elf \
 	      target/user-sh.elf $(KERNEL_ELF)
