@@ -67,7 +67,7 @@ apk_progress_stream() {
         if IFS= read -r -t 1 record; then
             IFS='/ ' read -r current total phase <<< "$record"
             if [[ "$current" =~ ^[0-9]+$ && "$total" =~ ^[0-9]+$ && "$total" -gt 0 ]]; then
-                phase_percent=$((current * 100 / total))
+                phase_percent=$((10#$current * 100 / 10#$total))
                 [ "$phase_percent" -le 100 ] || phase_percent=100
                 case "$phase" in
                     download)
