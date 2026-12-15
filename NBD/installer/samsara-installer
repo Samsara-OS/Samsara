@@ -47,7 +47,8 @@ step() {
 }
 
 apk_progress_stream() {
-    local current total phase phase_percent percent tip_index
+    local current total phase record read_status phase_percent percent tip_index
+    local last_tip_time phase_label detail prompt
     local -a tips=(
         "Unix systems grew from small tools connected with pipes."
         "Linux is a kernel; distributions combine it with userland tools."
@@ -56,20 +57,54 @@ apk_progress_stream() {
         "A shell pipeline connects one program's output to another's input."
     )
 
-    while IFS='/ ' read -r current total phase; do
-        [[ "$current" =~ ^[0-9]+$ && "$total" =~ ^[0-9]+$ && "$total" -gt 0 ]] || continue
-        phase_percent=$((current * 100 / total))
-        if [ "$phase_percent" -gt 100 ]; then
-            phase_percent=100
+    percent=0
+    tip_index=0
+    last_tip_time=$SECONDS
+    phase_label="Waiting for package manager"
+    detail=""
+    while :; do
+        record=""
+        if IFS= read -r -t 1 record; then
+            IFS='/ ' read -r current total phase <<< "$record"
+            if [[ "$current" =~ ^[0-9]+$ && "$total" =~ ^[0-9]+$ && "$total" -gt 0 ]]; then
+                phase_percent=$((current * 100 / total))
+                [ "$phase_percent" -le 100 ] || phase_percent=100
+                case "$phase" in
+                    download)
+                        percent=$((phase_percent * 70 / 100))
+                        phase_label="Downloading packages"
+                        detail=""
+                        ;;
+                    install)
+                        percent=$((70 + phase_percent * 30 / 100))
+                        phase_label="Applying packages"
+                        detail="$(grep -E '(^|[[:space:]])(Installing|Upgrading|Replacing|Downgrading|Purging) ' "$LOG" 2>/dev/null | tail -n 1 || true)"
+                        [ -n "$detail" ] || detail="Applying selected package changes"
+                        ;;
+                    *)
+                        phase_label="Preparing packages"
+                        detail=""
+                        ;;
+                esac
+            fi
+        else
+            read_status=$?
+            [ "$read_status" -gt 128 ] || break
         fi
-        case "$phase" in
-            download) percent=$((phase_percent * 70 / 100)); phase="Downloading packages" ;;
-            install) percent=$((70 + phase_percent * 30 / 100)); phase="Applying packages" ;;
-            *) percent=$phase_percent; phase="Preparing packages" ;;
-        esac
-        tip_index=$((percent / 10 % ${#tips[@]}))
+
+        if [ "$((SECONDS - last_tip_time))" -ge 5 ]; then
+            tip_index=$(((tip_index + 1) % ${#tips[@]}))
+            last_tip_time=$SECONDS
+        fi
+        if [ "$phase_label" = "Applying packages" ]; then
+            detail="$(grep -E '(^|[[:space:]])(Installing|Upgrading|Replacing|Downgrading|Purging) ' "$LOG" 2>/dev/null | tail -n 1 || true)"
+            [ -n "$detail" ] || detail="Applying selected package changes"
+        fi
+
+        prompt="$phase_label"
+        [ -n "$detail" ] && prompt+="\n\nComponent: $detail"
         printf 'XXX\n%d\nXXX\n%s\n\nTIPS & FACTS\n%s\nXXX\n' \
-            "$percent" "$phase" "${tips[$tip_index]}"
+            "$percent" "$prompt" "${tips[$tip_index]}"
     done
 }
 
