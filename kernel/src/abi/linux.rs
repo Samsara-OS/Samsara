@@ -2943,9 +2943,15 @@ fn linux_getdents64(fd: u64, out: u64, count: u64) -> i64 {
     const DT_REG: u8 = 8;
     const DT_LNK: u8 = 10;
     const DT_SOCK: u8 = 12;
-    fn dtype(kind: crate::vfs::NodeKind) -> u8 {
+    fn dtype(directory: &dyn crate::vfs::Vnode, name: &str, kind: crate::vfs::NodeKind) -> u8 {
         match kind {
-            crate::vfs::NodeKind::File => DT_REG,
+            crate::vfs::NodeKind::File => {
+                if directory.lookup(name).is_ok_and(|entry| entry.is_block()) {
+                    DT_BLK
+                } else {
+                    DT_REG
+                }
+            }
             crate::vfs::NodeKind::Dir => DT_DIR,
             crate::vfs::NodeKind::CharDevice => DT_CHR,
             crate::vfs::NodeKind::Pipe => DT_FIFO,
@@ -2989,7 +2995,7 @@ fn linux_getdents64(fd: u64, out: u64, count: u64) -> i64 {
         out[start + 8..start + 16]
             .copy_from_slice(&((index + 1) as i64).to_le_bytes());
         out[start + 16..start + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
-        out[start + 18] = dtype(*kind);
+        out[start + 18] = dtype(node.as_ref(), name, *kind);
         out[start + 19..start + 19 + name.len()].copy_from_slice(name.as_bytes());
         written += reclen;
         next_cursor = index + 1;

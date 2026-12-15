@@ -225,6 +225,17 @@ pub fn register_defaults() {
         }),
     );
 
+    add_file("block-devices", Box::new(|| {
+        let mut out = String::new();
+        for (name, device) in crate::vfs::devfs::block_devices() {
+            if !device.is_partition() {
+                out.push_str(&name);
+                out.push('\n');
+            }
+        }
+        out.into_bytes()
+    }));
+
     // `/proc/mounts` is what mount(8) and OpenRC's mountinfo read.
     add_file("mounts", Box::new(mounts_text));
     add_file("mountinfo", Box::new(mountinfo_text));

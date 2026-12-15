@@ -74,9 +74,9 @@ dialog --backtitle "$BACKTITLE" --title "Warning" --defaultno --yesno \
 # --------------------------------------------------------------------------
 
 disk_list=()
-for dev in /dev/sd* /dev/vd* /dev/xvd* /dev/nvme*; do
-    name="${dev#/dev/}"
-    [[ "$name" =~ ^(sd[0-9]+|sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)$ ]] || continue
+add_disk_candidate() {
+    local name="$1" dev="/dev/$1" bytes size_label model
+    [[ "$name" =~ ^(sd[0-9]+|sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)$ ]] || return 0
     bytes="$(blockdev --getsize64 "$dev" 2>/dev/null || stat -c '%s' "$dev" 2>/dev/null || true)"
     if [[ "$bytes" =~ ^[0-9]+$ ]] && [ "$bytes" -gt 0 ]; then
         size_label="$((bytes / 1024 / 1024)) MiB"
@@ -85,7 +85,19 @@ for dev in /dev/sd* /dev/vd* /dev/xvd* /dev/nvme*; do
     fi
     model="$(cat "/sys/block/${name}/device/model" 2>/dev/null)"
     disk_list+=("$dev" "${dev}  ${size_label}  ${model:-Block device}")
-done
+}
+
+if [ -r /proc/block-devices ]; then
+    while IFS= read -r name; do
+        add_disk_candidate "$name"
+    done </proc/block-devices
+fi
+
+if [ "${#disk_list[@]}" -eq 0 ]; then
+    for dev in /dev/sd* /dev/vd* /dev/xvd* /dev/nvme*; do
+        add_disk_candidate "${dev#/dev/}"
+    done
+fi
 
 if [ "${#disk_list[@]}" -eq 0 ]; then
     dialog --backtitle "$BACKTITLE" --title "No disks" --msgbox \
