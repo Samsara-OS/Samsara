@@ -60,7 +60,7 @@ latest_apk_component() {
 
 apk_progress_stream() {
     local current total phase record read_status phase_percent percent tip_index
-    local last_tip_time phase_label detail
+    local next_tip_time phase_label detail
     local -a tips=(
         "Unix systems grew from small tools connected with pipes."
         "Linux is a kernel; distributions combine it with userland tools."
@@ -71,7 +71,7 @@ apk_progress_stream() {
 
     percent=0
     tip_index=0
-    last_tip_time=$SECONDS
+    next_tip_time=$((SECONDS + 3))
     phase_label="Waiting for package manager"
     detail=""
     while :; do
@@ -83,12 +83,12 @@ apk_progress_stream() {
                 [ "$phase_percent" -le 100 ] || phase_percent=100
                 case "$phase" in
                     download)
-                        percent=$((phase_percent * 70 / 100))
+                        percent=$phase_percent
                         phase_label="Downloading packages"
                         detail=""
                         ;;
                     install)
-                        percent=$((70 + phase_percent * 30 / 100))
+                        percent=$phase_percent
                         phase_label="Applying packages"
                         ;;
                     *)
@@ -102,9 +102,9 @@ apk_progress_stream() {
             [ "$read_status" -gt 128 ] || break
         fi
 
-        if [ "$((SECONDS - last_tip_time))" -ge 5 ]; then
+        if [ "$SECONDS" -ge "$next_tip_time" ]; then
             tip_index=$(((tip_index + 1) % ${#tips[@]}))
-            last_tip_time=$SECONDS
+            next_tip_time=$((SECONDS + 3))
         fi
         if [ "$phase_label" = "Applying packages" ]; then
             detail="$(latest_apk_component)"
