@@ -585,9 +585,23 @@ def main():
                         help="rootfs staging directory (default: target/alpine-rootfs)")
     parser.add_argument("--version", default="0.1.0",
                         help="Samsara version written into /etc/samsara-version")
+    parser.add_argument("--refresh", action="store_true",
+                        help="refresh Samsara configuration in an existing staged rootfs without installing packages")
     args = parser.parse_args()
 
     STAGE = Path(args.stage).resolve()
+
+    if args.refresh:
+        if not (STAGE / ".installed").is_file():
+            die(f"{STAGE} has no .installed marker; run the package bootstrap first")
+        configure_openrc()
+        install_plymouth()
+        install_installer(args.version)
+        configure_network()
+        configure_shell()
+        configure_motd(args.version)
+        print(f"bootstrap-alpine: refreshed configuration in {STAGE} (no APK install)")
+        return
 
     podman = shutil.which("podman")
     if podman is None:

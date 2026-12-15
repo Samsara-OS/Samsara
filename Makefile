@@ -55,14 +55,19 @@ ROOTFS_TAR   := target/rootfs-samsara.tar
 INSTALLER_FILES := $(wildcard NBD/installer/*)
 PLYMOUTH_FILES  := $(wildcard NBD/plymouth/samsara/*)
 
-$(ROOTFS)/.installed: tools/bootstrap-alpine-rootfs.py tools/gen-rootfs.py \
-                      $(APK_PACKAGES) $(INSTALLER_FILES) $(PLYMOUTH_FILES)
+$(ROOTFS)/.installed: $(APK_PACKAGES)
 	@python3 tools/bootstrap-alpine-rootfs.py --image "$(APK_IMAGE)" \
 	    --packages $(APK_PACKAGES) --stage $(ROOTFS) --version "$(VERSION)"
 
-alpine-rootfs: $(ROOTFS)/.installed
+$(ROOTFS)/.configured: $(ROOTFS)/.installed tools/bootstrap-alpine-rootfs.py \
+					   kernel/Cargo.toml $(INSTALLER_FILES) $(PLYMOUTH_FILES)
+	@python3 tools/bootstrap-alpine-rootfs.py --refresh --stage $(ROOTFS) \
+	    --version "$(VERSION)"
+	@touch $@
 
-target/rootfs.tar: $(ROOTFS)/.installed $(KERNEL_ELF) tools/gen-rootfs.py
+alpine-rootfs: $(ROOTFS)/.configured
+
+target/rootfs.tar: $(ROOTFS)/.configured $(KERNEL_ELF) tools/gen-rootfs.py
 	@python3 tools/gen-rootfs.py --alpine-root $(ROOTFS) \
 	    --output target/rootfs.tar \
 	    --manifest target/rootfs-manifest.txt \
