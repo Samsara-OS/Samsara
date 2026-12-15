@@ -359,8 +359,8 @@ if [ "${#selected[@]}" -gt 0 ]; then
         "${selected[@]}" 3>&1 2>&1 \
         | apk_output_stream \
         | dialog --backtitle "$BACKTITLE" \
-            --title "Installing software" \
-            --programbox "Live APK output and phase progress" 20 78
+            --title "APK output" \
+            --programbox "APK output" 20 78
     apk_statuses=("${PIPESTATUS[@]}")
     set +o pipefail
     umount "$STAGE/proc" >>"$LOG" 2>&1 || true
