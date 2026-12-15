@@ -46,18 +46,6 @@ step() {
     dialog --backtitle "$BACKTITLE" --infobox "$1" 7 74
 }
 
-latest_apk_component() {
-    local line latest=""
-    while IFS= read -r line; do
-        case "$line" in
-            *"Installing "*|*"Upgrading "*|*"Replacing "*|*"Downgrading "*|*"Purging "*)
-                latest="$line"
-                ;;
-        esac
-    done < "$LOG"
-    printf '%s' "$latest"
-}
-
 apk_progress_stream() {
     local current total phase record read_status phase_percent percent tip_index
     local next_tip_time phase_label detail
@@ -90,6 +78,7 @@ apk_progress_stream() {
                     install)
                         percent=$phase_percent
                         phase_label="Applying packages"
+                        detail="Package $current of $total"
                         ;;
                     *)
                         phase_label="Preparing packages"
@@ -105,10 +94,6 @@ apk_progress_stream() {
         if [ "$SECONDS" -ge "$next_tip_time" ]; then
             tip_index=$(((tip_index + 1) % ${#tips[@]}))
             next_tip_time=$((SECONDS + 3))
-        fi
-        if [ "$phase_label" = "Applying packages" ]; then
-            detail="$(latest_apk_component)"
-            [ -n "$detail" ] || detail="Applying selected package changes"
         fi
 
         printf 'XXX\n%d\n%s' "$percent" "$phase_label"
