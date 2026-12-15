@@ -48,7 +48,7 @@ step() {
 
 apk_progress_stream() {
     local current total phase record read_status phase_percent percent tip_index
-    local last_tip_time phase_label detail prompt
+    local last_tip_time phase_label detail
     local -a tips=(
         "Unix systems grew from small tools connected with pipes."
         "Linux is a kernel; distributions combine it with userland tools."
@@ -101,10 +101,9 @@ apk_progress_stream() {
             [ -n "$detail" ] || detail="Applying selected package changes"
         fi
 
-        prompt="$phase_label"
-        [ -n "$detail" ] && prompt+="\n\nComponent: $detail"
-        printf 'XXX\n%d\nXXX\n%s\n\nTIPS & FACTS\n%s\nXXX\n' \
-            "$percent" "$prompt" "${tips[$tip_index]}"
+        printf 'XXX\n%d\n%s' "$percent" "$phase_label"
+        [ -n "$detail" ] && printf '\n\nComponent: %s' "$detail"
+        printf '\n\nTIPS & FACTS\n%s\nXXX\n' "${tips[$tip_index]}"
     done
 }
 
