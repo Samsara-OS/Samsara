@@ -95,25 +95,56 @@ impl Vnode for ProcDir {
 /// `/proc/mounts`, the table `mount(8)` reads back. The rootfs, devfs and
 /// procfs mounts are always present; /run appears once its tmpfs is mounted.
 fn mounts_text() -> Vec<u8> {
-    let mut out = String::from(
-        "rootfs / rootfs rw 0 0\n\
-         devfs /dev devfs rw,nosuid 0 0\n\
-         proc /proc proc rw,nosuid,nodev 0 0\n",
-    );
+    let sources = crate::vfs::mount_sources();
+    let mut out = String::new();
+    for (path, source, fstype) in &sources {
+        if path == "/" {
+            out.push_str(&alloc::format!("{} / {} rw 0 0\n", source, fstype));
+        }
+    }
+    if !out.starts_with("rootfs / ") && !out.starts_with("/") {
+        out.push_str("rootfs / rootfs rw 0 0\n");
+    }
+    out.push_str("devfs /dev devfs rw,nosuid 0 0\n");
+    out.push_str("proc /proc proc rw,nosuid,nodev 0 0\n");
+    out.push_str("sysfs /sys sysfs rw,nosuid,nodev 0 0\n");
     if RUN_MOUNTED.load(Ordering::Relaxed) {
         out.push_str("tmpfs /run tmpfs rw,nosuid,nodev 0 0\n");
+    }
+    for (path, source, fstype) in &sources {
+        if path != "/" {
+            out.push_str(&alloc::format!("{} {} {} rw 0 0\n", source, path, fstype));
+        }
     }
     out.into_bytes()
 }
 
 fn mountinfo_text() -> Vec<u8> {
-    let mut out = String::from(
-        "1 0 0:1 / / rw - ramfs rootfs rw\n\
-         2 1 0:2 / /dev rw,nosuid - devfs devfs rw\n\
-         3 1 0:3 / /proc rw,nosuid,nodev - proc proc rw\n",
-    );
+    let sources = crate::vfs::mount_sources();
+    let mut out = String::new();
+    let root = sources.iter().find(|(path, _, _)| path == "/");
+    match root {
+        Some((_, source, fstype)) => {
+            out.push_str(&alloc::format!("1 0 0:1 / / rw - {} {} rw\n", fstype, source));
+        }
+        None => out.push_str("1 0 0:1 / / rw - ramfs rootfs rw\n"),
+    }
+    out.push_str("2 1 0:2 / /dev rw,nosuid - devfs devfs rw\n");
+    out.push_str("3 1 0:3 / /proc rw,nosuid,nodev - proc proc rw\n");
+    out.push_str("4 1 0:4 / /sys rw,nosuid,nodev - sysfs sysfs rw\n");
+    let mut id = 5;
     if RUN_MOUNTED.load(Ordering::Relaxed) {
-        out.push_str("4 1 0:4 / /run rw,nosuid,nodev - tmpfs tmpfs rw\n");
+        out.push_str("5 1 0:5 / /run rw,nosuid,nodev - tmpfs tmpfs rw\n");
+        id = 6;
+    }
+    for (path, source, fstype) in &sources {
+        if path == "/" {
+            continue;
+        }
+        out.push_str(&alloc::format!(
+            "{} 1 0:{} / {} rw - {} {} rw\n", id, id, path, fstype, source
+        ));
+        id += 1;
     }
     out.into_bytes()
 }
@@ -189,15 +220,18 @@ pub fn register_defaults() {
 
     add_file(
         "filesystems",
-        Box::new(|| b"nodev ramfs\nnodev devfs\nnodev proc\n".to_vec()),
+        Box::new(|| {
+            b"nodev ramfs\nnodev devfs\nnodev proc\nnodev sysfs\next2\n".to_vec()
+        }),
     );
 
     // `/proc/mounts` is what mount(8) and OpenRC's mountinfo read.
     add_file("mounts", Box::new(mounts_text));
     add_file("mountinfo", Box::new(mountinfo_text));
-    // The kernel was booted without arguments when this is empty; it is a
-    // valid (and common) value, not an error.
-    add_file("cmdline", Box::new(Vec::new));
+    // `/proc/cmdline` is the bootloader's line verbatim, so a program that
+    // reads boot policy (plymouth's `plymouth.ignore-udev`) sees the same
+    // words the kernel parsed.
+    add_file("cmdline", Box::new(crate::bootargs::cmdline));
 
     // `/proc/uptime`, in the format that path is specified to have: the uptime
     add_file("uptime", Box::new(|| {

@@ -13,7 +13,6 @@
 
 # Local-only build helpers and scratch trees.
 /.central
-/AvoryOS
 /commit.txt
 /SHA256SUMS
 /SHA256SUMS.asc

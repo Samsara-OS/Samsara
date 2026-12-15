@@ -8,6 +8,7 @@ pub mod sched;
 
 use alloc::boxed::Box;
 use alloc::string::String;
+use core::sync::atomic::AtomicUsize;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -55,8 +56,9 @@ pub struct Task {
     pub enqueued_at: u64,
     pub kstack: Box<[u8]>,
     /// rsp to resume at on the next switch, into kstack. starts as the
-    /// fabricated trampoline context.
-    pub saved_rsp: usize,
+    /// fabricated trampoline context.  atomic because the owning cpu writes
+    /// it at switch-out while other cpus read it under the scheduler lock.
+    pub saved_rsp: AtomicUsize,
     #[allow(dead_code)]
     /// entry fn for kernel threads; the staged frame carries it to the
     /// trampoline now.
@@ -109,6 +111,8 @@ pub struct Task {
     pub env: Vec<String>,
     /// cwd, normalized absolute; resolves relative open/stat/chdir paths.
     pub cwd: String,
+    /// filesystem root, normalized absolute; "/" unless chroot(2) changed it.
+    pub root: String,
     /// Process group id.
     pub pgid: u32,
     /// Session id.
@@ -139,7 +143,7 @@ impl Task {
             slice_used: 0,
             enqueued_at: 0,
             kstack,
-            saved_rsp,
+            saved_rsp: AtomicUsize::new(saved_rsp),
             fpu: clean_fpu(),
             entry: Some((entry, arg)),
             started: false,
@@ -163,6 +167,7 @@ impl Task {
             sid: 0,
             session_leader: false,
             cwd: String::from("/"),
+            root: String::from("/"),
         }
     }
 
@@ -192,7 +197,7 @@ impl Task {
             slice_used: 0,
             enqueued_at: 0,
             kstack,
-            saved_rsp,
+            saved_rsp: AtomicUsize::new(saved_rsp),
             fpu: clean_fpu(),
             entry: None,
             started: false,
@@ -219,6 +224,7 @@ impl Task {
             sid: 0,
             session_leader: false,
             cwd: String::from("/"),
+            root: String::from("/"),
         }
     }
 
@@ -239,7 +245,7 @@ impl Task {
             slice_used: 0,
             enqueued_at: 0,
             kstack,
-            saved_rsp,
+            saved_rsp: AtomicUsize::new(saved_rsp),
             fpu: clean_fpu(),
             entry: None,
             // load-bearing: the fork child resumes straight into its trampoline.
@@ -264,6 +270,7 @@ impl Task {
             sid: 0,
             session_leader: false,
             cwd: String::from("/"),
+            root: String::from("/"),
         }
     }
 

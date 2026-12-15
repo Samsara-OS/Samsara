@@ -245,17 +245,30 @@ impl AhciPort {
 
         // wait for the link: det == 3 means device present with
         // communication established. a stuck port is notfound -- an empty
-        // slot, not an error.
-        let mut timeout = 1_000_000;
+        // slot, not an error.  Bound the wait by wall time (an empty q35
+        // slot never leaves det 0, and a million spins per empty port cost
+        // seconds of boot); the spin cap keeps it finite if the timer is
+        // not running yet.
+        let deadline = driver_common::millis().saturating_add(250);
+        let mut spins: u64 = 0;
         loop {
             let ssts = port_regs.ssts.load(Ordering::Acquire);
             if (ssts >> 0) & 0xF == 3 {
                 break;
             }
-            if timeout == 0 {
+            spins += 1;
+            if spins >= 80_000 || driver_common::millis() >= deadline {
+                // empty slot: give back the command/FIS DMA allocated above
+                // instead of stranding it behind a port that never existed.
+                unsafe {
+                    free_dma_pages(cmd_list_phys, 1);
+                    free_dma_pages(fis_phys, 1);
+                    for &table in &cmd_tables {
+                        free_dma_pages(table, 1);
+                    }
+                }
                 return Err(DriverError::NotFound);
             }
-            timeout -= 1;
             core::hint::spin_loop();
         }
 
@@ -287,6 +300,10 @@ impl AhciPort {
         })
     }
     
+    pub fn port_number(&self) -> u8 {
+        self.port_num
+    }
+
     pub fn is_present(&self) -> bool {
         let regs = unsafe { self.controller.as_ref() };
         let port_regs = &regs.ports[self.port_num as usize];

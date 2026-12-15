@@ -3,23 +3,21 @@
 #
 # Samsara build orchestration.
 #
-#   make        - build the kernel, in-tree userspace, ISO and ext2 image
+#   make        - build the kernel, minimal userspace and versioned ISO
 #   make kernel - build only the kernel
-#   make iso    - produce a bootable GRUB ISO (the full/karma set)
-#   make base-system  - samsara-base.iso: openrc, bash, kmscon, coreutils, nano
-#   make karma-system - samsara-karma.iso: everything we bootstrap, Weston included
+#   make iso    - produce the bootable installer ISO
 #   make run    - boot the ISO in QEMU with serial on stdio
 #   make debug  - QEMU with a GDB stub listening on :1234
 #   make clean  - remove build artifacts
+#
+# The ISO is deliberately small: apk, kmscon, coreutils and bash, with
+# Plymouth and the installer.  Everything else (Weston, SDDM, ALSA, editors,
+# ...) is selected in the installer and fetched from Alpine's repositories.
 
 KERNEL_ELF := target/samsara.elf
-ISO        := samsara.iso
-ISODIR     := isodir
-
-# Two images from two package sets: the base system (shell + editor on a
-# KMS console) and karma, everything Samsara bootstraps today.
-BASE_ISO   := samsara-base.iso
-KARMA_ISO  := samsara-karma.iso
+VERSION    := $(shell sed -n 's/^version = "\(.*\)"/\1/p' kernel/Cargo.toml | head -n 1)
+ISO        := samsara-$(VERSION).iso
+ISODIR     := isodir-samsara
 
 # RAM to give the machine, in megabytes.
 MEM       ?= 2048
@@ -45,56 +43,33 @@ LLD := ld.lld
 # Prefer the rustup-managed toolchain over any distro rustc.
 export PATH := $(HOME)/.cargo/bin:$(PATH)
 
-.PHONY: all kernel iso base-system karma-system run debug clean user-bins \
-        alpine-rootfs drm-test-iso weston-test-iso
+.PHONY: all kernel iso run debug clean alpine-rootfs
 
 # Alpine's APK installs the upstream x86_64 packages into a disposable root.
 # The APK database, musl runtime, and installed files are carried into rootfs.
 APK_IMAGE ?= alpine:edge
-APK_PACKAGES_BASE  := tools/alpine-packages-base.txt
-APK_PACKAGES_KARMA := tools/alpine-packages.txt
+APK_PACKAGES := tools/alpine-packages-samsara.txt
+ROOTFS       := target/alpine-rootfs-samsara
+ROOTFS_TAR   := target/rootfs-samsara.tar
 
-BASE_ROOTFS  := target/alpine-rootfs-base
-KARMA_ROOTFS := target/alpine-rootfs-karma
+INSTALLER_FILES := $(wildcard NBD/installer/*)
+PLYMOUTH_FILES  := $(wildcard NBD/plymouth/samsara/*)
 
-target/alpine-rootfs-base/.installed: tools/bootstrap-alpine-rootfs.py tools/drm-smoke.c tools/drm-flip.c tools/shm-probe.c $(APK_PACKAGES_BASE)
+$(ROOTFS)/.installed: tools/bootstrap-alpine-rootfs.py tools/gen-rootfs.py \
+                      $(APK_PACKAGES) $(INSTALLER_FILES) $(PLYMOUTH_FILES)
 	@python3 tools/bootstrap-alpine-rootfs.py --image "$(APK_IMAGE)" \
-	    --packages $(APK_PACKAGES_BASE) --stage $(BASE_ROOTFS)
+	    --packages $(APK_PACKAGES) --stage $(ROOTFS) --version "$(VERSION)"
 
-target/alpine-rootfs-karma/.installed: tools/bootstrap-alpine-rootfs.py tools/drm-smoke.c tools/drm-flip.c tools/shm-probe.c $(APK_PACKAGES_KARMA)
-	@python3 tools/bootstrap-alpine-rootfs.py --image "$(APK_IMAGE)" \
-	    --packages $(APK_PACKAGES_KARMA) --stage $(KARMA_ROOTFS) --weston
+alpine-rootfs: $(ROOTFS)/.installed
 
-alpine-rootfs: target/alpine-rootfs-karma/.installed
+target/rootfs.tar: $(ROOTFS)/.installed $(KERNEL_ELF) tools/gen-rootfs.py
+	@python3 tools/gen-rootfs.py --alpine-root $(ROOTFS) \
+	    --output target/rootfs.tar \
+	    --manifest target/rootfs-manifest.txt \
+	    --kernel $(KERNEL_ELF) \
+	    --grub-config grub/installed-grub.cfg
 
-# Build the in-tree boot programs alongside the Alpine package root.
-user-bins:
-	cd NBD && CARGO_TARGET_DIR="$(CURDIR)/target/user" cargo build --release --target x86_64-unknown-none --examples --bins
-	@cp target/user/x86_64-unknown-none/release/consoled target/user-consoled.elf
-	@cp target/user/x86_64-unknown-none/release/inputd target/user-inputd.elf
-	@cp target/user/x86_64-unknown-none/release/examples/sh target/user-sh.elf
-
-# One tar per package set; gen-rootfs packs whichever root it is pointed at.
-target/rootfs-base.tar: user-bins $(BASE_ROOTFS)/.installed tools/gen-rootfs.py
-	@python3 tools/gen-rootfs.py --alpine-root $(BASE_ROOTFS) \
-	    --output target/rootfs-base.tar \
-	    --manifest target/rootfs-base-manifest.txt
-
-target/rootfs-karma.tar: user-bins $(KARMA_ROOTFS)/.installed tools/gen-rootfs.py
-	@python3 tools/gen-rootfs.py --alpine-root $(KARMA_ROOTFS) \
-	    --output target/rootfs-karma.tar \
-	    --manifest target/rootfs-karma-manifest.txt
-
-# The plain `make iso` image keeps its name and contents: the full set.
-target/rootfs.tar: target/rootfs-karma.tar
-	@cp target/rootfs-karma.tar target/rootfs.tar
-
-# The ext2 boot disk, for the disk-root boot path. The manifest comes from the
-# same rootfs packer, so the disk image and ramfs contain the same files.
-target/ext2.img: target/rootfs.tar
-	@sh tools/gen-ext2-testimg.sh
-
-all: iso target/ext2.img
+all: iso
 
 kernel:
 	cd kernel && CARGO_TARGET_DIR="$(CURDIR)/target" cargo build --release
@@ -118,48 +93,6 @@ iso: $(KERNEL_ELF) target/rootfs.tar
 	cp grub/grub.cfg $(ISODIR)/boot/grub/grub.cfg
 	grub-mkrescue -o $(ISO) $(ISODIR) 2>/dev/null
 	@echo "created $(ISO)"
-
-# Each named system has its own ISO directory so the two can be built from one
-# make invocation without clobbering each other.
-$(BASE_ISO): $(KERNEL_ELF) target/rootfs-base.tar
-	rm -rf $(ISODIR)-base
-	mkdir -p $(ISODIR)-base/boot/grub
-	cp $(KERNEL_ELF) $(ISODIR)-base/boot/samsara.bin
-	cp target/rootfs-base.tar $(ISODIR)-base/boot/rootfs.tar
-	cp grub/grub.cfg $(ISODIR)-base/boot/grub/grub.cfg
-	grub-mkrescue -o $@ $(ISODIR)-base 2>/dev/null
-	@echo "created $@"
-
-$(KARMA_ISO): $(KERNEL_ELF) target/rootfs-karma.tar
-	rm -rf $(ISODIR)-karma
-	mkdir -p $(ISODIR)-karma/boot/grub
-	cp $(KERNEL_ELF) $(ISODIR)-karma/boot/samsara.bin
-	cp target/rootfs-karma.tar $(ISODIR)-karma/boot/rootfs.tar
-	cp grub/grub.cfg $(ISODIR)-karma/boot/grub/grub.cfg
-	grub-mkrescue -o $@ $(ISODIR)-karma 2>/dev/null
-	@echo "created $@"
-
-# make base-system - kmscon, bash, coreutils and nano only
-# make karma-system - the full bootstrap set, Weston included
-base-system: $(BASE_ISO)
-karma-system: $(KARMA_ISO)
-
-# Bring-up image: run the libdrm/KMS and memfd/wl_shm probes at boot on the
-# kernel console, before kmscon can take DRM master, then hold the results on
-# screen.  A normal `make iso` still produces the desktop image.
-drm-test-iso:
-	rm -f $(KARMA_ROOTFS)/.installed
-	SAMSARA_DRM_TEST=1 $(MAKE) target/alpine-rootfs-karma/.installed
-	rm -f target/rootfs-karma.tar
-	$(MAKE) iso
-
-# Weston bring-up image: start the compositor on the DRM backend at boot and
-# hold its log on the serial console instead of starting kmscon.
-weston-test-iso:
-	rm -f $(KARMA_ROOTFS)/.installed
-	SAMSARA_WESTON_TEST=1 $(MAKE) target/alpine-rootfs-karma/.installed
-	rm -f target/rootfs-karma.tar
-	$(MAKE) iso
 
 run: iso
 	qemu-system-x86_64 \
@@ -186,11 +119,11 @@ debug: iso
 
 clean:
 	cargo clean 2>/dev/null || true
-	rm -rf $(BASE_ROOTFS) $(KARMA_ROOTFS) target/boot.o target/ap_boot.o \
-	      $(ISODIR) $(ISODIR)-base $(ISODIR)-karma $(ISO) $(BASE_ISO) $(KARMA_ISO)
-	rm -f target/rootfs.tar target/rootfs-base.tar target/rootfs-karma.tar \
-	      target/rootfs-manifest.txt target/rootfs-base-manifest.txt \
-	      target/rootfs-karma-manifest.txt target/ext2.img \
-	      target/user-init.elf \
-	      target/user-consoled.elf target/user-inputd.elf target/user-sh.elf \
-	      $(KERNEL_ELF)
+	rm -rf $(ROOTFS) target/boot.o target/ap_boot.o $(ISODIR)
+	rm -f $(ISO) samsara.iso samsara-base.iso samsara-karma.iso \
+	      isodir isodir-base isodir-karma \
+	      target/rootfs.tar target/rootfs-samsara.tar target/rootfs-base.tar \
+	      target/rootfs-karma.tar target/rootfs-manifest.txt \
+	      target/rootfs-base-manifest.txt target/rootfs-karma-manifest.txt \
+	      target/ext2.img target/user-consoled.elf target/user-inputd.elf \
+	      target/user-sh.elf $(KERNEL_ELF)

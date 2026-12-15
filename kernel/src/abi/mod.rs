@@ -606,12 +606,73 @@ fn user_str(ptr: u64, len: u64) -> Result<alloc::string::String, i64> {
     Ok(alloc::string::String::from(s))
 }
 
-fn task_abs_path(path: &str) -> alloc::string::String {
-    if path.starts_with('/') || path.is_empty() {
-        alloc::string::String::from(path)
-    } else {
-        alloc::format!("{}/{}", crate::task::sched::current_cwd(), path)
+/// The task's view of `path`, expressed as a global VFS path.
+///
+/// `root` and `cwd` are global paths.  A user path is resolved against the
+/// task's cwd when relative, then clamped so `..` can never climb above the
+/// task's root -- the defining property of chroot(2).
+fn join_clamped(root: &str, base: &str, path: &str) -> String {
+    use alloc::string::ToString;
+    let mut comps: Vec<&str> = Vec::new();
+    if !path.starts_with('/') {
+        // Seed with `base` relative to `root`; a descriptor opened before a
+        // chroot is outside the new root, so it contributes nothing.
+        let rel = if root == "/" {
+            Some(base)
+        } else if base == root {
+            Some("")
+        } else {
+            base.strip_prefix(root)
+                .and_then(|rest| rest.strip_prefix('/'))
+        };
+        for comp in rel.unwrap_or("").split('/') {
+            match comp {
+                "" | "." | ".." => {}
+                c => comps.push(c),
+            }
+        }
     }
+    for comp in path.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                comps.pop();
+            }
+            c => comps.push(c),
+        }
+    }
+    let mut out = String::from(root.trim_end_matches('/'));
+    for comp in comps {
+        out.push('/');
+        out.push_str(comp);
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    out
+}
+
+/// Render a global path the way the task sees it through its root.
+pub(super) fn visible_path(root: &str, path: &str) -> alloc::string::String {
+    if root == "/" {
+        return alloc::string::String::from(path);
+    }
+    if path == root {
+        return alloc::string::String::from("/");
+    }
+    match path.strip_prefix(root) {
+        Some(rest) if rest.starts_with('/') => alloc::string::String::from(rest),
+        _ => alloc::string::String::from("/"),
+    }
+}
+
+fn task_abs_path(path: &str) -> alloc::string::String {
+    let root = crate::task::sched::current_root();
+    if path.is_empty() {
+        return root;
+    }
+    let cwd = crate::task::sched::current_cwd();
+    join_clamped(&root, &cwd, path)
 }
 
 /// Turn a `*at` syscall's `(dirfd, path)` pair into an absolute path. A path
@@ -619,12 +680,14 @@ fn task_abs_path(path: &str) -> alloc::string::String {
 /// descriptor was opened through, preserving mount crossings.
 pub(super) fn dirfd_abs_path(task: usize, dirfd: u64, path: &str) -> Result<String, i64> {
     const AT_FDCWD: i64 = -100;
-    if path.starts_with('/') {
-        return Ok(String::from(path));
-    }
+    let root = crate::task::sched::task_root(task);
     let fd = dirfd as i64;
     if fd == AT_FDCWD {
-        return Ok(task_abs_path(path));
+        if path.is_empty() {
+            return Ok(root);
+        }
+        let cwd = crate::task::sched::task_cwd(task);
+        return Ok(join_clamped(&root, &cwd, path));
     }
     if fd < 0 {
         return Err(errno::EBADF);
@@ -633,11 +696,7 @@ pub(super) fn dirfd_abs_path(task: usize, dirfd: u64, path: &str) -> Result<Stri
     if path.is_empty() {
         return Ok(base);
     }
-    if base == "/" {
-        Ok(alloc::format!("/{}", path))
-    } else {
-        Ok(alloc::format!("{}/{}", base, path))
-    }
+    Ok(join_clamped(&root, &base, path))
 }
 
 unsafe fn read_user_strz(ptr: u64) -> Option<alloc::string::String> {
@@ -1268,6 +1327,10 @@ fn ioctl_arg_len(cmd: u32) -> Option<usize> {
         FBIOGET_FBTAKER => Some(8),
         // nic probe, `_IO('N','i')` (see vfs::nic): eight bytes.
         NIC_GET_INFO => Some(8),
+        // block-device queries used by mkfs, GRUB and blockdev(8).
+        0x8008_1272 | 0x1260 => Some(8), // BLKGETSIZE64 / BLKGETSIZE
+        0x1268 | 0x8008_1270 => Some(4), // BLKSSZGET / BLKBSZGET
+        0x1261 | 0x125f => Some(0),      // BLKFLSBUF / BLKRRPART
         // drm, type 'd': the command carries its own size (see abi::drm),
         // read back out and bounded like every other copy length.
         _ if cmd >> IOC_TYPE_SHIFT & IOC_TYPE_MASK == DRM_IOCTL_TYPE => Some(
@@ -1680,7 +1743,12 @@ struct AbiStatEx {
 }
 
 fn st_mode(node: &dyn crate::vfs::Vnode) -> u32 {
-    node.mode() | node.kind().s_ifmt()
+    let kind = if node.is_block() {
+        0o060000
+    } else {
+        node.kind().s_ifmt()
+    };
+    node.mode() | kind
 }
 
 impl AbiStatEx {
@@ -3344,8 +3412,47 @@ fn sys_chdir(path: u64, path_len: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -
     0
 }
 
-fn sys_getcwd(buf: u64, cap: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+/// chroot(2): make `path` the task's filesystem root.  The cwd is pulled
+/// inside the new root when it would otherwise be outside, matching Linux's
+/// clamped view rather than leaving a dangling path.
+fn sys_chroot(path: u64, path_len: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    let task = match current_task() {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let path = match user_str(path, path_len) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let cred = crate::cred::get(task);
+    if !cred.is_privileged() {
+        return errno::EPERM;
+    }
+    let abs = task_abs_path(&path);
+    let node = match crate::vfs::resolve_checked(&abs, &cred) {
+        Ok(n) => n,
+        Err(e) => return e.into(),
+    };
+    if node.kind() != crate::vfs::NodeKind::Dir {
+        return errno::ENOTDIR;
+    }
+    let root = crate::vfs::normalize_abs(&abs);
+    crate::task::sched::set_current_root(root.clone());
     let cwd = crate::task::sched::current_cwd();
+    let inside = root == "/"
+        || cwd == root
+        || cwd.strip_prefix(&root).map(|rest| rest.starts_with('/')).unwrap_or(false);
+    if !inside {
+        crate::task::sched::set_current_cwd(root);
+    }
+    0
+}
+
+fn sys_getcwd(buf: u64, cap: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    let cwd = visible_path(
+        &crate::task::sched::current_root(),
+        &crate::task::sched::current_cwd(),
+    );
     if buf == 0 || cap == 0 {
         return cwd.len() as i64;
     }

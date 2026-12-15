@@ -4,192 +4,131 @@
 
 # Samsara
 
-A small, fast, POSIX-compliant kernel with a userspace to match.
-
 </div>
 
-Samsara is a 64-bit POSIX-compliant kernel. It is monolithic, but it keeps
-the isolation and IPC boundaries you would find in a microkernel. What lives in
-this tree is the kernel plus a small Linux-shaped distro around it.
+Samsara is an independent 64-bit operating system for x86-64 computers.
+Most of the kernel is written in Rust, with assembly used where the machine
+and boot process require it. Samsara is not Linux, and it does not use Linux
+kernel source code. It implements a Linux-compatible ABI and userspace
+conventions so musl, Alpine programs, and compatible native software can run.
 
-- **Samsara** is the kernel.
-- **Nutcracker (NBD)** is the in-tree userspace, in Rust under `NBD/`.
+The goal is a practical desktop and server system, while Samsara also remains
+an experiment in kernel and operating-system design. It already includes a
+real process model, storage and filesystem support, networking, graphics,
+audio, virtual terminals, and an Alpine-based installer and userspace.
 
-The boot image contains the kernel, the first-party boot programs and an Alpine
-package root put together with Alpine's own APK. The build uses Podman and needs
-network access to fetch the upstream packages.
+Driver support is a major area of ongoing work. Samsara maintainers are also
+building the **Open Samsara Independent Driver Interface**, or **OSIDI**. It is
+a separate, companion project for bringing a wider range of hardware drivers to
+Samsara. Its role is to provide the boundary between existing driver code and
+the Samsara kernel, so useful drivers can be ported instead of written from
+scratch for every device. That includes future work around Linux-derived GPU
+and wireless drivers such as AMDGPU, i915, Xe, and iwlwifi. A compatible ABI
+does not mean Linux drivers can run unchanged: OSIDI is the adaptation and
+porting layer that makes that work possible.
 
-`make` builds everything. `make kernel` builds only the kernel; `make iso`
-produces a bootable GRUB image.
+## The system
 
----
+Samsara uses a monolithic kernel: processes, memory, scheduling, devices,
+filesystems, sockets, and IPC are all part of the kernel. It provides virtual
+memory, SMP support, ELF loading, signals, pipes, Unix and IPv4 sockets,
+virtual filesystems, pseudo-terminals, and virtual terminals. It boots through
+GRUB and can run from an initial ramfs or from ext2 storage.
 
-## Tested on real hardware
+### Storage
 
-Samsara is not a virtual machine project. NBD gets run on several physical
-machines, not just emulators, and that is where the interesting bugs show up:
-firmware that does odd things, timing that differs, drivers with quirks an
-emulator never reproduces.
+Storage is one of Samsara's mature areas. The system supports NVMe and
+AHCI/SATA controllers, ATA commands, block devices, and Ext2 read/write access.
+The live installer starts from a ramfs, then can install the system to an ext2
+root on NVMe or SATA storage.
 
-Hardware is a wide field though, and a machine we have never seen will find
-things we did not. If Samsara misbehaves on yours, an issue with the hardware
-details is a real contribution.
+### Networking
 
----
+Samsara has a working in-kernel IPv4 stack with ARP, DHCP, UDP, and TCP.
+Through the socket interfaces, applications can use networking without relying
+on a separate userspace implementation. The networking stack has been tested
+with TCP and UDP workloads under QEMU and on physical hardware, and is suitable
+for everyday use in the environments where Samsara has device support.
 
-## Roadmap
+Native PCI networking includes virtio-net and Intel E1000 devices. More NIC
+and wireless coverage is intended to arrive through OSIDI and driver ports,
+including iwlwifi.
 
-- [x] USB drivers
-- [x] NVMe and Ext2 drivers
-- [x] A proper DRM driver
-- [x] Audio drivers (AC'97 and Intel HDA)
-- [ ] AMDGPU port
-- [ ] I915 port
-- [ ] iwlwifi port
-- [ ] Xe port
+### Graphics and desktop
 
-More will follow as time allows. Samsara is worked on whenever Harsh can find
-the time, which is not often.
+Samsara provides a framebuffer console and DRM/KMS device support at
+`/dev/dri/card0`. It has GEM objects, connectors, encoders, planes, CRTCs,
+atomic properties, property blobs, and page-flip events.
 
----
-
-## Base userspace
-
-The first-party boot programs are built from the in-tree `NBD/` Cargo
-workspace. The build also installs APK (both the dynamic and static tools),
-musl, OpenRC, kmscon, GNU coreutils, Bash, nano and their Alpine dependencies.
-The package files and the APK database are copied into the boot image as they
-come; nothing in the root is rebuilt locally. The bootstrap also stages an
-OpenRC inittab, a default KMS console service and a couple of shell profiles.
-
-Which packages go in is a text file. There are two of them:
-
-- `tools/alpine-packages-base.txt`, the small set: OpenRC, Bash, kmscon,
-  coreutils, nano and what they need.
-- `tools/alpine-packages.txt`, the full set Samsara bootstraps today,
-  Weston included.
-
-Alpine packages are built for Linux, so Samsara implements the Linux x86-64
-syscall ABI well enough to run them: dynamic ELF loading through `PT_INTERP`,
-musl, and the syscalls those binaries expect. `/sbin/init` hands off to
-`openrc-init`, OpenRC starts the default runlevel, and `kmscon` comes up as the
-login console. The in-tree shell is still the fallback if the Alpine root is
-missing.
-
-The base image aims at a VT-style console rather than a framebuffer-only
-terminal. The kernel provides the real Linux virtual terminals (`/dev/tty0`,
-`/dev/tty1` through `/dev/tty63`) with the `VT_*`/`KD*` ioctls and keyboard
-modes, and evdev input reaches the console the same way it does on Linux.
-
----
-
-## Graphics and the desktop
-
-The DRM driver exposes `/dev/dri/card0` as a modesetting KMS device with a GEM
-pool and atomic modesetting: universal planes, CRTC/connector/plane properties,
-property blobs and page-flip events. That is what a modern compositor wants to
-see. Legacy `drmModeSetCrtc` alone is not enough for Weston 16.
-
-**Weston runs on the DRM backend** (`--backend=drm --renderer=pixman`), started
-through `seatd`/libseat, with no D-Bus and no logind. Wayland clients share
-buffers through `memfd` and `wl_shm`, both implemented in the kernel.
-`weston-terminal` and the processes it starts run on top of that.
+Kmscon supplies the virtual-terminal and login console. Weston and Wayland
+shared-memory support are also present. Desktop software can be installed from
+Alpine repositories rather than being baked into the live ISO.
 
 <img src="screenshots/screenshot4.png" width="600" height="500" alt="Samsara Weston">
 
----
+### Audio and input
 
-## Networking
+The system includes PS/2 keyboard and mouse support, virtual input queues,
+AC'97, and Intel HDA audio. The kernel exposes those devices to the userspace
+through Linux-style interfaces.
 
-`drivers/tcpd` is a non-blocking IPv4 stack with ARP, UDP, TCP and DHCP. The
-kernel wraps it as `AF_INET` sockets (`kernel/src/inet.rs`), parking tasks on
-the stack's readiness the same way the Unix-socket layer does. `AF_NETLINK`
-supports `NETLINK_KOBJECT_UEVENT` monitors so libudev can start, and the device
-core builds the `/sys` tree udev reads.
+### Userspace
 
----
+The live ISO is an Alpine-based installer medium containing musl, OpenRC,
+APK, Bash, coreutils, kmscon, Plymouth, dialog, ncurses, e2fsprogs, GRUB, and
+the Samsara installer. OpenRC manages the boot runlevels and kmscon provides
+the interactive console.
 
-## Building and running
+The live session starts the installer. After installation, the user can start
+Bash or install and launch a desktop environment.
 
-> WARNING !
-> Samsara is still under heavy development. It's considered still unstable and has a lot of issues to be fixed. Don't try to daily drive it. At least not yet :P.
+## Building
 
-Two main commands to build which you will need:
+A Linux host is used for development. The build needs rustup and a nightly
+Rust toolchain, Cargo, NASM, Make, Python 3, Podman, GRUB tools, and QEMU.
 
-"make karma-system" which builds an entire consumer ready distro 
-"make base-system" fetches the absolute bare required packages for a distro experience
+```
+rustup toolchain install nightly
+make
+```
 
----
+`make` builds the bootable ISO. The build uses Podman to install Alpine packages
+into a disposable root, then packs that root and the kernel into an ISO.
 
-## FAQ
+Common targets:
 
-**Is this Linux?**
+- `make kernel` builds the kernel only
+- `make iso` builds `samsara-<version>.iso`
+- `make alpine-rootfs` stages the Alpine package root
+- `make run` builds and starts the ISO in QEMU
+- `make debug` starts QEMU with GDB listening on port 1234
+- `make clean` removes build artifacts
 
-No. Samsara is an independent kernel. It implements a Linux-compatible syscall
-and binary layer so Linux software can run on it, but it shares no code or
-history with Linux.
+QEMU memory, CPU count, and acceleration can be changed with arguments:
 
-**What does "microkernel-inspired monolithic" mean?**
+```
+make run SMP=4 MEM=2048 ACCEL=kvm
+```
 
-Samsara has the isolation and IPC boundaries you would expect from a
-microkernel, but critical drivers still run in ring 0. That keeps it
-technically monolithic.
+## Hardware and testing
 
-**What makes it special?**
+Samsara has been tested in QEMU and on physical machines. SATA and NVMe storage,
+e1000 and virtio networking, graphics, and audio support still depend on the
+exact machine and firmware. Real hardware reports differ enough that support
+should not be assumed for every model or chipset.
 
-Lots of kernels aim for POSIX compliance; Samsara is one of them. What it also
-goes after is speed, reliability and getting the most out of small machines. It
-puts the software first and the hardware second. Underneath it all this is a
-learning and research project that wants to deliver a modern OS experience.
-
-**What is in the boot image?**
-
-The kernel and the first-party boot programs, plus the configured Alpine
-package root. Those packages are installed by APK inside a throwaway
-`alpine:edge` container.
-
-**When did it start?**
-
-The first closed-source version of Samsara was a college project in 2023.
-Open-source development started on 2025/4/12.
-
----
+Samsara is actively developed rather than finished. It is useful for kernel
+work, testing applications, and expanding hardware support. When testing on a
+real machine, use removable or expendable storage and keep backups.
 
 ## Contributing
 
-Thanks for thinking about contributing. Please read the
-[Code of Conduct](CODE_OF_CONDUCT.md) first. It covers every space around
-Samsara and its authors, it is short, and reading it saves everyone an
-accidental violation.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) and
+[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) before submitting a merge request.
+Small, focused patches are easier to review. Explain hardware assumptions and
+test both normal paths and failures.
 
-Samsara values good comments and documentation above almost everything else.
-This started as a learning project and still exists to teach, both its authors
-and newcomers. Expect thick comments through the codebase, and match that
-style and tone in your own code and patches.
+Samsara began as a closed-source college project in 2023. Open-source
+development started in April 2025.
 
-The full policy is in [CONTRIBUTING](CONTRIBUTING.md).
-
----
-
-## Maintainers
-
-Three people founded Samsara and put real work into getting it into shape.
-
-- **Harsh Nikarsa**: author and founder, current copyright holder
-- **Michael Flick**: co-maintainer and co-founder, one of the deciding voices
-  behind each feature, port and update
-- **David Dull**: core contributor, who helped a great deal in the early
-  versions
-
-<div align="center">
-
-[![Made by Human](https://madebyhuman.iamjarl.com/badges/made-black.svg)](https://madebyhuman.iamjarl.com)
-
-</div>
-
----
-
-## License
-
-GPL-3.0-or-later. Third-party code in this tree stays under its own respective
-open-source license.
+GPL-3.0-or-later. Third-party code remains under its own license.

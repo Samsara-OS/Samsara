@@ -4,6 +4,7 @@
 """Install Alpine packages into the build root using Alpine's own APK."""
 
 import argparse
+import colorsys
 import os
 import posixpath
 import re
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 import uuid
 from pathlib import Path, PurePosixPath
 
@@ -78,7 +80,7 @@ def extract_rootfs(stream):
                 die(f"unsupported Alpine archive member type: {member.name!r}")
 
 
-def configure_openrc(weston=False):
+def configure_openrc():
     initd = STAGE / "etc" / "init.d"
     if not (initd / "kmsconvt").is_file():
         die("the Alpine package set did not install the kmscon OpenRC service")
@@ -88,21 +90,8 @@ def configure_openrc(weston=False):
     if not (STAGE / "bin" / "bash").is_file():
         die("the Alpine package set did not install bash")
 
-    # Weston's desktop shell loads its cursor from the Xcursor theme named
-    # "default"; the installed cursor package provides the real theme and
-    # the alias keeps --no-config weston finding it.
-    icons = STAGE / "usr" / "share" / "icons"
-    icons.mkdir(parents=True, exist_ok=True)
-    default_theme = icons / "default"
-    if default_theme.exists() or default_theme.is_symlink():
-        default_theme.unlink()
-    default_theme.symlink_to("capitaine-cursors-dark")
-
-    # D-Bus refuses to start a bus without a machine id, and Thunar's
-    # Xfconf/dconf initialisation aborts when it cannot reach a session bus.
-    # `apk --no-scripts` means OpenRC never ran Alpine's machine-id service,
-    # so seed the same 32-hex-character id here and give libdbus the legacy
-    # /var/lib/dbus path as an alias.
+    # D-Bus refuses to start a bus without a machine id, and programs that
+    # look at /var/lib/dbus expect the legacy path as well.
     machine_id = STAGE / "etc" / "machine-id"
     if not machine_id.is_file() or machine_id.stat().st_size == 0:
         machine_id.write_text(uuid.uuid4().hex + "\n", encoding="utf-8")
@@ -113,14 +102,6 @@ def configure_openrc(weston=False):
     if dbus_machine_id.exists() or dbus_machine_id.is_symlink():
         dbus_machine_id.unlink()
     dbus_machine_id.symlink_to("/etc/machine-id")
-
-    # seatd's package creates this group from its install script; apk is run
-    # with --no-scripts here, so create the same system group explicitly.
-    group_file = STAGE / "etc" / "group"
-    groups = group_file.read_text(encoding="utf-8").splitlines()
-    if not any(line.startswith("seat:") for line in groups):
-        groups.append("seat:x:101:")
-        group_file.write_text("\n".join(groups) + "\n", encoding="utf-8")
 
     inittab = STAGE / "etc" / "inittab"
     inittab.write_text(
@@ -133,7 +114,7 @@ def configure_openrc(weston=False):
     inittab.chmod(0o644)
 
     # openrc-init execs inittab commands directly, so a shell redirection in
-    # inittab would just become an argument. Put the redirection in a wrapper:
+    # inittab would just become an argument.  Put the redirection in a wrapper:
     # boot-stage output then reaches the serial-backed kernel console.
     openrc = STAGE / "sbin" / "openrc"
     openrc_bin = STAGE / "sbin" / "openrc.bin"
@@ -151,6 +132,41 @@ def configure_openrc(weston=False):
         init_link.unlink()
     init_link.symlink_to("openrc-init")
 
+    # The live medium is a signpost, not a destination.  The session starts
+    # the installer; an installed system removes this marker and gets a shell
+    # (or a desktop, if one was selected in the installer).
+    live_marker = STAGE / "etc" / "samsara-live"
+    live_marker.write_text(
+        "This is the Samsara installer medium.\n", encoding="utf-8")
+    live_marker.chmod(0o644)
+
+    session = STAGE / "usr" / "bin" / "samsara-session"
+    session.write_text(
+        "#!/bin/sh\n"
+        "# kmscon sizes the pty after it has brought up the display; wait for a\n"
+        "# usable geometry so dialog cannot fail before the terminal exists.\n"
+        "i=0\n"
+        "while [ \"$i\" -lt 30 ]; do\n"
+        "    size=\"$(stty size 2>/dev/null || true)\"\n"
+        "    rows=\"${size%% *}\"\n"
+        "    if [ -n \"$rows\" ] && [ \"$rows\" -ge 20 ]; then\n"
+        "        break\n"
+        "    fi\n"
+        "    i=$((i + 1))\n"
+        "    sleep 0.1\n"
+        "done\n"
+        "\n"
+        "# The medium lands on a shell, not in the installer: the message tells\n"
+        "# the user what the image is and how to start the installer themselves.\n"
+        "if [ -f /etc/samsara-live ]; then\n"
+        "    [ -r /etc/motd ] && cat /etc/motd\n"
+        "fi\n"
+        "\n"
+        "exec /bin/bash --login\n",
+        encoding="utf-8",
+    )
+    session.chmod(0o755)
+
     console_service = initd / "samsara-console"
     console_service.write_text(
         "#!/sbin/openrc-run\n"
@@ -158,344 +174,176 @@ def configure_openrc(weston=False):
         "command=/usr/bin/kmscon\n"
         # kmscon activates the VT so its DRM output is what the display
         # shows; --no-switchvt would leave the kernel console visible.
-        # --no-libseat: kmscon 10.0.0 has an upstream-fixed bug where
-        # libseat reads the seatd enable_seat event into its buffer during
+        # --no-libseat: kmscon 10.0.0 has an upstream-fixed bug where libseat
+        # reads the seatd enable_seat event into its buffer during
         # libseat_open_seat(), so the libseat fd never becomes readable and
         # enable_seat never fires; the seat never wakes and DRM is never
         # initialised.  The real-VT backend takes DRM master directly and
         # reaches the modeset deterministically.
-        # --login -- /bin/bash --login: run a root shell directly instead of
-        # /bin/login, which this image does not contain.
+        # Alpine's ncurses ships no kmscon terminfo entry, and kmscon's
+        # default $TERM is literally "kmscon": clear(1) and every other
+        # terminfo consumer fail until the shell is told what to look up.
+        # The emulation is xterm compatible, so name that entry instead.
         "command_args=\"--vt=1 --no-hwaccel --no-libseat "
-        "--login -- /bin/bash --login\"\n"
+        "--term xterm-256color --login -- /usr/bin/samsara-session\"\n"
         "command_background=true\n"
         "output_log=/dev/console\n"
         "error_log=/dev/console\n"
         "pidfile=/run/samsara-console.pid\n"
         "\n"
-        "depend() {\n"
-        "    after local\n"
-        "}\n",
+        "start_pre() {\n"
+        # Wait for the splash daemon to release the VT before kmscon takes it;
+        # starting on top of a still-running plymouthd leaves an empty console.
+        # Keep the wait short and bounded: this runs on the critical path to
+        # the shell, and a daemon that ignores quit is killed below anyway.
+        "    /usr/bin/plymouth quit 2>/dev/null || true\n"
+        "    i=0\n"
+        "    while /usr/bin/plymouth --ping 2>/dev/null && [ \"$i\" -lt 10 ]; do\n"
+        "        i=$((i + 1))\n"
+        "        sleep 0.1\n"
+        "    done\n"
+        "    if /usr/bin/plymouth --ping 2>/dev/null; then\n"
+        "        pid=$(cat /run/plymouth/pid 2>/dev/null || true)\n"
+        "        [ -n \"$pid\" ] && kill \"$pid\" 2>/dev/null || true\n"
+        "        sleep 0.2\n"
+        "    fi\n"
+        "}\n"
+        "\n"
+        # No depend() here on purpose.  The splash is a sysinit service and
+        # this console is a default service, so runlevel ordering already
+        # guarantees Plymouth has started first.  Declaring 'after
+        # samsara-plymouth' makes OpenRC treat the one-shot splash script as
+        # a live dependency and restart it every time it looks at the console;
+        # because the script exits after showing the splash, that dependency
+        # never settles and the boot hangs in a restart loop before kmscon.
+        ,
         encoding="utf-8",
     )
     console_service.chmod(0o755)
 
-    runlevel = STAGE / "etc" / "runlevels" / "default"
-    runlevel.mkdir(parents=True, exist_ok=True)
-    service = runlevel / "samsara-console"
-    if service.exists() or service.is_symlink():
-        service.unlink()
-    # a probe link from an earlier test build must not survive a normal build
-    stale_test_link = runlevel / "drmtest"
-    if stale_test_link.exists() or stale_test_link.is_symlink():
-        stale_test_link.unlink()
+    for stale in (initd / "drmtest", initd / "westontest",
+                  initd / "samsara-weston", initd / "samsara-plymouth",
+                  STAGE / "usr" / "bin" / "samsara-drm-test",
+                  STAGE / "usr" / "bin" / "samsara-weston-test",
+                  STAGE / "usr" / "bin" / "samsara-weston"):
+        if stale.exists() or stale.is_symlink():
+            stale.unlink()
 
-    # SAMSARA_DRM_TEST=1 builds a bring-up image instead of a desktop image:
-    # the DRM and shared-memory probes run at boot, before anything can hold
-    # DRM master, and the kernel console is left showing their output.  The
-    # console service is deliberately not started: kmscon would take master
-    # and paint over the results.  Ordinary boots keep the console and never
-    # run the probes.
-    if os.environ.get("SAMSARA_DRM_TEST") == "1":
-        probe = STAGE / "usr" / "bin" / "samsara-drm-test"
-        probe.write_text(
-            "#!/bin/sh\n"
-            "exec >/dev/console 2>&1\n"
-            "echo\n"
-            "echo '=============================================='\n"
-            "echo ' Samsara bring-up: libdrm/KMS + memfd/wl_shm'\n"
-            "echo '=============================================='\n"
-            "echo\n"
-            "echo '--- drm-smoke: allocation and capability ioctls ---'\n"
-            "/usr/bin/drm-smoke\n"
-            "smoke=$?\n"
-            "echo\n"
-            "echo '--- drm-smoke --modeset: SetCrtc on the connector ---'\n"
-            "/usr/bin/drm-smoke --modeset\n"
-            "modeset=$?\n"
-            "echo\n"
-            "echo '--- drm-flip: two dumb buffers and page flips (5 rounds) ---'\n"
-            "flip=0\n"
-            "round=1\n"
-            "while [ \"$round\" -le 5 ]; do\n"
-            "    echo \"round $round\"\n"
-            "    /usr/bin/drm-flip --count 30 || flip=$?\n"
-            "    round=$((round + 1))\n"
-            "done\n"
-            "echo\n"
-            "echo '--- shm-probe: memfd_create + ftruncate + MAP_SHARED ---'\n"
-            "/usr/bin/shm-probe\n"
-            "shm=$?\n"
-            "echo\n"
-            "echo '=============================================='\n"
-            "echo \" phase 1 results: smoke=$smoke modeset=$modeset flip=$flip\"\n"
-            "echo \" phase 2 results: shm=$shm\"\n"
-            "if [ \"$smoke\" = 0 ] && [ \"$modeset\" = 0 ] && [ \"$flip\" = 0 ]; then\n"
-            "    echo ' DRM PHASE 1: PASS'\n"
-            "else\n"
-            "    echo ' DRM PHASE 1: FAIL'\n"
-            "fi\n"
-            "if [ \"$shm\" = 0 ]; then\n"
-            "    echo ' SHM PHASE 2: PASS'\n"
-            "else\n"
-            "    echo ' SHM PHASE 2: FAIL'\n"
-            "fi\n"
-            "echo '=============================================='\n"
-            "# Hold the console on the results so they can be read from the\n"
-            "# framebuffer; serial already has a copy.\n"
-            "while :; do sleep 3600; done\n",
-            encoding="utf-8",
-        )
-        probe.chmod(0o755)
+    # Plymouth daemonizes itself; the wrapper below starts it in the
+    # background and waits until its abstract socket answers.  The service
+    # must not set output_log/error_log without command_background: OpenRC
+    # passes --output to start-stop-daemon, which then refuses to start.
+    splash_start = STAGE / "usr" / "bin" / "samsara-splash-start"
+    splash_start.write_text(
+        "#!/bin/sh\n"
+        "mkdir -p /run/plymouth 2>/dev/null\n"
+        "log=/run/plymouth/plymouth.log\n"
+        ": > \"$log\"\n"
+        "/usr/sbin/plymouthd --mode=boot --graphical-boot --no-daemon "
+        "--debug --debug-file=\"$log\" --pid-file=/run/plymouth/pid "
+        ">>\"$log\" 2>&1 &\n"
+        # plymouthd loads the theme and opens its socket asynchronously; on
+        # this kernel the first frame can take most of ten seconds.  Wait
+        # long enough that the sysinit attempt itself shows the splash
+        # instead of relying on a later runlevel to retry it.
+        "i=0\n"
+        "while ! /usr/bin/plymouth --ping 2>/dev/null && [ \"$i\" -lt 300 ]; do\n"
+        "    i=$((i + 1))\n"
+        "    sleep 0.1\n"
+        "done\n"
+        "if /usr/bin/plymouth --ping 2>/dev/null; then\n"
+        "    /usr/bin/plymouth show-splash 2>/dev/null || true\n"
+        "else\n"
+        "    echo \"samsara-splash: plymouthd did not answer; log follows\" >/dev/console\n"
+        "    cat \"$log\" >/dev/console 2>&1 || true\n"
+        "    exit 1\n"
+        "fi\n",
+        encoding="utf-8",
+    )
+    splash_start.chmod(0o755)
 
-        test_service = initd / "drmtest"
-        test_service.write_text(
-            "#!/sbin/openrc-run\n"
-            "description=\"Samsara DRM + shared-memory bring-up probe\"\n"
-            "command=/usr/bin/samsara-drm-test\n"
-            "\n"
-            "depend() {\n"
-            "    after local\n"
-            "    before samsara-console\n"
-            "}\n",
-            encoding="utf-8",
-        )
-        test_service.chmod(0o755)
-        test_link = runlevel / "drmtest"
-        if test_link.exists() or test_link.is_symlink():
-            test_link.unlink()
-        test_link.symlink_to("../../init.d/drmtest")
-        for stale in (runlevel / "westontest", runlevel / "seatd",
-                       runlevel / "samsara-weston",
-                       STAGE / "usr" / "bin" / "samsara-weston",
-                       initd / "samsara-weston"):
-            if stale.exists() or stale.is_symlink():
-                stale.unlink()
-    elif os.environ.get("SAMSARA_WESTON_TEST") == "1":
-        # Weston bring-up: start the compositor on the DRM backend with the
-        # software renderer, print its log to the serial console, and hold so
-        # the result can be inspected.  kmscon is not started because it
-        # would take DRM master first.
-        probe = STAGE / "usr" / "bin" / "samsara-weston-test"
-        probe.write_text(
-            "#!/bin/sh\n"
-            "exec >/dev/console 2>&1\n"
-            "echo\n"
-            "echo '=============================================='\n"
-            "echo ' Samsara bring-up: Weston on DRM/KMS'\n"
-            "echo '=============================================='\n"
-            # coreutils' `mkdir -p` drives gnulib's savewd machinery, which
-            # needs fchdir(2); the kernel does not implement it yet.  Create
-            # each level with a plain mkdir, which OpenRC's checkpath already
-            # proved works on the /run tmpfs.
-            "mkdir /run/user 2>/dev/null\n"
-            "mkdir /run/user/0 2>/dev/null\n"
-            "mkdir /root/.config 2>/dev/null\n"
-            "mkdir /root/.cache 2>/dev/null\n"
-            "chmod 700 /run/user/0\n"
-            "export XDG_RUNTIME_DIR=/run/user/0\n"
-            "export HOME=/root\n"
-            "export XDG_CONFIG_HOME=/root/.config\n"
-            "export XDG_CACHE_HOME=/root/.cache\n"
-            "export PATH=/usr/bin:/bin:/usr/sbin:/sbin\n"
-            # weston-terminal starts busybox ash; an interactive ash gets its
-            # aliases from $ENV.  Export it here so the compositor and every
-            # terminal it launches inherit it.
-            "export ENV=/etc/profile.d/samsara-color.sh\n"
-            # This image runs no udevd, so libudev has no property database and
-            # libinput refuses every device without ID_INPUT.  Seed the two
-            # evdev nodes' entries; the kernel side (sysfs + evdev ioctls)
-            # then supplies everything else libinput needs.
-            "mkdir /run/udev 2>/dev/null\n"
-            "mkdir /run/udev/data 2>/dev/null\n"
-            "printf 'I:1\\nE:ID_INPUT=1\\nE:ID_INPUT_MOUSE=1\\nE:ID_INPUT_KEY=1\\n' > /run/udev/data/c13:64\n"
-            "printf 'I:1\\nE:ID_INPUT=1\\nE:ID_INPUT_KEYBOARD=1\\nE:ID_INPUT_KEY=1\\n' > /run/udev/data/c13:65\n"
-            "echo '--- drm nodes ---'\n"
-            "ls -l /dev/dri 2>&1\n"
-            "echo '--- input nodes ---'\n"
-            "ls -l /dev/input 2>&1\n"
-            "echo '--- starting weston ---'\n"
-            "weston --backend=drm --renderer=pixman --continue-without-input \\\n"
-            "    --no-config --socket=wayland-0 --log=/tmp/weston.log &\n"
-            "wpid=$!\n"
-            "echo \"weston pid=$wpid\"\n"
-            "sleep 12\n"
-            "if kill -0 \"$wpid\" 2>/dev/null; then\n"
-            "    echo 'WESTON: still running after 12s'\n"
-            "    wstate=running\n"
-            "else\n"
-            "    wait \"$wpid\"\n"
-            "    echo \"WESTON: exited rc=$?\"\n"
-            "    wstate=exited\n"
-            "fi\n"
-            "echo '--- launching weston-terminal ---'\n"
-            "weston-terminal >/tmp/weston-terminal.log 2>&1 &\n"
-            "tpid=$!\n"
-            "sleep 2\n"
-            "if kill -0 \"$tpid\" 2>/dev/null; then\n"
-            "    echo \"WESTON-TERMINAL: running (pid $tpid)\"\n"
-            "else\n"
-            "    wait \"$tpid\"\n"
-            "    echo \"WESTON-TERMINAL: exited rc=$?\"\n"
-            "    cat /tmp/weston-terminal.log 2>&1\n"
-            "fi\n"
-            "echo '--- runtime dir ---'\n"
-            "ls -l /run/user/0 2>&1\n"
-            "echo '--- weston log ---'\n"
-            "cat /tmp/weston.log 2>&1\n"
-            "if [ \"$wstate\" = running ] && [ -S /run/user/0/wayland-0 ]; then\n"
-            "    echo ' WESTON PHASE 3: PASS'\n"
-            "else\n"
-            "    echo ' WESTON PHASE 3: FAIL'\n"
-            "fi\n"
-            "echo '=============================================='\n"
-            "while :; do sleep 3600; done\n",
-            encoding="utf-8",
-        )
-        probe.chmod(0o755)
+    splash_service = initd / "samsara-plymouth"
+    splash_service.write_text(
+        "#!/sbin/openrc-run\n"
+        "description=\"Samsara Plymouth boot splash\"\n"
+        # Supervise plymouthd itself.  The old one-shot wrapper backgrounded
+        # the daemon and exited, so OpenRC had nothing to track, decided the
+        # service had crashed, and restarted it in every later runlevel.  A
+        # real pidfile makes started/stopped truthful and stops the repeats.
+        "command=/usr/sbin/plymouthd\n"
+        "command_args=\"--mode=boot --graphical-boot --no-daemon "
+        "--pid-file=/run/plymouth/pid --debug "
+        "--debug-file=/run/plymouth/plymouth.log\"\n"
+        "command_background=true\n"
+        "pidfile=/run/plymouth/pid\n"
+        "output_log=/run/plymouth/plymouth.log\n"
+        "error_log=/run/plymouth/plymouth.log\n"
+        "\n"
+        "start_pre() {\n"
+        "    mkdir -p /run/plymouth\n"
+        "    rm -f /run/plymouth/pid\n"
+        "}\n"
+        "\n"
+        "stop() {\n"
+        "    /usr/bin/plymouth quit 2>/dev/null || true\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    splash_service.chmod(0o755)
 
-        test_service = initd / "westontest"
-        test_service.write_text(
-            "#!/sbin/openrc-run\n"
-            "description=\"Samsara Weston bring-up probe\"\n"
-            "command=/usr/bin/samsara-weston-test\n"
-            "\n"
-            "depend() {\n"
-            "    need seatd\n"
-            "    after local seatd\n"
-            "    before samsara-console\n"
-            "}\n",
-            encoding="utf-8",
-        )
-        test_service.chmod(0o755)
-        test_link = runlevel / "westontest"
-        if test_link.exists() or test_link.is_symlink():
-            test_link.unlink()
-        test_link.symlink_to("../../init.d/westontest")
-        # Weston's DRM backend opens the device through libseat, so the seat
-        # manager has to be up before the compositor starts.
-        seatd_link = runlevel / "seatd"
-        if seatd_link.exists() or seatd_link.is_symlink():
-            seatd_link.unlink()
-        seatd_link.symlink_to("../../init.d/seatd")
-        for stale in (STAGE / "usr" / "bin" / "samsara-drm-test", initd / "drmtest",
-                      runlevel / "drmtest", runlevel / "samsara-weston",
-                      STAGE / "usr" / "bin" / "samsara-weston",
-                      initd / "samsara-weston"):
-            if stale.exists() or stale.is_symlink():
-                stale.unlink()
-    elif weston:
-        # The karma image boots straight into a Weston session.  kmscon is
-        # never started: it would take DRM master before the compositor
-        # gets to it.  seatd is needed because Weston opens the DRM device
-        # through libseat.
-        session = STAGE / "usr" / "bin" / "samsara-weston"
-        session.write_text(
-            "#!/bin/sh\n"
-            "exec >/dev/console 2>&1\n"
-            # coreutils' `mkdir -p` drives gnulib's savewd machinery, which
-            # needs fchdir(2); the kernel does not implement it yet.  Create
-            # each level with a plain mkdir, which OpenRC's checkpath already
-            # proved works on the /run tmpfs.
-            "mkdir /run/user 2>/dev/null\n"
-            "mkdir /run/user/0 2>/dev/null\n"
-            "mkdir /root/.config 2>/dev/null\n"
-            "mkdir /root/.cache 2>/dev/null\n"
-            "chmod 700 /run/user/0\n"
-            "export XDG_RUNTIME_DIR=/run/user/0\n"
-            "export HOME=/root\n"
-            "export XDG_CONFIG_HOME=/root/.config\n"
-            "export XDG_CACHE_HOME=/root/.cache\n"
-            "export PATH=/usr/bin:/bin:/usr/sbin:/sbin\n"
-            # weston-terminal starts busybox ash; an interactive ash gets its
-            # aliases from $ENV, so export it for every shell it starts.
-            "export ENV=/etc/profile.d/samsara-color.sh\n"
-            # The image has no GPU driver Mesa can bind, so point every GL/EGL
-            # client at llvmpipe (Mesa's software rasteriser).
-            "export LIBGL_ALWAYS_SOFTWARE=1\n"
-            # There is no X server in this session; make GTK clients choose
-            # the Wayland backend even if a stale DISPLAY is inherited.
-            "export GDK_BACKEND=wayland\n"
-            # GTK, Thunar and XFCE settings all expect a session bus.  Alpine's
-            # `dbus` package does not ship dbus-launch (that lives in
-            # dbus-x11), so start dbus-daemon directly and export the address
-            # and pid it prints.  Without this Thunar starts Xfconf without a
-            # bus and the toolkit retries the autolaunch path repeatedly.
-            "dbus-daemon --session --fork --print-address=1 --print-pid=1 "
-            "> /run/dbus-session 2>/dev/null\n"
-            "if [ -s /run/dbus-session ]; then\n"
-            "    DBUS_SESSION_BUS_ADDRESS=$(sed -n '1p' /run/dbus-session)\n"
-            "    DBUS_SESSION_BUS_PID=$(sed -n '2p' /run/dbus-session)\n"
-            "    export DBUS_SESSION_BUS_ADDRESS DBUS_SESSION_BUS_PID\n"
-            "fi\n"
-            # This image runs no udevd, so libudev has no property database
-            # and libinput refuses every device without ID_INPUT.  Seed the
-            # two evdev nodes; the kernel side (sysfs + evdev ioctls) then
-            # supplies everything else libinput needs.
-            "mkdir /run/udev 2>/dev/null\n"
-            "mkdir /run/udev/data 2>/dev/null\n"
-            "printf 'I:1\\nE:ID_INPUT=1\\nE:ID_INPUT_MOUSE=1\\nE:ID_INPUT_KEY=1\\n' > /run/udev/data/c13:64\n"
-            "printf 'I:1\\nE:ID_INPUT=1\\nE:ID_INPUT_KEYBOARD=1\\nE:ID_INPUT_KEY=1\\n' > /run/udev/data/c13:65\n"
-            "weston --backend=drm --renderer=pixman --no-config \\\n"
-            "    --socket=wayland-0 --log=/tmp/weston.log &\n"
-            "wpid=$!\n"
-            # Wait for the compositor socket before opening a terminal on
-            # it, so the terminal does not race the compositor's startup.
-            "i=0\n"
-            "while [ ! -S /run/user/0/wayland-0 ] && [ \"$i\" -lt 20 ]; do\n"
-            "    sleep 1\n"
-            "    i=$((i+1))\n"
-            "done\n"
-            "export WAYLAND_DISPLAY=wayland-0\n"
-            "weston-terminal\n"
-            "wait \"$wpid\"\n"
-            "rc=$?\n"
-            "echo \"--- weston exited rc=$rc, log follows ---\"\n"
-            "cat /tmp/weston.log 2>&1\n"
-            "echo '--- end weston log ---'\n"
-            # hold the console on the dump so it survives to be read
-            "while :; do sleep 3600; done\n",
-            encoding="utf-8",
-        )
-        session.chmod(0o755)
+    default = STAGE / "etc" / "runlevels" / "default"
+    sysinit = STAGE / "etc" / "runlevels" / "sysinit"
+    default.mkdir(parents=True, exist_ok=True)
+    sysinit.mkdir(parents=True, exist_ok=True)
+    for stale in (default / "samsara-console", default / "seatd",
+                  default / "samsara-weston", default / "drmtest",
+                  default / "westontest", sysinit / "samsara-plymouth"):
+        if stale.exists() or stale.is_symlink():
+            stale.unlink()
+    (default / "samsara-console").symlink_to("../../init.d/samsara-console")
+    (sysinit / "samsara-plymouth").symlink_to("../../init.d/samsara-plymouth")
 
-        session_service = initd / "samsara-weston"
-        session_service.write_text(
-            "#!/sbin/openrc-run\n"
-            "description=\"Samsara Weston desktop session\"\n"
-            "command=/usr/bin/samsara-weston\n"
-            "\n"
-            "depend() {\n"
-            "    need seatd\n"
-            "    after local seatd\n"
-            "}\n",
-            encoding="utf-8",
-        )
-        session_service.chmod(0o755)
 
-        for stale in (STAGE / "usr" / "bin" / "samsara-drm-test", initd / "drmtest",
-                      STAGE / "usr" / "bin" / "samsara-weston-test", initd / "westontest",
-                      runlevel / "drmtest", runlevel / "westontest"):
-            if stale.exists() or stale.is_symlink():
-                stale.unlink()
-        for link, target in ((runlevel / "samsara-weston", "../../init.d/samsara-weston"),
-                              (runlevel / "seatd", "../../init.d/seatd")):
-            if link.exists() or link.is_symlink():
-                link.unlink()
-            link.symlink_to(target)
-    else:
-        for stale in (STAGE / "usr" / "bin" / "samsara-drm-test", initd / "drmtest",
-                      STAGE / "usr" / "bin" / "samsara-weston-test", initd / "westontest",
-                      STAGE / "usr" / "bin" / "samsara-weston", initd / "samsara-weston",
-                      runlevel / "drmtest", runlevel / "westontest",
-                      runlevel / "samsara-weston", runlevel / "seatd"):
-            if stale.exists() or stale.is_symlink():
-                stale.unlink()
-        service.symlink_to("../../init.d/samsara-console")
+def install_plymouth():
+    """Copy the Samsara theme and make it Plymouth's default."""
+    source = ROOT / "NBD" / "plymouth" / "samsara"
+    destination = STAGE / "usr" / "share" / "plymouth" / "themes" / "samsara"
+    destination.mkdir(parents=True, exist_ok=True)
+    for entry in sorted(source.iterdir()):
+        if entry.is_file():
+            target = destination / entry.name
+            shutil.copyfile(entry, target)
+            target.chmod(0o644)
 
-    # seatd is not in the default runlevel: kmscon uses the real-VT
-    # backend, which opens /dev/dri/card0 directly and never talks to a
-    # seat manager.
+    config = STAGE / "etc" / "plymouth" / "plymouthd.conf"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(
+        "[Daemon]\n"
+        "Theme=samsara\n"
+        "ShowDelay=0\n"
+        "DeviceTimeout=8\n",
+        encoding="utf-8",
+    )
+    config.chmod(0o644)
+
+
+def install_installer(version):
+    source = ROOT / "NBD" / "installer"
+    destination = STAGE / "usr" / "share" / "samsara" / "installer"
+    destination.mkdir(parents=True, exist_ok=True)
+    for entry in sorted(source.iterdir()):
+        if entry.is_file():
+            target = destination / entry.name
+            shutil.copyfile(entry, target)
+            target.chmod(entry.stat().st_mode & 0o777)
+
+    launcher = STAGE / "usr" / "bin" / "samsara-installer"
+    shutil.copyfile(source / "samsara-installer", launcher)
+    launcher.chmod(0o755)
+
+    version_file = STAGE / "etc" / "samsara-version"
+    version_file.write_text(version + "\n", encoding="utf-8")
+    version_file.chmod(0o644)
 
 
 def configure_network():
@@ -547,7 +395,23 @@ def configure_shell():
         "alias vdir='vdir --color=auto'\n"
         "# busybox ash reads $ENV for interactive shells; point it here so a\n"
         "# non-login shell (weston-terminal) gets the same aliases\n"
-        "export ENV=/etc/profile.d/samsara-color.sh\n",
+        "export ENV=/etc/profile.d/samsara-color.sh\n"
+        "\n"
+        "# kmscon advertises TERM=kmscon, but Alpine's ncurses has no such\n"
+        "# terminfo entry, so clear(1) and friends fail with \"unknown terminal\".\n"
+        "# The emulation is xterm-compatible; name the entry the image ships.\n"
+        "case \"$TERM\" in\n"
+        "    kmscon*) TERM=xterm-256color; export TERM ;;\n"
+        "esac\n"
+        "export COLORTERM=truecolor\n"
+        "\n"
+        "# Two-line prompt: account and directory first, the command mark second.\n"
+        "if [ -n \"$BASH_VERSION\" ]; then\n"
+        "    PS1='\\[\\e[38;5;177m\\]\\u\\[\\e[38;5;244m\\]@"
+        "\\[\\e[38;5;111m\\]\\h\\[\\e[38;5;244m\\] "
+        "\\[\\e[38;5;141m\\]\\w\\[\\e[0m\\]\\n"
+        "\\[\\e[38;5;177m\\]\\$ \\[\\e[0m\\]'\n"
+        "fi\n",
         encoding="utf-8",
     )
     profile.chmod(0o644)
@@ -561,6 +425,62 @@ def configure_shell():
         encoding="utf-8",
     )
     bashrc.chmod(0o644)
+
+
+def configure_motd(version):
+    """Write the live medium's welcome message.
+
+    The first screen after the splash is a shell, so this text has to do the
+    job the old auto-started installer did: say what the image is, warn that
+    packages live in RAM until Samsara is installed, and name the command
+    that starts the install.  The colour plates at the end are the terminal
+    palette (two rows of eight cells, as fastfetch draws it) followed by a
+    24-bit hue sweep, so a screenshot shows exactly which colours the console
+    renders.
+    """
+    reset = "\x1b[0m"
+    title = f"\x1b[1;38;2;199;160;255mNBD/Samsara {version}" + reset
+    body = (
+        "Welcome to the Samsara x84_64 installation medium. You can explore "
+        "the operating system and initially install stuff with APK. Note that "
+        "everything you install takes space of the flash drive the medium is "
+        "installed on until you install Samsara on the hard disk. To do that "
+        "simply run the installer script via \"samsara-installer\" and the "
+        "installation script should guide you through everything"
+    )
+    wrapped = textwrap.fill(
+        body, width=78, initial_indent="  ", subsequent_indent="  ",
+        break_long_words=False, break_on_hyphens=False,
+    )
+    copyright_line = (
+        "\x1b[38;5;244mCopyright 2023 - 2026. Harsh nikarsa." + reset
+    )
+
+    plates = []
+    plates.append("  " + "".join(
+        f"\x1b[{40 + i}m   " for i in range(8)) + reset)
+    plates.append("  " + "".join(
+        f"\x1b[{100 + i}m   " for i in range(8)) + reset)
+    gradient = []
+    for i in range(24):
+        red, green, blue = colorsys.hsv_to_rgb(i / 24.0, 0.9, 1.0)
+        gradient.append(
+            f"\x1b[48;2;{round(red * 255)};{round(green * 255)};"
+            f"{round(blue * 255)}m   ")
+    plates.append("  " + "".join(gradient) + reset)
+
+    motd = "\n".join([
+        title,
+        wrapped,
+        "",
+        copyright_line,
+        "",
+        *plates,
+        "",
+    ])
+    path = STAGE / "etc" / "motd"
+    path.write_text(motd, encoding="utf-8")
+    path.chmod(0o644)
 
 
 def install_fastfetch_config():
@@ -693,8 +613,8 @@ def main():
                         help="package list to install (default: the full set)")
     parser.add_argument("--stage", default=str(STAGE),
                         help="rootfs staging directory (default: target/alpine-rootfs)")
-    parser.add_argument("--weston", action="store_true",
-                        help="boot into a Weston session instead of kmscon")
+    parser.add_argument("--version", default="0.1.0",
+                        help="Samsara version written into /etc/samsara-version")
     args = parser.parse_args()
 
     STAGE = Path(args.stage).resolve()
@@ -729,32 +649,15 @@ def main():
             f"--repository {TESTING_REPOSITORY} -- "
             + " ".join(packages)
             + " >/dev/stderr; "
+            # apk was told --no-scripts so a package trigger could not run;
+            # busybox's trigger is what creates its applet links (tar, grep,
+            # sed, awk, adduser, cryptpw, ...).  Create them explicitly.
+            "chroot /tmp/rootfs /bin/busybox --install -s; "
             "cp /etc/apk/repositories /tmp/rootfs/etc/apk/repositories; "
             "printf '%s\\n' " + LEGACY_REPOSITORY + " " + TESTING_REPOSITORY
             + " >> /tmp/rootfs/etc/apk/repositories; "
             "mkdir -p /tmp/rootfs/etc/apk/keys; "
             "cp -a /etc/apk/keys/. /tmp/rootfs/etc/apk/keys/; "
-            # The shared-mime-info and gdk-pixbuf caches are also built by
-            # post-install scripts.  Without mime.cache gdk-pixbuf cannot
-            # recognise PNG data at all, and GTK aborts the first time it
-            # tries to load a symbolic icon.
-            "chroot /tmp/rootfs /usr/bin/update-mime-database "
-            "/usr/share/mime >/dev/stderr; "
-            "chroot /tmp/rootfs /usr/bin/gdk-pixbuf-query-loaders "
-            "--update-cache >/dev/stderr; "
-            # Build the DRM ioctl probe against the same musl the rootfs uses,
-            # so it links against the rootfs libdrm at runtime.
-            "apk add --no-cache gcc musl-dev libdrm-dev >/dev/stderr; "
-            "mkdir -p /tmp/rootfs/usr/bin; "
-            "cc -O2 -Wall -Wextra -I/usr/include/libdrm "
-            "-o /tmp/rootfs/usr/bin/drm-smoke /src/tools/drm-smoke.c -ldrm "
-            ">/dev/stderr; "
-            "cc -O2 -Wall -Wextra -I/usr/include/libdrm "
-            "-o /tmp/rootfs/usr/bin/drm-flip /src/tools/drm-flip.c -ldrm "
-            ">/dev/stderr; "
-            "cc -O2 -Wall -Wextra "
-            "-o /tmp/rootfs/usr/bin/shm-probe /src/tools/shm-probe.c "
-            ">/dev/stderr; "
             "tar -C /tmp/rootfs -cf - ."
         ),
     ]
@@ -763,11 +666,12 @@ def main():
             subprocess.run(command, cwd=ROOT, stdout=archive, check=True)
             archive.seek(0)
             extract_rootfs(archive)
-        configure_openrc(args.weston)
-        patch_weston_null_surface(STAGE)
+        configure_openrc()
+        install_plymouth()
+        install_installer(args.version)
         configure_network()
         configure_shell()
-        install_fastfetch_config()
+        configure_motd(args.version)
     except FileNotFoundError:
         die(f"could not start {podman}")
     except subprocess.CalledProcessError as error:

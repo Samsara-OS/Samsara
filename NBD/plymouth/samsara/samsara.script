@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 Harsh Nikarsa
+#
+# Samsara boot splash: the wheel is a thick indigo coin turning about the
+# vertical axis.  Frames are rendered by ../generate-frames.py.
+
+Window.SetBackgroundTopColor(0, 0, 0);
+Window.SetBackgroundBottomColor(0, 0, 0);
+
+frames[0] = Image("frame-0.png");
+frames[1] = Image("frame-1.png");
+frames[2] = Image("frame-2.png");
+frames[3] = Image("frame-3.png");
+frames[4] = Image("frame-4.png");
+frames[5] = Image("frame-5.png");
+frames[6] = Image("frame-6.png");
+frames[7] = Image("frame-7.png");
+frames[8] = Image("frame-8.png");
+frames[9] = Image("frame-9.png");
+frames[10] = Image("frame-10.png");
+frames[11] = Image("frame-11.png");
+frames[12] = Image("frame-12.png");
+frames[13] = Image("frame-13.png");
+frames[14] = Image("frame-14.png");
+frames[15] = Image("frame-15.png");
+frames[16] = Image("frame-16.png");
+frames[17] = Image("frame-17.png");
+frames[18] = Image("frame-18.png");
+frames[19] = Image("frame-19.png");
+frames[20] = Image("frame-20.png");
+frames[21] = Image("frame-21.png");
+frames[22] = Image("frame-22.png");
+frames[23] = Image("frame-23.png");
+frames[24] = Image("frame-24.png");
+frames[25] = Image("frame-25.png");
+frames[26] = Image("frame-26.png");
+frames[27] = Image("frame-27.png");
+frames[28] = Image("frame-28.png");
+frames[29] = Image("frame-29.png");
+frames[30] = Image("frame-30.png");
+frames[31] = Image("frame-31.png");
+frames[32] = Image("frame-32.png");
+frames[33] = Image("frame-33.png");
+frames[34] = Image("frame-34.png");
+frames[35] = Image("frame-35.png");
+frames[36] = Image("frame-36.png");
+frames[37] = Image("frame-37.png");
+frames[38] = Image("frame-38.png");
+frames[39] = Image("frame-39.png");
+frames[40] = Image("frame-40.png");
+frames[41] = Image("frame-41.png");
+frames[42] = Image("frame-42.png");
+frames[43] = Image("frame-43.png");
+frames[44] = Image("frame-44.png");
+frames[45] = Image("frame-45.png");
+frames[46] = Image("frame-46.png");
+frames[47] = Image("frame-47.png");
+frames[48] = Image("frame-48.png");
+frames[49] = Image("frame-49.png");
+frames[50] = Image("frame-50.png");
+frames[51] = Image("frame-51.png");
+frames[52] = Image("frame-52.png");
+frames[53] = Image("frame-53.png");
+frames[54] = Image("frame-54.png");
+frames[55] = Image("frame-55.png");
+frames[56] = Image("frame-56.png");
+frames[57] = Image("frame-57.png");
+frames[58] = Image("frame-58.png");
+frames[59] = Image("frame-59.png");
+frames[60] = Image("frame-60.png");
+frames[61] = Image("frame-61.png");
+frames[62] = Image("frame-62.png");
+frames[63] = Image("frame-63.png");
+frames[64] = Image("frame-64.png");
+frames[65] = Image("frame-65.png");
+frames[66] = Image("frame-66.png");
+frames[67] = Image("frame-67.png");
+frames[68] = Image("frame-68.png");
+frames[69] = Image("frame-69.png");
+frames[70] = Image("frame-70.png");
+frames[71] = Image("frame-71.png");
+
+logo = Sprite(frames[0]);
+logo.SetX(Window.GetX() + Window.GetWidth() / 2 - 128);
+logo.SetY(Window.GetY() + Window.GetHeight() / 2 - 128);
+logo.SetZ(10);
+
+title = Sprite(Image.Text("SAMSARA", 1, 1, 1));
+title.SetX(Window.GetX() + Window.GetWidth() / 2 - title.GetWidth() / 2);
+title.SetY(Window.GetY() + Window.GetHeight() / 2 + 142);
+title.SetZ(11);
+title.SetOpacity(0.82);
+
+frame_index = 0;
+refresh_count = 0;
+
+fun refresh_callback()
+  {
+    refresh_count += 1;
+    # 72 frames at four refreshes each: one turn about every six seconds.
+    if (refresh_count >= 4)
+      {
+        refresh_count = 0;
+        frame_index += 1;
+        if (frame_index >= 72)
+          frame_index = 0;
+        logo.SetImage(frames[frame_index]);
+      }
+  }
+
+Plymouth.SetRefreshFunction(refresh_callback);
+
+fun quit_callback()
+  {
+    logo.SetOpacity(0);
+    title.SetOpacity(0);
+  }
+Plymouth.SetQuitFunction(quit_callback);

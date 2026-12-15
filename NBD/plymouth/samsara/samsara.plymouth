@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=Samsara
+Description=Samsara wheel, a thick indigo disc turning about the vertical axis
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/samsara
+ScriptFile=/usr/share/plymouth/themes/samsara/samsara.script

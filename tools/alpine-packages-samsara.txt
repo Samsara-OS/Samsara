@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 Harsh Nikarsa
+#
+# The live Samsara installer medium.  Keep this list deliberately small:
+# apk, a KMS console, bash, coreutils, the Plymouth splash and the installer's
+# own tools.  Optional software (Weston, SDDM, ALSA, editors, ...) is selected
+# in the installer and installed from Alpine's repositories into the target
+# disk, not baked into this image.
+apk-tools
+apk-tools-static
+alpine-baselayout
+musl
+busybox
+openrc
+openrc-init
+util-linux
+kmscon
+libdrm
+font-terminus
+font-dejavu
+xkeyboard-config
+coreutils
+bash
+plymouth
+dialog
+ncurses
+e2fsprogs
+sfdisk
+grub
+grub-bios

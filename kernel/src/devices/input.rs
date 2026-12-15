@@ -282,27 +282,58 @@ fn pump_keyboard() {
     }
 }
 
+/// Arrow and navigation keys reach the driver as their terminal escape
+/// sequence, not as printable text.  Without this table an arrow key became
+/// the three key events ESC, `[` and a letter, which a terminal emulator
+/// cannot distinguish from typing a CSI command (and dialog treated the
+/// resulting bytes as a screen reset).  Payloads are matched whole and per
+/// keystroke, so a user literally typing ESC `[` A still types three keys.
+fn sequence_key(payload: &[u8]) -> Option<u16> {
+    Some(match payload {
+        b"\x1b[A" => key::UP,
+        b"\x1b[B" => key::DOWN,
+        b"\x1b[C" => key::RIGHT,
+        b"\x1b[D" => key::LEFT,
+        b"\x1b[3~" => key::DELETE,
+        b"\x1b[H" => key::HOME,
+        b"\x1b[F" => key::END,
+        b"\x1b[5~" => key::PAGEUP,
+        b"\x1b[6~" => key::PAGEDOWN,
+        _ => return None,
+    })
+}
+
 fn translate_keyboard(bytes: &[u8]) {
-    if bytes.len() < 2 {
-        return;
-    }
-    let mods = bytes[0];
-    let len = bytes[1] as usize;
-    if bytes.len() < 2 + len {
-        return;
-    }
+    // The queue hands out whole keystrokes: [modifiers, length, payload...].
+    // Each one is translated on its own so an escape sequence stays one key.
+    let mut off = 0;
+    while off + 2 <= bytes.len() {
+        let mods = bytes[off];
+        let len = bytes[off + 1] as usize;
+        let end = off + 2 + len;
+        if end > bytes.len() {
+            break;
+        }
+        let payload = &bytes[off + 2..end];
+        off = end;
 
-    // evdev wants modifiers as key events of their own, not inferred
-    set_caps(mods & MOD_CAPS != 0);
-    set_modifier(key::LEFTSHIFT, mods & MOD_SHIFT != 0);
-    set_modifier(key::LEFTCTRL, mods & MOD_CTRL != 0);
-    set_modifier(key::LEFTALT, mods & MOD_ALT != 0);
+        // evdev wants modifiers as key events of their own, not inferred
+        set_caps(mods & MOD_CAPS != 0);
+        set_modifier(key::LEFTSHIFT, mods & MOD_SHIFT != 0);
+        set_modifier(key::LEFTCTRL, mods & MOD_CTRL != 0);
+        set_modifier(key::LEFTALT, mods & MOD_ALT != 0);
 
-    for &ch in &bytes[2..2 + len] {
-        if let Some(code) = keycode_for(ch, mods) {
-            // press and release together
+        if let Some(code) = sequence_key(payload) {
             emit(Source::Keyboard, EV_KEY, code, 1);
             emit(Source::Keyboard, EV_KEY, code, 0);
+            continue;
+        }
+        for &ch in payload {
+            if let Some(code) = keycode_for(ch, mods) {
+                // press and release together
+                emit(Source::Keyboard, EV_KEY, code, 1);
+                emit(Source::Keyboard, EV_KEY, code, 0);
+            }
         }
     }
     sync(Source::Keyboard);
@@ -695,7 +726,8 @@ const MOUSE_BUTTON_CODES: &[u16] = &[
 const KEY_CODES: &[u16] = &[
     key::ESC, key::BACKSPACE, key::TAB, key::ENTER, key::LEFTCTRL, key::LEFTSHIFT,
     key::LEFTALT, key::SPACE, key::CAPSLOCK, key::RIGHTCTRL, key::RIGHTSHIFT,
-    key::RIGHTALT, key::UP, key::DOWN, key::LEFT, key::RIGHT, key::HOME, key::DELETE,
+    key::RIGHTALT, key::UP, key::DOWN, key::LEFT, key::RIGHT, key::HOME, key::END,
+    key::PAGEUP, key::PAGEDOWN, key::INSERT, key::DELETE, key::KPENTER,
     key::BTN_LEFT, key::BTN_RIGHT, key::BTN_MIDDLE, key::BTN_SIDE, key::BTN_EXTRA,
 ];
 

@@ -85,6 +85,7 @@ pub(super) fn dispatch(
         77 => linux_ftruncate(a1, a2),
         79 => linux_getcwd(a1, a2),
         80 => linux_path_call(a1, |ptr, len| super::sys_chdir(ptr, len, 0, 0, 0, 0)),
+        161 => linux_path_call(a1, |ptr, len| super::sys_chroot(ptr, len, 0, 0, 0, 0)),
         81 => linux_fchdir(a1),
         84 => linux_path_call(a1, |path, len| {
             super::sys_rmdir(AT_FDCWD as u64, path, len, 0, 0, 0)
@@ -115,7 +116,8 @@ pub(super) fn dispatch(
         124 => super::sys_getsid(a1, 0, 0, 0, 0, 0),
         158 => linux_arch_prctl(a1, a2),
         165 => linux_mount(a1, a2, a3, a4, a5),
-        169 => errno::EPERM,
+        166 => linux_umount2(a1, a2),
+        169 => linux_reboot(a1, a2, a3),
         186 => super::sys_get_tid(0, 0, 0, 0, 0, 0),
         202 => super::sys_futex(a1, a2, a3, a4, a5, a6),
         204 => linux_sched_getaffinity(a1, a2, a3),
@@ -682,6 +684,30 @@ fn linux_mount(source: u64, target: u64, filesystem: u64, _flags: u64, _data: u6
     let root = match filesystem.as_str() {
         "proc" => crate::vfs::procfs::new_root(),
         "tmpfs" | "ramfs" => crate::vfs::ramfs::new_root(),
+        "ext2" => {
+            // Mounting the target disk read-write lets the installer place
+            // GRUB's modules and boot sector after mkfs, instead of trying to
+            // infer file locations from an unmounted image.
+            let source = match read_cstring(source) {
+                Ok(path) => path,
+                Err(error) => return error,
+            };
+            let name = source.rsplit('/').next().unwrap_or("");
+            let devices = crate::vfs::devfs::block_devices();
+            let Some((device_name, device)) =
+                devices.into_iter().find(|(candidate, _)| candidate == name)
+            else {
+                return errno::ENODEV;
+            };
+            return match crate::drivers::ext2::mount_device(
+                &target_path,
+                &device_name,
+                device,
+            ) {
+                Ok(()) => 0,
+                Err(_) => errno::EIO,
+            };
+        }
         _ => return errno::ENODEV,
     };
     let result = match crate::vfs::mount(&target_path, root) {
@@ -703,6 +729,44 @@ fn linux_mount(source: u64, target: u64, filesystem: u64, _flags: u64, _data: u6
         );
     }
     result
+}
+
+/// reboot(2).  The magic numbers are the kernel ABI's way of making an
+/// accidental call impossible; both legacy restart spellings are accepted.
+fn linux_reboot(magic1: u64, magic2: u64, cmd: u64) -> i64 {
+    const MAGIC1: u64 = 0xfee1_dead;
+    if magic1 != MAGIC1 || !matches!(magic2, 672274793 | 85072278 | 369367448 | 537993216) {
+        return errno::EINVAL;
+    }
+    let task = match super::current_task() {
+        Ok(task) => task,
+        Err(error) => return error,
+    };
+    if !crate::cred::get(task).is_privileged() {
+        return errno::EPERM;
+    }
+    match cmd {
+        0x0123_4567 | 0x89ab_cdef => {
+            pm::reboot();
+            0
+        }
+        0x4321_fedc | 0x4321_fedb => {
+            pm::power_off();
+            0
+        }
+        _ => errno::EINVAL,
+    }
+}
+
+fn linux_umount2(target: u64, _flags: u64) -> i64 {
+    let path = match read_cstring(target) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    match crate::vfs::umount(&path) {
+        Ok(()) => 0,
+        Err(error) => error.into(),
+    }
 }
 
 fn linux_path_call(path: u64, call: impl FnOnce(u64, u64) -> i64) -> i64 {
@@ -1922,7 +1986,10 @@ fn linux_getcwd(buf: u64, size: u64) -> i64 {
     if buf == 0 || size == 0 {
         return errno::EINVAL;
     }
-    let cwd = crate::task::sched::current_cwd();
+    let cwd = super::visible_path(
+        &crate::task::sched::current_root(),
+        &crate::task::sched::current_cwd(),
+    );
     let needed = cwd.len() + 1;
     if size < needed as u64 {
         return errno::ERANGE;

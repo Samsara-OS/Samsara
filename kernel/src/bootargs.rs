@@ -12,10 +12,35 @@
 //! ext2 block device over / (`drivers::ext2`, image built by
 //! tools/gen-ext2-testimg.sh), the explicit opt-in.
 
+use crate::sync::Spinlock;
+
+/// the bootloader's command line, copied out of multiboot memory so
+/// `/proc/cmdline` can report it after the loader's pages are reused.
+static CMDLINE: Spinlock<Option<alloc::string::String>> = Spinlock::new(None);
+
+/// Record the command line for `/proc/cmdline`.  Called once, after the heap
+/// exists.
+pub fn set_cmdline(cmdline: Option<&str>) {
+    *CMDLINE.lock() = cmdline.map(alloc::string::String::from);
+}
+
+/// `/proc/cmdline` contents: the boot line and a newline, or empty when the
+/// loader supplied none.
+pub fn cmdline() -> alloc::vec::Vec<u8> {
+    let guard = CMDLINE.lock();
+    match guard.as_ref() {
+        Some(line) => {
+            let mut bytes = line.as_bytes().to_vec();
+            bytes.push(b'\n');
+            bytes
+        }
+        None => alloc::vec::Vec::new(),
+    }
+}
+
 /// where the session's files come from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Root {
-    /// unpacked rootfs module; disk filesystems detected but never mounted,
+pub enum Root {    /// unpacked rootfs module; disk filesystems detected but never mounted,
     /// so a hardware test boot can't write the disk.
     Ramfs,
     /// first mountable ext2 block device, mounted over `/` via

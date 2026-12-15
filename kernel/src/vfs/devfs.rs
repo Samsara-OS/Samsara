@@ -9,7 +9,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use driver_common::{BlockDevice, CharDevice, NetDevice};
+use driver_common::{BlockDevice, CharDevice, DriverResult, NetDevice};
 
 struct DevDir {
     devices: Spinlock<BTreeMap<String, VnodeRef>>,
@@ -369,8 +369,113 @@ impl CharDevice for FbDevice {
     }
 }
 
+/// A view of one MBR partition inside a whole disk.  LBA zero here is the
+/// partition's first sector, so filesystem drivers and userspace tools see a
+/// normal block device rather than needing to know about the offset.
+pub struct PartitionBlock {
+    parent: Arc<dyn BlockDevice>,
+    start: u64,
+    blocks: u64,
+}
+
+impl PartitionBlock {
+    fn check(&self, lba: u64, len: usize) -> DriverResult<u64> {
+        let count = len / self.block_size() as usize;
+        if count == 0 {
+            return Err(driver_common::DriverError::InvalidArgument);
+        }
+        let end = lba
+            .checked_add(count as u64)
+            .ok_or(driver_common::DriverError::InvalidArgument)?;
+        if end > self.blocks {
+            return Err(driver_common::DriverError::InvalidArgument);
+        }
+        Ok(self.start + lba)
+    }
+}
+
+impl BlockDevice for PartitionBlock {
+    fn read_blocks(&self, lba: u64, buf: &mut [u8]) -> DriverResult<usize> {
+        let parent_lba = self.check(lba, buf.len())?;
+        self.parent.read_blocks(parent_lba, buf)
+    }
+
+    fn write_blocks(&self, lba: u64, buf: &[u8]) -> DriverResult<usize> {
+        let parent_lba = self.check(lba, buf.len())?;
+        self.parent.write_blocks(parent_lba, buf)
+    }
+
+    fn flush(&self) -> DriverResult<()> {
+        self.parent.flush()
+    }
+
+    fn block_size(&self) -> u32 {
+        self.parent.block_size()
+    }
+
+    fn num_blocks(&self) -> u64 {
+        self.blocks
+    }
+
+    fn is_partition(&self) -> bool {
+        true
+    }
+
+    fn device_info(&self) -> driver_common::DeviceInfo {
+        let mut info = self.parent.device_info();
+        info.name = alloc::format!("{} (partition)", info.name);
+        info
+    }
+}
+
 pub struct BlockDeviceNode {
     dev: Arc<dyn BlockDevice>,
+    name: String,
+}
+
+impl BlockDeviceNode {
+    fn block_size(&self) -> usize {
+        self.dev.block_size().max(1) as usize
+    }
+
+    /// Whole-device I/O is sector based, while userspace filesystem tools do
+    /// unaligned reads and writes (a superblock at 1024 bytes, a 512-byte
+    /// MBR at zero).  Bounce through whole blocks instead of handing a short
+    /// or unaligned buffer to the driver, which truncates at block size.
+    fn io_at(&self, offset: u64, buf: &mut [u8], write: bool) -> Result<usize, FsError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let bs = self.block_size();
+        let start = offset as usize / bs;
+        let within = offset as usize % bs;
+        let blocks = within.saturating_add(buf.len()).div_ceil(bs);
+        if within == 0 && buf.len() % bs == 0 {
+            let done = if write {
+                self.dev.write_blocks(start as u64, buf)
+            } else {
+                self.dev.read_blocks(start as u64, buf)
+            }
+            .map_err(|_| FsError::IoError)?;
+            return Ok(done.min(buf.len()));
+        }
+        let mut bounce = alloc::vec![0u8; blocks * bs];
+        if !write {
+            let done = self.dev.read_blocks(start as u64, &mut bounce)
+                .map_err(|_| FsError::IoError)?;
+            let avail = done.saturating_sub(within).min(buf.len());
+            buf[..avail].copy_from_slice(&bounce[within..within + avail]);
+            return Ok(avail);
+        }
+        // A partial write must preserve the bytes outside the requested
+        // range; read-modify-write is the honest answer on a block device.
+        self.dev.read_blocks(start as u64, &mut bounce)
+            .map_err(|_| FsError::IoError)?;
+        bounce[within..within + buf.len()].copy_from_slice(buf);
+        self.dev.write_blocks(start as u64, &bounce)
+            .map_err(|_| FsError::IoError)?;
+        Ok(buf.len())
+    }
 }
 
 impl Vnode for BlockDeviceNode {
@@ -378,14 +483,63 @@ impl Vnode for BlockDeviceNode {
         NodeKind::File
     }
 
+    fn is_block(&self) -> bool {
+        true
+    }
+
+    fn mode(&self) -> u32 {
+        0o660
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        let lba = offset / self.dev.block_size() as u64;
-        self.dev.read_blocks(lba, buf).map_err(|_| FsError::IoError)
+        self.io_at(offset, buf, false)
     }
 
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, FsError> {
-        let lba = offset / self.dev.block_size() as u64;
-        self.dev.write_blocks(lba, buf).map_err(|_| FsError::IoError)
+        // The shared helper needs a mutable slice because reads fill it.
+        let mut owned = alloc::vec![0u8; buf.len()];
+        owned.copy_from_slice(buf);
+        self.io_at(offset, &mut owned, true)
+    }
+
+    fn ioctl(&self, cmd: u32, data: &mut [u8]) -> Result<(), FsError> {
+        const BLKGETSIZE: u32 = 0x1260;
+        const BLKFLSBUF: u32 = 0x1261;
+        const BLKSSZGET: u32 = 0x1268;
+        const BLKBSZGET: u32 = 0x8008_1270;
+        const BLKGETSIZE64: u32 = 0x8008_1272;
+        const BLKRRPART: u32 = 0x125f;
+        match cmd {
+            BLKGETSIZE64 => {
+                if data.len() < 8 {
+                    return Err(FsError::Invalid);
+                }
+                let bytes = self.dev.num_blocks() * self.dev.block_size() as u64;
+                data[..8].copy_from_slice(&bytes.to_le_bytes());
+                Ok(())
+            }
+            BLKGETSIZE => {
+                if data.len() < 8 {
+                    return Err(FsError::Invalid);
+                }
+                let sectors = self.dev.num_blocks() * (self.dev.block_size() as u64 / 512);
+                data[..8].copy_from_slice(&sectors.to_le_bytes());
+                Ok(())
+            }
+            BLKSSZGET | BLKBSZGET => {
+                if data.len() < 4 {
+                    return Err(FsError::Invalid);
+                }
+                data[..4].copy_from_slice(&self.dev.block_size().to_le_bytes());
+                Ok(())
+            }
+            BLKFLSBUF => {
+                self.dev.flush().map_err(|_| FsError::IoError)?;
+                Ok(())
+            }
+            BLKRRPART => rescan_partitions(&self.name),
+            _ => Err(FsError::NotSupported),
+        }
     }
 
     fn list(&self) -> Result<Vec<(String, NodeKind)>, FsError> {
@@ -795,7 +949,10 @@ pub fn register_block(name: &str, dev: Arc<dyn BlockDevice>) -> Result<(), FsErr
         return Err(FsError::Exists);
     }
     crate::log::kdebug!("devfs: registered /dev/{} (block)", name);
-    devs.insert(String::from(name), Arc::new(BlockDeviceNode { dev: Arc::clone(&dev) }));
+    devs.insert(
+        String::from(name),
+        Arc::new(BlockDeviceNode { dev: Arc::clone(&dev), name: String::from(name) }),
+    );
     dir.blocks.lock().insert(String::from(name), dev);
     Ok(())
 }
@@ -830,6 +987,139 @@ pub fn net_devices() -> Vec<(String, Arc<dyn NetDevice>)> {
         .iter()
         .map(|(name, dev)| (name.clone(), Arc::clone(dev)))
         .collect()
+}
+
+/// The name a partition gets: `sda1`, `nvme0n1p1`, `vda3`.
+fn partition_name(disk: &str, index: usize) -> String {
+    if disk.as_bytes().last().is_some_and(|b| b.is_ascii_digit()) {
+        alloc::format!("{}p{}", disk, index)
+    } else {
+        alloc::format!("{}{}", disk, index)
+    }
+}
+
+fn is_partition_of(disk: &str, name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(disk) else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    let digits = if disk.as_bytes().last().is_some_and(|b| b.is_ascii_digit()) {
+        rest.strip_prefix('p').unwrap_or(rest)
+    } else {
+        rest
+    };
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Read a DOS partition table and return (start_lba, sector_count) rows.
+/// A GPT disk announces itself with a protective 0xEE entry; it is left to a
+/// future GPT reader rather than being misparsed as a tiny DOS table.
+fn read_dos_partitions(dev: &Arc<dyn BlockDevice>) -> Vec<(u64, u64)> {
+    let bs = dev.block_size() as usize;
+    if bs < 512 || bs > 65536 {
+        return Vec::new();
+    }
+    let mut sector = alloc::vec![0u8; bs];
+    if dev.read_blocks(0, &mut sector).is_err() {
+        return Vec::new();
+    }
+    if sector[510] != 0x55 || sector[511] != 0xAA {
+        return Vec::new();
+    }
+    let mut parts = Vec::new();
+    for index in 0..4 {
+        let base = 446 + index * 16;
+        let kind = sector[base + 4];
+        let start = u32::from_le_bytes([
+            sector[base + 8], sector[base + 9], sector[base + 10], sector[base + 11],
+        ]) as u64;
+        let count = u32::from_le_bytes([
+            sector[base + 12], sector[base + 13], sector[base + 14], sector[base + 15],
+        ]) as u64;
+        if kind == 0 || count == 0 {
+            continue;
+        }
+        if kind == 0xEE {
+            return Vec::new();
+        }
+        parts.push((start, count));
+    }
+    parts
+}
+
+fn partition_devices(
+    disk: &str,
+    dev: &Arc<dyn BlockDevice>,
+) -> Vec<(String, Arc<dyn BlockDevice>)> {
+    let mut out = Vec::new();
+    for (index, (start, count)) in read_dos_partitions(dev).into_iter().enumerate() {
+        // skip entries that run off the end of the disk rather than exposing
+        // a block device whose tail reads fail.
+        if start.checked_add(count).map_or(true, |end| end > dev.num_blocks()) {
+            continue;
+        }
+        let name = partition_name(disk, index + 1);
+        out.push((
+            name,
+            Arc::new(PartitionBlock {
+                parent: Arc::clone(dev),
+                start,
+                blocks: count,
+            }) as Arc<dyn BlockDevice>,
+        ));
+    }
+    out
+}
+
+/// Register every DOS partition found on the whole-disk devices.
+pub fn scan_partitions() {
+    for (name, dev) in block_devices() {
+        if dev.is_partition() {
+            continue;
+        }
+        for (part, part_dev) in partition_devices(&name, &dev) {
+            if register_block(&part, part_dev).is_ok() {
+                crate::log::kinfo!("devfs: registered /dev/{} (partition)", part);
+            }
+        }
+    }
+}
+
+/// Re-read one disk's partition table (BLKRRPART), replacing any partitions
+/// previously registered for it.  `sfdisk` emits this ioctl after writing a
+/// table, and `mkfs` then needs the new nodes immediately.
+pub fn rescan_partitions(disk: &str) -> Result<(), FsError> {
+    let dev = {
+        let guard = DEV_DIR.lock();
+        let dir = guard.as_ref().ok_or(FsError::NotFound)?;
+        let found = dir.blocks.lock().get(disk).cloned();
+        found.ok_or(FsError::NotFound)?
+    };
+    // drop the old views first; their sizes and offsets are stale.
+    {
+        let guard = DEV_DIR.lock();
+        if let Some(dir) = guard.as_ref() {
+            let mut blocks = dir.blocks.lock();
+            let mut nodes = dir.devices.lock();
+            let stale: Vec<String> = blocks
+                .keys()
+                .filter(|name| is_partition_of(disk, name))
+                .cloned()
+                .collect();
+            for name in stale {
+                blocks.remove(&name);
+                nodes.remove(&name);
+            }
+        }
+    }
+    for (part, part_dev) in partition_devices(disk, &dev) {
+        if register_block(&part, part_dev).is_ok() {
+            crate::log::kinfo!("devfs: registered /dev/{} (partition)", part);
+        }
+    }
+    Ok(())
 }
 
 /// every registered block device, with its /dev name.

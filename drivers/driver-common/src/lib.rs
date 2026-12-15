@@ -166,6 +166,12 @@ pub trait BlockDevice: Send + Sync {
 
     fn num_blocks(&self) -> u64;
 
+    /// Whether this device is a partition of a larger disk.  Root probing
+    /// prefers partitions, and partition scanning skips them.
+    fn is_partition(&self) -> bool {
+        false
+    }
+
     fn device_info(&self) -> DeviceInfo;
 }
 
@@ -356,6 +362,7 @@ impl core::fmt::Display for NodeKind {
 #[repr(i32)]
 pub enum FsError {
     NotFound = -2,
+    Busy = -16,
     Exists = -17,
     NotSupported = -38,
     NotADirectory = -20,
@@ -497,6 +504,11 @@ pub trait Vnode: Send + Sync {
     }
     fn mode(&self) -> u32 {
         0
+    }
+    /// Block devices are files for read/write purposes, but `stat` must
+    /// report S_IFBLK so mkfs, GRUB and partition tools recognise them.
+    fn is_block(&self) -> bool {
+        false
     }
     fn uid(&self) -> u32 {
         0
@@ -646,6 +658,7 @@ pub trait Vnode: Send + Sync {
 extern "Rust" {
     pub fn vfs_resolve(path: &str) -> Result<VnodeRef, i32>;
     pub fn vfs_mount(path: &str, root: VnodeRef) -> Result<(), i32>;
+    pub fn vfs_set_mount_source(path: &str, source: &str, fstype: &str);
     pub fn vfs_create(path: &str, kind: NodeKind) -> Result<VnodeRef, i32>;
     pub fn vfs_devfs_register(name: &str, dev: *mut ()) -> Result<(), i32>;
     pub fn vfs_devfs_register_block(name: &str, dev: *mut ()) -> Result<(), i32>;
@@ -683,6 +696,12 @@ pub fn register_char_device(name: &str, dev: Arc<dyn CharDevice>) -> DriverResul
     } else {
         Ok(())
     }
+}
+
+/// Report the backing device and filesystem type of a mount, so
+/// `/proc/mounts` can map a directory back to its disk.
+pub fn set_mount_source(path: &str, source: &str, fstype: &str) {
+    unsafe { vfs_set_mount_source(path, source, fstype) }
 }
 
 pub fn register_block_device(name: &str, dev: Arc<dyn BlockDevice>) -> DriverResult<()> {

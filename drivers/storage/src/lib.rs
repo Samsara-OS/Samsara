@@ -30,14 +30,23 @@ pub mod port;
 use ahci::{AhciController, AhciPort};
 use port::SataPort;
 
-static AHCI_CONTROLLER: Mutex<Option<Arc<AhciController>>> = Mutex::new(None);
+/// every probed controller, kept alive for the machine's lifetime.
+///
+/// This used to be a single `Option<Arc<..>>` slot that each controller
+/// replaced.  A q35 machine exposes a second, empty AHCI function, and
+/// overwriting the slot dropped the first controller -- freeing the DMA
+/// command lists of the disk that had just been registered under it.  The
+/// next partition scan then issued a command through freed memory and never
+/// saw completion.
+static AHCI_CONTROLLERS: Mutex<Vec<Arc<AhciController>>> = Mutex::new(Vec::new());
 
 pub fn init() {
     driver_common::kinfo!("storage: init() started");
     // ahci controllers, class 0x0106.
     let controllers = unsafe { pci_find_class(0x0106) }; // ahci class code
     driver_common::kinfo!("storage: pci_find_class(0x0106) -> {} controller(s)", controllers.len());
-    
+
+    let mut disk_index = 0usize;
     for pci_dev in controllers {
         driver_common::kinfo!(
             "storage: PCI {:02x}:{:02x}.{:x} [{:04x}:{:04x}] class={:04x} subclass={:02x} prog_if={:02x} bar5={:?}",
@@ -54,10 +63,10 @@ pub fn init() {
                 Ok(controller) => {
                     driver_common::kinfo!("storage: AhciController::new OK");
                     let controller_arc = Arc::new(controller);
-                    *AHCI_CONTROLLER.lock() = Some(controller_arc.clone());
+                    AHCI_CONTROLLERS.lock().push(controller_arc.clone());
 
                     // init ports and register the block devices
-                    if let Err(e) = register_ports(&controller_arc) {
+                    if let Err(e) = register_ports(&controller_arc, &mut disk_index) {
                         driver_common::kerror!("storage: register_ports failed: {:?}", e);
                         driver_common::kerror!("ahci: failed to register ports: {:?}", e);
                     }
@@ -76,9 +85,7 @@ pub fn init() {
     }
 }
 
-fn register_ports(controller: &Arc<AhciController>) -> DriverResult<()> {
-    let mut port_id = 0;
-    
+fn register_ports(controller: &Arc<AhciController>, disk_index: &mut usize) -> DriverResult<()> {
     for port in controller.ports() {
         if let Some(ahci_port) = port {
             if ahci_port.is_present() {
@@ -86,15 +93,18 @@ fn register_ports(controller: &Arc<AhciController>) -> DriverResult<()> {
                 match SataDisk::new(sata) {
                     Ok(disk) => {
                         let cap_mb = disk.capacity_mb();
-                        let name = alloc::format!("sd{}", port_id);
+                        // one namespace across every controller, so a disk on
+                        // a second controller cannot shadow sd0.
+                        let name = alloc::format!("sd{}", *disk_index);
                         register_block_device(&name, Arc::new(disk))?;
                         driver_common::kinfo!("ahci: registered {} ({} MB)", name, cap_mb);
-                        port_id += 1;
+                        *disk_index += 1;
                     }
                     Err(e) => {
                         driver_common::kerror!(
                             "ahci: port {} device present but disk init failed: {:?}",
-                            port_id, e
+                            ahci_port.port_number(),
+                            e
                         );
                     }
                 }

@@ -16,7 +16,8 @@ ALPINE_ROOT = TARGET / "alpine-rootfs"
 OUT = TARGET / "rootfs.tar"
 MANIFEST = TARGET / "rootfs-manifest.txt"
 
-PROGRAMS = ("consoled", "inputd")
+# The live installer medium does not run the bare-metal NBD helpers.
+PROGRAMS = ()
 
 # Directories every boot must have, even when no package happened to ship
 # them. The bootfs unpacker creates a directory only after its parent exists,
@@ -146,6 +147,10 @@ def main():
                         help="tar image to write (default: target/rootfs.tar)")
     parser.add_argument("--manifest", default=str(MANIFEST),
                         help="manifest to write (default: target/rootfs-manifest.txt)")
+    parser.add_argument("--kernel", default="",
+                        help="kernel ELF to place at /boot/samsara.bin for the installer")
+    parser.add_argument("--grub-config", default="",
+                        help="GRUB configuration to place at /boot/grub/grub.cfg for the installer")
     args = parser.parse_args()
 
     ALPINE_ROOT = Path(args.alpine_root).resolve()
@@ -179,16 +184,17 @@ def main():
             die(f"{image} is missing -- run 'make user-bins' first")
         add_entry(entries, Path("bin") / name, "file", image, 0o755)
 
-    recovery_shell = TARGET / "user-sh.elf"
-    if not recovery_shell.is_file():
-        die(f"{recovery_shell} is missing -- run 'make user-bins' first")
-    add_entry(
-        entries,
-        Path("bin") / "samsara-recovery-shell",
-        "file",
-        recovery_shell,
-        0o755,
-    )
+    if args.kernel:
+        kernel = Path(args.kernel).resolve()
+        if not kernel.is_file():
+            die(f"{kernel} is missing -- build the kernel first")
+        add_entry(entries, Path("boot/samsara.bin"), "file", kernel, 0o755)
+
+    if args.grub_config:
+        config = Path(args.grub_config).resolve()
+        if not config.is_file():
+            die(f"{config} is missing")
+        add_entry(entries, Path("boot/grub/grub.cfg"), "file", config, 0o644)
 
     with tarfile.open(OUT, "w", format=tarfile.USTAR_FORMAT) as archive, \
             MANIFEST.open("w", encoding="utf-8") as manifest:

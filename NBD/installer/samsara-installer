@@ -1,0 +1,421 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Harsh Nikarsa
+#
+# NBD/Samsara system installer.
+#
+# The live medium is deliberately small: it contains this dialog front end,
+# a KMS console, the kernel and enough tooling to partition the target,
+# create an ext2 filesystem, populate it from the live tree and hand the
+# bootloader to GRUB.  Optional software (Weston, SDDM, audio, editors, ...)
+# is fetched from Alpine's repositories while installing, so the image the
+# user boots is exactly the image they selected.
+
+set -u
+
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# kmscon sets TERM=kmscon but Alpine's ncurses does not ship that terminfo
+# entry; xterm-256color is the closest description and is present.
+export TERM=xterm-256color
+umask 022
+
+VERSION="$(cat /etc/samsara-version 2>/dev/null || echo unknown)"
+ASSETS="${ASSETS:-/usr/share/samsara/installer}"
+BACKTITLE="Samsara ${VERSION} - NBD installer"
+
+STAGE=/tmp/samsara-stage
+TARGET=/mnt/samsara
+LOG=/tmp/samsara-install.log
+
+: > "$LOG"
+
+need_dialog() {
+    command -v dialog >/dev/null 2>&1 || {
+        echo "samsara-installer: dialog is not installed" >&2
+        exit 1
+    }
+}
+
+fatal() {
+    dialog --backtitle "$BACKTITLE" --title "Installation failed" --msgbox \
+        "$1\n\nSee $LOG for details.  The target disk may be incomplete." 16 76
+    exit 1
+}
+
+step() {
+    dialog --backtitle "$BACKTITLE" --infobox "$1" 7 74
+}
+
+trap 'clear' EXIT
+
+need_dialog
+
+if [ "$(id -u)" -ne 0 ]; then
+    dialog --backtitle "$BACKTITLE" --title "Permission denied" --msgbox \
+        "The installer must run as root." 8 60
+    exit 1
+fi
+
+welcome="Welcome to the NBD/Samsara system installer. Through this installer you can choose what you want installed exactly and install samsara into your system's disk permenantly"
+
+# The first screen is the promise: what this installer is for.  The text is
+# fixed by the product, not a prompt.
+dialog --backtitle "$BACKTITLE" --title "Welcome" --msgbox \
+    "$welcome" 12 76
+
+# Destruction is the one thing this program must never make quiet.  The
+# default is No, and the target is named again on the next screen.
+dialog --backtitle "$BACKTITLE" --title "Warning" --defaultno --yesno \
+    "WARNING\n\nInstalling Samsara will ERASE ALL DATA on the disk you select.\nThere is no undo and no recovery.\n\nBack up anything you care about before continuing.\n\nDo you want to continue?" \
+    15 72 || exit 0
+
+# --------------------------------------------------------------------------
+# Target disk
+# --------------------------------------------------------------------------
+
+disk_list=()
+for dev in /dev/sd? /dev/vd? /dev/xvd? /dev/nvme?n?; do
+    [ -b "$dev" ] || continue
+    name="${dev#/dev/}"
+    bytes="$(blockdev --getsize64 "$dev" 2>/dev/null)" || continue
+    [ "${bytes:-0}" -gt 0 ] || continue
+    mib=$((bytes / 1024 / 1024))
+    model="$(cat "/sys/block/${name}/device/model" 2>/dev/null)"
+    disk_list+=("$dev" "${dev}  ${mib} MiB  ${model}")
+done
+
+if [ "${#disk_list[@]}" -eq 0 ]; then
+    dialog --backtitle "$BACKTITLE" --title "No disks" --msgbox \
+        "No writable disks were found.\n\nAttach a disk and start the installer again." 9 66
+    exit 1
+fi
+
+disk="$(dialog --backtitle "$BACKTITLE" --title "Target disk" --menu \
+    "Select the disk that will become the Samsara system disk." 0 76 12 \
+    "${disk_list[@]}" 3>&1 1>&2 2>&3)" || exit 0
+
+disk_size="$(blockdev --getsize64 "$disk" 2>/dev/null || echo 0)"
+disk_mib=$((disk_size / 1024 / 1024))
+
+confirm="$(dialog --backtitle "$BACKTITLE" --title "Erase $disk" --inputbox \
+    "ALL DATA on $disk (${disk_mib} MiB) will be destroyed.\n\nType ERASE to confirm." \
+    12 72 3>&1 1>&2 2>&3)" || exit 0
+[ "$confirm" = "ERASE" ] || exit 0
+
+# MBR partition 1, with the usual 1 MiB hole in front for GRUB's core image.
+partition="${disk}1"
+case "$disk" in
+    *[0-9]) partition="${disk}p1" ;;
+esac
+
+# --------------------------------------------------------------------------
+# Identity
+# --------------------------------------------------------------------------
+
+hostname="$(dialog --backtitle "$BACKTITLE" --title "Hostname" --inputbox \
+    "Hostname for the installed system:" 9 60 "samsara" 3>&1 1>&2 2>&3)" || exit 0
+hostname="${hostname:-samsara}"
+if ! printf '%s' "$hostname" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9-]{0,62})$'; then
+    dialog --backtitle "$BACKTITLE" --title "Invalid hostname" --msgbox \
+        "Use letters, digits and hyphens, starting and ending with a letter or digit." 9 70
+    exit 1
+fi
+
+root_password=""
+while :; do
+    root_password="$(dialog --backtitle "$BACKTITLE" --title "Root password" --passwordbox \
+        "Choose the root password:" 9 60 3>&1 1>&2 2>&3)" || exit 0
+    [ -n "$root_password" ] || continue
+    again="$(dialog --backtitle "$BACKTITLE" --title "Root password" --passwordbox \
+        "Repeat the root password:" 9 60 3>&1 1>&2 2>&3)" || exit 0
+    [ "$root_password" = "$again" ] && break
+    dialog --backtitle "$BACKTITLE" --title "Passwords differ" --msgbox \
+        "The passwords did not match.  Try again." 8 60
+done
+
+want_user=0
+if dialog --backtitle "$BACKTITLE" --title "User account" --yesno \
+    "Create a normal user account as well as root?" 8 68; then
+    want_user=1
+    username="$(dialog --backtitle "$BACKTITLE" --title "User name" --inputbox \
+        "Login name for the new user:" 9 60 "samsara" 3>&1 1>&2 2>&3)" || exit 0
+    if ! printf '%s' "$username" | grep -Eq '^[a-z_][a-z0-9_-]{0,31}$' || [ "$username" = root ]; then
+        dialog --backtitle "$BACKTITLE" --title "Invalid user name" --msgbox \
+            "Use lowercase letters, digits, underscore and hyphen; do not use 'root'." 9 72
+        exit 1
+    fi
+    user_password=""
+    while :; do
+        user_password="$(dialog --backtitle "$BACKTITLE" --title "User password" --passwordbox \
+            "Choose the password for $username:" 9 60 3>&1 1>&2 2>&3)" || exit 0
+        [ -n "$user_password" ] || continue
+        again="$(dialog --backtitle "$BACKTITLE" --title "User password" --passwordbox \
+            "Repeat the password for $username:" 9 60 3>&1 1>&2 2>&3)" || exit 0
+        [ "$user_password" = "$again" ] && break
+        dialog --backtitle "$BACKTITLE" --title "Passwords differ" --msgbox \
+            "The passwords did not match.  Try again." 8 60
+    done
+fi
+
+# --------------------------------------------------------------------------
+# Optional software
+# --------------------------------------------------------------------------
+
+# Tags are real Alpine package names, so the checklist is also the exact
+# apk command.  Package descriptions are short on purpose: the dialog fits
+# on an 80x25 console.
+choice="$(dialog --backtitle "$BACKTITLE" --title "Software" --separate-output \
+    --checklist "Select software to install from Alpine's repositories.\nSPACE toggles, ENTER confirms." \
+    24 78 14 \
+    weston        "Weston Wayland compositor"        off \
+    sddm          "SDDM graphical login manager"     off \
+    alsa-utils    "ALSA audio tools and mixer"       off \
+    pipewire      "PipeWire sound server"            off \
+    wireplumber   "PipeWire session manager"         off \
+    firefox       "Firefox web browser"              off \
+    networkmanager "NetworkManager"                  off \
+    openssh       "OpenSSH server"                   off \
+    fastfetch     "System information display"       off \
+    htop          "Interactive process viewer"       off \
+    nano          "Simple text editor"               off \
+    vim           "Vi IMproved editor"               off \
+    git           "Git version control"              off \
+    3>&1 1>&2 2>&3)" || exit 0
+
+selected=()
+while IFS= read -r tag; do
+    [ -n "$tag" ] && selected+=("$tag")
+done <<< "$choice"
+
+# PipeWire is a sound server without its session manager otherwise.
+if printf '%s\n' "${selected[@]}" | grep -qx pipewire; then
+    printf '%s\n' "${selected[@]}" | grep -qx wireplumber || selected+=(wireplumber)
+fi
+
+# --------------------------------------------------------------------------
+# Final confirmation
+# --------------------------------------------------------------------------
+
+package_summary="base system only"
+[ "${#selected[@]}" -gt 0 ] && package_summary="${selected[*]}"
+summary="Disk:        $disk (${disk_mib} MiB, all data erased)\nHostname:    $hostname\nRoot:        password set\nUser:        $([ "$want_user" -eq 1 ] && echo "$username" || echo "none")\nPackages:    $package_summary\n\nProceed with the installation?"
+dialog --backtitle "$BACKTITLE" --title "Ready to install" --defaultno --yesno \
+    "$summary" 0 76 || exit 0
+
+# --------------------------------------------------------------------------
+# Install
+# --------------------------------------------------------------------------
+
+step "Preparing the target filesystem tree..."
+
+rm -rf "$STAGE"
+mkdir -p "$STAGE"
+if ! tar -C / -cf - \
+        --exclude=./proc --exclude=./sys --exclude=./dev --exclude=./run \
+        --exclude=./tmp --exclude=./mnt --exclude=./media \
+        --exclude=./etc/samsara-live \
+        . 2>>"$LOG" | tar -C "$STAGE" -xf - 2>>"$LOG"; then
+    fatal "Could not copy the live system into the staging directory."
+fi
+
+mkdir -p "$STAGE"/{proc,sys,dev,dev/pts,dev/shm,run,tmp,mnt,media,root,home}
+chmod 1777 "$STAGE/tmp"
+rm -f "$STAGE/etc/samsara-live"
+# The live message points at the installer medium; it makes no sense on the
+# installed system, so the target gets no motd at all.
+rm -f "$STAGE/etc/motd"
+
+for spec in "null c 1 3" "zero c 1 5" "full c 1 7" "random c 1 8" \
+            "urandom c 1 9" "tty c 5 0" "console c 5 1"; do
+    set -- $spec
+    mknod -m 666 "$STAGE/dev/$1" "$2" "$3" "$4" 2>/dev/null || true
+done
+
+step "Configuring the system identity..."
+
+printf '%s\n' "$hostname" > "$STAGE/etc/hostname"
+cat > "$STAGE/etc/hosts" <<EOF
+127.0.0.1   localhost
+::1         localhost
+127.0.1.1   $hostname
+EOF
+
+# The kernel mounts / itself from root=ext2; fstab keeps fsck and mount(8)
+# agreeing about which filesystem that is.
+cat > "$STAGE/etc/fstab" <<EOF
+# <device> <mountpoint> <type> <options> <dump> <pass>
+$partition / ext2 rw,relatime 0 1
+EOF
+
+iface="$(ls /sys/class/net 2>/dev/null | grep -v '^lo$' | head -n 1)"
+iface="${iface:-eth0}"
+cat > "$STAGE/etc/network/interfaces" <<EOF
+auto lo
+iface lo inet loopback
+
+auto $iface
+iface $iface inet dhcp
+EOF
+
+# --------------------------------------------------------------------------
+# Passwords and accounts
+# --------------------------------------------------------------------------
+
+set_password() {
+    local user="$1" password="$2" hash shadow kept
+    shadow="$STAGE/etc/shadow"
+    [ -f "$shadow" ] || : > "$shadow"
+    hash="$(cryptpw -m sha512 "$password")" || return 1
+    kept="$shadow.nbd"
+    awk -v u="$user" -v h="$hash" '
+        BEGIN { FS = OFS = ":"; found = 0 }
+        $1 == u { $2 = h; found = 1 }
+        { print }
+        END { if (!found) print u ":" h ":0:0:99999:7:::" }
+    ' "$shadow" > "$kept" || return 1
+    mv "$kept" "$shadow"
+    chmod 640 "$shadow" 2>/dev/null || true
+}
+
+step "Setting passwords and creating accounts..."
+
+set_password root "$root_password" || fatal "Could not set the root password."
+
+if [ "$want_user" -eq 1 ]; then
+    chroot "$STAGE" /usr/sbin/adduser -D -s /bin/bash -G wheel "$username" >>"$LOG" 2>&1 \
+        || fatal "Could not create the user $username."
+    set_password "$username" "$user_password" \
+        || fatal "Could not set the password for $username."
+fi
+
+# --------------------------------------------------------------------------
+# Optional packages from Alpine
+# --------------------------------------------------------------------------
+
+if [ "${#selected[@]}" -gt 0 ]; then
+    step "Installing selected packages from Alpine..."
+    mount -t proc proc "$STAGE/proc" >>"$LOG" 2>&1 || true
+    chroot "$STAGE" /sbin/apk add --no-cache --no-progress "${selected[@]}" \
+        >>"$LOG" 2>&1 || fatal "apk could not install: ${selected[*]}"
+    umount "$STAGE/proc" >>"$LOG" 2>&1 || true
+fi
+
+# --------------------------------------------------------------------------
+# Services for the installed system
+# --------------------------------------------------------------------------
+
+service_enable() {
+    chroot "$STAGE" rc-update add "$1" "$2" >>"$LOG" 2>&1 || true
+}
+
+has_tag() {
+    printf '%s\n' "${selected[@]}" | grep -qx "$1"
+}
+
+service_enable networking boot
+has_tag alsa-utils && service_enable alsasound boot
+has_tag openssh && service_enable sshd default
+
+if has_tag sddm; then
+    service_enable dbus default
+    service_enable elogind default
+    service_enable sddm default
+    # SDDM takes DRM master; kmscon must not race it for the console.
+    rm -f "$STAGE/etc/runlevels/default/samsara-console"
+    mkdir -p "$STAGE/usr/share/wayland-sessions"
+    cat > "$STAGE/usr/share/wayland-sessions/weston.desktop" <<'EOF'
+[Desktop Entry]
+Name=Weston
+Comment=Weston Wayland compositor
+Exec=/usr/bin/weston
+Type=Application
+EOF
+elif has_tag weston; then
+    rm -f "$STAGE/etc/runlevels/default/samsara-console"
+    cat > "$STAGE/etc/init.d/samsara-desktop" <<'EOF'
+#!/sbin/openrc-run
+description="Samsara Weston desktop"
+command=/usr/bin/weston
+command_args="--backend=drm-backend.so --tty=1 --idle-time=0"
+command_background=true
+pidfile=/run/weston.pid
+output_log=/dev/console
+error_log=/dev/console
+
+start_pre() {
+    export XDG_RUNTIME_DIR=/run/user/0
+    mkdir -p "$XDG_RUNTIME_DIR"
+    chmod 700 "$XDG_RUNTIME_DIR"
+}
+
+depend() {
+    need localmount
+    after samsara-plymouth
+}
+EOF
+    chmod 755 "$STAGE/etc/init.d/samsara-desktop"
+    chroot "$STAGE" rc-update add samsara-desktop default >>"$LOG" 2>&1 || true
+fi
+
+# --------------------------------------------------------------------------
+# Partition, filesystem, bootloader
+# --------------------------------------------------------------------------
+
+step "Partitioning $disk..."
+
+# One MBR partition from 1 MiB leaves the conventional hole GRUB's BIOS
+# core image needs, and keeps the installed filesystem addressable as a
+# normal block device (/dev/sda1) for mkfs, mount and GRUB.
+printf 'label: dos\nstart=2048, size=+, type=83, bootable\n' \
+    | sfdisk --no-reread --wipe always "$disk" >>"$LOG" 2>&1 \
+    || fatal "Could not write a partition table to $disk."
+
+# sfdisk is told not to re-read itself because that happens here, after the
+# table is complete.  The kernel's BLKRRPART then publishes /dev/sda1.
+blockdev --rereadpt "$disk" >>"$LOG" 2>&1 || true
+for _ in 1 2 3 4 5; do
+    [ -b "$partition" ] && break
+    sleep 0.2
+done
+[ -b "$partition" ] || fatal "The kernel did not publish $partition after repartitioning."
+
+step "Creating the ext2 filesystem on $partition..."
+
+# -d populates the fresh filesystem from the staged tree without mounting
+# it: symlinks, device nodes and ownership all survive, which a read-write
+# mount of a freshly created ext2 cannot guarantee in this kernel.
+mke2fs -q -F -t ext2 -E nodiscard -m 1 -L SAMSARA -d "$STAGE" "$partition" \
+    >>"$LOG" 2>&1 || fatal "mke2fs could not create the filesystem on $partition."
+
+step "Mounting the new system..."
+
+mkdir -p "$TARGET"
+mount -t ext2 "$partition" "$TARGET" >>"$LOG" 2>&1 \
+    || fatal "Could not mount $partition on $TARGET."
+
+step "Installing GRUB..."
+
+# grub-install must see its boot directory on the target filesystem: it
+# reads /proc/self/mountinfo to learn which disk that directory lives on.
+# The kernel reports the ext2 mount source, so this resolves to $partition
+# and the boot sector is written to $disk.
+grub-install --target=i386-pc --root-directory="$TARGET" \
+    --boot-directory="$TARGET/boot" --no-floppy --recheck "$disk" \
+    >>"$LOG" 2>&1 || fatal "grub-install failed."
+
+if [ ! -f "$TARGET/boot/samsara.bin" ]; then
+    cp /boot/samsara.bin "$TARGET/boot/samsara.bin" >>"$LOG" 2>&1 \
+        || fatal "The kernel image is missing from the target."
+fi
+
+sync
+umount "$TARGET" >>"$LOG" 2>&1 || true
+
+dialog --backtitle "$BACKTITLE" --title "Installation complete" --msgbox \
+    "Samsara ${VERSION} has been installed on $disk.\n\nRemove the installation medium and reboot into the new system." \
+    11 74
+
+if dialog --backtitle "$BACKTITLE" --title "Reboot" --yesno \
+    "Reboot now?" 8 50; then
+    reboot -f 2>/dev/null || true
+fi

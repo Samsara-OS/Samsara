@@ -173,7 +173,7 @@ pub fn spawn_program_args(
     // the env has to exist before the image is built: it goes onto the stack.
     let (cwd, mut env) = match crate::task::sched::current_task_id() {
         Some(_) => (
-            crate::task::sched::current_cwd(),
+            crate::task::sched::current_visible_cwd(),
             crate::task::sched::current_env(),
         ),
         None => (alloc::string::String::from("/"), Vec::new()),

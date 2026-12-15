@@ -48,11 +48,15 @@ struct MountTable {
     root: Option<VnodeRef>,
     /// Mount points keyed by normalized absolute path ("/dev", "/proc", ...).
     mounts: Vec<(String, VnodeRef)>,
+    /// (mountpoint, source device, filesystem type) for /proc/mounts.
+    /// GRUB and mount(8) read this to map a directory back to its disk.
+    sources: Vec<(String, String, String)>,
 }
 
 static MOUNTS: Spinlock<MountTable> = Spinlock::new(MountTable {
     root: None,
     mounts: Vec::new(),
+    sources: Vec::new(),
 });
 
 /// Install the root filesystem. Must be called before any path resolution.
@@ -73,6 +77,36 @@ pub fn mount(path: &str, fs_root: VnodeRef) -> Result<(), FsError> {
         return Err(FsError::Exists);
     }
     m.mounts.push((norm, fs_root));
+    Ok(())
+}
+
+/// Attach a source device and filesystem type to a mountpoint.  The VFS
+/// keeps only the root vnode, so a filesystem driver reports this itself.
+pub fn set_mount_source(path: &str, source: &str, fstype: &str) {
+    let norm = normalize(path);
+    let mut m = MOUNTS.lock();
+    m.sources.retain(|(existing, _, _)| *existing != norm);
+    m.sources.push((norm, String::from(source), String::from(fstype)));
+}
+
+/// Every recorded (mountpoint, source, fstype), for `/proc/mounts`.
+pub fn mount_sources() -> Vec<(String, String, String)> {
+    MOUNTS.lock().sources.clone()
+}
+
+/// Remove the mount at `path`.  The base root is not removable.
+pub fn umount(path: &str) -> Result<(), FsError> {
+    let norm = normalize(path);
+    if norm == "/" {
+        return Err(FsError::Busy);
+    }
+    let mut m = MOUNTS.lock();
+    let before = m.mounts.len();
+    m.mounts.retain(|(existing, _)| *existing != norm);
+    m.sources.retain(|(existing, _, _)| *existing != norm);
+    if m.mounts.len() == before {
+        return Err(FsError::NotFound);
+    }
     Ok(())
 }
 

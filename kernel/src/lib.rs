@@ -80,6 +80,9 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
 
     // ---- memory management -------------------------------------------------
     memory::init(&boot_info);
+    // Copy the loader's command line now that the heap exists: `/proc/cmdline`
+    // is how plymouth (and anything else that reads boot policy) sees it.
+    bootargs::set_cmdline(boot_info.command_line);
 
     // ---- display -----------------------------------------------------------
     framebuffer::init(boot_info.framebuffer.as_ref());
@@ -142,6 +145,11 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
     // ---- block devices (NVMe, AHCI/SATA) ------------------------------------
     drivers::nvme::init();
     drivers::storage::init();
+
+    // Every disk is exposed whole; a DOS table also gets its partitions as
+    // /dev/sda1, /dev/nvme0n1p1, ... so mkfs and the installed root can
+    // address the filesystem where it actually lives.
+    vfs::devfs::scan_partitions();
 
     // ---- network devices (virtio-net) ---------------------------------------
     drivers::netd::init();
@@ -469,6 +477,12 @@ pub extern "Rust" fn log_critical(msg: &str) {
 #[no_mangle]
 pub extern "Rust" fn vfs_resolve(path: &str) -> Result<VnodeRef, i32> {
     crate::vfs::resolve(path).map_err(|e| e.into())
+}
+
+#[no_mangle]
+#[no_mangle]
+pub extern "Rust" fn vfs_set_mount_source(path: &str, source: &str, fstype: &str) {
+    crate::vfs::set_mount_source(path, source, fstype);
 }
 
 #[no_mangle]

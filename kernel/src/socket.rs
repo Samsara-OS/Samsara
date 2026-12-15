@@ -362,6 +362,10 @@ struct Options {
     sndbuf: usize,
     /// `SO_RCVBUF`, reported back unchanged.
     rcvbuf: usize,
+    /// `SO_PASSCRED`: the peer asked for credentials.  This layer reports
+    /// them through `SO_PEERCRED` rather than per-message control data, so
+    /// the flag is remembered and accepted, not acted on.
+    passcred: bool,
     /// `SO_ERROR`, cleared by being read.
     error: i32,
 }
@@ -372,6 +376,7 @@ impl Default for Options {
             reuse: false,
             sndbuf: DEFAULT_BUF,
             rcvbuf: DEFAULT_BUF,
+            passcred: false,
             error: 0,
         }
     }
@@ -1246,6 +1251,7 @@ pub fn setopt(core: &SocketHandle, level: u32, name: u32, value: &[u8]) -> Resul
     const SO_REUSEADDR: u32 = 2;
     const SO_SNDBUF: u32 = 7;
     const SO_RCVBUF: u32 = 8;
+    const SO_PASSCRED: u32 = 16;
     const SO_ERROR: u32 = 4;
 
     if level != SOL_SOCKET {
@@ -1266,6 +1272,10 @@ pub fn setopt(core: &SocketHandle, level: u32, name: u32, value: &[u8]) -> Resul
         // clamps these options too, and a zero mark would stall every sender.
         SO_SNDBUF => g.options.sndbuf = (v.max(0) as usize).clamp(MIN_BUF, RING_ALLOC),
         SO_RCVBUF => g.options.rcvbuf = (v.max(0) as usize).clamp(MIN_BUF, RING_ALLOC),
+        // Servers such as plymouthd enable this before `listen`; refusing it
+        // makes the listen fail and the daemon exit as if another instance
+        // were already running.
+        SO_PASSCRED => g.options.passcred = v != 0,
         // setting `SO_ERROR` to clear it is not a thing; only reading clears
         // it, and a write here is refused rather than quietly ignored.
         SO_ERROR => return Err(FsError::OperationNotSupported),
@@ -1282,6 +1292,7 @@ pub fn getopt(core: &SocketHandle, level: u32, name: u32, out: &mut [u8]) -> Res
     const SO_ERROR: u32 = 4;
     const SO_SNDBUF: u32 = 7;
     const SO_RCVBUF: u32 = 8;
+    const SO_PASSCRED: u32 = 16;
     const SO_PEERCRED: u32 = 17;
     const SO_ACCEPTCONN: u32 = 30;
     const SO_DOMAIN: u32 = 39;
@@ -1337,6 +1348,7 @@ pub fn getopt(core: &SocketHandle, level: u32, name: u32, out: &mut [u8]) -> Res
             // reported as given. the receive ring is not sized from this
             // value, so a caller that reads it back gets what it set.
             SO_RCVBUF => g.options.rcvbuf as i32,
+            SO_PASSCRED => i32::from(g.options.passcred),
             SO_ACCEPTCONN => i32::from(listening),
             SO_DOMAIN => 1,
             _ => return Err(FsError::OperationNotSupported),

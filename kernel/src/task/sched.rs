@@ -6,6 +6,7 @@
 use super::context;
 use super::{KSTACK_SIZE, State, Task, TaskId};
 use crate::sync::Spinlock;
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -23,7 +24,12 @@ const AGING_TICKS: u64 = 100;
 pub const SCHEDULER_ID: usize = 0;
 
 struct Scheduler {
-    tasks: BTreeMap<TaskId, Task>,
+    /// Boxed so the address of a task's fields never moves: `do_switch`
+    /// hands `switch_raw` a pointer to `saved_rsp` and then releases the
+    /// scheduler lock, so an insert/remove on another cpu rebalancing a
+    /// BTreeMap of by-value tasks would leave that pointer dangling and
+    /// scribble a saved context into unrelated memory.
+    tasks: BTreeMap<TaskId, Box<Task>>,
     /// per-level fifo run queues; [0] is the head (next to run).
     queues: [Vec<TaskId>; LEVELS],
     /// (task, deadline tick) pairs for sleeping threads.
@@ -437,6 +443,11 @@ fn do_switch(next: TaskId) {
                     // publish it once its saved context is complete.
                     pt.on_cpu = None;
                     pt.parked = true;
+                    // The save below happens on this cpu, whatever cpu the
+                    // task used to run on: staging must wait for *this*
+                    // cpu's next tick, or a stale owner can publish a frame
+                    // that switch_raw has not written yet.
+                    pt.last_cpu = cpu;
 
                     // A wake that arrived between the caller marking itself
                     // Blocked and this context save found `parked == false`,
@@ -473,7 +484,11 @@ fn do_switch(next: TaskId) {
                 debug_assert!(nt.on_cpu.is_none());
                 nt.last_cpu = cpu;
                 nt.on_cpu = Some(cpu);
-                (nt.saved_rsp, nt.kstack_top(), nt.fpu.as_ptr())
+                (
+                    nt.saved_rsp.load(Ordering::Acquire),
+                    nt.kstack_top(),
+                    nt.fpu.as_ptr(),
+                )
             };
             // next is live once selected.
             g.tasks.get_mut(&next).expect("switch to unknown task").parked = false;
@@ -490,11 +505,14 @@ fn do_switch(next: TaskId) {
                 // safety: interrupts off, this cpu owns the slot.
                 unsafe { CPUS[cpu].sched_rsp.0.get() as *mut usize }
             } else {
+                // a task is never removed while it is the running task on
+                // this cpu, and the box keeps the field address stable after
+                // the lock is dropped.
                 let pt = g
                     .tasks
                     .get_mut(&TaskId(prev_id))
                     .expect("unknown running task");
-                &mut pt.saved_rsp as *mut usize
+                pt.saved_rsp.as_ptr()
             };
             (rsp, top, pslot, next_as, next_fs, io, next_fpu)
         };
@@ -590,7 +608,7 @@ pub fn spawn(name: &str, entry: fn(usize), arg: usize) -> TaskId {
     let id = s.alloc_id();
     let mut task = Task::new(id, name, entry, arg);
     task.endpoint = crate::ipc::create_endpoint(id, name);
-    s.tasks.insert(id, task);
+    s.tasks.insert(id, Box::new(task));
     let lvl = 0;
     s.queues[lvl].push(id);
     record_push(b's', this_cpu(), id, State::Blocked);
@@ -661,7 +679,7 @@ pub fn spawn_user_ep(
         None => crate::ipc::create_endpoint(id, name),
     };
     let ep_id = task.endpoint;
-    s.tasks.insert(id, task);
+    s.tasks.insert(id, Box::new(task));
     // a spawned process owns a fresh image; its break starts where the
     // loader left it.  a spawned thread passes 0 and shares the parent's.
     if brk_start != 0 {
@@ -1584,7 +1602,7 @@ pub fn clone_current(
         return Err(crate::abi::errno::EPERM);
     }
 
-    let (name, as_root, io, args, env, cwd, pgid, sid, fs_base, linux_abi, brk_start, brk_end, tgid) = {
+    let (name, as_root, io, args, env, cwd, root, pgid, sid, fs_base, linux_abi, brk_start, brk_end, tgid) = {
         let g = SCHED.lock();
         let t = g.tasks.get(&TaskId(cur)).expect("unknown running task");
         (
@@ -1594,6 +1612,7 @@ pub fn clone_current(
             t.args.clone(),
             t.env.clone(),
             t.cwd.clone(),
+            t.root.clone(),
             t.pgid,
             t.sid,
             t.fs_base,
@@ -1659,6 +1678,7 @@ pub fn clone_current(
     task.args = args;
     task.env = env;
     task.cwd = cwd;
+    task.root = root;
     // A thread is the same process as its creator: it must act with the
     // creator's credentials and umask. Without this, cred::get() falls back
     // to the unprivileged default for the new task id, so any syscall a
@@ -1702,7 +1722,7 @@ pub fn clone_current(
         // the particular thread that happened to call clone.
         task.parent = Some(TaskId(tgid));
     }
-    g.tasks.insert(id, task);
+    g.tasks.insert(id, Box::new(task));
     // runnable, and asking to be run now.
     g.queues[0].push(id);
     record_push(b't', this_cpu(), id, State::Blocked);
@@ -2026,7 +2046,7 @@ pub fn exit_current(status: i32) -> ! {
             Some(n) => {
                 let (rsp, top) = {
                     let nt = g.tasks.get_mut(&n).unwrap();
-                    (nt.saved_rsp, nt.kstack_top())
+                    (nt.saved_rsp.load(Ordering::Acquire), nt.kstack_top())
                 };
                 let (as_root, fs, fpu) = {
                     let nt = g.tasks.get(&n).unwrap();
@@ -2035,6 +2055,10 @@ pub fn exit_current(status: i32) -> ! {
                 let io = g.tasks.get(&n).map(|t| t.io_allow).unwrap_or([0xFF; 128]);
                 let nt = g.tasks.get_mut(&n).unwrap();
                 nt.state = State::Running;
+                // this cpu is taking the context directly, without do_switch;
+                // record the ownership the queue invariant needs.
+                nt.on_cpu = Some(this_cpu());
+                nt.last_cpu = this_cpu();
                 Some((rsp, top, as_root, io, n.0, fs, fpu))
             }
             None => None,
@@ -2132,7 +2156,7 @@ pub fn fork_current_with_stack(child_stack: Option<usize>) -> Result<TaskId, i64
         return Err(crate::abi::errno::EPERM);
     }
 
-    let (name, as_root, io, args, env, cwd, pgid, sid, fs_base, linux_abi, brk_start, brk_end) = {
+    let (name, as_root, io, args, env, cwd, root, pgid, sid, fs_base, linux_abi, brk_start, brk_end) = {
         let g = SCHED.lock();
         let t = g.tasks.get(&TaskId(cur)).expect("unknown running task");
         (
@@ -2142,6 +2166,7 @@ pub fn fork_current_with_stack(child_stack: Option<usize>) -> Result<TaskId, i64
             t.args.clone(),
             t.env.clone(),
             t.cwd.clone(),
+            t.root.clone(),
             t.pgid,
             t.sid,
             t.fs_base,
@@ -2173,6 +2198,7 @@ pub fn fork_current_with_stack(child_stack: Option<usize>) -> Result<TaskId, i64
     task.args = args;
     task.env = env;
     task.cwd = cwd;
+    task.root = root;
     // the cloned address space keeps the same tls address valid.
     task.fs_base = fs_base;
     // children inherit the parent's process group and session.
@@ -2222,7 +2248,7 @@ pub fn fork_current_with_stack(child_stack: Option<usize>) -> Result<TaskId, i64
     // ... and its signal actions / blocked mask / alternate stack.
     crate::sig::fork_state(cur, id.0);
 
-    g.tasks.insert(id, task);
+    g.tasks.insert(id, Box::new(task));
     g.queues[0].push(id);
     record_push(b'f', this_cpu(), id, State::Blocked);
     crate::log::kinfo!(
@@ -2386,7 +2412,7 @@ pub fn exec_path(image: Vec<u8>, args: Vec<String>, name: &str) -> Result<(), i6
     }
     let args = with_program_name(name, args);
     let env = task_env(cur);
-    let cwd = current_cwd();
+    let cwd = current_visible_cwd();
     let env = if env.is_empty() {
         crate::user::default_env(&cwd)
     } else {
@@ -2408,7 +2434,7 @@ pub fn exec_path_with_env(
         return Err(crate::abi::errno::EPERM);
     }
     let args = with_program_name(name, args);
-    let cwd = current_cwd();
+    let cwd = current_visible_cwd();
     let env = if env.is_empty() {
         crate::user::default_env(&cwd)
     } else {
@@ -2463,7 +2489,7 @@ fn exec_finish(
             entry,
             stack_top: rsp,
         });
-        t.saved_rsp = new_saved;
+        t.saved_rsp.store(new_saved, Ordering::Release);
         t.started = false;
         (old, new_saved)
     };
@@ -2502,6 +2528,54 @@ pub fn current_cwd() -> String {
         .get(&TaskId(cur))
         .map(|t| t.cwd.clone())
         .unwrap_or_else(|| alloc::string::String::from("/"))
+}
+
+/// the current thread's filesystem root, normalized absolute.
+pub fn current_root() -> String {
+    let cur = current_raw();
+    SCHED
+        .lock()
+        .tasks
+        .get(&TaskId(cur))
+        .map(|t| t.root.clone())
+        .unwrap_or_else(|| alloc::string::String::from("/"))
+}
+
+/// the current thread's cwd as the task sees it through its root.
+pub fn current_visible_cwd() -> String {
+    let root = current_root();
+    let cwd = current_cwd();
+    if root == "/" {
+        return cwd;
+    }
+    if cwd == root {
+        return alloc::string::String::from("/");
+    }
+    match cwd.strip_prefix(&root) {
+        Some(rest) if rest.starts_with('/') => alloc::string::String::from(rest),
+        _ => alloc::string::String::from("/"),
+    }
+}
+
+/// filesystem root of task task.
+pub fn task_root(task: usize) -> String {
+    SCHED
+        .lock()
+        .tasks
+        .get(&TaskId(task))
+        .map(|t| t.root.clone())
+        .unwrap_or_else(|| alloc::string::String::from("/"))
+}
+
+/// set the current thread's filesystem root.
+pub fn set_current_root(root: String) {
+    let cur = current_raw();
+    if cur == SCHEDULER_ID {
+        return;
+    }
+    if let Some(task) = SCHED.lock().tasks.get_mut(&TaskId(cur)) {
+        task.root = root;
+    }
 }
 
 /// argv of kernel task task.
