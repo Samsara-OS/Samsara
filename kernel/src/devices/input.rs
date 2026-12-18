@@ -616,11 +616,11 @@ fn ev_bits(ev: u16, source: Source) -> Vec<u8> {
     const REL_MAX_CODE: u16 = 0x0f;
     const ABS_MAX_CODE: u16 = 0x3f;
 
-    let (count, max) = match ev {
-        0x00 => (EV_MAX_CODE, EV_MAX_CODE),      // EV_SYN
-        0x01 => (KEY_MAX_CODE, KEY_MAX_CODE),    // EV_KEY
-        0x02 => (REL_MAX_CODE, REL_MAX_CODE),    // EV_REL
-        0x03 => (ABS_MAX_CODE, ABS_MAX_CODE),    // EV_ABS
+    let count = match ev {
+        0x00 => EV_MAX_CODE,   // EV_SYN
+        0x01 => KEY_MAX_CODE,  // EV_KEY
+        0x02 => REL_MAX_CODE,  // EV_REL
+        0x03 => ABS_MAX_CODE,  // EV_ABS
         _ => return Vec::new(),
     };
     let bytes = ((count as usize / 8) + 1) * 8;
@@ -683,7 +683,6 @@ fn ev_bits(ev: u16, source: Source) -> Vec<u8> {
         }
         _ => {}
     }
-    let _ = max;
     out
 }
 
