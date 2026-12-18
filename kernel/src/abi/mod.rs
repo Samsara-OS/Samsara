@@ -3630,6 +3630,7 @@ fn sys_rename(
 const AF_UNIX: u64 = 1;
 const SOCK_STREAM: u64 = 1;
 const SOCK_RAW: u64 = 3;
+const SOCK_SEQPACKET: u64 = 5;
 const SOCK_NONBLOCK: u64 = 0o4000;
 const SOCK_CLOEXEC: u64 = 0o2000000;
 
@@ -3848,11 +3849,11 @@ fn sys_socket(domain: u64, ty: u64, _protocol: u64, _a4: u64, _a5: u64, _a6: u64
     if domain != AF_UNIX {
         return errno::EAFNOSUPPORT;
     }
-    if base != SOCK_STREAM {
+    if base != SOCK_STREAM && base != SOCK_SEQPACKET {
         // family understood, type not.
         return errno::EPROTOTYPE;
     }
-    let (node, core) = crate::socket::create();
+    let (node, core) = crate::socket::create_type(base as u32);
     crate::vfs::fdtab::install_socket_cloexec(
         task,
         node,
@@ -3871,14 +3872,14 @@ fn sys_socketpair(domain: u64, ty: u64, _protocol: u64, fds: u64, _a5: u64, _a6:
     if domain != AF_UNIX {
         return errno::EAFNOSUPPORT;
     }
-    if base != SOCK_STREAM {
+    if base != SOCK_STREAM && base != SOCK_SEQPACKET {
         return errno::EPROTOTYPE;
     }
     if fds == 0 {
         return errno::EINVAL;
     }
     let cloexec = ty & SOCK_CLOEXEC != 0;
-    let (first, second) = crate::socket::create_pair();
+    let (first, second) = crate::socket::create_pair_type(base as u32);
     let a = crate::vfs::fdtab::install_socket_cloexec(task, first.0, socket_status(ty), first.1, cloexec);
     let b = crate::vfs::fdtab::install_socket_cloexec(task, second.0, socket_status(ty), second.1, cloexec);
     let out = match unsafe { user_bytes(fds, 8) } {
@@ -4481,6 +4482,45 @@ fn sys_sendmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
             Err(e) => e,
         };
     }
+    if crate::socket::is_seqpacket(&core) {
+        // One sendmsg is one record: gather all iovecs into one message
+        // rather than queueing a separate packet per chunk.
+        let mut payload: Vec<u8> = Vec::new();
+        for i in 0..hdr.msg_iovlen as u64 {
+            let ent = hdr.msg_iov + i * 16;
+            let (Some(base), Some(len)) = (user_read_ptr(ent), user_read_u64(ent + 8)) else {
+                return errno::EFAULT;
+            };
+            let want = payload.len().saturating_add(len as usize);
+            if want > crate::socket::MAX_SEQPACKET_MESSAGE {
+                return errno::EMSGSIZE;
+            }
+            let mut at = base;
+            let mut left = len;
+            while left > 0 {
+                let chunk = left.min(1 << 20);
+                let bytes = match unsafe { user_bytes(at, chunk) } {
+                    Some(b) => b,
+                    None => return errno::EFAULT,
+                };
+                payload.extend_from_slice(bytes);
+                at += chunk;
+                left -= chunk;
+            }
+        }
+        return match with_restart(|| {
+            crate::socket::send_with_fds(
+                &core,
+                &payload,
+                flags as u32,
+                nonblock,
+                attached.clone(),
+            )
+        }) {
+            Ok(n) => n as i64,
+            Err(e) => e,
+        };
+    }
     let mut pending = Some(attached);
     // MSG_NOSIGNAL rides in the flags, not the header.
     let mut sent = 0usize;
@@ -4597,6 +4637,7 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
     // room for the descriptors a message may carry, and whether the caller
     // wants them close-on-exec.
     let capacity = scm_rights_capacity(hdr.msg_control, hdr.msg_controllen);
+    let seqpacket = crate::socket::is_seqpacket(&core);
     // One `recvmsg` can span several iovecs -- libwayland's read ring wraps
     // mid-transfer -- and a descriptor set can ride with a byte in any of
     // them.  Collect the sets the whole call consumed and report them once:
@@ -4644,7 +4685,9 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
                 got += r;
                 at += r as u64;
                 left -= r as u64;
-                if (r as u64) < chunk || flags as u32 & MSG_PEEK != 0 {
+                // A seqpacket recvmsg consumes exactly one record; continuing
+                // into another iovec would merge the next record into it.
+                if (r as u64) < chunk || seqpacket || flags as u32 & MSG_PEEK != 0 {
                     break 'done (got as i64, scm);
                 }
             }

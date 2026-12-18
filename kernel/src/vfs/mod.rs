@@ -10,6 +10,7 @@ pub mod nic;
 pub mod procfs;
 pub mod ramfs;
 pub mod sysfs;
+pub mod tmpfs;
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;

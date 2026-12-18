@@ -683,7 +683,8 @@ fn linux_mount(source: u64, target: u64, filesystem: u64, _flags: u64, _data: u6
     }
     let root = match filesystem.as_str() {
         "proc" => crate::vfs::procfs::new_root(),
-        "tmpfs" | "ramfs" => crate::vfs::ramfs::new_root(),
+        "tmpfs" => crate::vfs::tmpfs::new_root(),
+        "ramfs" => crate::vfs::ramfs::new_root(),
         "ext2" => {
             // Mounting the target disk read-write lets the installer place
             // GRUB's modules and boot sector after mkfs, instead of trying to

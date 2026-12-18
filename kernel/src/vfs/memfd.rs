@@ -42,6 +42,7 @@ fn to_fs(error: i64) -> FsError {
         -2 => FsError::NotFound,
         -12 => FsError::OutOfSpace,
         -13 => FsError::AccessDenied,
+        -16 => FsError::Busy,
         -17 => FsError::Exists,
         -22 => FsError::Invalid,
         -28 => FsError::OutOfSpace,

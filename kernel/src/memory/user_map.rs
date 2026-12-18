@@ -952,7 +952,7 @@ pub fn mremap_range(
         }
         r.phys.clone()
     };
-    let new_va = shm_map_pages(m.handle, &phys[..new_pages])
+    let new_va = map_shared_pages(m.handle, &phys[..new_pages], m.prot)
         .ok_or(crate::abi::errno::ENOMEM)?;
     shm_retain(m.handle);
     if unmap_range(old_va, old_pages * FRAME_SIZE).is_err() {
@@ -1255,11 +1255,13 @@ const F_SEAL_SHRINK: u32 = 0x2;
 const F_SEAL_GROW: u32 = 0x4;
 const F_SEAL_WRITE: u32 = 0x8;
 const F_SEAL_FUTURE_WRITE: u32 = 0x10;
+const F_SEAL_EXEC: u32 = 0x20;
 const F_SEAL_ALL: u32 = F_SEAL_SEAL
     | F_SEAL_SHRINK
     | F_SEAL_GROW
     | F_SEAL_WRITE
-    | F_SEAL_FUTURE_WRITE;
+    | F_SEAL_FUTURE_WRITE
+    | F_SEAL_EXEC;
 
 const MAX_MEMFD_BYTES: u64 = 1 << 30;
 
@@ -1328,8 +1330,8 @@ pub fn memfd_create(flags: u32) -> Result<u64, i64> {
         phys: Vec::new(),
         refs: 0,
         fd_refs: 0,
-        sealing_allowed: flags & MFD_ALLOW_SEALING != 0,
-        seals: 0,
+        sealing_allowed: flags & (MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL) != 0,
+        seals: if flags & MFD_NOEXEC_SEAL != 0 { F_SEAL_EXEC } else { 0 },
     }));
     Ok(handle)
 }
@@ -1387,6 +1389,16 @@ pub fn memfd_add_seals(handle: u64, seals: u32) -> Result<(), i64> {
     if !r.sealing_allowed || r.seals & F_SEAL_SEAL != 0 {
         return Err(crate::abi::errno::EPERM);
     }
+    if seals & F_SEAL_WRITE != 0 {
+        // Linux refuses F_SEAL_WRITE while a writable shared mapping exists:
+        // sealing it would leave that live writable alias bypassing the seal.
+        let has_writable = MAPPINGS.lock().values().any(|m| {
+            m.kind == GrantKind::Shared && m.handle == handle && m.prot & PROT_WRITE != 0
+        });
+        if has_writable {
+            return Err(crate::abi::errno::EBUSY);
+        }
+    }
     r.seals |= seals;
     Ok(())
 }
@@ -1405,16 +1417,19 @@ pub fn memfd_resize(handle: u64, size: u64) -> Result<(), i64> {
         .flatten()
         .find(|r| r.handle == handle)
         .ok_or(crate::abi::errno::ENOENT)?;
+    let old_size = r.size;
     let old_frames = r.phys.len();
+    // Seals constrain the logical size, not just the frame count: a change
+    // that stays within one page still grows or shrinks the file.
+    if size < old_size && r.seals & F_SEAL_SHRINK != 0 {
+        return Err(crate::abi::errno::EPERM);
+    }
+    if size > old_size && r.seals & F_SEAL_GROW != 0 {
+        return Err(crate::abi::errno::EPERM);
+    }
     if new_frames == old_frames {
         r.size = size;
         return Ok(());
-    }
-    if new_frames < old_frames && r.seals & F_SEAL_SHRINK != 0 {
-        return Err(crate::abi::errno::EPERM);
-    }
-    if new_frames > old_frames && r.seals & F_SEAL_GROW != 0 {
-        return Err(crate::abi::errno::EPERM);
     }
     if new_frames < old_frames && r.refs != 0 {
         // Shrinking under a live mapping would leave its tail pointing at
@@ -1494,7 +1509,16 @@ pub fn memfd_write(handle: u64, offset: u64, buf: &[u8]) -> Result<usize, i64> {
         .checked_add(buf.len())
         .ok_or(crate::abi::errno::ENOMEM)? as u64;
     let (size, seals) = memfd_lookup(handle).ok_or(crate::abi::errno::ENOENT)?;
-    if end > size && seals & F_SEAL_GROW == 0 {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+        return Err(crate::abi::errno::EPERM);
+    }
+    if end > size {
+        if seals & F_SEAL_GROW != 0 {
+            return Err(crate::abi::errno::EPERM);
+        }
         memfd_resize(handle, end)?;
     }
     let (phys, size) = {
@@ -1579,7 +1603,12 @@ pub fn memfd_map(handle: u64, offset: u64, len: u64, prot: u32) -> Result<usize,
             .flatten()
             .find(|r| r.handle == handle)
             .ok_or(crate::abi::errno::ENOENT)?;
-        if r.seals & F_SEAL_WRITE != 0 && prot & PROT_WRITE != 0 {
+        if prot & PROT_WRITE != 0
+            && r.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0
+        {
+            return Err(crate::abi::errno::EPERM);
+        }
+        if prot & PROT_EXEC != 0 && r.seals & F_SEAL_EXEC != 0 {
             return Err(crate::abi::errno::EPERM);
         }
         let first = off / FRAME_SIZE;

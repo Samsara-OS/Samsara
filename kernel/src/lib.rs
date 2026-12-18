@@ -112,6 +112,14 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
     rtc::diag_dump();
     entropy::diag();
     let _ = vfs::mount("/dev", vfs::devfs::new_root());
+    // `/dev/shm`: POSIX shared memory (shm_open, named semaphores) needs a
+    // writable, memory-backed mount whose files support MAP_SHARED aliases.
+    let _ = vfs::devfs::register_subdir(
+        "shm",
+        Arc::new(vfs::devfs::DevSubdir::new("shm")),
+    );
+    let _ = vfs::mount("/dev/shm", vfs::tmpfs::new_root());
+    vfs::set_mount_source("/dev/shm", "tmpfs", "tmpfs");
     // real Linux VTs: `/dev/tty0` and `/dev/tty1`..`/dev/tty63` with the
     // `tty` major, VT_*/KD* ioctls, and termios/winsize queries.  A console
     // program opens one of these to own the display; the framebuffer console

@@ -26,6 +26,9 @@ const MIN_BUF: usize = 4096;
 /// `SO_SNDBUF` can change on a live connection without reallocating.
 const RING_ALLOC: usize = 256 * 1024;
 
+/// largest single `SOCK_SEQPACKET` message the ring can hold.
+pub const MAX_SEQPACKET_MESSAGE: usize = RING_ALLOC;
+
 /// mask for the ring-index arithmetic. `RING_ALLOC` is a power of two, so the
 /// wrap is an `&` rather than a divide.
 const RING_MASK: usize = RING_ALLOC - 1;
@@ -121,6 +124,22 @@ impl Drop for Ancillary {
     }
 }
 
+/// one queued `SOCK_SEQPACKET` message, with the descriptor set attached to
+/// it.  Keeping the descriptors on the message preserves both the record
+/// boundary and which recv receives which `SCM_RIGHTS` set.
+struct Packet {
+    len: usize,
+    fds: Vec<VnodeRef>,
+}
+
+impl Drop for Packet {
+    fn drop(&mut self) {
+        for node in &self.fds {
+            node.on_close();
+        }
+    }
+}
+
 /// bytes travelling one way between two connected endpoints.
 struct Direction {
     /// ring storage; only `[head, head + len)` holds live bytes.
@@ -146,10 +165,16 @@ struct Direction {
     read_pollers: VecDeque<TaskId>,
     /// tasks in `poll` waiting on `POLLOUT`.
     write_pollers: VecDeque<TaskId>,
+    /// `SOCK_SEQPACKET`: preserve message boundaries in the ring.
+    seqpacket: bool,
+    /// queued messages in the ring (front is next to read).
+    packets: VecDeque<Packet>,
+    /// descriptors attached before the next `push_packet`.
+    pending_fds: Vec<VnodeRef>,
 }
 
 impl Direction {
-    fn new() -> Self {
+    fn new(seqpacket: bool) -> Self {
         Direction {
             buf: vec![0; RING_ALLOC],
             head: 0,
@@ -162,6 +187,9 @@ impl Direction {
             write_waiters: VecDeque::new(),
             read_pollers: VecDeque::new(),
             write_pollers: VecDeque::new(),
+            seqpacket,
+            packets: VecDeque::new(),
+            pending_fds: Vec::new(),
         }
     }
 
@@ -170,6 +198,24 @@ impl Direction {
         for &b in bytes {
             self.buf[(self.head + self.len) & RING_MASK] = b;
             self.len += 1;
+        }
+    }
+
+    /// queue one complete `SOCK_SEQPACKET` message.
+    fn push_packet(&mut self, bytes: &[u8]) {
+        self.push(bytes);
+        self.packets.push_back(Packet {
+            len: bytes.len(),
+            fds: core::mem::take(&mut self.pending_fds),
+        });
+    }
+
+    /// whether a complete message or stream byte is ready to read.
+    fn has_data(&self) -> bool {
+        if self.seqpacket {
+            !self.packets.is_empty()
+        } else {
+            self.len > 0
         }
     }
 
@@ -184,6 +230,36 @@ impl Direction {
         want_control: bool,
         max_fds: usize,
     ) -> (usize, Vec<VnodeRef>) {
+        if self.seqpacket {
+            let Some(total) = self.packets.front().map(|p| p.len) else {
+                return (0, Vec::new());
+            };
+            if out.is_empty() {
+                return (0, Vec::new());
+            }
+            let n = total.min(out.len());
+            for i in 0..n {
+                out[i] = self.buf[(self.head + i) & RING_MASK];
+            }
+            if peek {
+                return (n, Vec::new());
+            }
+            // A short receive truncates and consumes the rest of the message,
+            // preserving the boundary for the next recv, as Linux does.
+            let discard = total;
+            self.head = (self.head + discard) & RING_MASK;
+            self.len -= discard;
+            self.read_offset += discard as u64;
+            let mut packet = self.packets.pop_front().expect("front checked above");
+            let fds = if want_control {
+                let take = max_fds.min(packet.fds.len());
+                packet.fds.drain(..take).collect()
+            } else {
+                Vec::new()
+            };
+            // `packet` drops any fds not delivered, releasing their refs.
+            return (n, fds);
+        }
         let n = self.len.min(out.len());
         for i in 0..n {
             out[i] = self.buf[(self.head + i) & RING_MASK];
@@ -206,6 +282,10 @@ impl Direction {
         // handoff is exactly this shape).
         for node in &fds {
             node.on_open();
+        }
+        if self.seqpacket {
+            self.pending_fds.extend(fds);
+            return;
         }
         self.ancillary.push_back(Ancillary {
             at: self.read_offset + self.len as u64,
@@ -253,12 +333,13 @@ impl Direction {
 
     /// room before the high-water mark `limit` is reached.
     fn space_for(&self, limit: usize) -> usize {
-        limit.saturating_sub(self.len)
+        let cap = if self.seqpacket { RING_ALLOC } else { limit };
+        cap.saturating_sub(self.len)
     }
 
     /// can `recv` return without blocking?
     fn readable(&self) -> bool {
-        self.len > 0 || self.source_gone || self.control_ready()
+        self.has_data() || self.source_gone || self.control_ready()
     }
 
     /// can `send` write something now?
@@ -276,16 +357,22 @@ struct StreamInner {
 
 struct Stream {
     state: Spinlock<StreamInner>,
+    seqpacket: bool,
 }
 
 impl Stream {
-    fn new() -> Arc<Stream> {
+    fn new(seqpacket: bool) -> Arc<Stream> {
         Arc::new(Stream {
             state: Spinlock::new(StreamInner {
-                ab: Direction::new(),
-                ba: Direction::new(),
+                ab: Direction::new(seqpacket),
+                ba: Direction::new(seqpacket),
             }),
+            seqpacket,
         })
+    }
+
+    fn is_seqpacket(&self) -> bool {
+        self.seqpacket
     }
 }
 
@@ -356,6 +443,8 @@ enum Phase {
 /// the options this layer carries.
 #[derive(Clone, Copy)]
 struct Options {
+    /// Linux `SOCK_STREAM` (1) or `SOCK_SEQPACKET` (5).
+    sock_type: u32,
     /// `SO_REUSEADDR`.
     reuse: bool,
     /// `SO_SNDBUF`: the level at which `send` blocks.
@@ -373,6 +462,7 @@ struct Options {
 impl Default for Options {
     fn default() -> Self {
         Options {
+            sock_type: 1,
             reuse: false,
             sndbuf: DEFAULT_BUF,
             rcvbuf: DEFAULT_BUF,
@@ -529,20 +619,28 @@ impl SocketCore {
     }
 }
 
+/// `socket(2)`: a new, unbound endpoint of the given Linux socket type.
+pub fn create_type(sock_type: u32) -> (VnodeRef, SocketHandle) {
+    let core = SocketCore::new();
+    core.inner.lock().options.sock_type = sock_type;
+    SocketCore::vnode(&core)
+}
+
 /// `socket(2)`: a new, unbound, stream endpoint.
 pub fn create() -> (VnodeRef, SocketHandle) {
-    SocketCore::vnode(&SocketCore::new())
+    create_type(1)
 }
 
 /// `socketpair(2)`: two endpoints connected to each other, with no name on
-/// either side.
-pub fn create_pair() -> ((VnodeRef, SocketHandle), (VnodeRef, SocketHandle)) {
-    let stream = Stream::new();
+/// either side. `sock_type` is `SOCK_STREAM` or `SOCK_SEQPACKET`.
+pub fn create_pair_type(sock_type: u32) -> ((VnodeRef, SocketHandle), (VnodeRef, SocketHandle)) {
+    let stream = Stream::new(sock_type == 5);
     let listener = SocketCore::new();
     let caller = SocketCore::new();
 
     {
         let mut g = listener.inner.lock();
+        g.options.sock_type = sock_type;
         g.phase = Phase::Connected {
             stream: stream.clone(),
             side: Side::A,
@@ -552,6 +650,7 @@ pub fn create_pair() -> ((VnodeRef, SocketHandle), (VnodeRef, SocketHandle)) {
     }
     {
         let mut g = caller.inner.lock();
+        g.options.sock_type = sock_type;
         g.phase = Phase::Connected {
             stream,
             side: Side::B,
@@ -560,6 +659,11 @@ pub fn create_pair() -> ((VnodeRef, SocketHandle), (VnodeRef, SocketHandle)) {
         };
     }
     (SocketCore::vnode(&listener), SocketCore::vnode(&caller))
+}
+
+/// `socketpair(2)` over a stream.
+pub fn create_pair() -> ((VnodeRef, SocketHandle), (VnodeRef, SocketHandle)) {
+    create_pair_type(1)
 }
 // naming
 
@@ -805,7 +909,8 @@ fn link(
     // unless the caller bound a name of its own.
     let from = caller_addr.clone().unwrap_or_else(SockAddr::unnamed);
 
-    let stream = Stream::new();
+    let server_type = server.inner.lock().options.sock_type;
+    let stream = Stream::new(server_type == 5);
     let accepted = SocketCore::new();
     // read before taking another endpoint's lock: the lock order here is one
     // endpoint at a time, and holding two invites a cycle with `accept`.
@@ -816,6 +921,7 @@ fn link(
         // the side `SO_PEERCRED` is normally read from: a server asks who the
         // client is, not the other way around.
         g.peer_cred = PeerCred::current();
+        g.options.sock_type = server_type;
         g.phase = Phase::Connected {
             stream: stream.clone(),
             side: Side::A,
@@ -894,6 +1000,11 @@ pub fn accept(listener: &SocketHandle) -> Result<(VnodeRef, SocketHandle), FsErr
 
 // transfer
 
+/// whether this endpoint was created as `SOCK_SEQPACKET`.
+pub fn is_seqpacket(core: &SocketHandle) -> bool {
+    core.inner.lock().options.sock_type == 5
+}
+
 /// `recv(2)`.
 pub fn recv(core: &SocketHandle, buf: &mut [u8], flags: u32, nonblock: bool) -> Result<usize, FsError> {
     recv_inner(core, buf, flags, nonblock, None).map(|(n, _)| n)
@@ -937,7 +1048,7 @@ fn recv_inner(
                 Side::A => &mut s.ba,
                 Side::B => &mut s.ab,
             };
-            if d.len > 0 {
+            if d.has_data() {
                 let (n, fds) = d.pop_into(buf, peek, control.is_some(), control.unwrap_or(0));
                 // space freed, so a blocked sender may proceed.
                 let woke = wake_batch(&mut d.write_waiters, &mut d.write_pollers);
@@ -1002,9 +1113,15 @@ fn send_inner(
 ) -> Result<usize, FsError> {
     let wait = !nonblock && flags & msg::DONTWAIT == 0;
     // an empty send transfers nothing and must not block or report a dead
-    // peer: it is a request to send no bytes, satisfiable either way.
+    // peer for stream sockets.  SOCK_SEQPACKET still queues the empty record.
     if buf.is_empty() && fds.is_empty() {
-        return Ok(0);
+        let seqpacket = match &core.inner.lock().phase {
+            Phase::Connected { stream, .. } => stream.is_seqpacket(),
+            _ => false,
+        };
+        if !seqpacket {
+            return Ok(0);
+        }
     }
     // the descriptor set rides with the first bytes actually queued; waiting
     // for room must not lose it.
@@ -1040,8 +1157,34 @@ fn send_inner(
                         d.attach(carry);
                     }
                 }
+                if d.seqpacket {
+                    d.push_packet(&[]);
+                }
                 let woke = wake_batch(&mut d.read_waiters, &mut d.read_pollers);
                 (Step::Done(0), woke)
+            } else if d.seqpacket {
+                if buf.len() > RING_ALLOC {
+                    return Err(FsError::MessageTooLong);
+                }
+                let space = d.space_for(limit);
+                if space < buf.len() {
+                    if !wait {
+                        return Err(FsError::WouldBlock);
+                    }
+                    if let Some(cur) = crate::task::sched::current_task_id() {
+                        d.write_waiters.push_back(cur);
+                    }
+                    (Step::Parked, Vec::new())
+                } else {
+                    if let Some(carry) = pending_fds.take() {
+                        if !carry.is_empty() {
+                            d.attach(carry);
+                        }
+                    }
+                    d.push_packet(buf);
+                    let woke = wake_batch(&mut d.read_waiters, &mut d.read_pollers);
+                    (Step::Done(buf.len()), woke)
+                }
             } else {
                 let space = d.space_for(limit);
                 if space == 0 {
@@ -1334,9 +1477,7 @@ pub fn getopt(core: &SocketHandle, level: u32, name: u32, out: &mut [u8]) -> Res
         let mut g = core.inner.lock();
         let listening = matches!(g.phase, Phase::Listening { .. });
         let v = match name {
-            // only `SOCK_STREAM` exists, so this is a constant rather than
-            // something read back from the endpoint.
-            SO_TYPE => 1,
+            SO_TYPE => g.options.sock_type as i32,
             // reading clears it, which is the whole contract of `SO_ERROR`
             // and the reason a caller checks it exactly once after connecting.
             SO_ERROR => {
@@ -1383,7 +1524,7 @@ fn readiness(core: &SocketHandle, interest: u16) -> u16 {
             // poller waiting to write is not woken by incoming data.
             if want_read && rd.readable() {
                 events |= driver_common::POLLIN;
-                if rd.len == 0 && rd.source_gone {
+                if !rd.has_data() && rd.source_gone {
                     // end-of-file: a read returns zero at once, so the caller
                     // needs the hangup as well as the readability.
                     events |= driver_common::POLLHUP;
