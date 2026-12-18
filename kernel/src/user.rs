@@ -14,11 +14,9 @@ pub const USER_STACK_END: usize = 0x0000_0080_0000_0000;
 /// size of the user stack region.
 pub const USER_STACK_SIZE: usize = 1 * 1024 * 1024;
 
-/// index into [`BOOT_PROGRAMS`] of the console server, which owns the master
-/// of pty pair 0.
+/// index into [`BOOT_PROGRAMS`] of the console server, which owns the master of pty pair 0.
 pub(crate) const BOOT_CONSOLED: usize = 0;
-/// index of the input server, which feeds the console pty from keyboard
-/// and mouse.
+/// index of the input server, which feeds the console pty from keyboard and mouse.
 pub(crate) const BOOT_INPUTD: usize = 1;
 /// index of Alpine OpenRC, the intended PID 1.
 pub(crate) const BOOT_OPENRC: usize = 2;
@@ -73,7 +71,7 @@ pub fn default_env(cwd: &str) -> Vec<String> {
         String::from("TERM=xterm-256color"),
         String::from("LANG=C"),
         String::from("SHLVL=1"),
-        // HOME, USER, LOGNAME and SHELL are deliberately absent.
+        // HOME, USER, LOGNAME and SHELL are absent.
     ]
 }
 
@@ -209,8 +207,7 @@ pub fn spawn_program_args(
     match parent {
         // a user-space spawn inherits the caller's descriptor table.
         Some(parent) => crate::vfs::fdtab::copy_table(parent.0, tid.0),
-        // kernel boot: no caller to inherit from, so the newborn needs a
-        // stdio set.
+        // kernel boot: no caller to inherit from, so the newborn needs a stdio set.
         None => {
             let (input, out) = match stdio {
                 Some(n) => (n.clone(), n),
@@ -226,8 +223,7 @@ pub fn spawn_program_args(
             crate::vfs::fdtab::install(tid.0, out);
         }
     }
-    // a process spawned from user space (via PROC_SPAWN) becomes a child of
-    // the spawner.
+    // a process spawned from user space (via PROC_SPAWN) becomes a child of the spawner.
     if let Some(parent) = parent {
         crate::task::sched::set_parent(tid, parent);
     }
@@ -278,8 +274,7 @@ fn spawn_on_terminal_or_warn(index: usize, slave: crate::vfs::VnodeRef) -> bool 
     };
     match spawn_program_on_terminal(index, slave) {
         Ok(tid) => {
-            // the kernel keeps one fact about its own spawn: which task arrived
-            // on the console pty. the framebuffer release wake points there.
+            // the kernel keeps one fact about its own spawn: which task arrived on the console pty.
             note_console_tenant(tid);
             true
         }
@@ -331,13 +326,10 @@ pub fn start_first_user() {
     // The master is only checked here; consoled opens `/dev/ptmx0` itself.
     drop(master);
 
-    // Keep painting the boot console until userspace claims the display
-    // through /dev/fb0 or DRM. OpenRC writes to /dev/console, so detaching
-    // here would throw away every init message before kmscon comes up.
+    // Keep painting the boot console until userspace claims the display through /dev/fb0
     crate::log::kdebug!("user: boot: console stays owned until userspace takes it");
 
-    // Linux init programs require PID 1. Spawn the configured Alpine init
-    // before device servers so it receives the first process id.
+    // Linux init programs require PID 1. Spawn the configured Alpine init before device
     if !spawn_on_terminal_or_warn(BOOT_OPENRC, slave.clone()) {
         crate::log::kwarn!("user: OpenRC unavailable; starting the recovery shell");
         spawn_on_terminal_or_warn(BOOT_SHELL, slave);

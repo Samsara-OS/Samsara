@@ -19,8 +19,7 @@
 
 #include <crypt.h>
 
-/* `TIOCSCTTY`, claiming the controlling terminal. Declared here because it is
- * not in POSIX and mlibc does not provide it; the value is the pty driver's. */
+/* `TIOCSCTTY`, claiming the controlling terminal. */
 #ifndef TIOCSCTTY
 #define TIOCSCTTY 0x540E
 #endif
@@ -38,8 +37,7 @@ static ssize_t read_line(char *buf, size_t size)
 	while (len + 1 < size) {
 		n = read(0, &buf[len], 1);
 		if (n <= 0) {
-			/* End of file: whatever was read is still a usable line,
-			 * because a password typed and then ^D is a real thing. */
+			/* End of file: whatever was read is still a usable line */
 			buf[len] = '\0';
 			return len > 0 ? (ssize_t)len : -1;
 		}
@@ -81,8 +79,7 @@ static ssize_t prompt(const char *text, int echo, char *buf, size_t size)
 	put(text);
 	if (!echo && tcgetattr(0, &saved) == 0) {
 		raw = saved;
-		/* No echo, and no line buffering: characters arrive as typed so the
-		 * prompt is not left hanging until Enter. */
+		/* No echo, and no line buffering */
 		raw.c_lflag &= (tcflag_t)~(ECHO | ICANON);
 		raw.c_cc[VMIN] = 1;
 		raw.c_cc[VTIME] = 0;
@@ -116,8 +113,7 @@ static void show_motd(void)
 /* Become `pw`, then hand the terminal to its login shell. */
 static int become_user(const struct passwd *pw)
 {
-	/* Supplementary groups first: this needs privilege, and it is the last
-	 * moment at which we have any. */
+	/* Supplementary groups first: this needs privilege */
 	if (pw->pw_gid != 0)
 		if (setgroups(0, NULL) != 0 && errno != EPERM)
 			; /* best effort: not fatal on a system without groups */
@@ -127,23 +123,21 @@ static int become_user(const struct passwd *pw)
 		        (unsigned)pw->pw_gid, strerror(errno));
 		return -1;
 	}
-	/* initgroups would be the usual call, but it reads /etc/group and this
-	 * system has one user; setgid is sufficient and has no extra failure mode. */
+	/* initgroups would be the usual call, but it reads /etc/group and this system has one user */
 	if (setuid(pw->pw_uid) != 0) {
 		fprintf(stderr, "getty: setuid(%u) failed: %s\n",
 		        (unsigned)pw->pw_uid, strerror(errno));
 		return -1;
 	}
 
-	/* Confirm the drop actually took. */
+	/* Confirm the drop took. */
 	if (pw->pw_uid != 0 && (setuid(0) == 0)) {
 		fprintf(stderr, "getty: privileges were not dropped\n");
 		return -1;
 	}
 
 	if (chdir(pw->pw_dir) != 0) {
-		/* Not fatal. A user with no home directory should still get a shell
-		 * rather than a login that stops here; they just start in `/`. */
+		/* Not fatal. A user with no home directory should still get a shell rather than a login */
 		if (chdir("/") != 0)
 			; /* nothing useful left to try */
 	}
@@ -164,21 +158,7 @@ static void export_env(const struct passwd *pw)
 	if (!getenv("TERM"))
 		setenv("TERM", "linux", 1);
 
-	/* The prompt, named here rather than left to bash's default. The default
-	 * is "\s-\v\$ " -- "bash-5.3# " -- which spends its characters on the
-	 * shell's own name and version and none on where you are. This one says
-	 * who and where: the account in bold green, the host in bold cyan, the
-	 * working directory in bold blue, and the prompt character -- which is
-	 * bash's own "\$": "#" for uid 0, "$" for everyone else -- in bold
-	 * magenta. The \[ \] pairs mark the escape sequences as zero-width so
-	 * bash does not count their bytes against the line length when it wraps
-	 * an edited command line.
-	 *
-	 * It is exported rather than written to a profile file because this
-	 * shell is started by execve(2) with the environment as given: an
-	 * exported PS1 here reaches the shell no matter which binary
-	 * pw_shell names, and nothing has to be sourced first.
-	 */
+	/* The prompt, named here rather than left to bash's default. */
 	setenv("PS1",
 	    "\\[\\e[1;32m\\]\\u\\[\\e[0m\\]@\\[\\e[1;36m\\]\\h\\[\\e[0m\\]"
 	    ":\\[\\e[1;34m\\]\\w\\[\\e[0m\\]\\[\\e[1;35m\\]\\$\\[\\e[0m\\] ",
@@ -237,8 +217,7 @@ static int login_once(void)
 
 	hash = crypt(password, pw->pw_passwd);
 
-	/* Compare the whole string, and after zeroing the password buffer. A partial
-	 * or early-returning compare leaks how much of a guess was correct. */
+	/* Compare the string, and after zeroing the password buffer. */
 	if (!hash || strcmp(hash, pw->pw_passwd) != 0) {
 		put("Login incorrect\n\n");
 		scrub(password, sizeof password);
@@ -291,13 +270,11 @@ int main(int argc, char **argv)
 		}
 	}
 
-	/* The loop is the point of the program: on logout it prompts again, so the
-	 * terminal returns to a login rather than to nothing. */
+	/* The loop is the point of the program: on logout it prompts again */
 	for (;;) {
 		int status = login_once();
 		if (status < 0)
 			continue;  /* a failed attempt: ask again */
-		/* The shell exited, or could not be run. Either way the terminal
-		 * belongs to nobody now, and the next iteration takes it back. */
+		/* The shell exited, or could not be run. */
 	}
 }

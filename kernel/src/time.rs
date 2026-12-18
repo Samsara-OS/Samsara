@@ -21,7 +21,6 @@ pub fn ticks() -> u64 {
 pub const TIMER_HZ: u64 = 100;
 
 /// monotonic ms from a free-running clock, usable with interrupts disabled.
-/// prefers the calibrated tsc, then the hpet counter.
 pub fn monotonic_millis() -> Option<u64> {
     let ns = crate::io::tsc::nanos();
     if ns != 0 {

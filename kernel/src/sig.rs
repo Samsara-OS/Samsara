@@ -59,8 +59,7 @@ pub const SA_RESTART: u32 = 1 << 1;
 pub const SA_NODEFER: u32 = 1 << 2;
 pub const SA_SIGINFO: u32 = 1 << 3;
 
-// Linux's rt_sigaction flag positions.  Accept them alongside the runtime's
-// compact flag values so programs built against standard Linux headers work.
+// Linux's rt_sigaction flag positions.
 const SA_ONSTACK_LINUX: u32 = 0x0800_0000;
 const SA_RESTART_LINUX: u32 = 0x1000_0000;
 const SA_NODEFER_LINUX: u32 = 0x4000_0000;
@@ -73,8 +72,7 @@ pub const SIG_BLOCK: u64 = 0;
 pub const SIG_UNBLOCK: u64 = 1;
 pub const SIG_SETMASK: u64 = 2;
 
-/// a signal action installed by `sigaction`; layout must match the user-side
-/// `SigAction`.
+/// a signal action installed by `sigaction`; layout must match the user-side `SigAction`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SigAction {
@@ -91,8 +89,7 @@ const DEFAULT_ACTION: SigAction = SigAction {
     sa_mask: 0,
 };
 
-/// alternate signal stack descriptor (mirrors `StackBuf` in `rt`); offsets
-/// are fixed.
+/// alternate signal stack descriptor (mirrors `StackBuf` in `rt`); offsets are fixed.
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(missing_docs)]
@@ -102,8 +99,7 @@ pub struct AltStack {
     pub ss_flags: u32,
 }
 
-/// the trap frame the `syscall` stub builds on the kernel stack; offsets are
-/// fixed.
+/// the trap frame the `syscall` stub builds on the kernel stack; offsets are fixed.
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(missing_docs)]
@@ -134,9 +130,7 @@ const TRAP_FRAME_SIZE: usize = core::mem::size_of::<TrapFrame>();
 
 const SIGFRAME_MAGIC: u64 = u64::from_le_bytes(*b"SAMS_SIG");
 
-/// `siginfo_t` as delivered to an `SA_SIGINFO` handler.  Linux x86-64 places
-/// `si_signo` at 0, `si_errno` at 4, `si_code` at 8 and the `_sigfault`
-/// address at 16.  The rest of the 128-byte union stays zeroed.
+/// `siginfo_t` as delivered to an `SA_SIGINFO` handler.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Siginfo {
@@ -151,9 +145,7 @@ pub struct Siginfo {
 const _: () = assert!(core::mem::size_of::<Siginfo>() == 128);
 const _: () = assert!(core::mem::offset_of!(Siginfo, si_addr) == 16);
 
-/// Linux `mcontext_t` prefix: 23 general registers followed by the fp state
-/// pointer and reserved words.  `gregs` starts at offset 40 in `ucontext_t`,
-/// which is where libc and SpiderMonkey read `REG_RIP` (`gregs[16]`).
+/// Linux `mcontext_t` prefix: 23 general registers followed by the fp state pointer and reserved words.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct MContext {
@@ -249,8 +241,7 @@ fn disposition(st: &SigState, sig: u32) -> Disposition {
 struct SigState {
     actions: [SigAction; 32],
     pending: u64,
-    /// pid of the last sender for each pending signal, as signalfd's
-    /// `ssi_pid` reports it.
+    /// pid of the last sender for each pending signal, as signalfd's `ssi_pid` reports it.
     senders: [u32; 32],
     blocked: u64,
     deferred: u64,
@@ -399,7 +390,6 @@ pub fn kill(pid: u64, sig: u32) -> i64 {
     };
 
     // A zero or negative pid addresses a process group, not one task.
-    // Shells and job control use this for Ctrl-C and SIGTERM forwarding.
     let signed = pid as i64;
     if signed == 0 || signed < -1 {
         let pgid = if signed == 0 {
@@ -425,16 +415,14 @@ pub fn kill(pid: u64, sig: u32) -> i64 {
     }
 
     let alive = crate::task::sched::task_alive(pid as usize)
-        // The group leader may already have exited while worker threads are
-        // still running; its pid (the tgid) must stay a valid signal target.
+        // The group leader may already have exited while worker threads are still running
         || !crate::task::sched::thread_group(pid as usize).is_empty();
     let zombie = crate::task::sched::is_zombie(pid as usize);
     if !alive && !zombie {
         return crate::abi::errno::ESRCH;
     }
 
-    // permission gate. zombies retain no credential state, so (documented
-    // simplification) signaling one succeeds as long as it exists.
+    // permission gate. zombies retain no credential state
     if alive {
         let sender_cred = crate::cred::get(sender);
         let target_cred = crate::cred::get(pid as usize);
@@ -451,8 +439,7 @@ pub fn kill(pid: u64, sig: u32) -> i64 {
     if kill_now {
         // wait(2) signal status: the signal number lives in the low 7 bits.
         let status = sig as i32;
-        // An unhandled fatal signal is process-directed: it takes down the
-        // entire thread group, not just the tid that happened to be named.
+        // An unhandled fatal signal is process-directed: it takes down the entire thread group
         if crate::task::sched::tgid_of(pid as usize)
             == crate::task::sched::tgid_of(sender)
         {
@@ -495,17 +482,14 @@ fn queue(pid: usize, sig: u32, sender: u32) -> (bool, bool) {
             // accepted-and-dropped: never even stays pending.
             st.pending &= !bit;
         } else if disp == Disposition::Ignore {
-            // An explicit SIG_IGN discards the signal outright.  A signal
-            // whose *default* action is ignore (SIGCHLD and friends) is
-            // still queued while it is blocked, so a signalfd can read it.
+            // An explicit SIG_IGN discards the signal outright.
             let explicit_ignore = st.actions[sig as usize].sa_handler == SIG_IGN;
             let blocked = (st.blocked & bit) != 0;
             if explicit_ignore || !blocked {
                 st.pending &= !bit;
             }
         }
-        // immediate termination only when the signal is unblocked *and* has
-        // no handler: a blocked or caught signal must pend until it is due.
+        // immediate termination only when the signal is unblocked *and* has no handler
         let deliverable = (st.blocked & bit) == 0;
         kill_now = deliverable && disp == Disposition::Default;
         wake = actionable(st) != 0;
@@ -517,9 +501,7 @@ fn queue(pid: usize, sig: u32, sender: u32) -> (bool, bool) {
     (wake, kill_now)
 }
 
-/// queue a kernel-originated signal: no sender, no permission check. the
-/// target picks it up on its next return to user mode, which applies the
-/// handler or the default action.
+/// queue a kernel-originated signal: no sender, no permission check.
 pub fn raise_kernel(pid: usize, sig: u32) {
     if sig == 0 || sig > SIG_MAX || !crate::task::sched::task_alive(pid) {
         return;
@@ -539,8 +521,7 @@ pub fn pending(task: usize) -> u64 {
         .unwrap_or(0)
 }
 
-/// consume one pending occurrence of `sig` for a signalfd read, returning
-/// the pid of the last sender.
+/// consume one pending occurrence of `sig` for a signalfd read, returning the pid of the last sender.
 pub fn take_signal(task: usize, sig: u32) -> Option<u32> {
     if sig == 0 || sig > 31 {
         return None;
@@ -556,8 +537,7 @@ pub fn take_signal(task: usize, sig: u32) -> Option<u32> {
     Some(st.senders[sig as usize])
 }
 
-/// a child of `parent` has exited: queue the default-ignore SIGCHLD so a
-/// blocked signalfd/wait loop can observe it, exactly as linux does.
+/// a child of `parent` has exited
 pub fn child_exit(parent: usize, child: usize) {
     let bit = 1u64 << SIGCHLD;
     let mut queued = false;
@@ -600,9 +580,7 @@ pub fn sigaction(
         *old = cur.actions[idx];
     }
     if let Some(a) = act {
-        // CLONE_SIGHAND: a disposition installed by one thread is the whole
-        // process's.  Updating only the caller left sibling threads running
-        // the old handler, including the default action for SIGSEGV.
+        // CLONE_SIGHAND: a disposition installed by one thread is the process's.
         let tgid = crate::task::sched::tgid_of(task);
         let mut group = crate::task::sched::thread_group(tgid);
         if !group.iter().any(|t| t.0 == task) {
@@ -665,8 +643,7 @@ pub fn sigsuspend(mask: u64) -> i64 {
         if deliverable_now() {
             break;
         }
-        // parked until `kill` wakes us (a deliverable signal makes a blocked
-        // task wakable). re-check after every wake.
+        // parked until `kill` wakes us (a deliverable signal makes a blocked task wakable).
         crate::task::sched::block_current();
     }
     {
@@ -722,9 +699,7 @@ pub fn sigreturn() -> i64 {
     if sf.magic != SIGFRAME_MAGIC {
         return crate::abi::errno::EINVAL;
     }
-    // Rebuild the trap frame from the Linux-shaped ucontext.  A handler that
-    // adjusts `uc_mcontext.gregs` (e.g. skipping a faulting instruction or
-    // redirecting RIP) therefore controls where execution resumes.
+    // Rebuild the trap frame from the Linux-shaped ucontext.
     let g = &sf.ucontext.mcontext.gregs;
     let mut tf: TrapFrame = unsafe { core::mem::zeroed() };
     tf.r8 = g[0];
@@ -772,8 +747,7 @@ pub fn sigreturn() -> i64 {
 // delivery
 
 fn region_mapped(addr: usize, len: usize) -> bool {
-    // Also brings in lazily reserved stack pages: signal delivery writes the
-    // frame directly, and a not-present page would fault in ring 0.
+    // Also brings in lazily reserved stack pages: signal delivery writes the frame directly
     crate::memory::user_map::ensure_user_range(addr, len)
 }
 
@@ -886,8 +860,7 @@ fn deliver(
     let si_ptr = (fbase + core::mem::offset_of!(SigFrame, siginfo)) as u64;
     let uc_ptr = (fbase + core::mem::offset_of!(SigFrame, ucontext)) as u64;
 
-    // layout is the linux rt_sigframe shape, and the shape is not cosmetic:
-    // the rt stub reads these offsets.
+    // layout is the linux rt_sigframe shape, and the shape is not cosmetic
     unsafe {
         let f = fbase as *mut SigFrame;
         core::ptr::addr_of_mut!((*f).magic).write(SIGFRAME_MAGIC);
@@ -901,8 +874,6 @@ fn deliver(
         *((fbase - 8) as *mut u64) = action.sa_restorer as u64;
     }
     // land in the handler: rdi = signal, rsi = siginfo, rdx = ucontext.
-    // rsp carries the restorer return address and is 8 mod 16, matching the
-    // SysV ABI at function entry.
     frame.rax = 0;
     frame.rdi = sig as u64;
     frame.rsi = si_ptr;
@@ -912,11 +883,7 @@ fn deliver(
     true
 }
 
-/// Deliver a synchronous hardware fault (SIGSEGV/SIGBUS/SIGILL/SIGFPE) to the
-/// running task, populating `siginfo_t.si_addr` and the Linux ucontext so a
-/// user handler can inspect the fault and resume or redirect execution.
-/// Returns true when a handler was installed into `frame`; otherwise the
-/// caller must terminate the task.
+/// Deliver a synchronous hardware fault (SIGSEGV/SIGBUS/SIGILL/SIGFPE) to the running task
 pub fn handle_sync_fault(sig: u32, info: FaultInfo, frame: &mut TrapFrame) -> bool {
     let cur = match crate::task::sched::current_task_id() {
         Some(t) => t.0,
@@ -963,8 +930,7 @@ pub unsafe extern "C" fn samsara_post_syscall(frame: *mut TrapFrame) -> i64 {
         None => return unsafe { (*frame).rax as i64 },
     };
     let mut st = STATES.lock().get(&cur).cloned().unwrap_or_else(default_state);
-    // the interrupted (or completed) syscall is over: "deferred" signals
-    // from an SA_RESTART retry are deliverable again.
+    // the interrupted (or completed) syscall is over
     st.deferred = 0;
 
     loop {
@@ -976,9 +942,7 @@ pub unsafe extern "C" fn samsara_post_syscall(frame: *mut TrapFrame) -> i64 {
         let bit = 1u64 << sig;
         match disposition(&st, sig) {
             Disposition::Default => {
-                // fatal default: the whole thread group dies here (never
-                // returns).  wait(2) signal status: the signal number lives
-                // in the low 7 bits.
+                // fatal default: the thread group dies here (never returns).
                 let status = sig as i32;
                 crate::log::kinfo!(
                     "sig: pid {} killed by sig {} (status {})",
@@ -993,8 +957,7 @@ pub unsafe extern "C" fn samsara_post_syscall(frame: *mut TrapFrame) -> i64 {
             }
             Disposition::Handler(addr) => {
                 if st.frame_base.is_some() {
-                    // a handler is already in flight: nest nothing; deliver
-                    // after its `sigreturn`.
+                    // a handler is already in flight: nest nothing; deliver after its `sigreturn`.
                     break;
                 }
                 st.pending &= !bit;

@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 const CANON_MAX: usize = 4096;
 const READ_MAX: usize = 8192;
 
-// --- termios `c_lflag` bits -----------------------------------------------
+// termios `c_lflag` bits
 pub const ISIG: u32 = 0x0000_0001;
 pub const ICANON: u32 = 0x0000_0002;
 pub const ECHO: u32 = 0x0000_0008;
@@ -25,7 +25,7 @@ pub const FLUSHO: u32 = 0x0000_1000;
 pub const PENDIN: u32 = 0x0000_4000;
 pub const IEXTEN: u32 = 0x0000_8000;
 
-// --- termios `c_oflag` bits -----------------------------------------------
+// termios `c_oflag` bits
 pub const OPOST: u32 = 0x0000_0001;
 pub const OLCUC: u32 = 0x0000_0002;
 pub const ONLCR: u32 = 0x0000_0004;
@@ -35,7 +35,7 @@ pub const ONLRET: u32 = 0x0000_0020;
 pub const OFILL: u32 = 0x0000_0040;
 pub const OFDEL: u32 = 0x0000_0080;
 
-// --- termios `c_iflag` bits -----------------------------------------------
+// termios `c_iflag` bits
 pub const IGNBRK: u32 = 0x0000_0001;
 pub const BRKINT: u32 = 0x0000_0002;
 pub const IGNPAR: u32 = 0x0000_0004;
@@ -52,7 +52,7 @@ pub const IXOFF: u32 = 0x0000_1000;
 pub const IMAXBEL: u32 = 0x0000_2000;
 pub const IUTF8: u32 = 0x0000_4000;
 
-// --- `c_cc` control-character indices (matches the libc abi-bits) ---------
+// `c_cc` control-character indices (matches the libc abi-bits)
 pub const VINTR: usize = 0;
 pub const VQUIT: usize = 1;
 pub const VERASE: usize = 2;
@@ -71,7 +71,7 @@ pub const VWERASE: usize = 14;
 pub const VLNEXT: usize = 15;
 pub const VEOL2: usize = 16;
 
-pub const SIGNAL_INT: u8 = 2; // SIGINT  (VINTR)
+pub const SIGNAL_INT: u8 = 2; // SIGINT (VINTR)
 pub const SIGNAL_QUIT: u8 = 3; // SIGQUIT (VQUIT)
 pub const SIGNAL_TSTP: u8 = 20; // SIGTSTP (VSUSP)
 
@@ -370,8 +370,7 @@ impl LineDiscipline {
             }
         }
 
-        // ^v (vlnext) makes the next byte literal: it bypasses every
-        // interpretation below and is inserted as-is.
+        // ^v (vlnext) makes the next byte literal
         if self.is_iexten() {
             let vlnext = self.cc(VLNEXT);
             if vlnext != 0 && !self.literal_next && byte == vlnext {
@@ -416,8 +415,7 @@ impl LineDiscipline {
                 None
             };
             if let Some(sig) = sig {
-                // caret echo only when echoctl is set: that's the
-                // "render control characters as ^x" flag.
+                // caret echo only when echoctl is set: that's the "render control characters as ^x" flag.
                 if self.is_echo() && Self::is_set(self.termios.c_lflag, ECHOCTL) {
                     let label: &[u8] = match sig {
                         SIGNAL_INT => b"^C\n",
@@ -437,8 +435,7 @@ impl LineDiscipline {
         } else {
             self.input_raw(byte, &mut echo);
         }
-        // while output is stopped (^s or tcxonc(tcooff)) echo must not
-        // reach the terminal.
+        // while output is stopped (^s or tcxonc(tcooff)) echo must not reach the terminal.
         if self.output_stopped {
             echo.clear();
         }
@@ -467,8 +464,7 @@ impl LineDiscipline {
     }
 
     fn input_canon(&mut self, byte: u8, echo: &mut Vec<u8>) {
-        // erase: the configured verase character plus the conventional
-        // backspace and del.
+        // erase: the configured verase character plus the conventional backspace and del.
         let erase = self.cc(VERASE);
         if (erase != 0 && byte == erase) || byte == 0x08 || byte == 0x7f {
             if self.canon_buf.pop().is_some() && self.is_echo() && self.is_echoe() {
@@ -478,8 +474,7 @@ impl LineDiscipline {
         }
 
         if self.cc(VKILL) != 0 && byte == self.cc(VKILL) {
-            // ^u erases the whole line. with echoke the display is corrected
-            // in one jump; otherwise it walks back a byte at a time.
+            // ^u erases the line. with echoke the display is corrected in one jump
             if self.is_echo() && self.is_echok() {
                 if Self::is_set(self.termios.c_lflag, ECHOKE) {
                     for _ in 0..self.canon_buf.len() {
@@ -525,11 +520,9 @@ impl LineDiscipline {
         }
 
         if self.cc(VEOF) != 0 && byte == self.cc(VEOF) {
-            // ^d with content: deliver the line without waiting for a
-            // newline -- what makes `cat` usable interactively.
+            // ^d with content
             if self.canon_buf.is_empty() {
-                // ^d on an empty line is the eof request, consumed by the
-                // next read, which returns 0.
+                // ^d on an empty line is the eof request, consumed by the next read, which returns 0.
                 self.eof_pending = true;
             } else {
                 let flushed = core::mem::take(&mut self.canon_buf);
@@ -539,8 +532,7 @@ impl LineDiscipline {
         }
 
         if self.is_echoe() && Self::is_set(self.termios.c_lflag, ECHOCTL) && byte < 0x20 && byte != b'\t' {
-            // render a control character as ^x rather than letting it move
-            // the cursor somewhere unintended.
+            // render a control character as ^x rather than letting it move the cursor somewhere
             echo.extend_from_slice(&self.process_output(&[b'^', byte + b'@']));
         } else if self.is_echo() {
             echo.extend_from_slice(&self.process_output(&[byte]));

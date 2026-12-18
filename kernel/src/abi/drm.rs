@@ -1,14 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
-//
-//! the drm uapi: linux's `drm.h` and `drm_mode.h` ioctl command table and
-//! argument structures, byte-for-byte.
-//!
-//! each command is composed the way the userland headers compose them: the
-//! same `_IOC` direction bits, the `'d'` type, the command number, and the
-//! size of the matching structure. every structure's rust layout is asserted
-//! to the size its c counterpart has on x86_64, so the command word computed
-//! here is provably the one userland sends.
+//! the drm uapi: linux's `drm.h` and `drm_mode.h` ioctl command table and argument structures
 
 use core::mem::size_of;
 
@@ -20,8 +12,7 @@ pub const DIR_WRITE: u32 = 1;
 pub const DIR_READ: u32 = 2;
 pub const DIR_READ_WRITE: u32 = 3;
 
-/// linux's `_IOC(dir, type, nr, size)` for the x86_64 encoding: direction in
-/// the top two bits, a 14-bit size next, then the 8-bit type and number.
+/// linux's `_IOC(dir, type, nr, size)` for the x86_64 encoding: direction in the top two bits
 #[inline(always)]
 pub const fn ioc(dir: u32, nr: u32, size: u32) -> u32 {
     (dir << 30) | (size << 16) | (IOCTL_BASE << 8) | nr
@@ -83,8 +74,7 @@ pub const PAGE_FLIP_EVENT: u32 = 0x01;
 /// `DRM_MODE_PAGE_FLIP_ASYNC`: do not wait for vertical blank.
 pub const PAGE_FLIP_ASYNC: u32 = 0x02;
 
-// arguments: repr(C) layouts matching the c structures on x86_64, padding
-// where c leaves it implicit.
+// arguments: repr(C) layouts matching the c structures on x86_64
 
 // struct drm_version -- sizeof 64 on x86_64.
 #[repr(C)]
@@ -239,16 +229,12 @@ pub struct DrmModeGetConnector {
 }
 const _: () = assert!(size_of::<DrmModeGetConnector>() == 80);
 
-/// `DRM_MODE_OBJECT_CRTC` / `_CONNECTOR` / `_PLANE`: the object type a
-/// property or object ioctl is addressed as.
+/// `DRM_MODE_OBJECT_CRTC` / `_CONNECTOR` / `_PLANE`
 pub const OBJECT_CRTC: u32 = 0xcccc_cccc;
 pub const OBJECT_CONNECTOR: u32 = 0xc0c0_c0c0;
 pub const OBJECT_PLANE: u32 = 0xeeee_eeee;
 
-/// property ids.  clients only ever learn these from the object-property
-/// ioctls and match them by name, so a small stable catalogue is enough:
-/// connector DPMS/CRTC_ID, CRTC MODE_ID/ACTIVE, and the primary plane's
-/// immutable type plus the state properties atomic commits carry.
+/// property ids. clients only ever learn these from the object-property ioctls and match them by name
 pub const PROP_ID_DPMS: u32 = 1;
 pub const PROP_ID_PLANE_TYPE: u32 = 2;
 pub const PROP_ID_CRTC_MODE_ID: u32 = 3;
@@ -287,8 +273,7 @@ pub const ATOMIC_TEST_ONLY: u32 = 0x0100;
 pub const ATOMIC_NONBLOCK: u32 = 0x0200;
 pub const ATOMIC_ALLOW_MODESET: u32 = 0x0400;
 
-// struct drm_mode_get_property -- sizeof 64.  the two pointers come first,
-// then the id/flags/name block, then the counts.
+// struct drm_mode_get_property -- sizeof 64.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct DrmModeGetProperty {
@@ -434,8 +419,7 @@ pub struct DrmModeObjGetProperties {
 }
 const _: () = assert!(size_of::<DrmModeObjGetProperties>() == 32);
 
-// struct drm_mode_connector_set_property -- sizeof 16.  This is the legacy
-// 0xAB argument (drmModeConnectorSetProperty), not the 0xBA object form.
+// struct drm_mode_connector_set_property -- sizeof 16.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct DrmModeConnectorSetProperty {
@@ -509,8 +493,7 @@ pub struct DrmEvent {
 }
 const _: () = assert!(size_of::<DrmEvent>() == 8);
 
-// struct drm_event_vblank -- sizeof 32.  `user_data` is deliberately
-// returned untouched so a page-flip waiter matches its own request.
+// struct drm_event_vblank -- sizeof 32.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct DrmEventVblank {
@@ -543,10 +526,7 @@ pub const IOCTL_MODE_GETRESOURCES: u32 =
     ioc(DIR_READ_WRITE, 0xA0, size_of::<DrmModeCardRes>() as u32);
 pub const IOCTL_MODE_GETCRTC: u32 = ioc(DIR_READ_WRITE, 0xA1, size_of::<DrmModeCrtc>() as u32);
 pub const IOCTL_MODE_SETCRTC: u32 = ioc(DIR_READ_WRITE, 0xA2, size_of::<DrmModeCrtc>() as u32);
-/// deliberately not dispatched.  The stdvga scanout has no hardware cursor
-/// plane, so a compositor must draw its pointer itself (the pixman renderer
-/// does exactly that).  The number stays in the table because libdrm computes
-/// it; the kernel answers `ENOTTY`, which is the signal to fall back.
+/// not dispatched. The stdvga scanout has no hardware cursor plane
 pub const IOCTL_MODE_CURSOR: u32 = ioc(DIR_READ_WRITE, 0xA3, 24);
 pub const IOCTL_MODE_GETENCODER: u32 =
     ioc(DIR_READ_WRITE, 0xA6, size_of::<DrmModeGetEncoder>() as u32);

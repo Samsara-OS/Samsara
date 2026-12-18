@@ -144,8 +144,7 @@ impl Namespace {
         if self.lba_count == 0 {
             return Ok(0);
         }
-        // reads past the end are eof-shaped: return what fits, report
-        // nothing read when nothing fits.
+        // reads past the end are eof-shaped: return what fits
         let remaining_lbas = self.lba_count - lba.min(self.lba_count);
         let avail = (remaining_lbas.saturating_mul(bs as u64)).min(usize::MAX as u64) as usize;
         let len = buf.len().min(avail);
@@ -155,8 +154,7 @@ impl Namespace {
 
         let mut off = 0;
         while off < len {
-            // chunks are whole-lba units so successive transfers continue
-            // at an lba boundary.
+            // chunks are whole-lba units so successive transfers continue at an lba boundary.
             let remaining = len - off;
             let lbas = remaining
                 .div_ceil(bs)

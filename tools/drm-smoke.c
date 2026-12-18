@@ -1,17 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
-//
 // drm-smoke -- walk the ioctl path Mesa's kms_swrast (llvmpipe) depends on.
-//
-// This is a diagnostic, not a test suite: every step prints ok/FAIL so a
-// failure names the ioctl that is wrong instead of "Mesa does not work".
-// Run it before adding Mesa to the rootfs.
-//
-//   drm-smoke [--modeset] [/dev/dri/card0]
-//
-// --modeset additionally takes DRM master and calls SetCrtc on the first
-// connector. That changes what the display shows, so it is opt-in; without it
-// the binary validates allocations and fb objects and leaves the scanout alone.
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -67,9 +56,7 @@ int main(int argc, char **argv) {
     uint64_t cap = 0;
     ok("GET_CAP DUMB_BUFFER",
        drmGetCap(fd, DRM_CAP_DUMB_BUFFER, &cap) == 0 && cap == 1);
-    // The optional-cap probe a compositor makes before choosing a path.  A
-    // known cap must answer with a value, not EINVAL: "0" and "missing" mean
-    // different things to libdrm and to Mesa.
+    // The optional-cap probe a compositor makes before choosing a path.
     ok("GET_CAP TIMESTAMP_MONOTONIC",
        drmGetCap(fd, DRM_CAP_TIMESTAMP_MONOTONIC, &cap) == 0 && cap == 1);
     ok("GET_CAP ADDFB2_MODIFIERS",
@@ -89,9 +76,7 @@ int main(int argc, char **argv) {
     info("connectors", res->count_connectors);
     info("encoders", res->count_encoders);
 
-    // Universal planes are real: the primary plane is enumerated with its
-    // `type` property.  Atomic is still refused, which is what keeps Weston
-    // on the SetCrtc/PageFlip path and its software cursor.
+    // Universal planes are real: the primary plane is enumerated with its `type` property.
     ok("SET_CLIENT_CAP universal planes",
        drmSetClientCap(fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1) == 0);
 
@@ -130,8 +115,7 @@ int main(int argc, char **argv) {
        drmSetClientCap(fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 0) == 0);
 
     if (res->count_crtcs > 0) {
-        // No hardware cursor plane exists; libdrm must see a refusal so the
-        // compositor draws its pointer into the primary buffer instead.
+        // No hardware cursor plane exists
         info("SET_CURSOR (expect -1)",
              drmModeSetCursor(fd, res->crtcs[0], 0, 0, 0));
     }
@@ -186,8 +170,7 @@ int main(int argc, char **argv) {
     }
     ok("mmap(dumb)", map != MAP_FAILED);
     if (map != MAP_FAILED) {
-        // Touch both ends: a mapping that only works for one page is a
-        // partial mmap, which Mesa would hit on the second scanline.
+        // Touch both ends: a mapping that only works for one page is a partial mmap
         memset(map, 0x5a, (size_t)size < 4096 ? (size_t)size : 4096);
         ((volatile uint8_t *)map)[size - 1] = 0xa5;
         ok("mapping is writable", ((uint8_t *)map)[0] == 0x5a);
@@ -207,7 +190,6 @@ int main(int argc, char **argv) {
         }
 #ifdef DRM_IOCTL_MODE_GETFB2
         // The fourcc form is what a compositor re-imports a client buffer
-        // with; exercise it alongside the legacy struct.
         drmModeFB2Ptr fb2 = drmModeGetFB2(fd, fb);
         ok("GETFB2", fb2 != NULL && fb2->width == width && fb2->height == height
                          && fb2->pixel_format == DRM_FORMAT_XRGB8888);

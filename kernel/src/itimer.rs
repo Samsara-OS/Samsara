@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! interval timers: the per-process `ITIMER_REAL` behind `setitimer`,
-//! `getitimer` and `alarm`. an expiry raises `SIGALRM` for the owning
-//! process; the periodic reload is driven by the scheduler tick, the same
-//! way `timerfd` deadlines are.
+//! interval timers: the per-process `ITIMER_REAL` behind `setitimer`, `getitimer` and `alarm`.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -23,7 +20,6 @@ struct Timer {
 static TIMERS: Spinlock<BTreeMap<usize, Timer>> = Spinlock::new(BTreeMap::new());
 
 /// arm (or, with a zero `value_ms`, disarm) `pid`'s real-time timer.
-/// returns the previous `(value_ms, interval_ms)` specification.
 pub fn set(pid: usize, value_ms: u64, interval_ms: u64) -> (u64, u64) {
     let now = crate::time::millis();
     let mut g = TIMERS.lock();
@@ -31,8 +27,7 @@ pub fn set(pid: usize, value_ms: u64, interval_ms: u64) -> (u64, u64) {
         Some(t) => (t.deadline.saturating_sub(now), t.interval_ms),
         None => (0, 0),
     };
-    // a zero initial value disarms regardless of the interval, matching
-    // `setitimer`/`alarm`.
+    // a zero initial value disarms regardless of the interval, matching `setitimer`/`alarm`.
     if value_ms == 0 {
         g.remove(&pid);
     } else {
@@ -62,8 +57,7 @@ pub fn clear(pid: usize) {
     TIMERS.lock().remove(&pid);
 }
 
-/// expire every armed timer whose deadline has passed, rearming periodic
-/// ones and raising `SIGALRM` for the owner.
+/// expire every armed timer whose deadline has passed
 pub fn tick() {
     let now = crate::time::millis();
     let mut fired: Vec<usize> = Vec::new();

@@ -87,8 +87,7 @@ pub fn parse(mbi_phys: u64) -> BootInfo {
                 }
             }
             TAG_MODULE => {
-                // spec layout: header(8) | start(8) | end(8) | cmdline str;
-                // some bootloaders write start/end as u32.
+                // spec layout: header(8) | start(8) | end(8) | cmdline str
                 let (start, end, str_off) = if tag_size >= 32 {
                     (
                         unsafe { read_u64(base + offset + 8) },
@@ -151,8 +150,7 @@ pub fn parse(mbi_phys: u64) -> BootInfo {
                 }
             }
             TAG_RSDP_OLD | TAG_RSDP_NEW => {
-                // mb2 spec: header(8) | rsdp physical addr; some tags carry
-                // the signature instead.
+                // mb2 spec: header(8) | rsdp physical addr; some tags carry the signature instead.
                 let word = unsafe { read_u64(base + offset + 8) };
                 const RSDP_SIG: u64 = 0x2052_5450_2044_5352; // b"RSD PTR "
                 let addr = if word == RSDP_SIG {
@@ -166,8 +164,7 @@ pub fn parse(mbi_phys: u64) -> BootInfo {
                 crate::log::kdebug!("multiboot2: rsdp at {:#x} (tag {})", addr, tag_type);
             }
             TAG_FRAMEBUFFER => {
-                // header(8) | addr(8) pitch(4) width(4) height(4) |
-                // bpp(1) type(1) reserved(2) | color info(6)
+                // header(8) | addr(8) pitch(4) width(4) height(4) | bpp(1) type(1) reserved(2) | color
                 let phys_addr = unsafe { read_u64(base + offset + 8) };
                 let pitch = unsafe { read_u32(base + offset + 16) };
                 let width = unsafe { read_u32(base + offset + 20) };
@@ -212,17 +209,17 @@ fn align_up(value: usize, align: usize) -> usize {
     (value + align - 1) & !(align - 1)
 }
 
-/// safety: addr must be a valid mapped mbi address.
+/// Safety: addr must be a valid mapped mbi address.
 unsafe fn read_u8(addr: usize) -> u8 {
     core::ptr::read_volatile(crate::memory::phys_to_virt(addr) as *const u8)
 }
 
-/// safety: addr must be a valid mapped mbi address.
+/// Safety: addr must be a valid mapped mbi address.
 unsafe fn read_u32(addr: usize) -> u32 {
     core::ptr::read_volatile(crate::memory::phys_to_virt(addr) as *const u32)
 }
 
-/// safety: addr must be a valid mapped mbi address.
+/// Safety: addr must be a valid mapped mbi address.
 unsafe fn read_u64(addr: usize) -> u64 {
     core::ptr::read_volatile(crate::memory::phys_to_virt(addr) as *const u64)
 }

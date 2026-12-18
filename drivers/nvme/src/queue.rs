@@ -231,8 +231,7 @@ impl Queue {
         let sq = DmaBuf::new(depth * spec::SQ_ENTRY_SIZE)?;
         let cq = DmaBuf::new(depth * spec::CQ_ENTRY_SIZE)?;
 
-        // doorbells live past the register block, two per queue id, spaced
-        // by the controller's stride.
+        // doorbells live past the register block, two per queue id
         let doorbells = regs + (spec::DOORBELL_OFFSET + queue_id * 2 * doorbell_stride) as u64;
 
         Ok(Queue {
@@ -264,8 +263,7 @@ impl Queue {
         command.fill(&mut entry);
 
         let tail_off = self.sq_tail * spec::SQ_ENTRY_SIZE;
-        // safety: the sq dmabuf holds `depth * SQ_ENTRY_SIZE` bytes and tail
-        // is always in [0, depth), so the 64-byte copy stays inside it.
+        // safety: the sq dmabuf holds `depth * SQ_ENTRY_SIZE` bytes and tail is always in [0
         unsafe {
             core::ptr::copy_nonoverlapping(
                 entry.bytes.as_ptr(),
@@ -285,8 +283,7 @@ impl Queue {
 
         // only the phase tag in dw3 is meaningful until the entry is ours.
         loop {
-            // safety: head is in [0, depth) and the cq dmabuf holds
-            // `depth * CQ_ENTRY_SIZE` bytes.
+            // safety: head is in [0, depth) and the cq dmabuf holds `depth * CQ_ENTRY_SIZE` bytes.
             let dw3_bytes: &[u8; 4] = unsafe {
                 &*(
                     self.cq.as_slice()

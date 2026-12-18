@@ -50,7 +50,6 @@ struct MountTable {
     /// Mount points keyed by normalized absolute path ("/dev", "/proc", ...).
     mounts: Vec<(String, VnodeRef)>,
     /// (mountpoint, source device, filesystem type) for /proc/mounts.
-    /// GRUB and mount(8) read this to map a directory back to its disk.
     sources: Vec<(String, String, String)>,
 }
 
@@ -66,8 +65,7 @@ pub fn init(root: VnodeRef) {
     m.root = Some(root);
 }
 
-/// Mount a filesystem root at an absolute path (single-component depth is
-/// typical: "/dev", "/proc"). The mount shadows any existing node there.
+/// Mount a filesystem root at an absolute path (single-component depth is typical: "/dev", "/proc").
 pub fn mount(path: &str, fs_root: VnodeRef) -> Result<(), FsError> {
     let norm = normalize(path);
     let mut m = MOUNTS.lock();
@@ -81,8 +79,7 @@ pub fn mount(path: &str, fs_root: VnodeRef) -> Result<(), FsError> {
     Ok(())
 }
 
-/// Attach a source device and filesystem type to a mountpoint.  The VFS
-/// keeps only the root vnode, so a filesystem driver reports this itself.
+/// Attach a source device and filesystem type to a mountpoint.
 pub fn set_mount_source(path: &str, source: &str, fstype: &str) {
     let norm = normalize(path);
     let mut m = MOUNTS.lock();
@@ -95,7 +92,7 @@ pub fn mount_sources() -> Vec<(String, String, String)> {
     MOUNTS.lock().sources.clone()
 }
 
-/// Remove the mount at `path`.  The base root is not removable.
+/// Remove the mount at `path`. The base root is not removable.
 pub fn umount(path: &str) -> Result<(), FsError> {
     let norm = normalize(path);
     if norm == "/" {
@@ -265,7 +262,7 @@ fn splice_front(queue: &mut Vec<String>, items: Vec<String>) {
     *queue = merged;
 }
 
-/// The parent of an absolute normalized path. `"/"` is its own parent.
+/// The parent of an absolute normalized path.
 fn parent_of(path: &str) -> String {
     match path.rfind('/') {
         None | Some(0) => String::from("/"),
@@ -290,8 +287,7 @@ fn pending_components(rest: &str) -> Vec<String> {
         .collect()
 }
 
-/// Cross the mount table for `norm`, returning the mounted root and the part of
-/// the path still to be walked inside it.
+/// Cross the mount table for `norm`
 fn resolve_mount_root(norm: &str) -> Result<(VnodeRef, &str), FsError> {
     let m = MOUNTS.lock();
     let root = m.root.clone().ok_or(FsError::NotFound)?;
@@ -392,9 +388,7 @@ pub struct FileHandle {
     pub socket: Option<crate::socket::SocketHandle>,
     /// `FD_CLOEXEC`: close this descriptor when the task execs.
     pub cloexec: bool,
-    /// Absolute path this node was opened through, when known. `*at` syscalls
-    /// use it to turn a directory descriptor back into a path so the normal
-    /// mount-aware resolver can walk it.
+    /// Absolute path this node was opened through, when known.
     pub path: Option<String>,
 }
 
@@ -406,8 +400,7 @@ impl FileHandle {
         }
         let at = self.offset.load(Ordering::Relaxed);
         let n = self.node.read_at(at, buf)?;
-        // Advance by however much was actually read, not by what was asked
-        // for: a short read must not skip the bytes that were not delivered.
+        // Advance by however much was read, not by what was asked
         self.offset.fetch_add(n as u64, Ordering::Relaxed);
         Ok(n)
     }
@@ -441,8 +434,7 @@ impl FdTable {
         self.install_full(node, access, 0)
     }
 
-    /// Install `node` with an access mode and a set of status flags (see
-    /// `O_*`), the pair `open` derives from its `flags` argument.
+    /// Install `node` with an access mode and a set of status flags (see `O_*`)
     pub fn install_full(&mut self, node: VnodeRef, access: u32, status: u32) -> usize {
         self.install_socket(node, access, status, None)
     }
@@ -467,8 +459,7 @@ impl FdTable {
         self.insert(handle)
     }
 
-    /// Install `node` with an access mode, status flags, and the absolute path
-    /// it was opened through, so `*at` syscalls can resolve relative to it.
+    /// Install `node` with an access mode, status flags, and the absolute path it was opened through
     pub fn install_full_path(
         &mut self,
         node: VnodeRef,
@@ -511,7 +502,7 @@ impl FdTable {
         fd
     }
 
-    /// Fetch a clone of the whole open-file description behind `fd`.
+    /// Fetch a clone of the open-file description behind `fd`.
     pub fn description(&self, fd: usize) -> Result<FileHandle, FsError> {
         self.fds
             .get(fd)
@@ -553,8 +544,7 @@ impl FdTable {
         Ok(fd)
     }
 
-    /// Place `handle` at exactly `fd`, displacing and returning whatever was
-    /// there. For `dup2(2)`.
+    /// Place `handle` at exactly `fd`, displacing and returning whatever was there.
     pub fn replace_at(&mut self, fd: usize, handle: FileHandle) -> Option<FileHandle> {
         while self.fds.len() <= fd {
             self.fds.push(None);
@@ -596,8 +586,7 @@ impl FdTable {
         }
     }
 
-    /// Deep-enough copy for `fork`: duplicate slotted vnodes and their shared
-    /// file cursors into a fresh table.
+    /// Deep-enough copy for `fork`
     pub fn fork(&self) -> FdTable {
         FdTable {
             fds: self.fds.clone(),
@@ -620,7 +609,6 @@ pub fn create(path: &str, kind: NodeKind) -> Result<VnodeRef, FsError> {
 }
 
 /// Create a file (or directory) at `path` with explicit owner and mode bits.
-/// Does not apply a umask — callers that honor one mask `mode` themselves.
 pub fn create_as(
     path: &str,
     kind: NodeKind,
@@ -729,8 +717,7 @@ pub fn remove_checked(
     let (parent, name) = match norm.rfind('/') {
         Some(0) => ("/", &norm[1..]),
         Some(pos) => (&norm[..pos], &norm[pos + 1..]),
-        // A bare name with no directory component; the caller is expected to
-        // have made the path absolute already.
+        // A bare name with no directory component
         None => return Err(FsError::NotFound),
     };
     if name.is_empty() {
@@ -772,8 +759,7 @@ fn same_file(a: &VnodeRef, b: &VnodeRef) -> bool {
     }
 }
 
-/// Permission to add or remove an entry in `dir`.  A sticky directory also
-/// reserves that right to the entry's owner.
+/// Permission to add or remove an entry in `dir`.
 fn may_change_entry(
     dir: &dyn Vnode,
     victim: &dyn Vnode,
@@ -794,9 +780,7 @@ fn may_change_entry(
     true
 }
 
-/// Move the entry at `old` to `new`, keeping the node it names.  When `new`
-/// already exists it is replaced atomically, which is what POSIX rename (and
-/// package managers writing their database) require.
+/// Move the entry at `old` to `new`, keeping the node it names.
 pub fn rename_checked(
     old: &str,
     new: &str,
@@ -843,8 +827,7 @@ pub fn rename_checked(
         return Err(FsError::AccessDenied);
     }
 
-    // Take the destination name out first: attach_child refuses to clobber,
-    // and the removed node is held so a later failure can put it back.
+    // Take the destination name out first: attach_child refuses to clobber
     if existing.is_some() {
         to.remove_child(&new_name)?;
     }
@@ -857,8 +840,7 @@ pub fn rename_checked(
     match from.remove_child(&old_name) {
         Ok(()) => Ok((from, to)),
         Err(e) => {
-            // Undo both steps: drop the new name and restore whatever it
-            // replaced, so a failed rename leaves nothing half-done.
+            // Undo both steps: drop the new name and restore whatever it replaced
             let _ = to.remove_child(&new_name);
             if let Some(victim) = existing {
                 let _ = to.attach_child(&new_name, victim);
@@ -891,9 +873,7 @@ pub fn link_checked(
     Ok((node, to))
 }
 
-/// Give an already-resolved node a second name at `new`.  `linkat` needs this
-/// for `AT_EMPTY_PATH`, where the source is the descriptor itself and there is
-/// no path to resolve again.
+/// Give an already-resolved node a second name at `new`.
 pub fn link_node_checked(
     node: VnodeRef,
     new: &str,

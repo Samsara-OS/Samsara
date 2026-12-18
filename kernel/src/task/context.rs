@@ -5,8 +5,7 @@
 
 use core::arch::global_asm;
 
-/// words a saved context occupies on the stack: 6 callee-saved registers
-/// plus the return address into the trampoline.
+/// words a saved context occupies on the stack
 const CTX_WORDS: usize = 7;
 
 /// trampolines a brand-new thread resumes into via ret.
@@ -24,8 +23,7 @@ pub const MSR_FS_BASE: u32 = 0xc000_0100;
 pub fn read_fs_base() -> usize {
     let lo: u32;
     let hi: u32;
-    // safety: rdmsr is unconditional at cpl 0; 0xc000_0100 is ia32_fs_base
-    // on any x86-64 part.
+    // safety: rdmsr is unconditional at cpl 0; 0xc000_0100 is ia32_fs_base on any x86-64 part.
     unsafe {
         core::arch::asm!("rdmsr", in("ecx") MSR_FS_BASE, out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
     }
@@ -69,8 +67,7 @@ global_asm!(
     ".size switch_raw, . - switch_raw",
 );
 
-/// Save the current CPU's XMM/x87 state into a 16-byte-aligned 512-byte
-/// FXSAVE image. `dst` must be 16-byte aligned and at least 512 bytes.
+/// Save the current CPU's XMM/x87 state into a 16-byte-aligned 512-byte FXSAVE image.
 #[inline]
 pub unsafe fn save_fpu(dst: *mut u8) {
     unsafe {
@@ -86,8 +83,7 @@ pub unsafe fn restore_fpu(src: *const u8) {
     }
 }
 
-/// # Safety
-/// scheduler only, with interrupts disabled.
+/// Safety: scheduler only, with interrupts disabled.
 #[inline]
 pub unsafe fn switch_raw(prev_rsp_out: *mut SavedRsp, next_rsp: SavedRsp) {
     // safety: mirrors the switch_raw assembly contract above.
@@ -171,8 +167,7 @@ global_asm!(
     ".align 16",
     ".globl user_entry_trampoline",
     ".type user_entry_trampoline, @function",
-    // resumed by switch_raw for a never-run thread: hand control to
-    // ring 3 via an iretq frame built on this thread's kernel stack.
+    // resumed by switch_raw for a never-run thread
     "user_entry_trampoline:",
     // on arrival rsp points at this thread's staged first-run frame:
     "mov rax, [rsp]",                // user rip
@@ -185,7 +180,7 @@ global_asm!(
     "mov es, rcx",
     "mov fs, rcx",
     "mov gs, rcx",
-    // build the whole iretq frame first.
+    // build the iretq frame first.
     "push rcx",                      // ss
     "push rbx",                      // user rsp
     "push qword ptr 0x202",          // rflags: IF | reserved bit 1
@@ -206,8 +201,7 @@ global_asm!(
     ".globl user_entry_trampoline_noif",
     ".type user_entry_trampoline_noif, @function",
     "user_entry_trampoline_noif:",
-    // same staged frame as user_entry_trampoline; only the rflags value
-    // differs.
+    // same staged frame as user_entry_trampoline; only the rflags value differs.
     "mov rax, [rsp]",
     "mov rbx, [rsp + 8]",
     "mov rdx, [rsp + 16]",
@@ -239,8 +233,7 @@ static USER_CS_VALUE: core::sync::atomic::AtomicUsize =
 static USER_SS_VALUE: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(crate::interrupts::gdt::USER_DATA as usize | 3);
 
-/// initial saved-rsp for a new user thread: the fabricated context resumes
-/// into user_entry_trampoline, which drops to ring 3.
+/// initial saved-rsp for a new user thread: the fabricated context resumes into user_entry_trampoline
 pub fn initial_user_saved_rsp(
     stack_end: usize,
     entry: usize,

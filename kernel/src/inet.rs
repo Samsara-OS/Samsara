@@ -2,9 +2,6 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! AF_INET sockets, adapted from the `tcpd` stack to the vfs vnode model.
-//!
-//! `tcpd` never blocks: this module parks the calling task until the stack
-//! reports readiness, and pumps the wire (receive, timers) around every wait.
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -34,8 +31,7 @@ fn wake_ready(irq: bool) {
         let mut ready = Vec::new();
         let mut keep: Vec<(usize, u32, u16)> = Vec::new();
         for (task, id, interest) in w.drain(..) {
-            // in interrupt context the stack may be busy in the interrupted
-            // task; leave the waiter for the next tick rather than spinning.
+            // in interrupt context the stack may be busy in the interrupted task
             let events = if irq {
                 match tcpd::poll_events_try(id, interest) {
                     Some(v) => v,
@@ -67,9 +63,7 @@ pub fn pump() {
     wake_ready(false);
 }
 
-/// pump from the timer interrupt.  every stack call here is try-only: the
-/// timer can arrive while a task is inside tcpd, and blocking on that lock
-/// from a handler freezes the machine.
+/// pump from the timer interrupt. every stack call here is try-only
 pub fn pump_irq() {
     crate::drivers::tcpd::poll_try();
     wake_ready(true);
@@ -82,7 +76,6 @@ pub fn pump_task() {
 }
 
 /// install the resolver once dhcp (or the static fallback) has produced one.
-/// the timer tick learns the address, but only a task may write the file.
 pub fn service_resolver() {
     install_resolver_once();
 }
@@ -285,12 +278,6 @@ pub fn recv_iov(id: u32, iov: &[(u64, u64)], nonblock: bool) -> Result<usize, i6
 }
 
 /// scatter/gather receive for recvmsg that also reports the sender.
-///
-/// a datagram's source is per-message, not the connected peer: musl's resolver
-/// opens an unconnected UDP socket, binds it, and rejects replies whose
-/// `msg_name` does not match a configured nameserver.  returning the peer
-/// address here left `msg_name` untouched and made every DNS answer look
-/// spoofed.
 pub fn recv_iov_from(
     id: u32,
     iov: &[(u64, u64)],

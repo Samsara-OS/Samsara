@@ -122,8 +122,7 @@ impl Vnode for PipeEnd {
             return Ok(0);
         }
         loop {
-            // decide under the lock, park outside it (mirrors the ipc
-            // recv_wait pattern: a wake re-checks the state that caused it).
+            // decide under the lock, park outside it
             let (n, woke, parked) = {
                 let mut g = self.core.state.lock();
                 if g.len > 0 {
@@ -173,8 +172,7 @@ impl Vnode for PipeEnd {
         if self.role != EndRole::Writer {
             return Err(FsError::BadDescriptor);
         }
-        // A zero-length write is a successful no-op even when the pipe is
-        // full; checking space first made it block forever.
+        // A zero-length write is a successful no-op even when the pipe is full
         if buf.is_empty() {
             return Ok(0);
         }
@@ -240,8 +238,7 @@ impl Vnode for PipeEnd {
                     r |= driver_common::POLLIN;
                 }
                 if g.writers == 0 {
-                    // eof: a read returns 0 immediately, so pollin plus
-                    // a hangup notification.
+                    // eof: a read returns 0 immediately, so pollin plus a hangup notification.
                     r |= driver_common::POLLIN | driver_common::POLLHUP;
                 }
                 r
@@ -266,8 +263,7 @@ impl Vnode for PipeEnd {
         let mut g = self.core.state.lock();
         match self.role {
             EndRole::Reader => {
-                // a read end is never writable, so `want_write` contributes
-                // nothing here -- and saying otherwise is exactly the bug.
+                // a read end is never writable
                 if want_read && (g.len > 0 || g.writers == 0) {
                     return true;
                 }
@@ -277,8 +273,7 @@ impl Vnode for PipeEnd {
                 false
             }
             EndRole::Writer => {
-                // a write end is never readable: reads are not a thing a pipe
-                // offers, so `want_read` registers nothing.
+                // a write end is never readable: reads are not a thing a pipe offers
                 if want_write && (g.readers == 0 || g.space() > 0) {
                     return true;
                 }
@@ -312,8 +307,7 @@ impl Vnode for PipeEnd {
                 EndRole::Reader => {
                     g.readers = g.readers.saturating_sub(1);
                     if g.readers == 0 {
-                        // last reader gone: writers observe epipe, write
-                        // pollers the same error readiness.
+                        // last reader gone: writers observe epipe, write pollers the same error readiness.
                         let mut waiters: Vec<TaskId> = g.write_waiters.drain(..).collect();
                         waiters.extend(g.write_pollers.drain(..));
                         waiters
@@ -324,8 +318,7 @@ impl Vnode for PipeEnd {
                 EndRole::Writer => {
                     g.writers = g.writers.saturating_sub(1);
                     if g.writers == 0 {
-                        // last writer gone: readers observe eof, read pollers
-                        // the same eof readiness.
+                        // last writer gone: readers observe eof, read pollers the same eof readiness.
                         let mut waiters: Vec<TaskId> = g.read_waiters.drain(..).collect();
                         waiters.extend(g.read_pollers.drain(..));
                         waiters

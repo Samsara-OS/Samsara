@@ -37,8 +37,7 @@ impl<'a> Write for LineFmt<'a> {
     }
 }
 
-/// Format `args` plus a trailing newline into a stack buffer and emit it as
-/// one atomic syscall.
+/// Format `args` plus a trailing newline into a stack buffer and emit it as one atomic syscall.
 pub fn println_fmt(args: fmt::Arguments) {
     let mut raw = [0u8; 1024];
     let mut f = LineFmt {

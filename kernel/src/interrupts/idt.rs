@@ -67,8 +67,7 @@ fn set_entry(vector: u8, handler: usize) {
     set_entry_ist(vector, handler, 1);
 }
 
-/// set_entry with a DPL-3 gate (0xEE), callable from ring 3; like linux's
-/// int3/int4 so user breakpoints and `into` signal instead of #GP
+/// set_entry with a DPL-3 gate (0xEE), callable from ring 3
 fn set_entry_user(vector: u8, handler: usize) {
     unsafe {
         let e = &mut IDT.0[vector as usize];
@@ -99,7 +98,6 @@ fn set_entry_ist(vector: u8, handler: usize, ist: u8) {
     }
 }
 
-/// # Safety
 unsafe fn load() {
     let p = Pointer {
         limit: (core::mem::size_of::<Idt>() - 1) as u16,
@@ -131,9 +129,7 @@ extern "x86-interrupt" fn debug_trap(_: InterruptFrame) {
 }
 extern "x86-interrupt" fn breakpoint(f: InterruptFrame) {
     if user_ring(&f) {
-        // glib's G_BREAKPOINT() runs int3 in userland; through the DPL-3 gate
-        // this is #BP, not #GP. standard SIGTRAP disposition applies
-        // (caught SIGTRAP is hard-terminated, not resumed)
+        // glib's G_BREAKPOINT() runs int3 in userland; through the DPL-3 gate this is #BP
         crate::log::kerror!("#BP in ring 3 rip={:#x} rsp={:#x}; SIGTRAP", f.rip, f.rsp);
         user_fault(&f, "", crate::sig::SIGTRAP);
     }
@@ -185,8 +181,7 @@ extern "x86-interrupt" fn stack_fault(f: InterruptFrame, error: u64) {
 }
 extern "x86-interrupt" fn general_protection(f: InterruptFrame, error: u64) {
     if user_ring(&f) {
-        // a userland int3 hitting a ring-0 gate (err = IDT bit set) lands
-        // here without DPL-3 gates; SIGSEGV like linux instead of panic
+        // a userland int3 hitting a ring-0 gate (err = IDT bit set) lands here without DPL-3 gates
         crate::log::kerror!(
             "#GP in ring 3 rip={:#x} err={:#x} rsp={:#x}; SIGSEGV",
             f.rip,
@@ -241,15 +236,12 @@ extern "x86-interrupt" fn security(_: InterruptFrame, error: u64) {
 extern "x86-interrupt" fn page_fault(frame: InterruptFrame, error: u64) {
     let cr2: usize;
     unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack)) };
-    // A ring-3 not-present fault on a lazily reserved anonymous page is
-    // ordinary operation, not a crash: populate it and resume.  Keep this
-    // before the diagnostics so demand faults don't flood the serial log.
+    // A ring-3 not-present fault on a lazily reserved anonymous page is ordinary operation
     if error & (1 << 2) != 0 && crate::memory::user_map::handle_page_fault(cr2, error) {
         return;
     }
     raw_diag(b"PF", cr2, error as usize, frame.rip);
-    // Full register dump, one slot per cpu: a concurrent fault on another
-    // cpu used to tear the shared dump used to diagnose this one.
+    // Full register dump, one slot per cpu
     let cpu = crate::smp::this_cpu().min(crate::smp::MAX_CPUS - 1);
     let dst = unsafe { (&raw mut REG_DUMP[cpu]) as *mut [usize; 15] as usize };
     unsafe {
@@ -326,9 +318,7 @@ extern "x86-interrupt" fn page_fault(frame: InterruptFrame, error: u64) {
 
 const PF_USER: u64 = 1 << 2;
 
-/// Full register context saved by the unified user-exception stubs.  The
-/// assembly below pushes registers in exactly this order (low addresses
-/// first), then the vector and error code, then the CPU's iretq frame.
+/// Full register context saved by the unified user-exception stubs.
 #[repr(C)]
 pub struct FaultFrame {
     pub rax: u64,
@@ -590,8 +580,7 @@ fn handle_user_fault(frame: InterruptFrame, cr2: usize, error: u64) {
     if error & PF_USER == 0 {
         return;
     }
-    // the scheduler context has no user address space, nor does a task
-    // without one — bail out either way
+    // the scheduler context has no user address space
     let task = match crate::task::sched::current_task_id() {
         Some(t) => t,
         None => return,
@@ -612,8 +601,7 @@ fn handle_user_fault(frame: InterruptFrame, cr2: usize, error: u64) {
         error
     );
 
-    // default disposition terminates inside kill; a caught or blocked SIGSEGV
-    // returns, and this finishes the job below
+    // default disposition terminates inside kill; a caught or blocked SIGSEGV returns
     let _ = crate::sig::kill(task.0 as u64, crate::sig::SIGSEGV);
 
     crate::log::kerror!(
@@ -696,9 +684,7 @@ pub fn bind_irq(irq: u8, ep: crate::ipc::EndpointId) -> Result<(), ()> {
     if irq == 0 || irq as usize >= IRQ_BINDINGS.len() || !crate::ipc::endpoint_alive(ep) {
         return Err(());
     }
-    // Check-and-claim in one atomic step.  swap-then-restore briefly
-    // published the new endpoint even when the line was already taken, so a
-    // concurrent interrupt could be delivered to the wrong endpoint.
+    // Check-and-claim in one atomic step. swap-then-restore briefly published the new endpoint
     if IRQ_BINDINGS[irq as usize]
         .compare_exchange(0, ep, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -714,8 +700,7 @@ pub fn bind_irq(irq: u8, ep: crate::ipc::EndpointId) -> Result<(), ()> {
     Ok(())
 }
 
-/// Whether a legacy driver route is installed for this line.  Distinct from
-/// `irq_is_bound`, which answers the IRQ-as-IPC endpoint case.
+/// Whether a legacy driver route is installed for this line.
 pub fn irq_routed(irq: u8) -> bool {
     use core::sync::atomic::Ordering;
     (irq as usize) < IRQ_ROUTES.len()
@@ -807,9 +792,7 @@ fn user_ring(f: &InterruptFrame) -> bool {
     f.cs & 3 == 3
 }
 
-/// ring-3 end of a CPU fault: explain, deliver `sig` to the user task, and
-/// never resume (default disposition terminates inside `kill`; a caught or
-/// blocked signal is hard-terminated below)
+/// ring-3 end of a CPU fault: explain, deliver `sig` to the user task
 fn user_fault(f: &InterruptFrame, name: &str, sig: u32) -> ! {
     let task = match crate::task::sched::current_task_id() {
         Some(t) if t.0 != crate::task::sched::SCHEDULER_ID => t,
@@ -841,13 +824,12 @@ fn user_fault(f: &InterruptFrame, name: &str, sig: u32) -> ! {
 pub fn init() {
     assert!(LOADED.get().is_none(), "IDT initialized twice");
 
-    // fill every vector first so no interrupt finds the table undefined;
-    // specific gates below overwrite the ones that matter
+    // fill every vector first so no interrupt finds the table undefined
     install_default_gates();
 
     set_entry(0, fault_stub_0 as usize);
     set_entry(1, debug_trap as usize);
-    // int3/int4 are user-callable on linux (G_BREAKPOINT, into) — DPL 3 gates
+    // int3/int4 are user-callable on linux (G_BREAKPOINT, into) - DPL 3 gates
     set_entry_user(3, fault_stub_3 as usize);
     set_entry_user(4, fault_stub_4 as usize);
     set_entry(5, fault_stub_5 as usize);
@@ -880,8 +862,7 @@ pub fn init() {
     // hardware IRQ vectors at 0x20+, after the PIC remap
     set_entry_ist(32 + 0, timer as usize, 0);
 
-    // routable stubs for every driver IRQ line; endpoints bind at runtime
-    // via `bind_irq`
+    // routable stubs for every driver IRQ line; endpoints bind at runtime via `bind_irq`
     set_entry_ist(32 + 1, irq1_router as usize, 0);
     set_entry_ist(32 + 3, irq3_router as usize, 0);
     set_entry_ist(32 + 4, irq4_router as usize, 0);

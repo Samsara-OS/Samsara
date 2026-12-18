@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Harsh Nikarsa
-#
-# Samsara boot splash: the wheel is a thick indigo coin turning about the
-# vertical axis.  The pre-rendered frames live beside this script.
+# Samsara boot splash: the wheel is a thick indigo coin turning about the vertical axis.
 
 Window.SetBackgroundTopColor(0, 0, 0);
 Window.SetBackgroundBottomColor(0, 0, 0);

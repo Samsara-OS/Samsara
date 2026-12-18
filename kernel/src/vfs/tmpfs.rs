@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! tmpfs: a small writable in-memory filesystem whose regular files are
-//! backed by the kernel shared-memory region store.
-//!
-//! Unlike the plain `ramfs` used for boot archives, files created here have a
-//! `shared_handle`, so `mmap(MAP_SHARED)` aliases the same physical frames in
-//! every process.  This is what POSIX `shm_open(3)` and `/dev/shm` require.
+//! tmpfs: a small writable in-memory filesystem whose regular files are backed by the kernel
 
 use super::{FsError, NodeKind, Vnode, VnodeRef};
 use crate::memory::user_map;
@@ -99,8 +94,7 @@ impl TmpNode {
 
     fn new_file(uid: u32, gid: u32, mode: u32) -> Result<VnodeRef, FsError> {
         let handle = user_map::memfd_create(0).map_err(map_err)?;
-        // The inode owns one region reference; the descriptor side shares it
-        // with mapped aliases through `shared_handle`.
+        // The inode owns one region reference
         user_map::memfd_retain_fd(handle);
         let stamp = now();
         Ok(Arc::new(TmpNode {
@@ -231,8 +225,7 @@ impl Vnode for TmpNode {
                 _ => Err(FsError::AccessDenied),
             };
         };
-        // tmpfs files must not inherit memfd sealing semantics above their
-        // backing store's max size.
+        // tmpfs files must not inherit memfd sealing semantics above their backing store's max
         let end = offset.saturating_add(buf.len() as u64);
         if end > MAX_FILE {
             return Err(FsError::OutOfSpace);
@@ -401,8 +394,7 @@ impl Vnode for TmpNode {
     }
 }
 
-/// Create a fresh tmpfs root directory (world-writable with sticky bit by
-/// default, suitable for `/dev/shm`).
+/// Create a fresh tmpfs root directory
 pub fn new_root() -> VnodeRef {
     TmpNode::new_dir(0, 0, 0o1777)
 }

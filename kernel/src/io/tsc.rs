@@ -52,8 +52,7 @@ fn calibrate_via_hpet() -> Option<u64> {
     if !hpet::available() {
         return None;
     }
-    // the counter must be free-running: any real HPET moves within a few
-    // hundred microseconds of enabling
+    // the counter must be free-running
     let probe_a = hpet::counter();
     let spin = rdtsc();
     while rdtsc() - spin < 200_000 {}
@@ -111,8 +110,7 @@ fn calibrate_via_hpet() -> Option<u64> {
 
 fn read_pit_latch() -> u16 {
     outb(0x43, 0x00); // channel 0, counter latch command
-    // pit::init and pic::init follow every outb to these ports with
-    // io_wait(), so the device has settled before the data port is read
+    // pit::init and pic::init follow every outb to these ports with io_wait()
     io_wait();
     let lo = inb(0x40);
     let hi = inb(0x40);

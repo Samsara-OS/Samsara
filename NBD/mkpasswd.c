@@ -14,8 +14,7 @@
 #define MAX_PASSWORD 256
 #define SALT_LEN 16
 
-/* The alphabet `crypt(3)`'s base64 encoding uses, and therefore the only
- * characters a salt may contain. */
+/* The alphabet `crypt(3)`'s base64 encoding uses */
 static const char B64[] =
     "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
@@ -45,7 +44,7 @@ static void warn(const char *msg)
 }
 
 
-/* True when a failed call should simply be tried again. */
+/* True when a failed call should be tried again. */
 static int errno_is_retry(void)
 {
 	return errno == EINTR;

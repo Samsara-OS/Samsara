@@ -11,10 +11,9 @@ use alloc::sync::Arc;
 use driver_common::{CharDevice, NetDevice};
 
 /// `ioctl` request: report the interface's MAC address and MTU.
-pub const NIC_GET_INFO: u32 = 0x4e69; // 'N' 'i' — "NIC info"
+pub const NIC_GET_INFO: u32 = 0x4e69; // 'N' 'i' - "NIC info"
 
-/// Largest frame the device will hand out or accept. Under an Ethernet MTU of
-/// 1500 the longest frame is 1514; the headroom covers VLAN tags.
+/// Largest frame the device will hand out or accept.
 const MAX_FRAME: usize = 2048;
 
 /// Waiters parked for a wakeup that no interrupt will ever deliver.
@@ -22,8 +21,7 @@ static WAITERS: Spinlock<BTreeSet<usize>> = Spinlock::new(BTreeSet::new());
 
 /// One network interface as a device node.
 pub struct NicCharDevice {
-    /// The `/dev` name this instance is published under (`eth0`, ...), for the
-    /// device's own name field only.
+    /// The `/dev` name this instance is published under (`eth0`, ...)
     #[allow(dead_code)]
     name: String,
     dev: Arc<dyn NetDevice>,
@@ -85,8 +83,7 @@ impl CharDevice for NicCharDevice {
         {
             let mut w = WAITERS.lock();
             if !w.insert(task) {
-                // Already waiting on this device through another descriptor;
-                // one entry is all a targeted re-probe needs.
+                // Already waiting on this device through another descriptor
             }
         }
         if self.has_frame() {

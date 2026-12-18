@@ -22,8 +22,7 @@ struct KbdState {
     modifiers: u8,
     extended_pending: bool,
     caps_led_on: bool,
-    /// true between the make and break of the caps-lock key, so typematic
-    /// repeats do not toggle the latch over and over.
+    /// true between the make and break of the caps-lock key
     caps_pressed: bool,
 }
 
@@ -112,9 +111,7 @@ fn sync_caps_led(on: bool) {
     }
 }
 
-/// Queue a modifier-only change.  Without this a released Ctrl/Shift/Alt
-/// stayed logically down until the next printable key, which left clients
-/// seeing sticky modifiers and broke copy/paste shortcuts.
+/// Queue a modifier-only change. Without this a released Ctrl/Shift/Alt stayed logically down until
 fn push_modifiers(s: &mut KbdState) {
     let event = [s.modifiers, 0];
     s.queue.push(&event);
@@ -259,9 +256,7 @@ pub fn has_pending() -> bool {
     s.queue.has_data() || s.inbox.has_data()
 }
 
-/// evdev consumes `inbox`, not the char-device `queue`; reporting the other
-/// copy as readable made libinput poll/read in a loop for events it could
-/// never see.
+/// evdev consumes `inbox`, not the char-device `queue`
 pub fn has_inbox() -> bool {
     STATE.lock().inbox.has_data()
 }

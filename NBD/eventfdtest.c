@@ -2,24 +2,6 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 // eventfdtest: exercise the wakeup-counter file end to end, the way its users
-// (event loops, thread pools, `GWakeup`) actually drive it.
-//
-// Seven questions, each answered from the machine itself and printed as
-// `ok`/`FAIL` lines with an exit status carrying the count:
-//
-//   1. write then read passes the value back whole
-//   2. an empty counter under EFD_NONBLOCK answers EAGAIN, not zero
-//   3. EFD_SEMAPHORE drains one unit per read
-//   4. the initval argument is the counter the reader first sees
-//   5. writing the reserved 0xffffffffffffffff value is EINVAL
-//   6. poll() reports readiness only while the counter is armed
-//   7. a *blocking* read unblocks when another task writes (fork + wake)
-//   8. EFD_CLOEXEC lands FD_CLOEXEC on the fd it created
-//   9. fcntl(F_SETFL, O_NONBLOCK) flips an already-created fd to EAGAIN
-//
-// 6 to 9 are the fd-driven readiness protocol at work: wait under the fd's
-// nonblocking and signal state, never inside the file. Everything here is
-// eventfd only -- no temporary scaffolding, so the binary stays in /usr/bin.
 
 #include <errno.h>
 #include <fcntl.h>
@@ -95,8 +77,7 @@ static void test_initval(void) {
 	close(fd);
 }
 
-// u64::MAX is reserved: a write of it can only ever mean "counter fully
-// armed, unswipeable", so it is EINVAL -- Linux's rule, the kernel's rule.
+// u64::MAX is reserved: a write of it can only ever mean "counter fully armed
 static void test_einval_write(void) {
 	int fd = eventfd(0, EFD_NONBLOCK);
 	check(fd >= 0 && eventfd_write(fd, UINT64_MAX) == -1 && errno == EINVAL,
@@ -104,8 +85,7 @@ static void test_einval_write(void) {
 	close(fd);
 }
 
-// Readiness exactly tracks the counter crossing zero, both directions: this
-// is the half glib's GWakeup would drive with a poll() over a loop of fds.
+// Readiness exactly tracks the counter crossing zero, both directions
 static void test_poll(void) {
 	int fd = eventfd(0, EFD_NONBLOCK);
 	if (fd < 0) {
@@ -125,11 +105,9 @@ static void test_poll(void) {
 	close(fd);
 }
 
-// The blocking read: parked with nothing armed, woken by a *different task*
-// through a different process boundary even (fork), exactly the waiter/waker
-// pair event loops are made of.
+// The blocking read: parked with nothing armed
 static void test_blocking_wake(void) {
-	int fd = eventfd(0, 0); // deliberately blocking
+	int fd = eventfd(0, 0); // blocking
 	if (fd < 0) {
 		check(false, "eventfd() without flags creates a blocking counter");
 		return;
@@ -159,18 +137,14 @@ static void test_cloexec(void) {
 	close(fd);
 }
 
-// The fd's own nonblocking bit works after creation too: blocking EFD built
-// without flags, flipped by fcntl(F_SETFL, O_NONBLOCK), reads EAGAIN while
-// empty -- fd state, not file state, is what decides the wait.
+// The fd's own nonblocking bit works after creation too: blocking EFD built without flags
 static void test_setfl(void) {
 	int fd = eventfd(0, 0);
 	if (fd < 0) {
 		check(false, "eventfd() for the F_SETFL check creates a counter");
 		return;
 	}
-	// Sanity in both stages: before the flip an empty blocking read would
-	// hang, so arm and drain first (the read answering proves blocking works
-	// through the fd's plain path).
+	// Sanity in both stages: before the flip an empty blocking read would hang
 	eventfd_t got = 0;
 	int ok = eventfd_write(fd, 5) == 0 && eventfd_read(fd, &got) == 0 && got == 5;
 	check(ok, "an fd with no flags blocks and unblocks both ways");

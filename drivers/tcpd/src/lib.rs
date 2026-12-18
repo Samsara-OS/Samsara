@@ -2,11 +2,6 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! a posix-shaped ipv4 stack for samsara.
-//!
-//! the crate is a pure engine: every call is non-blocking and the kernel side
-//! (`kernel/src/inet.rs`) supplies the waiting. `poll` moves the wire forward
-//! (receive, retransmit, dhcp, arp expiry) and is called from the timer tick
-//! and before any blocking socket wait.
 
 #![no_std]
 #![allow(missing_docs)]
@@ -193,8 +188,7 @@ pub struct Stack {
     gateway: Ipv4Addr,
     dns: Option<Ipv4Addr>,
     configured: bool,
-    /// dhcp completed (or the static fallback ran); `dns_config_seen` is what
-    /// the kernel uses to write /etc/resolv.conf once.
+    /// dhcp completed (or the static fallback ran)
     dns_config_seen: bool,
     arp: Vec<ArpEntry>,
     /// datagrams waiting on arp resolution, in send order.
@@ -269,10 +263,7 @@ pub fn poll() {
     stack.poll();
 }
 
-/// run the stack only when no task is already inside it.  the timer
-/// interrupt calls this: the stack lock is a plain spinlock, so blocking on
-/// it from a handler would deadlock against the very task it interrupted and
-/// freeze the whole machine.
+/// run the stack only when no task is already inside it.
 pub fn poll_try() {
     if !INITIALIZED.load(Ordering::Acquire) {
         return;
@@ -321,7 +312,7 @@ pub fn is_configured() -> bool {
 }
 
 impl Stack {
-    // ---- socket table ---------------------------------------------------
+    // socket table
 
     fn next_id(&mut self) -> u32 {
         let id = self.next_id;
@@ -371,7 +362,7 @@ impl Stack {
         (x >> 16) as u32
     }
 
-    // ---- wire -----------------------------------------------------------
+    // wire
 
     pub(crate) fn emit(&mut self, dst: Ipv4Addr, proto: u8, payload: Vec<u8>) {
         self.pending.push(PendingIp { dst, proto, payload });
@@ -517,7 +508,7 @@ impl Stack {
         self.transmit(&frame);
     }
 
-    // ---- receive path ---------------------------------------------------
+    // receive path
 
     fn poll(&mut self) {
         let now = driver_common::ticks();
@@ -844,15 +835,14 @@ impl Stack {
         }
     }
 
-    // ---- dhcp -----------------------------------------------------------
+    // dhcp
 
     fn dhcp_tick(&mut self, now: u64) {
         if self.configured {
             return;
         }
         if self.dhcp.tick(&mut self.rng, now) {
-            // no server answered: fall back to the slirp defaults so a
-            // local qemu session still reaches the network.
+            // no server answered
             if now > driver_common::timer_hz().max(1) * 5 {
                 self.ip = QEMU_DEFAULT_IP;
                 self.netmask = QEMU_DEFAULT_MASK;
@@ -893,7 +883,7 @@ impl Stack {
     }
 }
 
-// ---- public socket api --------------------------------------------------
+// public socket api
 
 pub fn socket(kind: SockType) -> NetResult<u32> {
     let mut g = lock();
@@ -952,7 +942,7 @@ pub fn listen(id: u32, backlog: usize) -> NetResult<()> {
     Ok(())
 }
 
-/// start (or advance) an active connect. `Ok(true)` means established.
+/// start (or advance) an active connect.
 pub fn connect(id: u32, addr: Addr) -> NetResult<bool> {
     let mut g = lock();
     let stack = g.as_mut().ok_or(NetError::NetworkUnreachable)?;
@@ -1106,7 +1096,7 @@ pub fn sendto(id: u32, data: &[u8], addr: Addr) -> NetResult<usize> {
         if addr.ip.is_unspecified() {
             return Err(NetError::NetworkUnreachable);
         }
-        // the caller supplies the whole icmp message, checksum included.
+        // the caller supplies the icmp message, checksum included.
         stack.emit(addr.ip, 1, data.to_vec());
         stack.flush_pending();
         return Ok(data.len());
@@ -1305,8 +1295,7 @@ pub fn poll_events(id: u32, interest: u16) -> u16 {
     events(s, interest)
 }
 
-/// like `poll_events`, but returns `None` instead of waiting for the stack
-/// lock.  the timer interrupt uses this so it can never wedge the machine.
+/// like `poll_events`, but returns `None` instead of waiting for the stack lock.
 pub fn poll_events_try(id: u32, interest: u16) -> Option<u16> {
     let mut g = STACK.try_lock()?;
     let stack = g.as_mut()?;

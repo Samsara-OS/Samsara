@@ -1,13 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 Harsh Nikarsa */
-/*
- * Samsara kernel linker script.
- *
- * The image is linked in the higher half at KERNEL_VIRT. The physical load
- * address (LMA) of every section is VMA - PHYSMAP_BASE, so GRUB's Multiboot2
- * ELF loader places the image at the matching low physical addresses while
- * the code itself runs at its high virtual addresses.
- */
+/* Samsara kernel linker script. * The image is linked in the higher half at KERNEL_VIRT */
 
 OUTPUT_FORMAT(elf64-x86-64)
 OUTPUT_ARCH(i386:x86-64)
@@ -23,11 +16,7 @@ SECTIONS
     . = KERNEL_LMA;
     __kernel_lma_start = .;
 
-    /*
-     * Early-boot code and data stay identity-mapped: they are linked AND
-     * loaded at their physical addresses so the 32-bit entry stub can run
-     * before paging is enabled.
-     */
+    /* Early-boot code and data stay identity-mapped */
     .boot : ALIGN(4K) {
         KEEP(*(.multiboot_header))
         *(.boot.text)
@@ -42,15 +31,7 @@ SECTIONS
     . += KERNEL_VIRT;
     __kernel_vma_start = .;
 
-    /*
-     * AP startup trampoline: the assembled blob (code page + its own page
-     * tables) that `smp::startup::prepare` copies to physical 0x8000 and
-     * SIPIs vector 8 at. It is linked in the higher half like the rest of
-     * the kernel — an extra low LOAD segment is a shape the Multiboot2 ELF
-     * loader in GRUB 2.14 declines silently, which reads as "Booting
-     * 'Samsara'…" and a frozen screen — and the copy reads it back through
-     * `phys_to_virt`, so the high link costs nothing but the LMA.
-     */
+    /* AP startup trampoline: the assembled blob (code page + its own page tables) */
     .apboot : AT(ADDR(.apboot) - KERNEL_VIRT) ALIGN(4K) {
         *(.apboot)
     }

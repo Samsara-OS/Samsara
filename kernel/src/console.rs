@@ -9,10 +9,7 @@ use crate::sync::Spinlock;
 pub(crate) const GLYPH_W: usize = 8;
 pub(crate) const GLYPH_H: usize = 8;
 const FONT_SCALE_X: usize = 1;
-// cells are 8x16, the same geometry the terminal emulator draws once it
-// takes the display: a doubled glyph fills the cell with no gap line. a
-// console geometry that disagreed with the emulator's mis-centred every
-// program that sizes from its terminal.
+// cells are 8x16, the same geometry the terminal emulator draws once it takes the display
 const FONT_SCALE_Y: usize = 2;
 const LINE_GAP: usize = 0;
 const GLYPH_OFFSET_Y: usize = LINE_GAP / 2;
@@ -192,7 +189,6 @@ impl Console {
         let Some(fb) = Self::fb() else { return };
 
         // split the captured parameter bytes into values; absent entries
-        // (e.g. `\x1b[1;;31m`) read as zero, and an empty `\x1b[m` resets.
         let mut params: [i32; 32] = [0; 32];
         let mut n = 0;
         let mut acc = 0i32;
@@ -283,8 +279,7 @@ impl Console {
         let glyph = FONT[(if ch < 0x80 { ch } else { b'?' }) as usize];
         for (ry, &row_bits) in glyph.iter().enumerate() {
             for cx in 0..GLYPH_W {
-                // the cp437 rows are little-endian bitmaps: bit 0 is the
-                // left edge, drawn here with `1 << cx`.
+                // the cp437 rows are little-endian bitmaps: bit 0 is the left edge
                 if row_bits & (1 << cx) != 0 {
                     fb.fill_rect(
                         x0 + cx * FONT_SCALE_X,
@@ -478,9 +473,7 @@ pub fn write(bytes: &[u8]) {
     if FROZEN.load(core::sync::atomic::Ordering::Acquire) {
         return;
     }
-    // every byte bound for the console reaches the serial line exactly once,
-    // whether or not the framebuffer is still ours. this is the single place
-    // the mirror happens; callers must not send to the uart themselves.
+    // every byte bound for the console reaches the serial line exactly once
     crate::io::uart::write(bytes);
     let mut guard = CONSOLE.lock();
     if let Some(con) = guard.as_mut() {

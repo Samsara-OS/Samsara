@@ -139,8 +139,7 @@ pub fn fb_taker_release(pid: usize) {
         crate::log::kdebug!("framebuffer: released by pid {}", pid);
         *g = None;
     }
-    // clear the record before signalling, so a handler that draws and asks
-    // for the taker reads "display free", not "about to be free".
+    // clear the record before signalling
     let tenant = crate::user::CONSOLE_TENANT.load(core::sync::atomic::Ordering::Relaxed);
     if tenant != 0 && tenant != pid {
         crate::sig::kill(tenant as u64, crate::sig::SIGWINCH);
@@ -267,8 +266,7 @@ fn install(phys: usize, width: usize, height: usize, pitch: usize, format: Pixel
         crate::log::kwarn!("framebuffer: initialized twice");
         return false;
     }
-    // authorize user-space mmio mapping of the same range so a ring-3
-    // compositor/terminal can drive the display directly via `MAP_PHYS`.
+    // authorize user-space mmio mapping of the same range so a ring-3 compositor/terminal can
     crate::memory::user_map::register_device_region(
         base_page as u64,
         map_len as u64,

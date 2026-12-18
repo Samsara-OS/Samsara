@@ -214,7 +214,7 @@ pub fn find_virtio_net_devices() -> Vec<PciDevice> {
         .collect()
 }
 
-/// the 8254x/8257x ethernet family.  qemu's default nic is a 82540EM.
+/// the 8254x/8257x ethernet family. qemu's default nic is a 82540EM.
 pub fn find_e1000_devices() -> Vec<PciDevice> {
     unsafe { driver_common::pci_find_class(0x0200) }
         .into_iter()

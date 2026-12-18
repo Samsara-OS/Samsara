@@ -2,12 +2,6 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! Anonymous, sealable files backing `wl_shm` pools.
-//!
-//! The physical pages live in the shared-region store in `memory::user_map`;
-//! this vnode is the descriptor-side face of one such region.  Reference
-//! counting is split: `on_open`/`on_close` track the descriptors, while the
-//! region itself keeps its frames alive until both descriptors and every
-//! `MAP_SHARED` alias are gone.
 
 use super::{FsError, NodeKind, Vnode};
 use crate::memory::user_map;
@@ -33,9 +27,7 @@ impl MemFd {
     }
 }
 
-/// Translate the user_map errno space into the vnode error space.  Only the
-/// errors these calls actually produce matter; the fallback is a plain I/O
-/// error so a caller cannot mistake it for success.
+/// Translate the user_map errno space into the vnode error space.
 fn to_fs(error: i64) -> FsError {
     match error {
         -1 => FsError::Permission,

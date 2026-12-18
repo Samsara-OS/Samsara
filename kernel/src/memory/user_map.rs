@@ -36,28 +36,20 @@ pub enum GrantKind {
 #[derive(Debug, Clone, Copy)]
 pub struct Mapping {
     kind: GrantKind,
-    /// Physical base for grants whose backing is a contiguous or aliased
-    /// range (shared memory, device windows, DMA).  Anonymous mappings are
-    /// populated page by page, so they leave this zero and are freed through
-    /// their page-table translations instead.
+    /// Physical base for grants whose backing is a contiguous or aliased range
     phys_base: usize,
     frames: usize,
-    /// address-space root that established this grant (lets `SHM_DESTROY`
-    /// find it); threads of one process share it
+    /// address-space root that established this grant (lets `SHM_DESTROY` find it)
     owner: u64,
     handle: u64,
-    /// mmap-style protection bits, kept so a lazily populated page is mapped
-    /// with the protection in force when it faults.
+    /// mmap-style protection bits
     prot: u32,
     /// the range is reserved but its anonymous pages are populated on fault.
     lazy: bool,
 }
 
 fn cur_id() -> u64 {
-    // Grants belong to the address space, not to one thread of it.  CLONE_VM
-    // threads share page tables, and Mesa frees mappings from a worker
-    // thread other than the one that created them; a task-id owner made
-    // those frees miss and leak every frame.
+    // Grants belong to the address space, not to one thread of it.
     crate::task::sched::current_as_root()
         .map(|root| root as u64)
         .unwrap_or(0)
@@ -65,16 +57,10 @@ fn cur_id() -> u64 {
 
 static NEXT_ANON_VA: AtomicUsize = AtomicUsize::new(0x0000_4000_0000);
 
-/// Grants are keyed by `(address-space root, virtual address)`.  One process's
-/// stack, heap and mmap regions routinely sit at the same addresses as another
-/// process's, so a VA-only key would let one address space overwrite another's
-/// record (and would make a page fault resolve to the wrong grant).
+/// Grants are keyed by `(address-space root, virtual address)`.
 static MAPPINGS: Spinlock<BTreeMap<(u64, usize), Mapping>> = Spinlock::new(BTreeMap::new());
 
-/// Extra references to a physical frame beyond the first mapping.  Fork adds
-/// one per shared leaf; teardown and CoW faults remove one.  A frame with a
-/// zero/absent count has exactly one remaining owner, so it is freed when that
-/// owner lets go.
+/// Extra references to a physical frame beyond the first mapping.
 static COW_SHARES: Spinlock<BTreeMap<usize, u32>> = Spinlock::new(BTreeMap::new());
 
 fn cow_share(phys: usize) {
@@ -85,8 +71,7 @@ fn cow_refs(phys: usize) -> u32 {
     COW_SHARES.lock().get(&phys).copied().unwrap_or(0)
 }
 
-/// Drop one reference.  Returns true when the caller owns the last reference
-/// and may return the frame to the PMM.
+/// Drop one reference. Returns true when the caller owns the last reference and may return the frame
 fn cow_drop(phys: usize) -> bool {
     let mut g = COW_SHARES.lock();
     match g.get_mut(&phys) {
@@ -129,8 +114,6 @@ fn alloc_va(frames: usize) -> Option<usize> {
 }
 
 /// whether every page of `va .. va + frames * PAGE` is unmapped in `aspace`.
-/// A lazily populated grant has reserved the address without installing PTEs,
-/// so the page tables alone are not enough: the grant record counts as use.
 fn va_range_free(aspace: &vmm::AddressSpace, va: usize, frames: usize) -> bool {
     let Some(len) = frames.checked_mul(FRAME_SIZE) else {
         return false;
@@ -138,9 +121,7 @@ fn va_range_free(aspace: &vmm::AddressSpace, va: usize, frames: usize) -> bool {
     let Some(end) = va.checked_add(len) else {
         return false;
     };
-    // Walk only present leaves instead of probing every 4 KiB of a multi-GB
-    // reservation (a 6 GB Wasm guard would otherwise take 1.5M page-table
-    // translations just to choose an address).
+    // Walk only present leaves instead of probing every 4 KiB of a multi-GB reservation
     let mut occupied = false;
     aspace.for_each_user_leaf(&mut |a: usize, _phys: usize, _flags: u64| {
         if va <= a && a < end {
@@ -164,8 +145,7 @@ fn range_reserved(owner: u64, va: usize, frames: usize) -> bool {
     })
 }
 
-/// A range is free for a new mapping when neither page tables nor grant
-/// metadata already describe it.
+/// A range is free for a new mapping when neither page tables nor grant metadata already describe it.
 pub fn range_is_free(va: usize, frames: usize) -> bool {
     let Some(root) = crate::task::sched::current_as_root() else {
         return false;
@@ -174,8 +154,7 @@ pub fn range_is_free(va: usize, frames: usize) -> bool {
     va_range_free(&aspace, va, frames)
 }
 
-/// Whether `va .. va + frames * PAGE` belongs to the current address space,
-/// even if its pages have not faulted in yet.
+/// Whether `va .. va + frames * PAGE` belongs to the current address space
 pub fn range_has_mapping(va: usize, frames: usize) -> bool {
     let Some(root) = crate::task::sched::current_as_root() else {
         return false;
@@ -192,22 +171,13 @@ pub fn range_has_mapping(va: usize, frames: usize) -> bool {
     })
 }
 
-/// Reserve `frames` pages of anonymous virtual address space that are not
-/// already occupied in `aspace`.
-///
-/// The bump pointer is shared by every process, but virtual addresses are
-/// per address space: handing a process a range another process happens to
-/// use is fine, while handing it one *it* already uses silently rewrites its
-/// own image (ld-musl's text at `0x80000000` is the one this used to hit).
-/// So the bump only supplies a candidate, and the address space decides
-/// whether it is free.
+/// Reserve `frames` pages of anonymous virtual address space that are not already occupied in `aspace`.
 fn alloc_va_in(aspace: &vmm::AddressSpace, frames: usize) -> Option<usize> {
     let len = frames.checked_mul(FRAME_SIZE)?;
     if len == 0 {
         return None;
     }
-    // stay below the stacks parked near the top of the user window; once the
-    // sweep reaches the limit, resume from a high, empty base.
+    // stay below the stacks parked near the top of the user window
     const LIMIT: usize = 0x0000_7000_0000_0000;
     const RESTART: usize = 0x0000_1000_0000_0000;
     for _ in 0..(1 << 20) {
@@ -258,15 +228,11 @@ fn discard_range(va: usize, frames: usize) -> Result<(), i64> {
         let cut_lo = if va > gva { va } else { gva };
         let cut_hi = if end < gend { end } else { gend };
 
-        // Overlapping frames: unmap and, for anonymous RAM, free the frame
-        // the page table actually names.  Lazy mappings may have no page, and
-        // a forked or split mapping need not be physically contiguous.
+        // Overlapping frames: unmap and, for anonymous RAM, free the frame the page table names.
         let first = (cut_lo - gva) / FRAME_SIZE;
         let last = (cut_hi - gva) / FRAME_SIZE;
         if m.kind == GrantKind::Anon && m.lazy {
-            // Multi-GB reservations can be unmapped with only a handful of
-            // faulted pages; walk the present user leaves instead of every
-            // page of the reservation.
+            // Multi-GB reservations can be unmapped with only a handful of faulted pages
             let mut present = Vec::new();
             aspace.for_each_user_leaf(&mut |a: usize, _phys: usize, _flags: u64| {
                 if cut_lo <= a && a < cut_hi {
@@ -304,23 +270,19 @@ fn discard_range(va: usize, frames: usize) -> Result<(), i64> {
 
         take_owned(me, gva);
 
-        // survivors become their own grants, so a mapping larger than the cut
-        // keeps working on both sides of the hole
+        // survivors become their own grants
         let left = cut_lo > gva;
         let right = cut_hi < gend;
         if m.kind == GrantKind::Shared {
             if !left && !right {
-                // the whole alias is gone: drop one mapping reference
+                // the alias is gone: drop one mapping reference
                 release.push(m.handle);
             } else if left && right {
-                // the cut split one alias into two: the region gains a
-                // mapping reference to match
+                // the cut split one alias into two: the region gains a mapping reference to match
                 retain.push(m.handle);
             }
         }
-        // Anonymous grants are addressed through their page tables, so the
-        // surviving halves keep no physical base.  The aliased kinds keep the
-        // base of their backing range.
+        // Anonymous grants are addressed through their page tables
         let base_at = |offset_frames: usize| {
             if m.kind == GrantKind::Anon {
                 0
@@ -363,8 +325,7 @@ fn discard_range(va: usize, frames: usize) -> Result<(), i64> {
         }
     });
     for a in present {
-        // SAFETY: the page is mapped in this process's page table at an
-        // address the caller just got the right to overwrite
+        // SAFETY: the page is mapped in this process's page table at an address the caller got
         unsafe {
             aspace.unmap_page(a);
             vmm::invlpg(a);
@@ -373,9 +334,7 @@ fn discard_range(va: usize, frames: usize) -> Result<(), i64> {
     Ok(())
 }
 
-/// Eagerly populated anonymous mapping at a caller-chosen address.  Kept for
-/// callers that must have the pages present immediately (the file-backed
-/// `mmap` path copies into them before returning).
+/// Eagerly populated anonymous mapping at a caller-chosen address.
 pub fn map_anon_at(frames: usize, va: usize) -> Result<usize, i64> {
     map_anon_at_mode(frames, va, false, PROT_READ | PROT_WRITE)
 }
@@ -386,8 +345,6 @@ pub fn map_anon_at_lazy(frames: usize, va: usize) -> Result<usize, i64> {
 }
 
 /// Like `map_anon_at_lazy`, recording the caller's protection immediately.
-/// This is the multi-gigabyte reservation path (Wasm/JIT guard regions): it
-/// installs no PTEs and commits no physical RAM until a page faults in.
 pub fn map_anon_at_lazy_prot(frames: usize, va: usize, prot: u32) -> Result<usize, i64> {
     if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
         return Err(crate::abi::errno::EINVAL);
@@ -399,8 +356,7 @@ fn map_anon_at_mode(frames: usize, va: usize, lazy: bool, prot: u32) -> Result<u
     if frames == 0 {
         return Err(crate::abi::errno::EINVAL);
     }
-    // a misaligned address is a caller mistake; rounding down could map
-    // memory it never asked for
+    // a misaligned address is a caller mistake
     if va % FRAME_SIZE != 0 {
         return Err(crate::abi::errno::EINVAL);
     }
@@ -445,8 +401,7 @@ pub fn reserve_image_va(frames: usize) -> Option<usize> {
     alloc_va(frames)
 }
 
-/// `reserve_image_va` for an address space that is still being built and is
-/// not the caller's current one (the ELF loader's thread block).
+/// `reserve_image_va` for an address space that is still being built and is not the caller's current
 pub fn reserve_image_va_in(aspace: &vmm::AddressSpace, frames: usize) -> Option<usize> {
     if frames == 0 {
         return None;
@@ -498,8 +453,7 @@ fn record_full(
     );
 }
 
-/// Page-table flags for a protection mask.  A PROT_NONE page stays present
-/// when mprotect remaps it, but loses the user bit.
+/// Page-table flags for a protection mask.
 fn pte_flags(prot: u32) -> u64 {
     let mut flags = 0;
     if prot & PROT_WRITE != 0 {
@@ -581,13 +535,11 @@ pub fn unmap_anon(va: usize, size: usize) -> Result<usize, i64> {
     let mut aspace = vmm::AddressSpace::from_root(as_root);
     for i in 0..m.frames {
         let a = va + i * FRAME_SIZE;
-        // SAFETY: these are the frames this process mapped and is now giving
-        // back; the VA range was recorded by `map_anon` for this owner
+        // SAFETY: these are the frames this process mapped and is now giving back
         unsafe {
             let phys = aspace.unmap_page(a);
             vmm::invlpg(a);
-            // recycle only after unreachable, so a stray access during the
-            // window faults instead of reading someone else's page
+            // recycle only after unreachable
             if let Some(p) = phys {
                 if cow_drop(p) {
                     pmm::free_frame(p);
@@ -618,19 +570,15 @@ pub fn protect_anon(va: usize, size: usize, prot: u32) -> Result<(), i64> {
     if prot & !known != 0 {
         return Err(crate::abi::errno::EINVAL);
     }
-    // PROT_NONE can't be done by clearing bits alone — it needs the user bit
-    // gone too, which isn't expressible here
+    // PROT_NONE can't be done by clearing bits alone - it needs the user bit gone too
     if prot == 0 {
         return Err(crate::abi::errno::ENOSYS);
     }
-    // The shared range path already knows how to split lazy metadata, skip
-    // pages that have not faulted in, and keep CoW pages read-only.
+    // The shared range path already knows how to split lazy metadata
     protect_range(va, size, prot)
 }
 
-/// Split lazy grants at a changed protection range.  A partial mprotect of a
-/// reserved region must leave the untouched head and tail with their old bits,
-/// otherwise a later fault would map them with the wrong protection.
+/// Split lazy grants at a changed protection range.
 fn protect_lazy_metadata(owner: u64, va: usize, end: usize, prot: u32) {
     let mut g = MAPPINGS.lock();
     let overlapping: Vec<(usize, Mapping)> = g
@@ -693,9 +641,7 @@ pub fn protect_range(va: usize, size: usize, prot: u32) -> Result<(), i64> {
     let root = crate::task::sched::current_as_root().ok_or(crate::abi::errno::EPERM)?;
     protect_lazy_metadata(root as u64, va, end, prot);
 
-    // Snapshot reservations once: checking the grant map inside the page loop
-    // turned mprotect of a multi-GB lazily reserved range into O(pages * grants)
-    // lock acquisitions and made PROT_NONE -> RW transitions unusably slow.
+    // Snapshot reservations once
     let owner = root as u64;
     let reserved: Vec<(usize, usize)> = MAPPINGS
         .lock()
@@ -715,9 +661,7 @@ pub fn protect_range(va: usize, size: usize, prot: u32) -> Result<(), i64> {
                 let frame = phys & !(FRAME_SIZE - 1);
                 let mut page_flags = flags;
                 if prot & PROT_WRITE != 0 {
-                    // A frame still shared with a forked address space must
-                    // stay read-only and CoW-marked; the write fault will
-                    // make the private copy.
+                    // A frame still shared with a forked address space must stay read-only and CoW-marked
                     if cow_refs(frame) > 0 {
                         page_flags &= !vmm::WRITABLE;
                         page_flags |= vmm::COW;
@@ -725,16 +669,14 @@ pub fn protect_range(va: usize, size: usize, prot: u32) -> Result<(), i64> {
                 } else {
                     page_flags &= !vmm::COW;
                 }
-                // SAFETY: the target page is already mapped in the current
-                // user's address space; only its leaf permissions are changed.
+                // SAFETY: the target page is already mapped in the current user's address space
                 unsafe {
                     aspace.remap_page(page, frame, page_flags);
                     vmm::invlpg(page);
                 }
             }
             None => {
-                // A lazy grant may have no PTE yet.  Anything else absent is
-                // the EFAULT mprotect has always reported here.
+                // A lazy grant may have no PTE yet. Anything else absent is the EFAULT mprotect has always
                 let reserved = reserved
                     .iter()
                     .any(|&(gva, gend)| gva <= page && page < gend);
@@ -748,10 +690,7 @@ pub fn protect_range(va: usize, size: usize, prot: u32) -> Result<(), i64> {
     Ok(())
 }
 
-/// Populate one lazily reserved page.  The grant lock is held across the
-/// allocation and page-table write so a concurrent munmap cannot free the
-/// range underneath us; the lock order is grant -> PMM, the same order the
-/// teardown paths use.
+/// Populate one lazily reserved page. The grant lock is held across the allocation and page-table write
 fn populate_page(owner: u64, page: usize, write: bool, execute: bool) -> bool {
     let g = MAPPINGS.lock();
     let Some((_start, m)) = lookup_containing_locked(&g, owner, page) else {
@@ -780,9 +719,7 @@ fn populate_page(owner: u64, page: usize, write: bool, execute: bool) -> bool {
     let mut aspace = vmm::AddressSpace::from_root(owner as usize);
     let mapped = unsafe { aspace.try_map_page(page, phys, pte_flags(m.prot)) };
     if !mapped {
-        // Another thread may have won the race for this page.  That is a
-        // successful fault if the page is now present; otherwise the
-        // page-table allocation failed.
+        // Another thread may have won the race for this page.
         let present = aspace.translate(page).is_some();
         pmm::free_frame(phys);
         return present;
@@ -791,11 +728,7 @@ fn populate_page(owner: u64, page: usize, write: bool, execute: bool) -> bool {
     true
 }
 
-/// Make every page of a user range present, populating lazy anonymous
-/// grants as needed.  Syscall buffer validation uses this instead of a bare
-/// translation check: on Linux, touching a reserved page is what faults it
-/// in, and `read(fd, mmap_buffer, n)` does exactly that without a prior user
-/// store.
+/// Make every page of a user range present, populating lazy anonymous grants as needed.
 pub fn ensure_user_range(ptr: usize, len: usize) -> bool {
     if len == 0 {
         return true;
@@ -812,10 +745,7 @@ pub fn ensure_user_range(ptr: usize, len: usize) -> bool {
     while page <= last {
         match aspace.translate(page) {
             Some((_, entry)) => {
-                // A syscall may write through the mutable slice user_bytes()
-                // hands it.  Break a shared CoW page first so that write does
-                // not fault in ring 0.  A read-only mapping simply stays
-                // read-only; the syscall is expected to read it.
+                // A syscall may write through the mutable slice user_bytes() hands it.
                 if entry & vmm::COW != 0 {
                     let _ = cow_fault(page, PF_PRESENT | PF_WRITE | PF_USER);
                 }
@@ -831,8 +761,7 @@ pub fn ensure_user_range(ptr: usize, len: usize) -> bool {
     true
 }
 
-/// A write to a CoW page: either make it writable again when this is the last
-/// mapping, or copy the frame and leave the old one to the other mappings.
+/// A write to a CoW page: either make it writable again when this is the last mapping
 fn cow_fault(addr: usize, error: u64) -> bool {
     if error & (PF_PRESENT | PF_WRITE | PF_USER) != (PF_PRESENT | PF_WRITE | PF_USER) {
         return false;
@@ -842,8 +771,7 @@ fn cow_fault(addr: usize, error: u64) -> bool {
     };
     let page = addr & !(FRAME_SIZE - 1);
     let mut aspace = vmm::AddressSpace::from_root(root);
-    // Serialize with munmap/discard, which also mutate these tables under the
-    // grant lock.
+    // Serialize with munmap/discard, which also mutate these tables under the grant lock.
     let g = MAPPINGS.lock();
     let Some((phys, entry)) = aspace.translate(page) else {
         return false;
@@ -853,8 +781,7 @@ fn cow_fault(addr: usize, error: u64) -> bool {
         return false;
     }
     if entry & vmm::COW == 0 {
-        // Another cpu may have completed this fault between the CPU raising
-        // it and us taking the lock.  Writability is the proof it is done.
+        // Another cpu may have completed this fault between the CPU raising it and us taking
         return entry & vmm::WRITABLE != 0;
     }
     if let Some((_, m)) = lookup_containing_locked(&g, root as u64, page) {
@@ -865,8 +792,7 @@ fn cow_fault(addr: usize, error: u64) -> bool {
     let refs = cow_refs(frame);
     let new_flags = (entry | vmm::WRITABLE) & !vmm::COW;
     if refs == 0 {
-        // No other address space names this frame: drop the CoW marker and
-        // restore write access in place.
+        // No other address space names this frame
         unsafe { aspace.remap_page(page, frame, new_flags) };
         vmm::invlpg(page);
         return true;
@@ -875,8 +801,7 @@ fn cow_fault(addr: usize, error: u64) -> bool {
     let Some(copy) = pmm::alloc_frame() else {
         return false;
     };
-    // SAFETY: both frames are PMM-owned and distinct; the old one cannot be
-    // freed while we hold the grant lock and a share reference.
+    // SAFETY: both frames are PMM-owned and distinct
     unsafe {
         core::ptr::copy_nonoverlapping(
             phys_to_virt(frame) as *const u8,
@@ -886,19 +811,14 @@ fn cow_fault(addr: usize, error: u64) -> bool {
         aspace.remap_page(page, copy, new_flags);
     }
     vmm::invlpg(page);
-    // This mapping no longer names the old frame.  If a concurrent teardown
-    // already removed the other share, the drop reports the last owner and
-    // the old frame can go too.
+    // This mapping no longer names the old frame.
     if cow_drop(frame) {
         pmm::free_frame(frame);
     }
     true
 }
 
-/// `madvise(MADV_DONTNEED)` for lazily reserved anonymous ranges: drop the
-/// pages but keep the reservation, so the next touch faults in zeroes again.
-/// Shared and eagerly backed ranges are left alone (file-backed DONTNEED has
-/// to reload from the file, which this path does not model).
+/// `madvise(MADV_DONTNEED)` for lazily reserved anonymous ranges
 pub fn madvise_dontneed(va: usize, size: usize) -> Result<(), i64> {
     if size == 0 || va & (FRAME_SIZE - 1) != 0 {
         return Err(crate::abi::errno::EINVAL);
@@ -923,8 +843,7 @@ pub fn madvise_dontneed(va: usize, size: usize) -> Result<(), i64> {
         }
         if let Some(m) = m {
             if m.kind == GrantKind::Anon && m.lazy {
-                // SAFETY: the page belongs to this address space's grant;
-                // the grant record stays, only the populated page goes.
+                // SAFETY: the page belongs to this address space's grant; the grant record stays
                 unsafe {
                     let phys = aspace.unmap_page(page);
                     vmm::invlpg(page);
@@ -941,8 +860,7 @@ pub fn madvise_dontneed(va: usize, size: usize) -> Result<(), i64> {
     Ok(())
 }
 
-/// Ring-3 page-fault entry.  Returns true when the fault was handled: a CoW
-/// write, or a not-present access to a lazily reserved anonymous grant.
+/// Ring-3 page-fault entry. Returns true when the fault was handled: a CoW write
 pub fn handle_page_fault(addr: usize, error: u64) -> bool {
     if error & PF_USER == 0 {
         return false;
@@ -962,10 +880,6 @@ pub fn handle_page_fault(addr: usize, error: u64) -> bool {
 }
 
 /// Remove a user mapping range, freeing frames owned by tracked mmap grants.
-/// Grow or shrink a mapping.  Only shared memfd aliases can move: their
-/// backing frames live in the region, so the new alias reuses them and the
-/// old pages are simply unmapped.  Anonymous mappings keep the old behaviour
-/// callers expect (failure is a valid realloc fallback).
 pub fn mremap_range(
     old_va: usize,
     old_size: usize,
@@ -991,8 +905,7 @@ pub fn mremap_range(
         return Err(crate::abi::errno::ENOMEM);
     }
     if new_pages < old_pages {
-        // Wayland only grows, and shrinking would need the mapping's tail
-        // handed back one page at a time.
+        // Wayland only grows
         return Err(crate::abi::errno::ENOMEM);
     }
     let phys = {
@@ -1038,8 +951,7 @@ pub fn map_phys(phys: u64, frames: usize, flags: u64) -> Option<usize> {
     let as_root = crate::task::sched::current_as_root()?;
     let mut aspace = vmm::AddressSpace::from_root(as_root);
     let va = alloc_va(frames)?;
-    // SAFETY: registered device memory, never kernel RAM; the destination VA
-    // is freshly reserved
+    // SAFETY: registered device memory, never kernel RAM
     unsafe {
         aspace.map_contiguous(va, phys as usize, frames, flags | vmm::USER_ACCESSIBLE);
         for i in 0..frames {
@@ -1103,8 +1015,7 @@ struct SharedRegion {
     handle: u64,
     /// logical length in bytes (memfd's file size; the mapped size for SysV)
     size: u64,
-    /// backing frames.  memfd regions are contiguous and grow in place when
-    /// possible; SysV regions keep the older frame-at-a-time allocation.
+    /// backing frames. memfd regions are contiguous and grow in place when possible
     phys: Vec<usize>,
     /// mapping references, one per address-space alias (see `shm_retain`)
     refs: u32,
@@ -1146,8 +1057,7 @@ fn shm_map_pages(handle: u64, phys: &[usize]) -> Option<usize> {
     let mut aspace = vmm::AddressSpace::from_root(as_root);
     let va = alloc_va(phys.len())?;
     let flags = vmm::USER_ACCESSIBLE | vmm::WRITABLE | vmm::NO_EXECUTE;
-    // SAFETY: the frames belong to the region and the VAs are freshly
-    // reserved; each page is flushed after mapping
+    // SAFETY: the frames belong to the region and the VAs are freshly reserved
     unsafe {
         for (i, &p) in phys.iter().enumerate() {
             aspace.map_page(va + i * FRAME_SIZE, p, flags);
@@ -1218,8 +1128,7 @@ fn shm_release_n(handle: u64, n: u32) {
                 _ => return,
             };
             r.refs = r.refs.saturating_sub(n);
-            // a memfd stays alive while either a descriptor or a mapping
-            // still names it; SysV regions have no descriptor side.
+            // a memfd stays alive while either a descriptor or a mapping still names it
             r.refs == 0 && r.fd_refs == 0
         };
         if dead {
@@ -1354,9 +1263,7 @@ fn memfd_lookup(handle: u64) -> Option<(u64, u32)> {
         .map(|r| (r.size, r.seals))
 }
 
-/// create an anonymous, sealable file.  The region starts empty; `ftruncate`
-/// or `fallocate` gives it a size.  The returned handle becomes the node's
-/// `shared_handle` and the key for every later operation.
+/// create an anonymous, sealable file. The region starts empty
 pub fn memfd_create(flags: u32) -> Result<u64, i64> {
     const MFD_CLOEXEC: u32 = 0x1;
     const MFD_ALLOW_SEALING: u32 = 0x2;
@@ -1399,8 +1306,7 @@ pub fn memfd_retain_fd(handle: u64) {
     }
 }
 
-/// Drop one descriptor reference; free the region only when no mapping or
-/// descriptor still names it.
+/// Drop one descriptor reference; free the region only when no mapping or descriptor still names it.
 pub fn memfd_release_fd(handle: u64) {
     let dead = {
         let mut g = SHM_REGIONS.lock();
@@ -1439,14 +1345,12 @@ pub fn memfd_add_seals(handle: u64, seals: u32) -> Result<(), i64> {
         .flatten()
         .find(|r| r.handle == handle)
         .ok_or(crate::abi::errno::ENOENT)?;
-    // Linux only accepts seals on a memfd created with MFD_ALLOW_SEALING,
-    // and F_SEAL_SEAL freezes the set for good.
+    // Linux only accepts seals on a memfd created with MFD_ALLOW_SEALING
     if !r.sealing_allowed || r.seals & F_SEAL_SEAL != 0 {
         return Err(crate::abi::errno::EPERM);
     }
     if seals & F_SEAL_WRITE != 0 {
-        // Linux refuses F_SEAL_WRITE while a writable shared mapping exists:
-        // sealing it would leave that live writable alias bypassing the seal.
+        // Linux refuses F_SEAL_WRITE while a writable shared mapping exists
         let has_writable = MAPPINGS.lock().values().any(|m| {
             m.kind == GrantKind::Shared && m.handle == handle && m.prot & PROT_WRITE != 0
         });
@@ -1458,9 +1362,7 @@ pub fn memfd_add_seals(handle: u64, seals: u32) -> Result<(), i64> {
     Ok(())
 }
 
-/// Resize the file, appending or releasing whole frames as needed.  Live
-/// aliases keep their existing pages; new pages are mapped page-by-page by
-/// `mmap`/`mremap`, so the backing frames need not be contiguous.
+/// Resize the file, appending or releasing whole frames as needed.
 pub fn memfd_resize(handle: u64, size: u64) -> Result<(), i64> {
     if size > MAX_MEMFD_BYTES {
         return Err(crate::abi::errno::ENOMEM);
@@ -1474,8 +1376,7 @@ pub fn memfd_resize(handle: u64, size: u64) -> Result<(), i64> {
         .ok_or(crate::abi::errno::ENOENT)?;
     let old_size = r.size;
     let old_frames = r.phys.len();
-    // Seals constrain the logical size, not just the frame count: a change
-    // that stays within one page still grows or shrinks the file.
+    // Seals constrain the logical size, not the frame count
     if size < old_size && r.seals & F_SEAL_SHRINK != 0 {
         return Err(crate::abi::errno::EPERM);
     }
@@ -1487,15 +1388,12 @@ pub fn memfd_resize(handle: u64, size: u64) -> Result<(), i64> {
         return Ok(());
     }
     if new_frames < old_frames && r.refs != 0 {
-        // Shrinking under a live mapping would leave its tail pointing at
-        // freed frames; Linux only faults on access past the new EOF.
+        // Shrinking under a live mapping would leave its tail pointing at freed frames
         return Err(crate::abi::errno::EBUSY);
     }
 
     if new_frames > old_frames {
-        // Append frames rather than moving the region.  Existing aliases keep
-        // their old pages; `mmap`/`mremap` map the new tail page-by-page, so
-        // the backing frames do not need to be physically contiguous.
+        // Append frames rather than moving the region.
         let mut appended = Vec::with_capacity(new_frames - old_frames);
         for _ in old_frames..new_frames {
             match pmm::alloc_frame() {
@@ -1613,8 +1511,7 @@ fn map_shared_pages(handle: u64, phys: &[usize], prot: u32) -> Option<usize> {
     let mut aspace = vmm::AddressSpace::from_root(as_root);
     let va = alloc_va(phys.len())?;
     let flags = pte_flags(prot);
-    // SAFETY: the frames belong to the region and the VAs are freshly
-    // reserved; each page is flushed after mapping
+    // SAFETY: the frames belong to the region and the VAs are freshly reserved
     unsafe {
         for (i, &p) in phys.iter().enumerate() {
             aspace.map_page(va + i * FRAME_SIZE, p, flags);
@@ -1634,9 +1531,7 @@ fn map_shared_pages(handle: u64, phys: &[usize], prot: u32) -> Option<usize> {
     Some(va)
 }
 
-/// Map a window of a memfd as a shared alias of its frames.  Every process
-/// that maps the same file sees the same bytes, which is exactly the wl_shm
-/// contract.
+/// Map a window of a memfd as a shared alias of its frames.
 pub fn memfd_map(handle: u64, offset: u64, len: u64, prot: u32) -> Result<usize, i64> {
     if cur_id() == 0 {
         return Err(crate::abi::errno::EPERM);
@@ -1667,9 +1562,7 @@ pub fn memfd_map(handle: u64, offset: u64, len: u64, prot: u32) -> Result<usize,
             return Err(crate::abi::errno::EPERM);
         }
         let first = off / FRAME_SIZE;
-        // The caller may ask for a length that rounds past EOF: Linux maps
-        // the whole partial last page and only faults on access well beyond
-        // it.  What must exist is a backing frame for every mapped page.
+        // The caller may ask for a length that rounds past EOF
         if first >= r.phys.len() || first + frames > r.phys.len() {
             return Err(crate::abi::errno::EINVAL);
         }
@@ -1686,11 +1579,7 @@ pub fn memfd_map(handle: u64, offset: u64, len: u64, prot: u32) -> Result<usize,
 
 // address-space cloning / teardown (fork, exec, exit)
 
-/// SysV shared memory (`shmget` / `shmat` / `shmdt` / `shmctl(IPC_RMID)`),
-/// layered on the region store the fork-inheritance grants and the
-/// SHM_CREATE/SHM_MAP/SHM_DESTROY syscalls already use: an anonymous
-/// `SharedRegion` addressed by its handle, plus a key-row for shmget's
-/// find-or-create semantics
+/// SysV shared memory (`shmget` / `shmat` / `shmdt` / `shmctl(IPC_RMID)`)
 const SYSV_MAX_SEGS: usize = 128;
 
 struct SysVSeg {
@@ -1706,8 +1595,7 @@ fn sysv_frames(size: u64) -> usize {
     (((size + FRAME_SIZE as u64 - 1) / FRAME_SIZE as u64) as usize).max(1)
 }
 
-// frames go back through exactly one path (freed here directly, or through
-// `shm_release_n` on last detach), so a segment cannot be freed twice
+// frames go back through exactly one path
 fn sysv_create(key: i64, size: u64) -> Result<u64, i64> {
     let frames = sysv_frames(size);
     if frames > MAX_SHM_FRAMES {
@@ -1732,8 +1620,7 @@ fn sysv_create(key: i64, size: u64) -> Result<u64, i64> {
         sealing_allowed: false,
         seals: 0,
     }));
-    // IPC_PRIVATE segments register under their own id: the X server's
-    // MIT-SHM attach resolves a client segment via shmget(shmid, 0, 0)
+    // IPC_PRIVATE segments register under their own id
     SYSV_SEGS.lock().push(SysVSeg {
         key: if key == 0 { handle as i64 } else { key },
         handle,
@@ -1757,8 +1644,7 @@ pub fn sysv_shmget(key: i64, size: u64, flags: u64) -> Result<u64, i64> {
         });
         if let Some((handle, seg_size, removed)) = found {
             if removed {
-                // removed segments stay allocated only while still attached;
-                // unreachable by key, like linux
+                // removed segments stay allocated only while still attached; unreachable by key
                 return Err(crate::abi::errno::ENOENT);
             }
             if size != 0 && size > seg_size {
@@ -1776,8 +1662,7 @@ pub fn sysv_shmget(key: i64, size: u64, flags: u64) -> Result<u64, i64> {
     sysv_create(key, size)
 }
 
-/// attach: map the segment's frames and return the virtual base. the kernel
-/// picks the address; a nonzero `addr` is refused, not mis-mapped
+/// attach: map the segment's frames and return the virtual base.
 pub fn sysv_shmat(handle: u64, addr: u64) -> Result<usize, i64> {
     if cur_id() == 0 {
         return Err(crate::abi::errno::EINVAL);
@@ -1788,8 +1673,7 @@ pub fn sysv_shmat(handle: u64, addr: u64) -> Result<usize, i64> {
     shm_map(handle)
 }
 
-/// detach: drop the caller's mapping at `va`; free the segment if it was
-/// RMID-removed and this was the last attach
+/// detach: drop the caller's mapping at `va`
 pub fn sysv_shmdt(va: usize) -> Result<(), i64> {
     let owner = cur_id();
     if owner == 0 {
@@ -1817,8 +1701,7 @@ pub fn sysv_shmdt(va: usize) -> Result<(), i64> {
     Ok(())
 }
 
-/// shmctl(IPC_RMID): mark the segment for destruction; frames go away when
-/// the last attached mapping detaches, or right away if none is attached
+/// shmctl(IPC_RMID): mark the segment for destruction
 pub fn sysv_shmctl_rmid(handle: u64) -> Result<(), i64> {
     if cur_id() == 0 {
         return Err(crate::abi::errno::EINVAL);
@@ -1854,9 +1737,7 @@ pub fn sysv_shmctl_rmid(handle: u64) -> Result<(), i64> {
 }
 
 
-/// Every virtual page of `owner` backed by a shared/device/DMA grant.  These
-/// leaves are aliases: a forked child must point at the same physical page,
-/// and teardown must not return that page to the PMM.
+/// Every virtual page of `owner` backed by a shared/device/DMA grant.
 fn shared_va_set(owner: u64) -> BTreeSet<usize> {
     let mut out = BTreeSet::new();
     for (&(o, va), m) in MAPPINGS.lock().iter() {
@@ -1875,19 +1756,14 @@ pub fn clone_user_as(parent_root: usize) -> Result<usize, i64> {
     let mut child = vmm::AddressSpace::new();
     child.clone_kernel_half(vmm::kernel_root());
     let mut parent = vmm::AddressSpace::from_root(parent_root);
-    // Parent PTEs are demoted to read-only below.  If other threads still run
-    // in this address space, their stale writable TLB entries must go too.
+    // Parent PTEs are demoted to read-only below.
     let shootdown = crate::task::sched::count_users_of_root(parent_root) > 1;
 
-    // Collect first: the parent's PTEs are demoted below, and walking the
-    // tables while changing them would be both a borrow problem and a
-    // half-observed walk.
+    // Collect first: the parent's PTEs are demoted below
     let mut leaves: Vec<(usize, usize, u64)> = Vec::new();
     parent.for_each_user_leaf(&mut |va, phys, flags| leaves.push((va, phys, flags)));
 
-    // (va, phys, original leaf flags) for private leaves already shared, so a
-    // later page-table allocation failure can put the parent back exactly as
-    // it was.
+    // (va, phys, original leaf flags) for private leaves already shared
     let mut undo: Vec<(usize, usize, u64)> = Vec::new();
     let mut ok = true;
     for (va, phys, flags) in leaves {
@@ -1901,10 +1777,7 @@ pub fn clone_user_as(parent_root: usize) -> Result<usize, i64> {
             continue;
         }
 
-        // Private page: the child aliases it and both sides become read-only
-        // if either could write.  The CoW bit turns the next write into a
-        // copy instead of letting the two address spaces scribble on one
-        // another.
+        // Private page: the child aliases it and both sides become read-only if either could
         cow_share(phys);
         let mut parent_flags = leaf_flags;
         if flags & vmm::WRITABLE != 0 {
@@ -1917,9 +1790,7 @@ pub fn clone_user_as(parent_root: usize) -> Result<usize, i64> {
             }
         }
         if unsafe { !child.try_map_page(va, phys, parent_flags) } {
-            // Undo this leaf before the common rollback below.  A concurrent
-            // CoW fault may already have replaced it with a private copy;
-            // never overwrite that newer mapping.
+            // Undo this leaf before the common rollback below.
             let still_ours = parent
                 .translate(va)
                 .is_some_and(|(p, _)| p & !(FRAME_SIZE - 1) == phys);
@@ -1937,13 +1808,10 @@ pub fn clone_user_as(parent_root: usize) -> Result<usize, i64> {
         undo.push((va, phys, leaf_flags));
     }
     if !ok {
-        // The child only holds aliases: freeing its tables first is enough,
-        // and must not free the frames the parent still maps.
+        // The child only holds aliases: freeing its tables first is enough
         let space = vmm::AddressSpace::from_root(child.root());
         space.for_each_user_table(&mut |table_phys| pmm::free_frame(table_phys));
-        // Put every already-shared parent page back and drop the share we
-        // added.  If a concurrent CoW fault replaced a PTE, leave its newer
-        // mapping alone and only give the share back.
+        // Put every already-shared parent page back and drop the share we added.
         for (va, phys, old_flags) in undo.into_iter().rev() {
             let still_ours = parent
                 .translate(va)
@@ -1962,9 +1830,7 @@ pub fn clone_user_as(parent_root: usize) -> Result<usize, i64> {
         return Err(crate::abi::errno::ENOMEM);
     }
 
-    // The grant records belong to an address space, so the child needs its
-    // own copies.  Lazy ranges have no leaves at all; without this they would
-    // fault in the child and find no grant to justify the page.
+    // The grant records belong to an address space, so the child needs its own copies.
     let parent_maps: Vec<(usize, Mapping)> = MAPPINGS
         .lock()
         .iter()
@@ -1978,16 +1844,14 @@ pub fn clone_user_as(parent_root: usize) -> Result<usize, i64> {
             let mut copy = *m;
             copy.owner = child_owner;
             if copy.kind == GrantKind::Anon {
-                // the child's anon pages were copied above; they are no
-                // longer the parent's contiguous range
+                // the child's anon pages were copied above
                 copy.phys_base = 0;
             }
             g.insert((child_owner, *va), copy);
         }
     }
 
-    // One region reference per inherited shared alias, matching the release
-    // teardown will do for the child.
+    // One region reference per inherited shared alias
     for (_, m) in &parent_maps {
         if m.kind == GrantKind::Shared {
             shm_retain(m.handle);
@@ -2003,10 +1867,7 @@ pub fn destroy_user_as(root: usize) {
 static DEFERRED_ROOTS: Spinlock<Vec<(usize, u64)>> = Spinlock::new(Vec::new());
 
 pub fn destroy_user_as_deferred_root(root: usize) {
-    // Do not touch the page tables here.  The task that owned this root may
-    // still be executing on another cpu (terminate does not stop it), so
-    // walking or freeing its leaves now is a use-after-free.  Queue the whole
-    // teardown; reap_dead_user_roots runs it once no cpu is using the root.
+    // Do not touch the page tables here. The task that owned this root may still be executing
     let mut q = DEFERRED_ROOTS.lock();
     if !q.iter().any(|(r, _)| *r == root) {
         q.push((root, crate::time::ticks()));
@@ -2036,16 +1897,14 @@ pub fn reap_dead_user_roots(now: u64) {
 }
 
 fn teardown_user_space(root: usize, drop_root: bool) {
-    // the address space is going away, so its break goes with it; a later
-    // address space may reuse this root frame.
+    // the address space is going away, so its break goes with it
     crate::task::sched::forget_brk(root);
     let owner = root as u64;
     let shared = shared_va_set(owner);
     let space = vmm::AddressSpace::from_root(root);
     space.for_each_user_leaf(&mut |va, phys, _flags| {
         if shared.contains(&va) {
-            // shared/device leaves release through their region refcount
-            // below (or belong to hardware), not the PMM here
+            // shared/device leaves release through their region refcount below (or belong to hardware)
             return;
         }
         if cow_drop(phys) {
@@ -2073,7 +1932,6 @@ fn teardown_user_space(root: usize, drop_root: bool) {
     for (h, n) in sets {
         shm_release_n(h, n);
     }
-    // The root is finished: its grant records must not survive to be matched
-    // by a later address space that reuses the same VA (or root frame).
+    // The root is finished
     MAPPINGS.lock().retain(|&(o, _), _| o != owner);
 }

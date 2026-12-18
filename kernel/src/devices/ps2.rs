@@ -120,15 +120,10 @@ pub fn status_is_aux() -> bool {
     inb(STATUS) & STATUS_AUX_DATA != 0
 }
 
-/// One thread of control per controller byte.  A status check followed by a
-/// separate data read is not atomic: if the keyboard and mouse interrupt
-/// handlers run on two cpus, the byte one of them checked for can be taken by
-/// the other and the first then reads -- and misroutes -- the next one.  That
-/// is how a mouse packet byte became the digit `8` in the terminal.
+/// One thread of control per controller byte.
 static PORT_LOCK: Spinlock<()> = Spinlock::new(());
 
-/// Read one byte only if it belongs to the requested port.  Returns `None`
-/// when the controller has no data, or has data for the other port.
+/// Read one byte only if it belongs to the requested port.
 pub fn take_data(aux: bool) -> Option<u8> {
     let _guard = PORT_LOCK.lock();
     let status = inb(STATUS);
@@ -162,8 +157,7 @@ pub fn init() -> Detected {
     send_command(CMD_DISABLE_FIRST);
     // (0xA7 would disable the second port; a harmless no-op when absent)
 
-    // irqs off + clocks disabled during setup; translation on so set-2
-    // keyboards still emit set 1
+    // irqs off + clocks disabled during setup
     let mut cfg = read_config();
     cfg &= !(0b0000_0011); // no IRQs yet
     cfg |= 0b0100_0000; // bit6: translate to set 1

@@ -173,8 +173,7 @@ fn reset_device() -> bool {
         drain();
         return false;
     }
-    // 0xAA = self-test passed; the id bytes after it are dropped,
-    // `identify` asks again properly below
+    // 0xAA = self-test passed; the id bytes after it are dropped
     let bat = ps2::read_data_timeout();
     drain();
     matches!(bat, Some(RESP_BAT_OK))
@@ -204,13 +203,11 @@ fn probe_once() -> Option<Kind> {
         return None;
     }
 
-    // defaults before the knock: set-defaults resets the sample rate the
-    // knock is about to change
+    // defaults before the knock
     if !command(cmd::SET_DEFAULTS) {
         return None;
     }
-    // A PS/2 mouse can power up with 2:1 scaling; without this the cursor
-    // travels twice as far as the physical motion.
+    // A PS/2 mouse can power up with 2:1 scaling
     if !command(cmd::SET_SCALING_1_1) {
         return None;
     }
@@ -240,8 +237,7 @@ fn probe_once() -> Option<Kind> {
         s.pkt_len = 0;
     }
 
-    // 100 reports a second; a device that rejects it keeps its own rate,
-    // which is not a driver failure
+    // 100 reports a second; a device that rejects it keeps its own rate
     let _ = set_sample_rate(100);
 
     if !command(cmd::ENABLE_REPORTING) {

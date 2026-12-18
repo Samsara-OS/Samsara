@@ -80,8 +80,7 @@ impl DirVnode {
     ) -> Result<VnodeRef, FsError> {
         let (ino, mut inode) = self.sb.create_inode(S_IFDIR, mode, uid, gid, 2)?;
         let result = (|| -> Result<(), FsError> {
-            // dot and dotdot fill the fresh block: dot takes the minimum
-            // 12 bytes, dotdot the rest.
+            // dot and dotdot fill the fresh block: dot takes the minimum 12 bytes, dotdot the rest.
             let block = self.sb.grow_inode_locked(ino, &mut inode, 0)?;
             let mut buf = alloc::vec![0u8; self.sb.block_size];
             let dotdot_rec = self.sb.block_size as u16 - 12;
@@ -206,7 +205,7 @@ impl Vnode for DirVnode {
     }
 
     fn remove_child(&self, name: &str) -> Result<(), FsError> {
-        // an attached child has no inode; removing the name is the whole job.
+        // an attached child has no inode; removing the name is the job.
         if self.sb.linked_remove(self.ino, name) {
             return Ok(());
         }
@@ -229,7 +228,7 @@ impl Vnode for DirVnode {
         };
 
         if child_kind == NodeKind::Dir {
-            // enotempty, matching linux: the name was fine, the dir just isn't empty.
+            // enotempty, matching linux: the name was fine, the dir isn't empty.
             if self.sb.linked_any(child_ino)
                 || !self.sb.dir_is_empty(child_ino)?
             {
@@ -439,8 +438,7 @@ impl Vnode for FileVnode {
                 done += chunk;
                 continue;
             }
-            // whole-block chunks may extend across a run of blocks; partial
-            // chunks (buffer/carry split) read one block at a time.
+            // whole-block chunks may extend across a run of blocks
             if within == 0 {
                 let cap = RUN_BLOCKS
                     .min((want - done) / bs)
@@ -486,8 +484,7 @@ impl Vnode for FileVnode {
             let within = ((offset + done as u64) % bs as u64) as usize;
             let chunk = (buf.len() - done).min(bs - within);
 
-            // re-read the inode each iteration: an earlier alloc may have
-            // moved the block tree, and a stale copy would clobber it.
+            // re-read the inode each iteration: an earlier alloc may have moved the block tree
             let mut inode = self.sb.read_inode(self.ino)?;
             let disk = self.sb.resolve_block(&inode, logical)?;
             let disk = if disk == 0 {
@@ -523,7 +520,7 @@ impl Vnode for FileVnode {
     }
 
     fn truncate(&self) -> Result<(), FsError> {
-        // zero length: free the whole tree, keep the inode and its links.
+        // zero length: free the tree, keep the inode and its links.
         self.sb.truncate_to_zero(self.ino)
     }
 
@@ -569,8 +566,7 @@ impl Vnode for SymlinkVnode {
         if inode.is_fast_symlink() {
             return Some(String::from_utf8_lossy(inode.fast_symlink_target()).into_owned());
         }
-        // slow: target in block 0, length i_size. a missing block is a
-        // broken link, not a readable empty one.
+        // slow: target in block 0, length i_size.
         let size = (inode.size() as usize).min(self.sb.block_size);
         if size == 0 {
             return Some(String::new());

@@ -22,7 +22,7 @@ USER_BASE = 0x110000;
 PHDRS
 {
     text    PT_LOAD FLAGS(5);   /* R E */
-    rodata  PT_LOAD FLAGS(4);   /* R   */
+    rodata  PT_LOAD FLAGS(4);   /* R */
     data    PT_LOAD FLAGS(6);   /* R W */
     dynamic PT_DYNAMIC FLAGS(6);
 }
@@ -33,9 +33,7 @@ SECTIONS
 
     .text : ALIGN(4096)
     {
-        /* The kernel jumps to e_entry, so _start must sit at the entry
-         * address. With LTO every function shares one .text unless
-         * function-sections is on; keep the entry first regardless. */
+        /* The kernel jumps to e_entry, so _start must sit at the entry address. */
         KEEP(*(.text._start))
         KEEP(*(.text.start))
         *(.text .text.*)
@@ -80,8 +78,7 @@ SECTIONS
         *(.dynamic)
     } :dynamic
 
-    /* Relocation tables must live inside a PT_LOAD so their d_ptr addresses
-     * resolve; the loader reads them from the mapped image like ld.so would. */
+    /* Relocation tables must live inside a PT_LOAD so their d_ptr addresses resolve */
     .rela : ALIGN(8)
     {
         *(.rela.dyn)

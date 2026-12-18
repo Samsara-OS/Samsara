@@ -124,9 +124,7 @@ impl State {
 fn emit(source: Source, kind: u16, code: u16, value: i32) {
     let mut s = STATE.lock();
     let mut ev = [0u8; INPUT_EVENT_SIZE];
-    // evdev stamps events from CLOCK_MONOTONIC; libinput compares these
-    // against its own clock to filter motion and schedule debounce timers,
-    // so a zero timestamp reads as an event ~40s in the past.
+    // evdev stamps events from CLOCK_MONOTONIC
     let now = crate::time::millis();
     ev[0..8].copy_from_slice(&((now / 1000) as i64).to_ne_bytes());
     ev[8..16].copy_from_slice(&(((now % 1000) * 1000) as i64).to_ne_bytes());
@@ -136,13 +134,11 @@ fn emit(source: Source, kind: u16, code: u16, value: i32) {
     let woken = {
         let ch = s.channel(source);
         if ch.outbox.len() >= MAX_OUTBOX {
-            // Drop the oldest event: a stuck client should lose history,
-            // not grow the kernel heap without bound.
+            // Drop the oldest event: a stuck client should lose history
             ch.outbox.pop_front();
         }
         ch.outbox.push_back(ev);
-        // wake every waiter: a task not registered here when its event
-        // arrives never gets woken
+        // wake every waiter: a task not registered here when its event arrives never gets woken
         core::mem::take(&mut ch.waiters)
     };
     if !woken.is_empty() {
@@ -154,7 +150,7 @@ fn emit(source: Source, kind: u16, code: u16, value: i32) {
 }
 
 pub fn notify_driver_input() {
-    // convert before waking, not just wake
+    // convert before waking, not wake
     pump_keyboard();
     pump_mouse();
 
@@ -231,9 +227,7 @@ fn punctuation(ch: u8, shift: bool) -> Option<u16> {
     })
 }
 
-/// Forward a caps-lock latch transition as a real key event, so clients and
-/// libinput can update their modifier state instead of only seeing the
-/// shifted letter that follows.
+/// Forward a caps-lock latch transition as a real key event
 fn set_caps(on: bool) {
     let changed = {
         let mut s = STATE.lock();
@@ -270,8 +264,7 @@ fn set_modifier(code: u16, on: bool) {
 }
 
 fn pump_keyboard() {
-    // room for a few keystrokes; the queue never splits one, so this only
-    // bounds how many are taken per pass
+    // room for a few keystrokes; the queue never splits one
     let mut chunk = [0u8; 32];
     loop {
         let n = crate::devices::keyboard::take_events(&mut chunk);
@@ -282,12 +275,7 @@ fn pump_keyboard() {
     }
 }
 
-/// Arrow and navigation keys reach the driver as their terminal escape
-/// sequence, not as printable text.  Without this table an arrow key became
-/// the three key events ESC, `[` and a letter, which a terminal emulator
-/// cannot distinguish from typing a CSI command (and dialog treated the
-/// resulting bytes as a screen reset).  Payloads are matched whole and per
-/// keystroke, so a user literally typing ESC `[` A still types three keys.
+/// Arrow and navigation keys reach the driver as their terminal escape sequence, not as printable text.
 fn sequence_key(payload: &[u8]) -> Option<u16> {
     Some(match payload {
         b"\x1b[A" => key::UP,
@@ -305,7 +293,6 @@ fn sequence_key(payload: &[u8]) -> Option<u16> {
 
 fn translate_keyboard(bytes: &[u8]) {
     // The queue hands out whole keystrokes: [modifiers, length, payload...].
-    // Each one is translated on its own so an escape sequence stays one key.
     let mut off = 0;
     while off + 2 <= bytes.len() {
         let mods = bytes[off];
@@ -370,9 +357,7 @@ fn translate_mouse(bytes: &[u8]) {
             emit(Source::Mouse, EV_REL, REL_Y, dy as i32);
         }
         if wheel != 0 {
-            // Linux wheel devices advertise both the discrete and the
-            // high-resolution axis; libinput prefers the latter for smooth
-            // scrolling and ignores the low-res one once it is present.
+            // Linux wheel devices advertise both the discrete and the high-resolution axis
             emit(Source::Mouse, EV_REL, REL_WHEEL, i32::from(wheel));
             emit(
                 Source::Mouse,
@@ -381,7 +366,7 @@ fn translate_mouse(bytes: &[u8]) {
                 i32::from(wheel) * 120,
             );
         }
-        // full button state every time, not just the buttons that changed
+        // full button state every time, not the buttons that changed
         emit(Source::Mouse, EV_KEY, key::BTN_LEFT, i32::from(buttons & 1 != 0));
         emit(Source::Mouse, EV_KEY, key::BTN_RIGHT, i32::from(buttons & 2 != 0));
         emit(Source::Mouse, EV_KEY, key::BTN_MIDDLE, i32::from(buttons & 4 != 0));
@@ -532,8 +517,7 @@ const _: () = assert!(core::mem::size_of::<InputId>() == 8);
 
 fn source_name(source: Source) -> &'static [u8] {
     match source {
-        // Names the kernel's i8042 drivers would give these devices.  The
-        // name is what an input stack displays and what libudev exposes.
+        // Names the kernel's i8042 drivers would give these devices.
         Source::Keyboard => b"AT Translated Set 2 keyboard\0",
         Source::Mouse => b"PS/2 Generic Mouse\0",
     }
@@ -574,9 +558,7 @@ fn copy_name(data: &mut [u8], name: &[u8]) -> Result<(), FsError> {
 
 fn evdev_ioctl(cmd: u32, data: &mut [u8], source: Source) -> Result<(), crate::vfs::FsError> {
     if cmd == EVIOCGRAB || cmd == EVIOCREVOKE {
-        // Exclusive access is a property of this node; there is exactly one
-        // consumer per event stream, so grabbing and revoking are both no-ops
-        // that keep their success/failure contract.
+        // Exclusive access is a property of this node
         return Ok(());
     }
     let Some((dir, _size, typ, nr)) = ioc_parts(cmd) else {
@@ -599,17 +581,14 @@ fn evdev_ioctl(cmd: u32, data: &mut [u8], source: Source) -> Result<(), crate::v
         0x02 if dir >= 2 => copy_out(data, &source_id(source)),
         // EVIOCGNAME: the device name a UI and libudev report.
         0x06 => copy_name(data, source_name(source)),
-        // EVIOCGPHYS/EVIOCGUNIQ: this device has no physical path and no
-        // unique id; an empty NUL-terminated string is the kernel's answer.
+        // EVIOCGPHYS/EVIOCGUNIQ: this device has no physical path and no unique id
         0x07 | 0x08 => copy_name(data, b"\0"),
         // EVIOCGPROP: no INPUT_PROP_* flags (not direct, not a pointer).
         0x09 => {
             data.fill(0);
             Ok(())
         }
-        // EVIOCGKEY/EVIOCGLED/EVIOCGSND/EVIOCGSW: whole bitsets.  The
-        // pressed set is in the event queue, not in a cached snapshot;
-        // zero is the truthful "no latched keys" answer.
+        // EVIOCGKEY/EVIOCGLED/EVIOCGSND/EVIOCGSW: whole bitsets.
         0x18..=0x1b => {
             data.fill(0);
             Ok(())
@@ -622,15 +601,11 @@ fn evdev_ioctl(cmd: u32, data: &mut [u8], source: Source) -> Result<(), crate::v
             data[..n].copy_from_slice(&bits[..n]);
             Ok(())
         }
-        // EVIOCSCLOCKID: libevdev sets the timestamp clock when a device is
-        // opened.  Events are already stamped from CLOCK_MONOTONIC, so any
-        // requested clock is accepted and reflected in ``time`` as-is.
+        // EVIOCSCLOCKID: libevdev sets the timestamp clock when a device is opened.
         0xa0 if dir == 1 => Ok(()),
-        // EVIOCGABS(abs): only meaningful for ABS devices; this keyboard
-        // and mouse report relative motion and keys, so there is no axis.
+        // EVIOCGABS(abs): only meaningful for ABS devices
         0x40..=0x7f => Err(FsError::NotSupported),
-        // EVIOCSABS/EVIOCSREP/EVIOCSKEY etc: no device-side settings
-        // this hardware can change.
+        // EVIOCSABS/EVIOCSREP/EVIOCSKEY etc: no device-side settings this hardware can change.
         _ => Err(FsError::NotSupported),
     }
 }
@@ -651,7 +626,7 @@ fn ev_bits(ev: u16, source: Source) -> Vec<u8> {
     let bytes = ((count as usize / 8) + 1) * 8;
     let mut out = vec![0u8; bytes];
 
-    // bits for the codes the device actually emits
+    // bits for the codes the device emits
     let set = |out: &mut Vec<u8>, code: u16| {
         let byte = (code / 8) as usize;
         if byte < out.len() {
@@ -677,14 +652,7 @@ fn ev_bits(ev: u16, source: Source) -> Vec<u8> {
                     }
                 }
                 Source::Keyboard => {
-                    // advertise every key translate_keyboard can emit, not just
-                    // the special keys: libinput probes the QWERTY row to tag a
-                    // device as a keyboard, and clients query the bitmap.
-                    // digits 1..0, then the two keys that sit beside them:
-                    // KEY_MINUS (12) and KEY_EQUAL (13).  libinput only
-                    // forwards a key whose code the device advertises here,
-                    // so leaving 12 and 13 out made `-`, `=` and `+` dead in
-                    // every Wayland client while the rest of the row worked.
+                    // advertise every key translate_keyboard can emit, not the special keys
                     for code in 2..=13 {
                         set(&mut out, code);
                     }
@@ -733,8 +701,7 @@ const KEY_CODES: &[u16] = &[
 
 pub fn register() -> Arc<crate::vfs::devfs::DevSubdir> {
     let dir = Arc::new(crate::vfs::devfs::DevSubdir::new("input"));
-    // event0 is the mouse, event1 the keyboard
-    // evdev majors/minors: /dev/input/event0 is 13:64, event1 is 13:65.
+    // event0 is the mouse, event1 the keyboard evdev majors/minors: /dev/input/event0 is 13:64
     let event0 = crate::vfs::devfs::char_node_numbered(
         Arc::new(InputDevice {
             source: Source::Mouse,

@@ -2,16 +2,6 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! epoll: the readiness-notification object behind `epoll_create(2)`.
-//!
-//! an epoll instance is an anonymous vnode whose only job is to remember the
-//! descriptors a process registered. `epoll_wait` snapshots those
-//! registrations, hands them to the same `wait_on_polls` machinery `poll(2)`
-//! uses, and translates the resulting `POLL*` bits back into `EPOLL*` events.
-//!
-//! the state lives in a global table keyed by an id the vnode exposes through
-//! [`Vnode::special_id`], because a syscall only ever has the epoll fd to work
-//! with and has no way to downcast the vnode. the node removes the table entry
-//! when the last descriptor referring to it is closed.
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -89,14 +79,11 @@ struct EpollNode {
     state: Arc<EpollState>,
 }
 
-/// The `EPOLL*` bits an epoll instance cares about. They are the Linux ABI
-/// values, kept local so the readiness helpers need not reach into the syscall
-/// layer.
+/// The `EPOLL*` bits an epoll instance cares about.
 const EPOLLIN: u32 = 0x001;
 const EPOLLOUT: u32 = 0x004;
 
-/// Translate one registration's interest into poll bits. Only the data
-/// directions matter for nesting; HUP/ERR are always reported by the waiter.
+/// Translate one registration's interest into poll bits.
 fn entry_interest(entry: &Entry) -> u16 {
     let mut poll = 0u16;
     if entry.events & EPOLLIN != 0 {
@@ -121,12 +108,6 @@ fn access_masked(mut poll: u16, access: u32) -> u16 {
 
 impl EpollNode {
     /// Whether any registered descriptor currently has a matching event.
-    ///
-    /// Linux exposes an epoll descriptor as readable exactly when its ready
-    /// list is non-empty. Programs such as kmscon nest event loops this way:
-    /// the outer loop polls the inner epoll fd, so it must reflect the
-    /// readiness of the inner registrations rather than always reading as
-    /// quiescent.
     fn any_ready(&self, task: usize) -> bool {
         let entries = self.state.snapshot();
         for entry in &entries {
@@ -189,8 +170,7 @@ impl Vnode for EpollNode {
     }
 
     fn readable_now(&self) -> bool {
-        // rest of the kernel polls readiness through `poll_events`; `read`
-        // is never a way to consume epoll notifications.
+        // rest of the kernel polls readiness through `poll_events`
         false
     }
 

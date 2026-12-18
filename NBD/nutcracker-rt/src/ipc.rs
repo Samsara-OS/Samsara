@@ -14,13 +14,10 @@ pub const KIND_NOTIFY: u32 = 2;
 pub const KIND_IRQ: u32 = 3;
 
 /// Input-event opcodes carried in `MsgFrame::tag` by the input daemon.
-/// `args[0]` stays zero; the remaining words are laid out per event below.
 pub mod inp {
-    /// Keyboard state change: `args[1] = make code`, `args[2] = extended`,
-    /// `args[3] = down`, `args[4] = modifier mask`.
+    /// Keyboard state change: `args[1] = make code`, `args[2] = extended`, `args[3] = down`
     pub const KEY: u32 = 1;
-    /// Mouse packet: `args[1] = buttons` (bit0 L, bit1 R, bit2 M),
-    /// `args[2] = dx`, `args[3] = dy` (both sign-extended).
+    /// Mouse packet: `args[1] = buttons` (bit0 L, bit1 R, bit2 M), `args[2] = dx`
     pub const MOUSE: u32 = 2;
 }
 
@@ -156,8 +153,7 @@ pub fn recv(f: &mut MsgFrame) -> Result<(), i64> {
     }
 }
 
-/// Make a synchronous `Call` to `dst`: send `req`, wait for the matching
-/// `Reply`, and fill `rep` with it.
+/// Make a synchronous `Call` to `dst`: send `req`, wait for the matching `Reply`
 pub fn call(dst: u64, req: &MsgFrame, rep: &mut MsgFrame) -> Result<(), i64> {
     // SAFETY: both pointers reference mapped memory; kernel manages matching.
     let r = unsafe {

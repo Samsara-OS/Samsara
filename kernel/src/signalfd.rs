@@ -1,16 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! signalfd: signals as a readable file, the way linux event loops turn
-//! `SIGTERM`/`SIGINT`/`SIGCHLD` into ordinary `poll` readiness instead of
-//! asynchronous callbacks. linux's `kmscon` builds one signalfd per signal and
-//! parks its single-threaded event loop on it.
-//!
-//! the node follows the *fd-driven readiness protocol* (see
-//! `Vnode::waits_in_io`): a read on a mask with no pending signal reports
-//! `WouldBlock`, and `fdtab` owns the blocking wait (`O_NONBLOCK` and
-//! `EINTR` included). queueing a signal wakes the parked readers and
-//! pollers through [`notify`], called from `sig::kill` and from child exit.
+//! signalfd: signals as a readable file
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
@@ -24,8 +15,7 @@ use driver_common::{FsError, NodeKind, POLLIN, Vnode, VnodeRef};
 /// `struct signalfd_siginfo` is 128 bytes on x86-64.
 pub const SIGINFO_SIZE: usize = 128;
 
-/// linux silently drops these from the accepted mask: they cannot be
-/// blocked, so they can never become readable through a signalfd.
+/// linux silently drops these from the accepted mask: they cannot be blocked
 const UNBLOCKABLE: u64 = (1 << 8) | (1 << 18); // SIGKILL, SIGSTOP
 
 struct State {
@@ -58,8 +48,7 @@ pub fn state(id: u64) -> Option<Arc<State>> {
     STATES.lock().get(&id).cloned()
 }
 
-/// linux's accepted mask: only valid signal numbers, minus the two
-/// signals that cannot be blocked.
+/// linux's accepted mask: only valid signal numbers, minus the two signals that cannot be blocked.
 pub fn sanitize_mask(mask: u64) -> u64 {
     (mask & crate::sig::VALID_MASK) & !UNBLOCKABLE
 }
@@ -75,10 +64,7 @@ pub fn set_mask(id: u64, mask: u64) -> bool {
     }
 }
 
-/// a signal was queued for `task`: wake the parked readers and pollers of
-/// every signalfd it owns whose mask accepts the signal. only called when
-/// the signal is still pending (a blocked signal; an unblocked default-ignore
-/// signal was discarded and must not spin the waiters).
+/// a signal was queued for `task`
 pub fn notify(task: usize, sig: u32) {
     if sig == 0 || sig > 64 {
         return;
@@ -117,8 +103,7 @@ impl Vnode for SignalfdNode {
     }
 
     fn waits_in_io(&self) -> bool {
-        // the wait belongs to `fdtab::read`; a read with nothing pending
-        // reports EAGAIN, never parks inside the file.
+        // the wait belongs to `fdtab::read`; a read with nothing pending reports EAGAIN
         false
     }
 

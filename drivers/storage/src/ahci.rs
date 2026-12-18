@@ -17,8 +17,7 @@ use spin::Mutex;
 
 use driver_common::{DriverError, DriverResult, alloc_dma_pages, free_dma_pages, phys_to_virt, virt_to_phys, PciDeviceInfo};
 
-// the controller/port structs hold raw mmio pointers (nonnull) and are
-// shared across threads.
+// the controller/port structs hold raw mmio pointers (nonnull) and are shared across
 unsafe impl Send for AhciController {}
 unsafe impl Sync for AhciController {}
 unsafe impl Send for AhciPort {}
@@ -40,10 +39,7 @@ pub struct AhciRegisters {
     pub em_ctl: AtomicU32,     // 0x20: enclosure management control
     pub cap2: AtomicU32,       // 0x24: host capabilities extended
     pub bohc: AtomicU32,       // 0x28: bios/os handoff control and status
-    // pad 0x2c..0x100: ahci reserves this gap and the port registers begin
-    // at 0x100 (stride 0x80). padding that stopped at 0xa0 shifted every
-    // port onto reserved hba memory -- qemu reads 0 there and ignores
-    // writes, so all ports looked empty no matter what the engine code did.
+    // pad 0x2c..0x100
     _reserved: [u8; 0x100 - 0x2C],
     pub ports: [AhciPortRegisters; 32], // 0x100 - 0x10FF
 }
@@ -111,9 +107,7 @@ impl AhciController {
     fn init(&mut self) -> DriverResult<()> {
         let regs = unsafe { self.registers.as_mut() };
         
-        // hba reset: ghc.hr is bit 0 and self-clears when the reset
-        // completes. bit 31 is ghc.ae, which must stay set -- waiting on it
-        // would be a guaranteed timeout.
+        // hba reset: ghc.hr is bit 0 and self-clears when the reset completes.
         regs.ghc.fetch_or(1u32, Ordering::Release);
         let mut timeout = 10_000;
         while regs.ghc.load(Ordering::Acquire) & 1 != 0 {
@@ -127,8 +121,7 @@ impl AhciController {
         // enable ahci mode: ghc.ae (bit 31), after the reset, left on.
         regs.ghc.fetch_or(1u32 << 31, Ordering::Release);
         
-        // init each implemented port; an empty port must not sink the
-        // controller, so NotFound just leaves the slot empty.
+        // init each implemented port; an empty port must not sink the controller
         let pi = regs.pi.load(Ordering::Acquire);
         for i in 0..32 {
             if (pi >> i) & 1 == 1 {
@@ -192,9 +185,7 @@ impl AhciPort {
         for i in 0..32 {
             let entry_ptr = unsafe { cmd_list_virt.add(i * 32) } as *mut AhciCommandHeader;
             unsafe {
-                // cfl = 5 dwords: every fis we submit is a 64-byte register
-                // h2d. the w bit is per-command, set at issue time in
-                // SataPort::execute_command.
+                // cfl = 5 dwords: every fis we submit is a 64-byte register h2d.
                 (*entry_ptr).opts = AHCI_CMD_FIS_LEN;
                 (*entry_ptr).prdtl = 0;
                 (*entry_ptr).ctba = cmd_tables[i] as u32;
@@ -230,10 +221,7 @@ impl AhciPort {
             Ordering::Release
         );
         
-        // comreset before the engine starts: emulated controllers (qemu
-        // among them) hold the link down after an hba reset until software
-        // pulses sctl.det 1 -> 0, and the pulse also clears cmd.st/fre --
-        // anything started earlier would be turned back off under it.
+        // comreset before the engine starts
         let saved_sctl = port_regs.sctl.load(Ordering::Acquire) & !0xF;
         port_regs.sctl.store(saved_sctl | 1, Ordering::Release); // DET=1: COMRESET
         let mut pause = 10_000; // ~1 ms of spin
@@ -243,12 +231,7 @@ impl AhciPort {
         }
         port_regs.sctl.store(saved_sctl, Ordering::Release); // DET=0: idle
 
-        // wait for the link: det == 3 means device present with
-        // communication established. a stuck port is notfound -- an empty
-        // slot, not an error.  Bound the wait by wall time (an empty q35
-        // slot never leaves det 0, and a million spins per empty port cost
-        // seconds of boot); the spin cap keeps it finite if the timer is
-        // not running yet.
+        // wait for the link: det == 3 means device present with communication established.
         let deadline = driver_common::millis().saturating_add(250);
         let mut spins: u64 = 0;
         loop {
@@ -258,8 +241,7 @@ impl AhciPort {
             }
             spins += 1;
             if spins >= 80_000 || driver_common::millis() >= deadline {
-                // empty slot: give back the command/FIS DMA allocated above
-                // instead of stranding it behind a port that never existed.
+                // empty slot: give back the command/FIS DMA allocated above instead of stranding it behind
                 unsafe {
                     free_dma_pages(cmd_list_phys, 1);
                     free_dma_pages(fis_phys, 1);
@@ -272,9 +254,7 @@ impl AhciPort {
             core::hint::spin_loop();
         }
 
-        // ipm is the interface power state, informational for a host that
-        // does no power management -- some report 2 (partial) at idle --
-        // so it is logged, not required.
+        // ipm is the interface power state
         let ipm = (port_regs.ssts.load(Ordering::Acquire) >> 8) & 0xF;
         if ipm != 1 {
             driver_common::kinfo!(
@@ -283,9 +263,7 @@ impl AhciPort {
             );
         }
 
-        // start the engine (fre and st) after the comreset: the link reset
-        // cleared both bits, and a command issued with the engine off never
-        // completes.
+        // start the engine (fre and st) after the comreset: the link reset cleared both bits
         port_regs.cmd.fetch_or((1u32 << 4) | (1u32 << 0), Ordering::Release);
 
         let sata_port = SataPort::from_ahci_port(controller, port_num);
@@ -335,12 +313,6 @@ impl Drop for AhciPort {
 }
 
 // command list entry, one per slot (stride 32 bytes): dword 0 = flags
-// (cfl bits 0..4, a bit 5, w bit 6, p bit 7, r bit 8, b bit 9, c bit 10,
-// pmp bits 12..15), dword 1 = prdtl, dword 2 = prdbc, dword 3 = ctba,
-// dword 4 = ctbau. an earlier byte-wise layout put prdtl at offset 10 and
-// left the flags word unwritten, so every command advertised cfl == 0 --
-// emulated controllers drop those silently (no error interrupt, ci never
-// clears).
 #[repr(C)]
 pub struct AhciCommandHeader {
     pub opts: u16,      // flags: cfl (bits 0..4), a, w, p, r, b, c, pmp

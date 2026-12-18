@@ -1,13 +1,6 @@
 #![no_std]
 
 //! Intel High Definition Audio controller.
-//!
-//! Ported from the mature C HDA driver's method: codec presence from
-//! STATESTS, node counts with the start node in bits 23:16, widget capability
-//! and connection-list enumeration, breadth-first output-path discovery from
-//! pin complexes to converters, full path initialization (power, selectors,
-//! amps, pin control, EAPD), rate selection from the converter's PCM caps,
-//! and a two-page IOC-marked BDL with verified stream reset.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -18,7 +11,7 @@ use driver_common::{alloc_dma_pages, kinfo, kwarn, map_device_mmio, phys_to_virt
 
 extern crate alloc;
 
-// ---- global controller registers -----------------------------------------
+// global controller registers
 const GCAP: usize = 0x00;
 const GCAP_64OK: u16 = 1 << 0;
 const GCTL: usize = 0x08;
@@ -47,8 +40,7 @@ const RIRBCTL_IRQ_ENABLE: u8 = 1 << 0;
 const SIZE_CAP_256: u8 = 1 << 6;
 const SIZE_CAP_16: u8 = 1 << 5;
 
-// ---- stream descriptor ---------------------------------------------------
-// Output streams start at index 4 on an ICH6 controller (0x80 + 4*0x20).
+// stream descriptor Output streams start at index 4 on an ICH6 controller (0x80 + 4*0x20).
 const SD_BASE: usize = 0x100;
 const SD_CTL0: usize = 0x00; // byte: reset/run/IOCE/FEIE/DEIE
 const SD_CTL2: usize = 0x02; // byte: stream tag << 4
@@ -67,7 +59,7 @@ const SD_FEIE: u8 = 1 << 3;
 const SD_DEIE: u8 = 1 << 4;
 const SD_STS_CLEAR: u8 = (1 << 2) | (1 << 3) | (1 << 4); // BCIS|FIFOE|DESE
 
-// ---- HDA parameters / verbs ----------------------------------------------
+// HDA parameters / verbs
 const PARAM_VENDOR_ID: u8 = 0x00;
 const PARAM_SUB_NODE_COUNT: u8 = 0x04;
 const PARAM_FUNCTION_GROUP_TYPE: u8 = 0x05;
@@ -253,7 +245,7 @@ impl Hda {
         &mut *self.running.get()
     }
 
-    // ---- CORB / RIRB -------------------------------------------------------
+    // CORB / RIRB
 
     /// Submit a verb and wait for the matching solicited response.
     unsafe fn command(&self, cad: u8, verb: u32) -> Result<u32, ()> {
@@ -307,7 +299,7 @@ impl Hda {
         self.command(cad, verb | (nid as u32) << 20)
     }
 
-    // ---- codec discovery --------------------------------------------------
+    // codec discovery
 
     unsafe fn get_connections(&self, cad: u8, widgets: &mut [Widget]) -> Result<(), ()> {
         for i in 0..widgets.len() {
@@ -355,8 +347,7 @@ impl Hda {
         Ok(())
     }
 
-    /// Breadth-first search from an output pin to an audio-out converter,
-    /// following only mixer/selector/converter widgets like the C driver.
+    /// Breadth-first search from an output pin to an audio-out converter
     fn find_path(widgets: &[Widget], pin: &Widget) -> Option<Vec<u8>> {
         let mut queue: Vec<Vec<u8>> = Vec::new();
         queue.push(alloc::vec![pin.nid]);
@@ -448,8 +439,7 @@ impl Hda {
                         input_amp_caps: self.param(cad, wn, PARAM_INPUT_AMP_CAPS)?,
                         output_amp_caps: self.param(cad, wn, PARAM_OUTPUT_AMP_CAPS)?,
                         connections: Vec::new(),
-                        // CONFIG_DEFAULT is read for completeness; QEMU and
-                        // real hardware both expose it on pin widgets.
+                        // CONFIG_DEFAULT is read for completeness
                         ..Widget::default()
                     });
                     widgets[i].defaults = self.param(cad, wn, PARAM_CONFIG_DEFAULT)?;
@@ -513,10 +503,7 @@ impl Hda {
             {
                 let _ = index;
             }
-            // The selector index is the position of the source in the
-            // target's connection list; for the paths we build the source is
-            // directly adjacent, so index 0 is correct for single-source
-            // widgets. Query the list to handle multi-source selectors.
+            // The selector index is the position of the source in the target's connection list
             let res = self.param(path.cad, target_nid, PARAM_CONNECTION_LIST_LENGTH)?;
             let length = (res & 0x7f) as usize;
             if length > 1 {
@@ -530,8 +517,7 @@ impl Hda {
             }
         }
         for (i, &nid) in path.widgets.iter().enumerate() {
-            // Read the caps again to drive amplifier setup exactly as the C
-            // driver does, from the widget's declared capabilities.
+            // Read the caps again to drive amplifier setup exactly as the C driver does
             let output_caps = self.param(path.cad, nid, PARAM_OUTPUT_AMP_CAPS)?;
             if output_caps != 0 {
                 self.verb(
@@ -555,7 +541,7 @@ impl Hda {
         Ok(())
     }
 
-    // ---- format -----------------------------------------------------------
+    // format
 
     fn format_word(&self) -> Result<u16, ()> {
         let Some(path) = self.path.as_ref() else { return Err(()) };
@@ -575,7 +561,7 @@ impl Hda {
         Ok(rate_bits | (bits << 4) | if fmt.channels == 2 { FMT_CHANNELS_2 } else { 0 })
     }
 
-    // ---- stream control ---------------------------------------------------
+    // stream control
 
     unsafe fn sd_stop(&self) -> Result<(), ()> {
         self.io.wr8(
@@ -690,11 +676,7 @@ impl CharDevice for Hda {
                 *self.running() = true;
             }
 
-            // Account for everything the DMA engine has consumed since the
-            // last write, using the link-position-in-buffer register. Without
-            // this the player would overwrite samples the codec has not read
-            // yet (or leave holes of never-written memory) and the result is
-            // white noise rather than audio.
+            // Account for everything the DMA engine has consumed since the last write
             let mut spins = 0;
             loop {
                 let lpib = self.io.rd32(SD_BASE + SD_LPIB) as usize;
@@ -740,9 +722,7 @@ impl CharDevice for Hda {
             if *self.running() {
                 self.stop_stream();
             }
-            // The BDL is circular: without clearing it the controller keeps
-            // looping whatever the last player wrote, which is heard as the
-            // final second of audio repeating forever after exit.
+            // The BDL is circular
             core::ptr::write_bytes(self.buffer as *mut u8, 0, BDLE_COUNT * BUFFER_BYTES);
             *self.pending.get() = 0;
             *self.buf_pos.get() = 0;
@@ -807,8 +787,7 @@ pub fn init() {
     };
     unsafe {
         let command = audio_common::pci_read32(pci.bus, pci.dev, pci.func, 0x04);
-        // Enable I/O, MMIO and bus master; mask the PCI interrupt line since
-        // this driver polls the rings and installs no ISR.
+        // Enable I/O, MMIO and bus master
         audio_common::pci_write32(
             pci.bus,
             pci.dev,

@@ -39,9 +39,7 @@ GENERATED_PACKAGES = ROOT / "target" / "enki-extra-packages.txt"
 
 PACKAGE_RE = re.compile(r"^[A-Za-z0-9+_.~-]+$")
 
-# ---------------------------------------------------------------------------
 # Build schema
-# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -195,9 +193,7 @@ def option_map() -> dict[str, Option]:
     return {o.key: o for o in OPTIONS}
 
 
-# ---------------------------------------------------------------------------
 # Configuration
-# ---------------------------------------------------------------------------
 
 
 def normalize_value(opt: Option, raw: object) -> object:
@@ -320,9 +316,7 @@ def opt_value_text(opt: Option, values: dict[str, object]) -> str:
     return str(values.get(opt.key, opt.default))
 
 
-# ---------------------------------------------------------------------------
 # Host toolchain checks
-# ---------------------------------------------------------------------------
 
 
 def lookup_ok(tool: ToolReq) -> bool:
@@ -407,9 +401,7 @@ ENKI_STRICT := {strict}
         )
 
 
-# ---------------------------------------------------------------------------
 # Alpine package search
-# ---------------------------------------------------------------------------
 
 APK_REPOS = ("main", "community", "testing")
 APK_INDEX_CACHE = ROOT / "target" / "enki-apkindex.json"
@@ -472,9 +464,7 @@ def search_packages(query: str) -> list[tuple[str, str, str]]:
     )
 
 
-# ---------------------------------------------------------------------------
 # Reports
-# ---------------------------------------------------------------------------
 
 
 def print_report(values: dict[str, object], verbose: bool = True) -> int:
@@ -512,9 +502,7 @@ def print_report(values: dict[str, object], verbose: bool = True) -> int:
     return 1 if missing_required else 0
 
 
-# ---------------------------------------------------------------------------
 # Menu model shared by both UIs
-# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -550,9 +538,7 @@ def build_tool_status(values: dict[str, object]) -> list[tuple[ToolReq, bool, bo
     return check_tools(values)
 
 
-# ---------------------------------------------------------------------------
 # Interactive TUI: ncurses backend
-# ---------------------------------------------------------------------------
 
 
 def _wrap_text(text: str, width: int) -> list[str]:
@@ -988,9 +974,7 @@ def curses_main(config_path: Path, values: dict[str, object], saved_values: dict
         return 1
 
 
-# ---------------------------------------------------------------------------
 # Interactive TUI: dialog(1) backend
-# ---------------------------------------------------------------------------
 
 
 class DialogUnavailable(Exception):
@@ -1217,9 +1201,7 @@ def dialog_main(config_path: Path, values: dict[str, object], saved_values: dict
         raise
 
 
-# ---------------------------------------------------------------------------
 # CLI
-# ---------------------------------------------------------------------------
 
 
 def tui_main(

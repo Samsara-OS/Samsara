@@ -15,8 +15,7 @@ struct DevDir {
     devices: Spinlock<BTreeMap<String, VnodeRef>>,
     /// block devices, separate registry: fs drivers mount from here.
     blocks: Spinlock<BTreeMap<String, Arc<dyn BlockDevice>>>,
-    /// nics, kept out of the block registry so fs probes never mistake a
-    /// nic for a mount target.
+    /// nics, kept out of the block registry so fs probes never mistake a nic for a mount target.
     nics: Spinlock<BTreeMap<String, Arc<dyn NetDevice>>>,
 }
 
@@ -169,8 +168,7 @@ fn read_var(data: &[u8]) -> crate::abi::framebuffer_ioctl::FbVarScreeninfo {
     use crate::abi::framebuffer_ioctl::FbVarScreeninfo;
     let n = core::mem::size_of::<FbVarScreeninfo>();
     let mut v = FbVarScreeninfo::default();
-    // safety: v is a local, so it is aligned, and data is checked below to
-    // be at least n long.
+    // safety: v is a local, so it is aligned, and data is checked below to be at least n long.
     unsafe {
         core::ptr::copy_nonoverlapping(
             data.as_ptr(),
@@ -272,8 +270,7 @@ impl CharDevice for FbDevice {
 
         match cmd {
             FBIOGET_FBTAKER => {
-                // two u32s in one answer; no separate "is the terminal taken"
-                // query.
+                // two u32s in one answer; no separate "is the terminal taken" query.
                 if data.len() < 8 {
                     return Err(FsError::Invalid);
                 }
@@ -326,8 +323,7 @@ impl CharDevice for FbDevice {
                 if !var_is_current(&req, &g) {
                     return Err(FsError::Invalid);
                 }
-                // the request is echoed back, not replaced with the canonical
-                // struct.
+                // the request is echoed back, not replaced with the canonical struct.
                 let out = unsafe {
                     core::slice::from_raw_parts(
                         &req as *const FbVarScreeninfo as *const u8,
@@ -342,8 +338,7 @@ impl CharDevice for FbDevice {
                     return Err(FsError::Invalid);
                 }
                 let req = read_var(data);
-                // the only pan this geometry admits is none: no virtual
-                // screen.
+                // the only pan this geometry admits is none: no virtual screen.
                 if req.xoffset != 0 || req.yoffset != 0 {
                     return Err(FsError::Invalid);
                 }
@@ -369,9 +364,7 @@ impl CharDevice for FbDevice {
     }
 }
 
-/// A view of one MBR partition inside a whole disk.  LBA zero here is the
-/// partition's first sector, so filesystem drivers and userspace tools see a
-/// normal block device rather than needing to know about the offset.
+/// A view of one MBR partition inside a whole disk.
 pub struct PartitionBlock {
     parent: Arc<dyn BlockDevice>,
     start: u64,
@@ -438,10 +431,7 @@ impl BlockDeviceNode {
         self.dev.block_size().max(1) as usize
     }
 
-    /// Whole-device I/O is sector based, while userspace filesystem tools do
-    /// unaligned reads and writes (a superblock at 1024 bytes, a 512-byte
-    /// MBR at zero).  Bounce through whole blocks instead of handing a short
-    /// or unaligned buffer to the driver, which truncates at block size.
+    /// Whole-device I/O is sector based
     fn io_at(&self, offset: u64, buf: &mut [u8], write: bool) -> Result<usize, FsError> {
         if buf.is_empty() {
             return Ok(0);
@@ -467,8 +457,7 @@ impl BlockDeviceNode {
             buf[..avail].copy_from_slice(&bounce[within..within + avail]);
             return Ok(avail);
         }
-        // A partial write must preserve the bytes outside the requested
-        // range; read-modify-write is the honest answer on a block device.
+        // A partial write must preserve the bytes outside the requested range
         self.dev.read_blocks(start as u64, &mut bounce)
             .map_err(|_| FsError::IoError)?;
         bounce[within..within + buf.len()].copy_from_slice(buf);
@@ -625,8 +614,7 @@ impl CharDevice for ConsoleDevice {
     }
 
     fn write(&self, buf: &[u8]) -> usize {
-        // `console::write` paints the framebuffer while it is ours and always
-        // mirrors to the serial line, so this is the whole console.
+        // `console::write` paints the framebuffer while it is ours and always mirrors
         crate::console::write(buf);
         buf.len()
     }
@@ -682,8 +670,7 @@ pub struct StandardStream {
 impl CharDevice for StandardStream {
     fn read(&self, buf: &mut [u8]) -> usize {
         match self.policy {
-            // zero bytes, and that is not an error: a shell reading /dev/null
-            // expects exactly that.
+            // zero bytes, and that is not an error: a shell reading /dev/null expects exactly that.
             StreamPolicy::Null => 0,
             StreamPolicy::Const(byte) => {
                 buf.fill(byte);
@@ -757,8 +744,7 @@ fn pool_seed() -> u64 {
     }
     let mut p = *POOL.lock();
     p ^= pool_entropy_hint().wrapping_mul(0x2545_F491_4F6C_DD1D);
-    // one step of the generator before anything is handed out, so the first
-    // byte is not a function of the seed alone.
+    // one step of the generator before anything is handed out
     p = p.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
     *POOL.lock() = p;
     p
@@ -843,8 +829,7 @@ fn subdir(dir: &str) -> alloc::sync::Arc<DevSubdir> {
         return existing.clone();
     }
     let fresh = alloc::sync::Arc::new(DevSubdir::new(dir));
-    // publish the path entry as well, so /dev/<dir> resolves for a program
-    // that lists the directory rather than one that knows the name.
+    // publish the path entry as well
     if let Some(root) = DEV_DIR.lock().as_ref() {
         root.devices
             .lock()
@@ -894,8 +879,7 @@ fn copy_out<T: Copy>(data: &mut [u8], value: &T) -> Result<(), FsError> {
     if data.len() < n {
         return Err(FsError::Invalid);
     }
-    // safety: the length is checked, and t is copy with no padding quirks
-    // beyond its own size.
+    // safety: the length is checked, and t is copy with no padding quirks beyond its own size.
     unsafe { core::ptr::copy_nonoverlapping(value as *const T as *const u8, data.as_mut_ptr(), n) };
     Ok(())
 }
@@ -911,16 +895,13 @@ pub fn register(name: &str, dev: Arc<dyn CharDevice>) -> Result<(), FsError> {
     crate::log::kdebug!("devfs: registered /dev/{} ({})", name, dev.name());
     let node: VnodeRef = Arc::new(CharDeviceNode { dev, rdev: 0 });
     devs.insert(String::from(name), node.clone());
-    // record only after the insert succeeded, so the reverse index never
-    // names a path resolve() would refuse.
+    // record only after the insert succeeded
     drop(devs);
     record(alloc::format!("/dev/{}", name), node);
     Ok(())
 }
 
 /// register a character device and report a real linux `dev_t` in `st_rdev`.
-/// `major`/`minor` are what a program sees from `fstat`, `ttyname`, and
-/// the `major()`/`minor()` macros.
 pub fn register_numbered(
     name: &str,
     dev: Arc<dyn CharDevice>,
@@ -1014,8 +995,6 @@ fn is_partition_of(disk: &str, name: &str) -> bool {
 }
 
 /// Read a DOS partition table and return (start_lba, sector_count) rows.
-/// A GPT disk announces itself with a protective 0xEE entry; it is left to a
-/// future GPT reader rather than being misparsed as a tiny DOS table.
 fn read_dos_partitions(dev: &Arc<dyn BlockDevice>) -> Vec<(u64, u64)> {
     let bs = dev.block_size() as usize;
     if bs < 512 || bs > 65536 {
@@ -1055,8 +1034,7 @@ fn partition_devices(
 ) -> Vec<(String, Arc<dyn BlockDevice>)> {
     let mut out = Vec::new();
     for (index, (start, count)) in read_dos_partitions(dev).into_iter().enumerate() {
-        // skip entries that run off the end of the disk rather than exposing
-        // a block device whose tail reads fail.
+        // skip entries that run off the end of the disk rather than exposing a block device whose
         if start.checked_add(count).map_or(true, |end| end > dev.num_blocks()) {
             continue;
         }
@@ -1073,7 +1051,7 @@ fn partition_devices(
     out
 }
 
-/// Register every DOS partition found on the whole-disk devices.
+/// Register every DOS partition found on the-disk devices.
 pub fn scan_partitions() {
     for (name, dev) in block_devices() {
         if dev.is_partition() {
@@ -1087,9 +1065,7 @@ pub fn scan_partitions() {
     }
 }
 
-/// Re-read one disk's partition table (BLKRRPART), replacing any partitions
-/// previously registered for it.  `sfdisk` emits this ioctl after writing a
-/// table, and `mkfs` then needs the new nodes immediately.
+/// Re-read one disk's partition table (BLKRRPART)
 pub fn rescan_partitions(disk: &str) -> Result<(), FsError> {
     let dev = {
         let guard = DEV_DIR.lock();

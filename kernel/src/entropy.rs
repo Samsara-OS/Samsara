@@ -19,8 +19,7 @@ static POOL: AtomicU64 = AtomicU64::new(0);
 static POOL_SEED: AtomicU64 = AtomicU64::new(0);
 
 fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
-    // safety: cpuid is side-effect free apart from its outputs, and the
-    // intrinsic handles the rbx save/restore.
+    // safety: cpuid is side-effect free apart from its outputs
     let r = unsafe { core::arch::x86_64::__cpuid_count(leaf, subleaf) };
     (r.eax, r.ebx, r.ecx, r.edx)
 }
@@ -46,8 +45,7 @@ fn source() -> Source {
         }
     }
     if found == Source::None && max_leaf >= 1 {
-        // rdrand: leaf 1, ecx bit 30. no health test of its own, so only
-        // used when rdseed is absent.
+        // rdrand: leaf 1, ecx bit 30. no health test of its own
         let (_, _, ecx, _) = cpuid(1, 0);
         if ecx & (1 << 30) != 0 {
             found = Source::RdRand;
@@ -76,8 +74,7 @@ fn draw() -> Option<u64> {
         Source::RdSeed => {
             let (lo, hi): (u64, u64);
             let ok: u32;
-            // safety: rdseed writes its two destinations and sets carry on
-            // success.
+            // safety: rdseed writes its two destinations and sets carry on success.
             unsafe {
                 core::arch::asm!(
                     "rdseed {lo}",
@@ -219,8 +216,7 @@ pub fn fill(out: &mut [u8]) -> bool {
         }
     }
     for chunk in out.chunks_mut(8) {
-        // an entropy instruction is allowed to report failure; bounded
-        // retries are the whole contract.
+        // an entropy instruction is allowed to report failure; bounded retries are the contract.
         let mut got = None;
         for _ in 0..64 {
             if let Some(v) = draw() {
@@ -231,8 +227,7 @@ pub fn fill(out: &mut [u8]) -> bool {
         let Some(v) = got else {
             return false;
         };
-        // mix through the pool so a caller never sees a raw counter value
-        // and two requests in a row are not independent.
+        // mix through the pool so a caller never sees a raw counter value and two requests
         let mixed = siphash13(POOL_SEED.load(Ordering::Relaxed), v);
         POOL.store(mixed, Ordering::Relaxed);
         let bytes = mixed.to_le_bytes();

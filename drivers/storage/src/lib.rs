@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! storage driver for samsara — ahci/sata controller driver.
+//! storage driver for samsara - ahci/sata controller driver.
 
 #![no_std]
 #![allow(missing_docs)]
@@ -31,13 +31,6 @@ use ahci::{AhciController, AhciPort};
 use port::SataPort;
 
 /// every probed controller, kept alive for the machine's lifetime.
-///
-/// This used to be a single `Option<Arc<..>>` slot that each controller
-/// replaced.  A q35 machine exposes a second, empty AHCI function, and
-/// overwriting the slot dropped the first controller -- freeing the DMA
-/// command lists of the disk that had just been registered under it.  The
-/// next partition scan then issued a command through freed memory and never
-/// saw completion.
 static AHCI_CONTROLLERS: Mutex<Vec<Arc<AhciController>>> = Mutex::new(Vec::new());
 
 pub fn init() {
@@ -55,9 +48,7 @@ pub fn init() {
             pci_dev.class_code, pci_dev.subclass, pci_dev.prog_if,
             pci_dev.bar.get(5)
         );
-        // prog_if 0x01 is ahci 1.0, 0x02 "ahci 1.1 and above" (qemu's ich9
-        // reports 0x02). anything else is logged and skipped rather than
-        // failing silently later at mount.
+        // prog_if 0x01 is ahci 1.0, 0x02 "ahci 1.1 and above" (qemu's ich9 reports 0x02).
         if pci_dev.prog_if == 0x01 || pci_dev.prog_if == 0x02 { // AHCI
             match AhciController::new(pci_dev) {
                 Ok(controller) => {
@@ -93,8 +84,7 @@ fn register_ports(controller: &Arc<AhciController>, disk_index: &mut usize) -> D
                 match SataDisk::new(sata) {
                     Ok(disk) => {
                         let cap_mb = disk.capacity_mb();
-                        // one namespace across every controller, so a disk on
-                        // a second controller cannot shadow sd0.
+                        // one namespace across every controller
                         let name = alloc::format!("sd{}", *disk_index);
                         register_block_device(&name, Arc::new(disk))?;
                         driver_common::kinfo!("ahci: registered {} ({} MB)", name, cap_mb);
@@ -129,8 +119,7 @@ impl SataDisk {
         
         let identify = port_guard.identify()?;
         
-        // model/serial sit in a repr(packed) struct; copy them out before
-        // taking references.
+        // model/serial sit in a repr(packed) struct; copy them out before taking references.
         let model_raw = identify.model;
         let serial_raw = identify.serial;
         let capacity = identify.max_48bit_lba;

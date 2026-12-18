@@ -1,18 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
-//
 // shm-probe -- exercise the memfd + MAP_SHARED path Wayland's wl_shm needs.
-//
-// Weston's os_create_anonymous_file() does exactly this sequence:
-//
-//   memfd_create(name, MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL)
-//   fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK)
-//   posix_fallocate(fd, 0, size)
-//   mmap(NULL, size, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0)
-//
-// and clients pass the fd over SCM_RIGHTS.  This probe checks each step, that
-// two mappings of the same file alias each other, and that a forked child
-// sees the parent's writes.
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -226,8 +214,7 @@ int main(void) {
 
     ok("file size covers the range", (size_t)lseek(fd, 0, SEEK_END) >= size);
 
-    // A second, larger file exercises grow-after-create without a sitting
-    // mapping, then shrink.
+    // A second, larger file exercises grow-after-create without a sitting mapping
     int grow = memfd_create("samsara-grow", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     ok("memfd_create for resize", grow >= 0);
     if (grow >= 0) {

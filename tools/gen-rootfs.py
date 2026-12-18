@@ -19,9 +19,7 @@ MANIFEST = TARGET / "rootfs-manifest.txt"
 # The live installer medium does not run the bare-metal NBD helpers.
 PROGRAMS = ()
 
-# Directories every boot must have, even when no package happened to ship
-# them. The bootfs unpacker creates a directory only after its parent exists,
-# and the tar is ordered parent-first.
+# Directories every boot must have, even when no package happened to ship them.
 BASE_DIRS = (
     "bin",
     "dev",
@@ -170,8 +168,7 @@ def main():
         0o644,
         "",
     )
-    # Modern mtab is a view of the kernel's mount table. The procfs `mounts`
-    # generator serves it.
+    # Modern mtab is a view of the kernel's mount table.
     if "etc/mtab" not in entries:
         add_entry(entries, Path("etc/mtab"), "symlink", None, 0o777,
                   "/proc/self/mounts")

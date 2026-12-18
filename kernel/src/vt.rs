@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! Linux virtual terminals, `/dev/tty0` ... `/dev/tty63`.
-//!
-//! The kernel VT layer is what a console application opens and drives with
-//! `VT_*` and `KD*` ioctls.  It owns the active VT number and the keyboard
-//! mode; the text itself is rendered by the framebuffer console, and input
-//! reaches the VT through evdev, exactly as on Linux.  These are real device
-//! nodes with a terminal personality, not a userspace TTY emulation.
+//! Linux virtual terminals, `/dev/tty0` ...
 
 use crate::sync::Spinlock;
 use alloc::sync::Arc;
@@ -137,8 +131,7 @@ impl CharDevice for VtDevice {
     }
 
     fn write(&self, buf: &[u8]) -> usize {
-        // A bell is the one byte a VT itself owns; everything else is
-        // rendered through the framebuffer console.
+        // A bell is the one byte a VT itself owns
         for &b in buf {
             if b == 0x07 {
                 crate::console::write(b"\\x07");
@@ -154,14 +147,12 @@ impl CharDevice for VtDevice {
     fn ioctl(&self, cmd: u32, data: &mut [u8]) -> Result<(), FsError> {
         use crate::drivers::pty::Termios;
         match cmd {
-            // terminal personality: VT is a real terminal with the same
-            // termios and geometry queries as /dev/console.
+            // terminal personality
             0x5401 => copy_out(data, &Termios::default()), // TCGETS
             0x5402 => Ok(()),                              // TCSETS
             0x5403 => Ok(()),                              // TCSETSW
             0x5404 => Ok(()),                              // TCSETSF
-            // TCFLSH/TCXONC/TCSBRK take no argument of ours, and the
-            // queued bytes are always empty.
+            // TCFLSH/TCXONC/TCSBRK take no argument of ours, and the queued bytes are always empty.
             0x540B => Ok(()), // TCFLSH
             0x540C => Ok(()), // TCXONC
             0x540D => Ok(()), // TCSBRK
@@ -184,8 +175,7 @@ impl CharDevice for VtDevice {
 
             // VT control
             VT_OPENQRY => {
-                // Find an unused VT.  The boot console is VT 1 and no other
-                // VT is allocated, so the allocator hands out 1.
+                // Find an unused VT. The boot console is VT 1 and no other VT is allocated
                 write_u32(data, 0, 1)
             }
             VT_GETMODE => copy_out(data, &STATE.lock().mode),
@@ -200,9 +190,7 @@ impl CharDevice for VtDevice {
                     acqsig: i16::from_le_bytes([data[4], data[5]]),
                     frsig: i16::from_le_bytes([data[6], data[7]]),
                 };
-                // VT_AUTO says "do not take over switching"; VT_PROCESS
-                // asks to acknowledge every switch.  Both are accepted:
-                // the kernel owns the switch and acknowledges it here.
+                // VT_AUTO says "do not take over switching"; VT_PROCESS asks to acknowledge every switch.
                 if mode.mode > VT_PROCESS {
                     return Err(FsError::Invalid);
                 }
@@ -221,8 +209,7 @@ impl CharDevice for VtDevice {
             }
             VT_SENDSIG => Ok(()),
             VT_RELDISP => {
-                // A switch acknowledgment.  The active VT is always current,
-                // so every state (release, acquire, auto) is accepted.
+                // A switch acknowledgment. The active VT is always current, so every state
                 let state = read_u32(data, 0).ok_or(FsError::Invalid)?;
                 if state > VT_ACKACQ {
                     return Err(FsError::Invalid);
@@ -242,9 +229,7 @@ impl CharDevice for VtDevice {
                 if !(1..=MAX_VT).contains(&n) {
                     return Err(FsError::Invalid);
                 }
-                // Activation is synchronous here, so the target is already
-                // active when this returns.  Linux blocks; there is nothing
-                // to wait for because the switch has already happened.
+                // Activation is synchronous here, so the target is already active when this returns.
                 Ok(())
             }
             VT_DISALLOCATE => Ok(()),
@@ -280,9 +265,7 @@ impl CharDevice for VtDevice {
                 Ok(())
             }
 
-            // font and screen-map ioctls.  The framebuffer console is the
-            // one text renderer; there is no software VT font table, so
-            // these report that the console's built-in font is in use.
+            // font and screen-map ioctls. The framebuffer console is the one text renderer
             GIO_FONT | PIO_FONT | GIO_SCRNMAP | PIO_SCRNMAP => Err(FsError::NotSupported),
 
             _ => Err(FsError::NotSupported),
@@ -326,8 +309,7 @@ pub fn register() {
             n,
         );
     }
-    // `/dev/tty` is the controlling terminal.  With no process session set
-    // up yet, it names the active VT, which is what a login shell expects.
+    // `/dev/tty` is the controlling terminal.
     let controlling = VtDevice { index: ACTIVE_VT };
     let _ = crate::vfs::devfs::register(
         "tty",

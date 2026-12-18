@@ -437,7 +437,7 @@ impl VirtioDevice {
         let phys = unsafe { driver_common::alloc_dma_pages(pages) }
             .ok_or(DriverError::OutOfMemory)?;
 
-        // zero the whole region before handing it to the device.
+        // zero the region before handing it to the device.
         let virt = unsafe { driver_common::phys_to_virt(phys) } as *mut u8;
         unsafe { core::ptr::write_bytes(virt, 0, pages * 4096) };
 

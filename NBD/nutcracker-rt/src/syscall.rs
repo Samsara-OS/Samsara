@@ -77,15 +77,13 @@ pub const IOCTL: u64 = 59;
 pub const FB_INFO: u64 = 60;
 /// Hand the framebuffer to this process: stop the kernel text console drawing.
 pub const CONSOLE_DETACH: u64 = 61;
-/// `(oldfd, newfd) -> newfd`. Duplicate a descriptor onto a specific slot,
-/// sharing its file offset. `oldfd == newfd` succeeds and changes nothing.
+/// `(oldfd, newfd) -> newfd`. Duplicate a descriptor onto a specific slot, sharing its file offset.
 pub const DUP2: u64 = 89;
 /// Hand the console back to the kernel (`CONSOLE_ATTACH`).
 pub const CONSOLE_ATTACH: u64 = 62;
 /// Copy this process's argument vector: an `argc` word (u64 LE) followed by
 pub const GET_ARGS: u64 = 63;
-/// Fetch the calling process's environment, encoded exactly like `GET_ARGS`: a
-/// count word followed by NUL-terminated `NAME=value` strings.
+/// Fetch the calling process's environment, encoded exactly like `GET_ARGS`
 pub const GET_ENV: u64 = 71;
 /// Put `pid` into process group `pgid`.
 pub const SETPGID: u64 = 72;
@@ -99,8 +97,7 @@ pub const SETSID: u64 = 75;
 pub const GETSID: u64 = 76;
 /// Change this process's working directory: `(path, path_len) -> 0`.
 pub const CHDIR: u64 = 64;
-/// Copy this process's working directory: `(buf, cap) -> bytes`; null buf /
-/// zero cap returns the required size (excluding the trailing NUL).
+/// Copy this process's working directory: `(buf, cap) -> bytes`
 pub const GETCWD: u64 = 65;
 /// List a directory's children: `(path, path_len, buf, cap) -> bytes`.
 pub const READDIR: u64 = 66;
@@ -114,24 +111,19 @@ pub const READLINK: u64 = 92;
 pub const DUP: u64 = 88;
 /// `(path, path_len, argv)`.
 pub const EXECVE: u64 = 94;
-/// Create a shared-memory region of `frames` pages mapped into the caller:
-/// `(frames) -> shared handle`.
+/// Create a shared-memory region of `frames` pages mapped into the caller: `(frames) -> shared handle`.
 pub const SHM_CREATE: u64 = 68;
 /// Map an existing shared-memory region by handle: `(handle) -> virtual base`.
 pub const SHM_MAP: u64 = 69;
-/// Drop the caller's mapping of a shared-memory region; frames are freed when
-/// the last mapping goes away: `(handle) -> 0`.
+/// Drop the caller's mapping of a shared-memory region
 pub const SHM_DESTROY: u64 = 70;
-/// SysV `shmget(key, size, flags)`; the kernel's SysV layer over the region
-/// store (`sysv_shmget`). The number is part of the userspace/kernel ABI.
+/// SysV `shmget(key, size, flags)`; the kernel's SysV layer over the region store (`sysv_shmget`).
 pub const SHMGET: u64 = 203;
-/// SysV `shmat(shmid, addr, shmflg)`; a zero `addr` is the only attach the
-/// kernel takes, and the return is the virtual base.
+/// SysV `shmat(shmid, addr, shmflg)`; a zero `addr` is the only attach the kernel takes
 pub const SHMAT: u64 = 204;
 /// SysV `shmdt(shmaddr)`.
 pub const SHMDT: u64 = 205;
-/// SysV `shmctl(shmid, IPC_RMID, buf)`; other commands are unimplemented in
-/// the kernel and return ENOSYS.
+/// SysV `shmctl(shmid, IPC_RMID, buf)`
 pub const SHMCTL_R: u64 = 206;
 
 /// `MAP_PHYS` mapping flags (mirror the kernel's `vmm` bits).
@@ -146,8 +138,7 @@ pub mod map_flags {
     pub const NO_EXECUTE: u64 = 1 << 63;
 }
 
-/// `poll` event bits reported in `PollFd::revents` (and requested in
-/// `PollFd::events`); must match `driver_common` in the kernel.
+/// `poll` event bits reported in `PollFd::revents` (and requested in `PollFd::events`)
 pub mod poll_events {
     /// Data can be read without blocking (EOF also sets `POLLIN`).
     pub const POLLIN: u16 = 0x001;
@@ -175,8 +166,7 @@ pub struct PollFd {
 
 /// Poll `fds` for readiness.
 pub fn poll(fds: &mut [PollFd], timeout_ms: i64) -> Result<usize, i64> {
-    // SAFETY: the kernel validates the range and writes at most `revents`
-    // within each entry of our own mapped slice.
+    // SAFETY: the kernel validates the range and writes at most `revents` within each entry
     let r = unsafe {
         raw(
             POLL,
@@ -202,12 +192,10 @@ pub const O_RDWR: u64 = 2;
 pub const O_CREAT: u64 = 0o100;
 pub const O_EXCL: u64 = 0o200;
 pub const O_TRUNC: u64 = 0o1000;
-/// Do not block: a read with no data available returns `EAGAIN` instead of
-/// waiting for it.
+/// Do not block: a read with no data available returns `EAGAIN` instead of waiting for it.
 pub const O_NONBLOCK: u64 = 0o4000;
 
-/// Signals known to the kernel. `sigaction` accepts 1..=31 but rejects the
-/// uncatchable pair `SIGKILL`/`SIGSTOP`.
+/// Signals known to the kernel. `sigaction` accepts 1..=31 but rejects the uncatchable pair
 pub mod signum {
     pub const SIGHUP: u32 = 1;
     pub const SIGINT: u32 = 2;
@@ -303,8 +291,7 @@ pub struct StackBuf {
     pub ss_flags: u32,
 }
 
-/// Saved machine context at delivery, a verbatim mirror of the kernel's
-/// 20-word syscall trap frame (words 0..20, offsets 0, 8, ... 152).
+/// Saved machine context at delivery
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SigContext {
@@ -340,8 +327,7 @@ pub extern "C" fn sigreturn_trampoline() -> ! {
     unreachable!()
 }
 
-/// Sleep at least `ms` milliseconds. Returns the remaining time, or an errno
-/// (`-EINTR`) if interrupted by a signal.
+/// Sleep at least `ms` milliseconds. Returns the remaining time
 pub fn nanosleep(ms: u64) -> Result<(), i64> {
     let r = unsafe { raw(NANOSLEEP, ms, 0, 0, 0, 0, 0) };
     if r < 0 {
@@ -351,8 +337,7 @@ pub fn nanosleep(ms: u64) -> Result<(), i64> {
     }
 }
 
-/// Install (or query) the action for `sig`; pass [`SIG_DFL`]/[`SIG_IGN`]
-/// through `act.sa_handler` to reset it.
+/// Install (or query) the action for `sig`
 pub fn sigaction(sig: u32, act: Option<&SigAction>, oldact: Option<&mut SigAction>) -> Result<(), i64> {
     let r = unsafe {
         raw(
@@ -401,7 +386,6 @@ pub fn blocked_signals() -> u64 {
 }
 
 /// Atomically set the mask to `mask`, then suspend until a signal arrives.
-/// Returns `Err(-EINTR)` once the kernel resumes the process.
 pub fn sigsuspend(mask: u64) -> Result<(), i64> {
     let r = unsafe { raw(SIGSUSPEND, mask, 0, 0, 0, 0, 0) };
     Err(r)
@@ -444,14 +428,12 @@ pub const EP_VFSD: u64 = 1;
 pub const EP_CONSOLED: u64 = 2;
 pub const EP_INPUTD: u64 = 3;
 pub const EP_DEMO: u64 = 4;
-/// Endpoint 5 was the window-manager compositor (`wmsrv`). The id stays
-/// reserved so the well-known block is never renumbered.
+/// Endpoint 5 was the window-manager compositor (`wmsrv`).
 pub const EP_RESERVED_WMSRV: u64 = 5;
 /// First endpoint id handed to dynamically spawned processes.
 pub const EP_DYNAMIC_BASE: u64 = 6;
 
-/// Terminal ioctl request numbers (the syscall number itself lives in the
-/// top-of-file `nr` block).
+/// Terminal ioctl request numbers (the syscall number itself lives in the top-of-file `nr` block).
 pub const TCGETS: u32 = 0x5401;
 /// `ioctl(TCSETS)`: apply terminal attributes immediately.
 pub const TCSETS: u32 = 0x5402;
@@ -497,7 +479,7 @@ pub const TCIFLUSH: u32 = 0;
 pub const TCOFLUSH: u32 = 1;
 pub const TCIOFLUSH: u32 = 2;
 
-// --- process groups and sessions ------------------------------------------
+// process groups and sessions
 
 /// Put `pid` into process group `pgid`; `pid == 0` means the caller.
 pub fn setpgid(pid: u32, pgid: u32) -> Result<(), i64> {
@@ -539,8 +521,7 @@ pub fn getsid(pid: u32) -> i64 {
     unsafe { raw(GETSID, pid as u64, 0, 0, 0, 0, 0) }
 }
 
-// --- termios `tcflag_t` bits (Linux values) --------------------------------
-// `c_lflag`
+// termios `tcflag_t` bits (Linux values) `c_lflag`
 pub const ISIG: u32 = 0x0000_0001;
 pub const ICANON: u32 = 0x0000_0002;
 pub const ECHO: u32 = 0x0000_0008;
@@ -650,14 +631,13 @@ pub fn get_epid() -> u64 {
     unsafe { raw(GET_EPID, 0, 0, 0, 0, 0, 0) as u64 }
 }
 
-/// This process's scheduler task id — the pid accepted by `kill`, `waitpid`
+/// This process's scheduler task id - the pid accepted by `kill`, `waitpid`
 pub fn get_pid() -> u64 {
     // SAFETY: no arguments.
     unsafe { raw(GET_PID, 0, 0, 0, 0, 0, 0) as u64 }
 }
 
-/// Map `frames` anonymous pages into this address space; returns the virtual
-/// address or a negative errno.
+/// Map `frames` anonymous pages into this address space
 pub fn map_anon(frames: u64) -> Result<usize, i64> {
     // SAFETY: pure capability grant.
     let r = unsafe { raw(MAP_ANON, frames, 0, 0, 0, 0, 0) };
@@ -711,8 +691,7 @@ pub fn fb_info(info: &mut FbInfo) -> Result<(), i64> {
     }
 }
 
-/// Ask the kernel to stop drawing its text console so this process can own the
-/// framebuffer. Kernel logs continue on the debug UART.
+/// Ask the kernel to stop drawing its text console so this process can own the framebuffer.
 pub fn console_detach() -> Result<(), i64> {
     // SAFETY: pure capability toggle.
     let r = unsafe { raw(CONSOLE_DETACH, 0, 0, 0, 0, 0, 0) };
@@ -746,8 +725,7 @@ pub fn dup(oldfd: usize) -> Result<usize, i64> {
 }
 
 pub fn dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
-    // SAFETY: a pure descriptor-table operation; both arguments are plain
-    // integers and the kernel resolves them.
+    // SAFETY: a pure descriptor-table operation
     let r = unsafe { raw(DUP2, oldfd, newfd, 0, 0, 0, 0) };
     if r < 0 {
         Err(r)
@@ -756,8 +734,7 @@ pub fn dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
     }
 }
 
-/// Map `frames` device-memory pages starting at physical `phys` into this
-/// process (MMIO). Returns the mapped virtual base.
+/// Map `frames` device-memory pages starting at physical `phys` into this process (MMIO).
 pub fn map_phys(phys: u64, frames: u64, flags: u64) -> Result<usize, i64> {
     // SAFETY: the kernel authorizes the range against registered device memory.
     let r = unsafe { raw(MAP_PHYS, phys, frames, flags, 0, 0, 0) };
@@ -780,7 +757,6 @@ pub fn shm_create(frames: u64) -> Result<u64, i64> {
 }
 
 /// Map an existing shared-memory region by handle into this address space.
-/// Returns the virtual base.
 pub fn shm_map(handle: u64) -> Result<usize, i64> {
     // SAFETY: kernel validates the handle.
     let r = unsafe { raw(SHM_MAP, handle, 0, 0, 0, 0, 0) };
@@ -791,8 +767,7 @@ pub fn shm_map(handle: u64) -> Result<usize, i64> {
     }
 }
 
-/// Drop this process's mapping of `handle`. The backing frames are freed when
-/// the last mapping (across all peers) is released.
+/// Drop this process's mapping of `handle`.
 pub fn shm_destroy(handle: u64) -> Result<(), i64> {
     // SAFETY: kernel validates the handle.
     let r = unsafe { raw(SHM_DESTROY, handle, 0, 0, 0, 0, 0) };
@@ -803,8 +778,7 @@ pub fn shm_destroy(handle: u64) -> Result<(), i64> {
     }
 }
 
-/// SysV `shmget(key, size, flags)`, over the same region store as
-/// [`shm_create`]. Its number mirrors the kernel's SysV shared-memory ABI.
+/// SysV `shmget(key, size, flags)`, over the same region store as [`shm_create`].
 pub fn sysv_shmget(key: i64, size: u64, flags: u64) -> Result<i64, i64> {
     let r = unsafe { raw(SHMGET, key as u64, size, flags, 0, 0, 0) };
     if r < 0 {
@@ -814,8 +788,7 @@ pub fn sysv_shmget(key: i64, size: u64, flags: u64) -> Result<i64, i64> {
     }
 }
 
-/// SysV `shmat(shmid, addr, shmflg)` with a zero `addr`; returns the virtual
-/// base the kernel chose.
+/// SysV `shmat(shmid, addr, shmflg)` with a zero `addr`; returns the virtual base the kernel chose.
 pub fn sysv_shmat(shmid: i64) -> Result<usize, i64> {
     let r = unsafe { raw(SHMAT, shmid as u64, 0, 0, 0, 0, 0) };
     if r < 0 {
@@ -873,8 +846,7 @@ pub fn proc_exit_code(code: u32) -> ! {
     }
 }
 
-/// Duplicate this process. Returns the child's pid in the parent and `0` in
-/// the child, or a negative errno.
+/// Duplicate this process. Returns the child's pid in the parent and `0` in the child
 pub fn fork() -> i64 {
     // SAFETY: no arguments.
     unsafe { raw(FORK, 0, 0, 0, 0, 0, 0) }
@@ -885,8 +857,7 @@ fn nul_terminated<'a>(argv: Option<&[&str]>) -> (Vec<u8>, Vec<*const u8>) {
     let mut backing: Vec<u8> = Vec::new();
     let mut ptrs: Vec<*const u8> = Vec::new();
     if let Some(a) = argv {
-        // Reserve the full size up front so the recorded pointers stay valid
-        // while the buffer is filled (no reallocation can move `backing`).
+        // Reserve the full size up front so the recorded pointers stay valid while the buffer
         backing.reserve(a.iter().map(|s| s.len() + 1).sum());
         for s in a {
             let base = backing.len();
@@ -913,8 +884,7 @@ pub fn execve(path: &str, argv: &[&str]) -> Result<(), i64> {
     }
 }
 
-/// Fetch this process's argument vector. Each entry is a byte slice of one
-/// argument (see [`exec`]/[`proc_spawn`] for how they were supplied).
+/// Fetch this process's argument vector.
 pub fn args() -> Vec<Vec<u8>> {
     fetch_strvec(GET_ARGS)
 }
@@ -925,8 +895,7 @@ pub fn env() -> Vec<String> {
         .into_iter()
         .map(|b| {
             let mut v = b;
-            // Bytes came from the kernel as a NUL-terminated string with the
-            // terminator already stripped; `String` needs valid UTF-8.
+            // Bytes came from the kernel as a NUL-terminated string with the terminator already
             while v.last() == Some(&0) {
                 v.pop();
             }
@@ -935,8 +904,7 @@ pub fn env() -> Vec<String> {
         .collect()
 }
 
-/// Shared body of [`args`] and [`env`]: the kernel hands back a count word
-/// followed by NUL-terminated strings in one buffer.
+/// Shared body of [`args`] and [`env`]
 fn fetch_strvec(nr: u64) -> Vec<Vec<u8>> {
     let need = unsafe { raw(nr, 0, 0, 0, 0, 0, 0) };
     if need < 0 {
@@ -1010,8 +978,7 @@ pub fn readlink_str(path: &str) -> Result<String, i64> {
         .map_err(|_| -22i64)
 }
 
-/// Change this process's working directory to `path` (absolute or relative to
-/// the current working directory).
+/// Change this process's working directory to `path`
 pub fn chdir(path: &str) -> Result<(), i64> {
     let r = unsafe { raw(CHDIR, path.as_ptr() as u64, path.len() as u64, 0, 0, 0, 0) };
     if r < 0 {
@@ -1068,8 +1035,7 @@ pub fn mkdir(path: &str, mode: u32) -> Result<(), i64> {
 
 /// Block until child `pid` terminates; stores the exit status in `status`.
 pub fn waitpid(pid: u64, status: &mut i32) -> Result<i32, i64> {
-    // SAFETY: `status` is our own mapped memory; the kernel writes at most 4
-    // bytes there after the child exits.
+    // SAFETY: `status` is our own mapped memory
     let r = unsafe { raw(WAITPID, pid, status as *mut i32 as u64, 0, 0, 0, 0) };
     if r < 0 {
         Err(r)
@@ -1078,12 +1044,10 @@ pub fn waitpid(pid: u64, status: &mut i32) -> Result<i32, i64> {
     }
 }
 
-/// Create a pipe; returns the read and write file descriptor. Both ends are
-/// inherited across `fork`, so parent and child share the same byte stream.
+/// Create a pipe; returns the read and write file descriptor.
 pub fn pipe() -> Result<(usize, usize), i64> {
     let mut pair = [0u8; 8];
-    // SAFETY: `pair` is our own mapped stack memory; the kernel writes two
-    // little-endian fds there.
+    // SAFETY: `pair` is our own mapped stack memory
     let r = unsafe { raw(PIPE, pair.as_mut_ptr() as u64, 0, 0, 0, 0, 0) };
     if r < 0 {
         Err(r)
@@ -1094,8 +1058,7 @@ pub fn pipe() -> Result<(usize, usize), i64> {
     }
 }
 
-/// Read up to `buf.len()` bytes from `fd`; returns the number read. A pipe
-/// read returns `0` once every write end is closed (EOF).
+/// Read up to `buf.len()` bytes from `fd`; returns the number read.
 pub fn read(fd: usize, buf: &mut [u8]) -> Result<usize, i64> {
     // SAFETY: `buf` is our own mapped memory; the kernel validates the range.
     if buf.is_empty() {
@@ -1109,8 +1072,7 @@ pub fn read(fd: usize, buf: &mut [u8]) -> Result<usize, i64> {
     }
 }
 
-/// Write `buf` to `fd`; returns the number written (may be fewer than
-/// `buf.len()` for very large buffers).
+/// Write `buf` to `fd`
 pub fn write(fd: usize, buf: &[u8]) -> Result<usize, i64> {
     // SAFETY: `buf` is our own mapped memory; the kernel validates the range.
     if buf.is_empty() {
@@ -1150,8 +1112,7 @@ pub struct Stat {
     pub size: u64,
 }
 
-/// Open (or create) `path`. `flags` = access mode | `O_*`; `mode` is used
-/// with `O_CREAT` (the process umask is applied by the kernel).
+/// Open (or create) `path`. `flags` = access mode | `O_*`
 pub fn open(path: &str, flags: u64, mode: u32) -> Result<usize, i64> {
     let r = unsafe {
         raw(
@@ -1386,8 +1347,7 @@ pub fn setresgid(rgid: u32, egid: u32, sgid: u32) -> Result<(), i64> {
     }
 }
 
-/// Set the filesystem user id; returns the previous fsuid (Linux semantics:
-/// never fails, an unprivileged call that is denied simply changes nothing).
+/// Set the filesystem user id; returns the previous fsuid
 pub fn setfsuid(fsuid: u32) -> u32 {
     unsafe { raw(SETFSUID, fsuid as u64, 0, 0, 0, 0, 0) as u32 }
 }

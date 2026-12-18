@@ -27,9 +27,7 @@ static ONLINE: AtomicBool = AtomicBool::new(false);
 
 static MAX_GSI: AtomicUsize = AtomicUsize::new(15);
 
-/// The IO-APIC has one indirect index/data window.  Concurrent register
-/// accesses from two cpus can otherwise select one register and write
-/// another, so every access is serialised.
+/// The IO-APIC has one indirect index/data window.
 static IOAPIC_LOCK: crate::sync::Spinlock<()> = crate::sync::Spinlock::new(());
 
 pub fn online() -> bool {
@@ -94,7 +92,7 @@ fn dest_id() -> u32 {
     (super::apic::local_id() as u32) << 24
 }
 
-/// probe, map and mask the whole IO-APIC; skipped entirely without a local
+/// probe, map and mask the IO-APIC; skipped entirely without a local
 pub fn init(lapic_ok: bool) {
     if !lapic_ok || ONLINE.load(Ordering::Relaxed) {
         return;
@@ -113,8 +111,7 @@ pub fn init(lapic_ok: bool) {
     let id = (reg(REG_IOAPICID) >> 24) & 0x0F;
     let dest = dest_id();
     for gsi in 0..=max_gsi as u32 {
-        // fixed delivery, edge-triggered, active-high, physical destination
-        // mode aimed at the BSP LAPIC; everything starts masked
+        // fixed delivery, edge-triggered, active-high
         set_redir_high(gsi, dest);
         set_redir_low(gsi, VECTOR_BASE + gsi | REDIR_MASKED);
     }

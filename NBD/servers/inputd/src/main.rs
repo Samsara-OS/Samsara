@@ -23,7 +23,7 @@ struct Layout {
     map: &'static [(u8, u8)],
 }
 
-/// US QWERTY — the default.
+/// US QWERTY - the default.
 const US_MAP: &[(u8, u8)] = &[
     (b'1', b'!'), // 0x02
     (b'2', b'@'),
@@ -299,8 +299,7 @@ static mut KBD: Kbd = Kbd::new();
 /// Configuration file containing the active layout name.
 const KEYMAP_CONF: &str = "/etc/keymap.conf";
 
-/// A `Notify` arrived with `args[0] == RELOAD_LAYOUT` after the file was
-/// rewritten; we re-read it so the file stays the single source of truth.
+/// A `Notify` arrived with `args[0] == RELOAD_LAYOUT` after the file was rewritten
 const RELOAD_LAYOUT: u64 = 1;
 
 /// Read a small text file into `buf`; returns the number of bytes read.
@@ -312,7 +311,6 @@ fn read_file(path: &str, buf: &mut [u8]) -> Result<usize, i64> {
 }
 
 /// (Re)read `/etc/keymap.conf` and switch the decoder to the named layout.
-/// The file holds one token, e.g. `us\n` or `dvorak`.
 fn reload_keymap() {
     let mut raw = [0u8; 64];
     let n = match read_file(KEYMAP_CONF, &mut raw) {

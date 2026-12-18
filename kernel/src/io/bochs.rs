@@ -69,7 +69,7 @@ pub fn init() {
         return;
     }
 
-    // confirm a DISPI adapter actually answers at the legacy ports
+    // confirm a DISPI adapter answers at the legacy ports
     reg_write(REG_ID, 0);
     let id = reg_read(REG_ID);
     if !(0xB0C0..=0xB0C5).contains(&id) {
@@ -100,8 +100,7 @@ pub fn init() {
         return;
     }
 
-    // use the adapter's read-back virtual width rather than assuming the
-    // visible row is tightly packed
+    // use the adapter's read-back virtual width rather than assuming the visible row
     if framebuffer::init_mode_with_pitch(lfb as usize, width, height, pitch, bpp) {
         crate::log::kinfo!(
             "bochsfb: stdvga switched to {}x{} @{}bpp (pitch {}, lfb {:#x})",
@@ -115,15 +114,10 @@ pub fn init() {
     }
 }
 
-/// fbdev scanout geometry as booted: virtual width + visible height,
-/// captured at init. DRM replaces the virtual window for its objects and
-/// this is what it restores
+/// fbdev scanout geometry as booted: virtual width + visible height, captured at init.
 static BOOT: crate::sync::OnceCell<(usize, usize)> = crate::sync::OnceCell::new();
 
-/// point the scanout at an arbitrary window: virtual width is the scanline
-/// stride the controller reads (so it must be the fb pitch in pixels),
-/// virtual height covers the object's start row + height, y_off is the
-/// start row. xres/yres/bpp left alone
+/// point the scanout at an arbitrary window
 pub fn scanout_program(virt_width_px: u16, virt_height: u16, y_off_rows: u16) {
     reg_write(REG_VIRT_WIDTH, virt_width_px);
     reg_write(REG_VIRT_HEIGHT, virt_height);
@@ -131,8 +125,7 @@ pub fn scanout_program(virt_width_px: u16, virt_height: u16, y_off_rows: u16) {
     reg_write(REG_Y_OFFSET, y_off_rows);
 }
 
-/// back to the fbdev arrangement: boot virtual geometry, offsets zero —
-/// the console framebuffer scans out again
+/// back to the fbdev arrangement: boot virtual geometry
 pub fn scanout_restore() {
     if let Some((w, h)) = BOOT.get().copied() {
         scanout_program(w as u16, h as u16, 0);

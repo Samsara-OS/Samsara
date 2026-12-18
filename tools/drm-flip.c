@@ -1,16 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
-//
-// drm-flip -- the two-buffer, page-flip path a compositor uses after it has
-// chosen its scanout buffers.  drm-smoke validates the one-shot ioctls;
-// this probe validates the steady state: allocate two dumb buffers, make a
-// framebuffer over each, SetCrtc one, then flip between them and wait for
-// every flip-complete event.
-//
-//   drm-flip [--count N] [--device /dev/dri/card0]
-//
-// The test takes DRM master, so stop kmscon/Weston first.  It restores the
-// kernel console (SetCrtc with fb_id 0) before it exits, including on failure.
+// drm-flip -- the two-buffer
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -62,9 +52,7 @@ static void page_flip_handler(int fd, unsigned int sequence, unsigned int tv_sec
 
 static void paint(struct buffer *b, uint32_t width, uint32_t height,
                   uint32_t color, uint32_t phase) {
-    // A solid field plus a moving white bar: every flip is visibly different,
-    // so a completed event that did not actually change the scanout is
-    // obvious to the person watching the screen.
+    // A solid field plus a moving white bar: every flip is visibly different
     uint32_t bar = (phase * 24) % (width > 24 ? width - 24 : 1);
     for (uint32_t y = 0; y < height; y++) {
         uint32_t *row = (uint32_t *)((uint8_t *)b->map + (uint64_t)y * b->pitch);
@@ -242,8 +230,7 @@ int main(int argc, char **argv) {
     int flips = 0;
     if (set) {
         for (int i = 0; i < count; i++) {
-            // Flip to B first, then alternate; the point is that the two
-            // buffers are distinct objects in the GEM pool.
+            // Flip to B first, then alternate
             struct buffer *next = (i & 1) ? &a : &b;
             uint32_t phase = (uint32_t)(i + 1);
             paint(next, mode.hdisplay, mode.vdisplay,
@@ -275,9 +262,7 @@ int main(int argc, char **argv) {
     ok("page flips completed", flips == count);
     info("flips", flips);
 
-    // Put the boot scanout back, then drop the buffers.  fb_id 0 is the
-    // kernel's "pipe off, console owns the display" request; the driver
-    // restores the DISPI registers and reattaches the text console.
+    // Put the boot scanout back, then drop the buffers.
     if (crtc != NULL && set) {
         if (crtc->buffer_id != 0) {
             drmModeSetCrtc(fd, crtc_id, crtc->buffer_id, 0, 0,

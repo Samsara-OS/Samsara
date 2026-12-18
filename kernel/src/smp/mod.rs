@@ -14,8 +14,7 @@ pub const MAX_CPUS: usize = 8;
 /// sentinel apic id for an empty table slot.
 pub const APIC_ID_UNSET: u8 = 0xFF;
 
-/// apic id per cpu index, APIC_ID_UNSET when free. slot 0 is always the
-/// boot processor; every kernel structure assumes it.
+/// apic id per cpu index, APIC_ID_UNSET when free.
 static APIC_IDS: [AtomicU8; MAX_CPUS] = {
     #[allow(clippy::declare_interior_mutable_const)]
     const UNSET: AtomicU8 = AtomicU8::new(APIC_ID_UNSET);
@@ -56,8 +55,7 @@ pub fn kick(index: usize) {
     crate::interrupts::apic::send_ipi(apic_id(index), crate::smp::ipi::RESCHED_VECTOR as u32);
 }
 
-/// bring up smp, once from kmain. the idt, lapic and gdt must be live and
-/// the vmm must own cr3 first: that's the world every ap lands in.
+/// bring up smp, once from kmain. the idt, lapic and gdt must be live and the vmm must own cr3 first
 pub fn init(info: &crate::multiboot2::BootInfo) {
     let mut entries = [APIC_ID_UNSET; MAX_CPUS];
     let found = acpi::processor_list(info.rsdp, &mut entries);
@@ -109,7 +107,7 @@ pub fn init(info: &crate::multiboot2::BootInfo) {
         }
     }
     crate::log::kinfo!(
-        // report what actually came up: a madt can list silent aps.
+        // report what came up: a madt can list silent aps.
         "smp: {} cpus online ({} ap{}, bsp apic id {})",
         1 + woke,
         woke,
@@ -171,7 +169,7 @@ mod acpi {
         if rsdp == 0 || rsdp as usize >= PHYS_CEIL {
             return 0;
         }
-        // the rsdp signature is 8 bytes, "RSD PTR " incl. the space.
+        // the rsdp signature is 8 bytes, "RSD PTR " incl.
         let mut sig = [0u8; 8];
         for (i, b) in sig.iter_mut().enumerate() {
             *b = byte(rsdp as usize + i);

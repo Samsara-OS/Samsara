@@ -166,8 +166,7 @@ pub trait BlockDevice: Send + Sync {
 
     fn num_blocks(&self) -> u64;
 
-    /// Whether this device is a partition of a larger disk.  Root probing
-    /// prefers partitions, and partition scanning skips them.
+    /// Whether this device is a partition of a larger disk.
     fn is_partition(&self) -> bool {
         false
     }
@@ -181,14 +180,11 @@ pub trait CharDevice: Send + Sync {
     fn has_data(&self) -> bool {
         false
     }
-    /// Whether this device supports readiness notification.  Plain streams
-    /// such as `/dev/null` and `/dev/zero` have none on Linux, and epoll must
-    /// reject them.
+    /// Whether this device supports readiness notification.
     fn pollable(&self) -> bool {
         true
     }
-    /// readiness mask for poll/epoll; devices with an end-of-file state (a
-    /// pty master whose slave closed) override this to report POLLHUP.
+    /// readiness mask for poll/epoll
     fn poll_events(&self, interest: u16) -> u16 {
         let mut ready = POLLOUT;
         if interest & POLLIN != 0 && self.has_data() {
@@ -210,12 +206,9 @@ pub trait CharDevice: Send + Sync {
     fn mmap_phys(&self) -> Option<(u64, u64)> {
         None
     }
-    /// A new descriptor was opened on this device. Paired devices that keep
-    /// state per open descriptor (a pty slave, for example) count here.
+    /// A new descriptor was opened on this device.
     fn on_open(&self) {}
-    /// The last reference to this device was closed. Users of a circular DMA
-    /// stream must stop it here, or the tail of the previous playback keeps
-    /// repeating after the player exits.
+    /// The last reference to this device was closed.
     fn on_close(&self) {}
     fn name(&self) -> &'static str;
 }
@@ -457,8 +450,7 @@ pub trait Vnode: Send + Sync {
     fn ioctl(&self, _cmd: u32, _data: &mut [u8]) -> Result<(), FsError> {
         Err(FsError::NotSupported)
     }
-    /// ioctl with the caller's task id, for devices whose answers depend on
-    /// which fd asked. defaults to [`Vnode::ioctl`].
+    /// ioctl with the caller's task id, for devices whose answers depend on which fd asked.
     fn ioctl_as(&self, task: usize, cmd: u32, data: &mut [u8]) -> Result<(), FsError> {
         let _ = task;
         self.ioctl(cmd, data)
@@ -471,11 +463,7 @@ pub trait Vnode: Send + Sync {
     fn is_terminal(&self) -> bool {
         false
     }
-    /// Whether this node has a real readiness implementation, i.e. Linux's
-    /// `file_can_poll()`.  Regular files and directories do not: `poll(2)`
-    /// reports them ready, but `epoll_ctl(2)` refuses to add them with
-    /// `EPERM`.  Clients (notably GLib's `_g_fd_is_pollable`) probe with
-    /// epoll and depend on that refusal.
+    /// Whether this node has a real readiness implementation, i.e. Linux's `file_can_poll()`.
     fn pollable(&self) -> bool {
         false
     }
@@ -505,8 +493,7 @@ pub trait Vnode: Send + Sync {
     fn mode(&self) -> u32 {
         0
     }
-    /// Block devices are files for read/write purposes, but `stat` must
-    /// report S_IFBLK so mkfs, GRUB and partition tools recognise them.
+    /// Block devices are files for read/write purposes, but `stat` must report S_IFBLK so mkfs
     fn is_block(&self) -> bool {
         false
     }
@@ -526,18 +513,14 @@ pub trait Vnode: Send + Sync {
     fn truncate(&self) -> Result<(), FsError> {
         Err(FsError::NotSupported)
     }
-    /// Resize a regular file to exactly `size` bytes, for `ftruncate(2)` and
-    /// `fallocate(2)`.  Nodes without a size concept leave this refused.
+    /// Resize a regular file to exactly `size` bytes, for `ftruncate(2)` and `fallocate(2)`.
     fn set_size(&self, _size: u64) -> Result<(), FsError> {
         Err(FsError::NotSupported)
     }
     fn mmap_phys(&self) -> Option<(u64, u64)> {
         None
     }
-    /// If this node is a kernel shared-memory object, the handle that owns its
-    /// physical pages (see `memory::user_map`).  A `MAP_SHARED` mapping of
-    /// such a node aliases the same frames in every process, which is what
-    /// `wl_shm` buffers need.
+    /// If this node is a kernel shared-memory object, the handle that owns its physical pages
     fn shared_handle(&self) -> Option<u64> {
         None
     }
@@ -545,8 +528,7 @@ pub trait Vnode: Send + Sync {
     fn seals(&self) -> Option<u32> {
         None
     }
-    /// Add memfd seals.  Only nodes created with `MFD_ALLOW_SEALING` accept
-    /// them.
+    /// Add memfd seals. Only nodes created with `MFD_ALLOW_SEALING` accept them.
     fn add_seals(&self, _seals: u32) -> Result<(), FsError> {
         Err(FsError::NotSupported)
     }
@@ -573,9 +555,7 @@ pub trait Vnode: Send + Sync {
         true
     }
 
-    /// Whether a write of exactly `buf` can succeed right now.  Nodes whose
-    /// readiness depends on the payload (eventfd's counter) override this;
-    /// the default keeps the old "space exists" meaning.
+    /// Whether a write of exactly `buf` can succeed right now.
     fn writable_for(&self, _buf: &[u8]) -> bool {
         self.writable_now()
     }
@@ -602,13 +582,7 @@ pub trait Vnode: Send + Sync {
         ready & interest != 0
     }
     fn poll_cancel(&self, _task: usize) {}
-    /// whether this node's own `read_at`/`write_at` block until io is
-    /// possible. most nodes block internally, and the fd's O_NONBLOCK is
-    /// invisible to them (it lives in the fdtab), so it can't be honoured.
-    /// a node returning false must instead complete immediately: fdtab
-    /// waits on readable_now()/writable_now() itself (honouring O_NONBLOCK,
-    /// signals and poll_park), then calls in; returning WouldBlock on a
-    /// race is fine, parking is not.
+    /// whether this node's own `read_at`/`write_at` block until io is possible.
     fn waits_in_io(&self) -> bool {
         true
     }
@@ -627,25 +601,21 @@ pub trait Vnode: Send + Sync {
     fn inode(&self) -> u64 {
         0
     }
-    /// A kernel-unique identifier for nodes that syscalls reach indirectly
-    /// rather than through path lookup (for example an epoll instance).
-    /// Ordinary files have no special identity and return `None`.
+    /// A kernel-unique identifier for nodes that syscalls reach indirectly rather than through path lookup
     fn special_id(&self) -> Option<u64> {
         None
     }
     fn device(&self) -> u32 {
         0
     }
-    /// Filesystem magic reported by `fstatfs`, such as `SYSFS_MAGIC` for
-    /// `/sys`.  Zero means the mount does not have a distinct filesystem.
+    /// Filesystem magic reported by `fstatfs`, such as `SYSFS_MAGIC` for `/sys`.
     fn fs_type(&self) -> u64 {
         0
     }
     fn mtime(&self) -> Option<(i64, u32)> {
         None
     }
-    /// Set access and/or modification times.  `None` leaves that timestamp
-    /// unchanged, which is how `UTIME_OMIT` reaches the filesystem.
+    /// Set access and/or modification times.
     fn set_times(
         &self,
         _atime: Option<(i64, u32)>,
@@ -698,8 +668,7 @@ pub fn register_char_device(name: &str, dev: Arc<dyn CharDevice>) -> DriverResul
     }
 }
 
-/// Report the backing device and filesystem type of a mount, so
-/// `/proc/mounts` can map a directory back to its disk.
+/// Report the backing device and filesystem type of a mount
 pub fn set_mount_source(path: &str, source: &str, fstype: &str) {
     unsafe { vfs_set_mount_source(path, source, fstype) }
 }

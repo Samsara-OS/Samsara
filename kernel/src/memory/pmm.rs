@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! physical memory management: bitmap frame allocator seeded from the
-//! multiboot2 memory map
+//! physical memory management: bitmap frame allocator seeded from the multiboot2 memory map
 
 use super::{MemRegion, RegionKind, MAX_MANAGED_PHYS};
 use crate::sync::{OnceCell, Spinlock};
@@ -40,9 +39,7 @@ impl FrameAllocator {
         }
     }
 
-    /// Mark a range free again.  Used to turn the bitmap from "everything
-    /// reserved" into "everything in a usable range is free"; unlike free()
-    /// it accepts a range and ignores frames that were already free.
+    /// Mark a range free again. Used to turn the bitmap from "everything reserved" into "everything
     fn free_range(&mut self, start: usize, size: usize) {
         let first = start / FRAME_SIZE;
         let last = (start + size + FRAME_SIZE - 1) / FRAME_SIZE;
@@ -100,10 +97,7 @@ impl FrameAllocator {
         None
     }
 
-    /// Grow an existing contiguous block in place when the frames directly
-    /// after it are still free.  Returns false (allocator untouched) if the
-    /// block would run off the bitmap or collide with a live frame, leaving
-    /// the caller to allocate a fresh block instead.
+    /// Grow an existing contiguous block in place when the frames directly after it are still free.
     fn extend_contiguous(&mut self, base: usize, old_pages: usize, new_pages: usize) -> bool {
         if new_pages <= old_pages {
             return true;
@@ -139,9 +133,7 @@ impl FrameAllocator {
             crate::log::kerror!("pmm: dropping out-of-range free of {:#x}", phys);
             return;
         }
-        // A double free would wrap `used_frames` and hand the same frame to
-        // two owners, so it must be refused in release builds too, not just
-        // asserted in debug ones.
+        // A double free would wrap `used_frames` and hand the same frame to two owners
         if !self.test(index) {
             crate::log::kerror!("pmm: refusing double free of frame {:#x}", phys);
             return;
@@ -161,10 +153,7 @@ pub fn init(regions: &[MemRegion], kernel_start: usize, kernel_end: usize) {
     // clamp every usable region to what the physical map addresses
     let mut usable: [(u64, u64); 16] = [(0, 0); 16];
     let mut usable_count = 0usize;
-    // The bitmap is indexed by absolute frame number, so its size must cover
-    // the highest usable frame, not the sum of usable bytes.  With a hole in
-    // the memory map those differ and the old count left high frames
-    // unallocatable.
+    // The bitmap is indexed by absolute frame number
     let mut max_end = 0u64;
 
     for r in regions {
@@ -191,7 +180,7 @@ pub fn init(regions: &[MemRegion], kernel_start: usize, kernel_end: usize) {
     );
     let bitmap_size = total_frames.div_ceil(8);
 
-    // place the bitmap just past the kernel image inside a usable region
+    // place the bitmap past the kernel image inside a usable region
     let mut bitmap_phys = None;
     let candidate = ((kernel_end + FRAME_SIZE - 1) / FRAME_SIZE * FRAME_SIZE) as u64;
     for &(start, end) in &usable[..usable_count] {
@@ -215,10 +204,7 @@ pub fn init(regions: &[MemRegion], kernel_start: usize, kernel_end: usize) {
     let fa = FrameAllocator {
         bitmap: bitmap_slice,
         total_frames,
-        // Start with every frame reserved, then free only the ranges firmware
-        // actually called Usable.  Zeroing the bitmap treated memory-mapped
-        // devices, ACPI tables and the holes between usable ranges as
-        // allocatable frames.
+        // Start with every frame reserved, then free only the ranges firmware called Usable.
         used_frames: total_frames,
         hint: 0,
     };
@@ -238,7 +224,7 @@ pub fn init(regions: &[MemRegion], kernel_start: usize, kernel_end: usize) {
     // reserve the kernel image and the bitmap itself
     {
         let mut guard = lock();
-        // first MiB: IVT/BDA/EBDA and loader remnants — never hand out
+        // first MiB: IVT/BDA/EBDA and loader remnants - never hand out
         guard.mark_range(0, 0x100000);
         guard.mark_range(kernel_start, kernel_end - kernel_start);
         guard.mark_range(bitmap_phys, bitmap_size);
@@ -287,8 +273,6 @@ pub fn alloc_contiguous(count: usize) -> Option<usize> {
 }
 
 /// Extend an already-contiguous `old_pages` block at `base` to `new_pages`.
-/// On success the block keeps its base address, so existing mappings stay
-/// valid; on failure the allocator is unchanged.
 pub fn extend_contiguous(base: usize, old_pages: usize, new_pages: usize) -> bool {
     lock().extend_contiguous(base, old_pages, new_pages)
 }

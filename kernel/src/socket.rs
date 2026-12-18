@@ -18,24 +18,19 @@ use driver_common::{FsError, NodeKind, Vnode, VnodeRef};
 /// default `SO_SNDBUF`: the buffered level at which `send` blocks.
 pub const DEFAULT_BUF: usize = 64 * 1024;
 
-/// smallest buffered level a stream can be told to use.  A zero high-water
-/// mark would make every `send` block forever.
+/// smallest buffered level a stream can be told to use.
 const MIN_BUF: usize = 4096;
 
-/// size of one direction's ring. independent of the high-water mark, so that
-/// `SO_SNDBUF` can change on a live connection without reallocating.
+/// size of one direction's ring. independent of the high-water mark
 const RING_ALLOC: usize = 256 * 1024;
 
 /// largest single `SOCK_SEQPACKET` message the ring can hold.
 pub const MAX_SEQPACKET_MESSAGE: usize = RING_ALLOC;
 
-/// mask for the ring-index arithmetic. `RING_ALLOC` is a power of two, so the
-/// wrap is an `&` rather than a divide.
+/// mask for the ring-index arithmetic. `RING_ALLOC` is a power of two
 const RING_MASK: usize = RING_ALLOC - 1;
 
-/// largest `backlog` honoured. a larger request is clamped rather than
-/// refused, which is what the argument means: how many unaccepted
-/// connections to hold.
+/// largest `backlog` honoured. a larger request is clamped rather than refused
 const BACKLOG_MAX: i32 = 4096;
 
 /// longest address accepted, equal to the space `sun_path` occupies in `sockaddr_un`.
@@ -63,8 +58,7 @@ impl SockAddr {
         }
     }
 
-    /// the address of a peer that named itself, used where a real name is
-    /// required but none exists.
+    /// the address of a peer that named itself, used where a real name is required but none exists.
     pub fn unnamed() -> SockAddr {
         SockAddr::UnixAbstract(Vec::new())
     }
@@ -83,11 +77,9 @@ impl SockAddr {
 pub mod msg {
     /// `MSG_PEEK`: read without consuming, so the bytes are still there next.
     pub const PEEK: u32 = 0x0002;
-    /// `MSG_DONTWAIT`: do not block for this call, even on a descriptor opened
-    /// blocking. the per-call form of `O_NONBLOCK`.
+    /// `MSG_DONTWAIT`: do not block for this call, even on a descriptor opened blocking.
     pub const DONTWAIT: u32 = 0x0040;
-    /// `MSG_NOSIGNAL`: report a dead peer as `EPIPE` instead of raising
-    /// `SIGPIPE`.
+    /// `MSG_NOSIGNAL`: report a dead peer as `EPIPE` instead of raising `SIGPIPE`.
     pub const NOSIGNAL: u32 = 0x4000;
 }
 
@@ -103,9 +95,7 @@ pub mod shut {
 
 // stream
 
-/// a set of descriptors the sender attached to one point in the stream, as
-/// `SCM_RIGHTS` does. they travel with the byte at `at`, so a read that
-/// covers it hands the descriptors to the reader and nothing else does.
+/// a set of descriptors the sender attached to one point in the stream, as `SCM_RIGHTS` does.
 struct Ancillary {
     /// stream offset of the byte the descriptors ride on.
     at: u64,
@@ -115,18 +105,14 @@ struct Ancillary {
 
 impl Drop for Ancillary {
     fn drop(&mut self) {
-        // a set that never reaches a reader (the socket died, a plain recv
-        // discarded it, or the control buffer had no room) still has to
-        // release the reference `attach` took for each descriptor.
+        // a set that never reaches a reader
         for node in &self.fds {
             node.on_close();
         }
     }
 }
 
-/// one queued `SOCK_SEQPACKET` message, with the descriptor set attached to
-/// it.  Keeping the descriptors on the message preserves both the record
-/// boundary and which recv receives which `SCM_RIGHTS` set.
+/// one queued `SOCK_SEQPACKET` message, with the descriptor set attached to it.
 struct Packet {
     len: usize,
     fds: Vec<VnodeRef>,
@@ -148,8 +134,7 @@ struct Direction {
     head: usize,
     /// bytes currently buffered.
     len: usize,
-    /// bytes this direction has handed to its reader, so a descriptor set
-    /// can name the point it was attached to across ring wrap.
+    /// bytes this direction has handed to its reader
     read_offset: u64,
     /// descriptor sets waiting for the reader, oldest first.
     ancillary: VecDeque<Ancillary>,
@@ -219,10 +204,7 @@ impl Direction {
         }
     }
 
-    /// copy up to `out.len()` bytes out in fifo order, advancing the read
-    /// cursor unless `peek` is set. returns the byte count and the descriptor
-    /// sets the consumed bytes carried; `want_control` false discards them, as
-    /// a plain `recv(2)` cannot report them and linux closes them instead.
+    /// copy up to `out.len()` bytes out in fifo order, advancing the read cursor unless `peek` is set.
     fn pop_into(
         &mut self,
         out: &mut [u8],
@@ -244,8 +226,7 @@ impl Direction {
             if peek {
                 return (n, Vec::new());
             }
-            // A short receive truncates and consumes the rest of the message,
-            // preserving the boundary for the next recv, as Linux does.
+            // A short receive truncates and consumes the rest of the message
             let discard = total;
             self.head = (self.head + discard) & RING_MASK;
             self.len -= discard;
@@ -275,11 +256,7 @@ impl Direction {
 
     /// attach `fds` to the next byte this direction sends.
     fn attach(&mut self, fds: Vec<VnodeRef>) {
-        // A descriptor queued on a socket is still open: it must keep its
-        // vnode's backing resources alive even after the sender closes its
-        // own descriptor.  Without this, a memfd whose region is freed on
-        // `close` reaches the reader as an empty file (the Wayland keymap
-        // handoff is exactly this shape).
+        // A descriptor queued on a socket is still open
         for node in &fds {
             node.on_open();
         }
@@ -304,10 +281,7 @@ impl Direction {
     fn take_control(&mut self, want_control: bool, max_fds: usize) -> Vec<VnodeRef> {
         let mut out = Vec::new();
         while let Some(front) = self.ancillary.front() {
-            // a set rides with the byte at `at`, so it is ready once that
-            // byte has been consumed.  A descriptor-only message has no byte
-            // to wait for, so it is ready as soon as nothing is buffered
-            // ahead of it.
+            // a set rides with the byte at `at`, so it is ready once that byte has been consumed.
             let ready = front.at < self.read_offset
                 || (front.at == self.read_offset && self.len == 0);
             if !ready {
@@ -318,14 +292,12 @@ impl Direction {
                 None => break,
             };
             if !want_control {
-                // a plain recv cannot report them, so linux closes the set;
-                // dropping `a` releases the reference `attach` took.
+                // a plain recv cannot report them, so linux closes the set
                 continue;
             }
             let room = max_fds.saturating_sub(out.len());
             let take = room.min(a.fds.len());
-            // Hand the first `take` descriptors to the reader; anything left
-            // over stays in `a` and is released by its Drop.
+            // Hand the first `take` descriptors to the reader
             out.extend(a.fds.drain(..take));
         }
         out
@@ -385,8 +357,7 @@ enum Side {
     B,
 }
 
-/// wake the tasks one state transition must wake: one blocked task for the
-/// i/o condition, then every poller.
+/// wake the tasks one state transition must wake: one blocked task for the i/o condition
 fn wake_batch(one: &mut VecDeque<TaskId>, all: &mut VecDeque<TaskId>) -> Vec<TaskId> {
     let mut batch = Vec::new();
     if let Some(w) = one.pop_front() {
@@ -396,8 +367,7 @@ fn wake_batch(one: &mut VecDeque<TaskId>, all: &mut VecDeque<TaskId>) -> Vec<Tas
     batch
 }
 
-/// wake everything parked in either list, for a teardown that fails them all
-/// at once rather than one per transition.
+/// wake everything parked in either list
 fn drain_pair(a: &mut VecDeque<TaskId>, b: &mut VecDeque<TaskId>) -> Vec<TaskId> {
     let mut out: Vec<TaskId> = a.drain(..).collect();
     out.extend(b.drain(..));
@@ -408,8 +378,7 @@ fn drain_pair(a: &mut VecDeque<TaskId>, b: &mut VecDeque<TaskId>) -> Vec<TaskId>
 enum Step {
     /// finished; carries the byte count.
     Done(usize),
-    /// a `recvmsg` finished; carries the byte count and the descriptor sets
-    /// the read delivered.
+    /// a `recvmsg` finished; carries the byte count and the descriptor sets the read delivered.
     DoneFds(usize, Vec<VnodeRef>),
     /// registered as a waiter. the caller checks for a signal and then parks.
     Parked,
@@ -417,8 +386,7 @@ enum Step {
 
 // endpoint
 
-/// what an endpoint is doing. operations are legal in only some of these
-/// states; the rest are reported rather than approximated.
+/// what an endpoint is doing. operations are legal in only some of these states
 #[derive(Clone)]
 enum Phase {
     /// created; no name, no peer.
@@ -451,9 +419,7 @@ struct Options {
     sndbuf: usize,
     /// `SO_RCVBUF`, reported back unchanged.
     rcvbuf: usize,
-    /// `SO_PASSCRED`: the peer asked for credentials.  This layer reports
-    /// them through `SO_PEERCRED` rather than per-message control data, so
-    /// the flag is remembered and accepted, not acted on.
+    /// `SO_PASSCRED`: the peer asked for credentials.
     passcred: bool,
     /// `SO_ERROR`, cleared by being read.
     error: i32,
@@ -473,10 +439,6 @@ impl Default for Options {
 }
 
 /// what `SO_PEERCRED` reports about the process at the other end.
-///
-/// D-Bus' `EXTERNAL` authentication checks the uid sent by the client against
-/// this credential, so these must come from the task's credentials rather
-/// than a hard-coded root identity.
 #[derive(Clone, Copy)]
 struct PeerCred {
     pid: i32,
@@ -485,8 +447,7 @@ struct PeerCred {
 }
 
 impl PeerCred {
-    /// the credentials of the calling task. A peer this layer cannot name is
-    /// reported as pid `0`, which is Linux' "unknown".
+    /// the credentials of the calling task.
     fn current() -> PeerCred {
         let task = crate::task::sched::current_task_id();
         let cred = task.map(|t| crate::cred::get(t.0));
@@ -497,8 +458,7 @@ impl PeerCred {
         }
     }
 
-    /// the calling task's pid, wrapped as credentials for the far end of a
-    /// connection it is about to make.
+    /// the calling task's pid, wrapped as credentials for the far end of a connection it is about to make.
     fn of(pid: Option<TaskId>) -> PeerCred {
         let cred = pid.map(|t| crate::cred::get(t.0));
         PeerCred {
@@ -512,11 +472,9 @@ impl PeerCred {
 struct Inner {
     phase: Phase,
     options: Options,
-    /// the process at the other end, once there is one. `pid == 0` means the
-    /// kernel could not name it.
+    /// the process at the other end, once there is one.
     peer_cred: PeerCred,
-    /// the task that created this endpoint. It names the server's side of a
-    /// connection, which is otherwise not observable from the connecting end.
+    /// the task that created this endpoint.
     owner: Option<TaskId>,
     /// connections taken by neither side yet.
     pending: VecDeque<SocketHandle>,
@@ -526,8 +484,7 @@ struct Inner {
     accept_pollers: VecDeque<TaskId>,
     /// tasks blocked in `connect` to a socket that is bound but not listening.
     connect_waiters: VecDeque<TaskId>,
-    /// open file descriptions on this endpoint. the descriptor that created it
-    /// is counted by `on_open`, so this starts at zero.
+    /// open file descriptions on this endpoint.
     refs: usize,
 }
 
@@ -603,13 +560,11 @@ impl SocketCore {
         })
     }
 
-    /// wrap `core` in a vnode and index the pair, so a node and its endpoint
-    /// find each other.
+    /// wrap `core` in a vnode and index the pair, so a node and its endpoint find each other.
     fn vnode(core: &SocketHandle) -> (VnodeRef, SocketHandle) {
         let node: VnodeRef = Arc::new(SocketVnode {
             core: core.clone(),
-            // a bound unix socket is reachable; the bind caller's umask
-            // narrows this through the ordinary create path.
+            // a bound unix socket is reachable
             mode: AtomicU32::new(0o777),
             uid: AtomicU32::new(0),
             gid: AtomicU32::new(0),
@@ -631,8 +586,7 @@ pub fn create() -> (VnodeRef, SocketHandle) {
     create_type(1)
 }
 
-/// `socketpair(2)`: two endpoints connected to each other, with no name on
-/// either side. `sock_type` is `SOCK_STREAM` or `SOCK_SEQPACKET`.
+/// `socketpair(2)`: two endpoints connected to each other, with no name on either side.
 pub fn create_pair_type(sock_type: u32) -> ((VnodeRef, SocketHandle), (VnodeRef, SocketHandle)) {
     let stream = Stream::new(sock_type == 5);
     let listener = SocketCore::new();
@@ -676,8 +630,7 @@ fn bound_addr(phase: &Phase) -> Option<SockAddr> {
     }
 }
 
-/// whether another socket may take this endpoint's name, as `SO_REUSEADDR`
-/// allows.
+/// whether another socket may take this endpoint's name, as `SO_REUSEADDR` allows.
 pub fn claimable(core: &SocketHandle) -> bool {
     let g = core.inner.lock();
     match &g.phase {
@@ -692,9 +645,7 @@ pub fn reuse_requested(core: &SocketHandle) -> bool {
     core.inner.lock().options.reuse
 }
 
-/// `bind(2)` on a filesystem address. the directory entry is already made
-/// by the caller; this records the name on the endpoint and refuses a
-/// second bind.
+/// `bind(2)` on a filesystem address. the directory entry is already made by the caller
 pub fn bind_path(core: &SocketHandle, addr: SockAddr) -> Result<(), FsError> {
     let SockAddr::UnixPath(path) = &addr else {
         return Err(FsError::Invalid);
@@ -729,13 +680,11 @@ pub fn bind_abstract(core: &SocketHandle, addr: SockAddr) -> Result<(), FsError>
         }
     };
 
-    // the name is claimed before the endpoint is renamed, so a failure below
-    // is reversible.
+    // the name is claimed before the endpoint is renamed, so a failure below is reversible.
     {
         let mut names = ABSTRACT.lock();
         if let Some(i) = names.iter().position(|(n, _)| n == name) {
-            // only an endpoint with nothing to lose may be taken over, so a
-            // live connection is never silently replaced.
+            // only an endpoint with nothing to lose may be taken over
             if !(reuse && claimable(&names[i].1)) {
                 return Err(FsError::AddressInUse);
             }
@@ -746,16 +695,14 @@ pub fn bind_abstract(core: &SocketHandle, addr: SockAddr) -> Result<(), FsError>
     match name_it(core, addr) {
         Ok(()) => Ok(()),
         Err(e) => {
-            // the claim was taken and the rename refused, which would leave a
-            // name pointing at a socket that did not accept it.
+            // the claim was taken and the rename refused
             ABSTRACT.lock().retain(|(n, _)| n.as_slice() != name.as_slice());
             Err(e)
         }
     }
 }
 
-/// put the endpoint back to `Unbound`, for a `bind` whose filesystem half
-/// failed.
+/// put the endpoint back to `Unbound`, for a `bind` whose filesystem half failed.
 pub fn unbind(core: &SocketHandle) {
     let mut g = core.inner.lock();
     if matches!(g.phase, Phase::Bound { .. }) {
@@ -763,14 +710,12 @@ pub fn unbind(core: &SocketHandle) {
     }
 }
 
-/// put the endpoint into the bound state under `addr`, releasing any
-/// `connect` that was waiting for the name to start being served.
+/// put the endpoint into the bound state under `addr`
 fn name_it(core: &SocketHandle, addr: SockAddr) -> Result<(), FsError> {
     let to_wake = {
         let mut g = core.inner.lock();
         match &g.phase {
-            // posix makes a second bind an error, and this is the useful one:
-            // the socket already has a name and cannot have another.
+            // posix makes a second bind an error, and this is the useful one
             Phase::Unbound => {}
             _ => return Err(FsError::Invalid),
         }
@@ -799,8 +744,7 @@ pub fn listen(core: &SocketHandle, backlog: i32) -> Result<(), FsError> {
         let mut g = core.inner.lock();
         let addr = match &g.phase {
             Phase::Bound { addr } => addr.clone(),
-            // re-tuning the backlog of a socket already listening is allowed
-            // and changes nothing else.
+            // re-tuning the backlog of a socket already listening is allowed and changes nothing else.
             Phase::Listening { addr, .. } => {
                 g.phase = Phase::Listening {
                     addr: addr.clone(),
@@ -808,8 +752,7 @@ pub fn listen(core: &SocketHandle, backlog: i32) -> Result<(), FsError> {
                 };
                 return Ok(());
             }
-            // posix makes this an error, and it is a real one: the socket has
-            // no name for a peer to find.
+            // posix makes this an error, and it is a real one
             Phase::Unbound => return Err(FsError::Invalid),
             Phase::Connected { .. } => return Err(FsError::OperationNotSupported),
             Phase::Closed => return Err(FsError::BadDescriptor),
@@ -846,8 +789,7 @@ pub fn connect(caller: &SocketHandle, server: &SocketHandle) -> Result<(), FsErr
                 if !wait_for_listen(server) {
                     return Err(FsError::Interrupted);
                 }
-                // re-checked: the socket may have closed or become connected
-                // while this task was parked.
+                // re-checked: the socket may have closed or become connected while this task was parked.
                 let g = server.inner.lock();
                 match &g.phase {
                     Phase::Listening { addr, .. } => addr.clone(),
@@ -856,8 +798,7 @@ pub fn connect(caller: &SocketHandle, server: &SocketHandle) -> Result<(), FsErr
                     _ => return Err(FsError::ConnectionRefused),
                 }
             }
-            // a socket with no name cannot be found by anyone, so connecting
-            // to one is the peer's absence rather than a protocol error.
+            // a socket with no name cannot be found by anyone
             Phase::Unbound | Phase::Closed => return Err(FsError::ConnectionRefused),
             // already the far end of a connection.
             Phase::Connected { .. } => return Err(FsError::AlreadyConnected),
@@ -868,8 +809,7 @@ pub fn connect(caller: &SocketHandle, server: &SocketHandle) -> Result<(), FsErr
     Ok(())
 }
 
-/// park until `server` starts listening. returns `false` if a signal ended
-/// the wait, in which case the caller reports `EINTR`.
+/// park until `server` starts listening.
 fn wait_for_listen(server: &SocketHandle) -> bool {
     loop {
         let parked = {
@@ -905,36 +845,30 @@ fn link(
     caller: &SocketHandle,
     caller_addr: Option<SockAddr>,
 ) {
-    // the accepted endpoint's peer is whoever connected, which is unnamed
-    // unless the caller bound a name of its own.
+    // the accepted endpoint's peer is whoever connected
     let from = caller_addr.clone().unwrap_or_else(SockAddr::unnamed);
 
     let server_type = server.inner.lock().options.sock_type;
     let stream = Stream::new(server_type == 5);
     let accepted = SocketCore::new();
-    // read before taking another endpoint's lock: the lock order here is one
-    // endpoint at a time, and holding two invites a cycle with `accept`.
+    // read before taking another endpoint's lock
     let server_owner = server.inner.lock().owner;
     {
         let mut g = accepted.inner.lock();
-        // the accepted endpoint's peer is the process that connected. this is
-        // the side `SO_PEERCRED` is normally read from: a server asks who the
-        // client is, not the other way around.
+        // the accepted endpoint's peer is the process that connected.
         g.peer_cred = PeerCred::current();
         g.options.sock_type = server_type;
         g.phase = Phase::Connected {
             stream: stream.clone(),
             side: Side::A,
-            // retained so `getsockname` on the accepted socket reports the name
-            // its peer connected to, which is the only name it has.
+            // retained so `getsockname` on the accepted socket reports the name its peer connected
             bound: Some(server_addr.clone()),
             peer: from,
         };
     }
     {
         let mut g = caller.inner.lock();
-        // the far end of a connecting socket is whichever task created and
-        // listened on the server endpoint.
+        // the far end of a connecting socket is whichever task created and listened on the server
         g.peer_cred = PeerCred::of(server_owner);
         g.phase = Phase::Connected {
             stream,
@@ -1010,8 +944,7 @@ pub fn recv(core: &SocketHandle, buf: &mut [u8], flags: u32, nonblock: bool) -> 
     recv_inner(core, buf, flags, nonblock, None).map(|(n, _)| n)
 }
 
-/// `recvmsg(2)` with room for `max_fds` descriptors: returns the byte count
-/// and the descriptor sets the read delivered.
+/// `recvmsg(2)` with room for `max_fds` descriptors
 pub fn recv_with_fds(
     core: &SocketHandle,
     buf: &mut [u8],
@@ -1039,8 +972,7 @@ fn recv_inner(
             let (stream, side) = match &g.phase {
                 Phase::Connected { stream, side, .. } => (stream.clone(), *side),
                 Phase::Closed => return Err(FsError::BadDescriptor),
-                // a socket with no peer has nothing to receive from, and the
-                // error names that rather than reporting an empty read.
+                // a socket with no peer has nothing to receive
                 _ => return Err(FsError::NotConnected),
             };
             let mut s = stream.state.lock();
@@ -1054,13 +986,11 @@ fn recv_inner(
                 let woke = wake_batch(&mut d.write_waiters, &mut d.write_pollers);
                 (Step::DoneFds(n, fds), woke)
             } else if control.is_some() && d.control_ready() {
-                // a descriptor set queued with no payload: recvmsg returns
-                // zero bytes and the descriptors, as linux does.
+                // a descriptor set queued with no payload: recvmsg returns zero bytes and the descriptors
                 let fds = d.take_control(true, control.unwrap_or(0));
                 (Step::DoneFds(0, fds), Vec::new())
             } else if d.source_gone {
-                // the peer will send nothing more. eof is a successful read
-                // of zero bytes, not an error.
+                // the peer will send nothing more. eof is a successful read of zero bytes, not an error.
                 return Ok((0, Vec::new()));
             } else if !wait {
                 return Err(FsError::WouldBlock);
@@ -1112,8 +1042,7 @@ fn send_inner(
     fds: Vec<VnodeRef>,
 ) -> Result<usize, FsError> {
     let wait = !nonblock && flags & msg::DONTWAIT == 0;
-    // an empty send transfers nothing and must not block or report a dead
-    // peer for stream sockets.  SOCK_SEQPACKET still queues the empty record.
+    // an empty send transfers nothing and must not block or report a dead peer for stream
     if buf.is_empty() && fds.is_empty() {
         let seqpacket = match &core.inner.lock().phase {
             Phase::Connected { stream, .. } => stream.is_seqpacket(),
@@ -1123,13 +1052,11 @@ fn send_inner(
             return Ok(0);
         }
     }
-    // the descriptor set rides with the first bytes actually queued; waiting
-    // for room must not lose it.
+    // the descriptor set rides with the first bytes queued; waiting for room must not lose it.
     let mut pending_fds = Some(fds);
 
     loop {
-        // set when the peer will never read again, and acted on after the
-        // locks are dropped. `raise_sigpipe` below is why.
+        // set when the peer will never read again, and acted on after the locks are dropped.
         let mut dead_peer = false;
 
         let (step, woke) = {
@@ -1150,8 +1077,7 @@ fn send_inner(
                 dead_peer = true;
                 (Step::Done(0), Vec::new())
             } else if buf.is_empty() {
-                // a descriptor-only message needs no room: it queues at the
-                // stream cursor and wakes a reader parked for data.
+                // a descriptor-only message needs no room
                 if let Some(carry) = pending_fds.take() {
                     if !carry.is_empty() {
                         d.attach(carry);
@@ -1197,11 +1123,7 @@ fn send_inner(
                     (Step::Parked, Vec::new())
                 } else {
                     let n = space.min(buf.len());
-                    // Linux delivers the control data with the first byte of
-                    // the message even when the write is short.  Holding the
-                    // descriptors back until the whole buffer fits drops them
-                    // whenever only part of it does, and the peer then sees a
-                    // request whose fd never arrived.
+                    // Linux delivers the control data with the first byte of the message even when the write
                     if let Some(carry) = pending_fds.take() {
                         if !carry.is_empty() {
                             d.attach(carry);
@@ -1244,8 +1166,7 @@ fn raise_sigpipe() {
     }
 }
 
-/// the half an endpoint occupies, for the `EINTR` path which has to find its
-/// own waiter slot.
+/// the half an endpoint occupies, for the `EINTR` path which has to find its own waiter slot.
 fn side_of(core: &SocketHandle) -> Option<Side> {
     let g = core.inner.lock();
     match &g.phase {
@@ -1254,8 +1175,7 @@ fn side_of(core: &SocketHandle) -> Option<Side> {
     }
 }
 
-/// drop this task's `recv` waiter slot, so a later `send` does not wake a
-/// queue entry for a task that has already left.
+/// drop this task's `recv` waiter slot
 fn remove_read_waiter(core: &SocketHandle, side: Option<Side>) {
     let side = match side_stream(core, side) {
         Some(s) => s,
@@ -1316,8 +1236,7 @@ pub fn shutdown(core: &SocketHandle, how: u32) -> Result<(), FsError> {
             _ => return Err(FsError::NotConnected),
         };
         let mut s = stream.state.lock();
-        // destructured rather than indexed in a tuple, so the two directions
-        // are disjoint borrows of the guard.
+        // destructured rather than indexed in a tuple
         let StreamInner { ab, ba } = &mut *s;
         let (out, into) = match side {
             Side::A => (ab, ba),
@@ -1325,8 +1244,7 @@ pub fn shutdown(core: &SocketHandle, how: u32) -> Result<(), FsError> {
         };
         let mut wake = Vec::new();
         if how == shut::RD || how == shut::RDWR {
-            // nothing more will be read here, so the peer observes `EPIPE` on
-            // its next send rather than filling a ring nobody drains.
+            // nothing more will be read here
             into.sink_gone = true;
             wake.extend(drain_pair(&mut into.write_waiters, &mut into.write_pollers));
         }
@@ -1388,8 +1306,7 @@ pub fn bytes_readable(core: &SocketHandle) -> usize {
 
 /// `setsockopt(2)`, for the options this layer carries.
 pub fn setopt(core: &SocketHandle, level: u32, name: u32, value: &[u8]) -> Result<(), FsError> {
-    // `SOL_SOCKET` is 1 on linux and mlibc's headers; only that level has
-    // options here, so anything else is refused rather than half-interpreted.
+    // `SOL_SOCKET` is 1 on linux and mlibc's headers; only that level has options here
     const SOL_SOCKET: u32 = 1;
     const SO_REUSEADDR: u32 = 2;
     const SO_SNDBUF: u32 = 7;
@@ -1400,8 +1317,7 @@ pub fn setopt(core: &SocketHandle, level: u32, name: u32, value: &[u8]) -> Resul
     if level != SOL_SOCKET {
         return Err(FsError::OperationNotSupported);
     }
-    // every option here takes an `int`, and reading fewer bytes than that
-    // would take whatever the caller left in the register as the value.
+    // every option here takes an `int`
     if value.len() < 4 {
         return Err(FsError::Invalid);
     }
@@ -1410,25 +1326,19 @@ pub fn setopt(core: &SocketHandle, level: u32, name: u32, value: &[u8]) -> Resul
     let mut g = core.inner.lock();
     match name {
         SO_REUSEADDR => g.options.reuse = v != 0,
-        // The ring is a fixed allocation, so a high-water mark above it would
-        // let `push` wrap past unread bytes and corrupt the stream.  Linux
-        // clamps these options too, and a zero mark would stall every sender.
+        // The ring is a fixed allocation
         SO_SNDBUF => g.options.sndbuf = (v.max(0) as usize).clamp(MIN_BUF, RING_ALLOC),
         SO_RCVBUF => g.options.rcvbuf = (v.max(0) as usize).clamp(MIN_BUF, RING_ALLOC),
-        // Servers such as plymouthd enable this before `listen`; refusing it
-        // makes the listen fail and the daemon exit as if another instance
-        // were already running.
+        // Servers such as plymouthd enable this before `listen`
         SO_PASSCRED => g.options.passcred = v != 0,
-        // setting `SO_ERROR` to clear it is not a thing; only reading clears
-        // it, and a write here is refused rather than quietly ignored.
+        // setting `SO_ERROR` to clear it is not a thing; only reading clears it
         SO_ERROR => return Err(FsError::OperationNotSupported),
         _ => return Err(FsError::OperationNotSupported),
     }
     Ok(())
 }
 
-/// `getsockopt(2)`, for the options this layer carries. returns the length
-/// written into `out`.
+/// `getsockopt(2)`, for the options this layer carries.
 pub fn getopt(core: &SocketHandle, level: u32, name: u32, out: &mut [u8]) -> Result<usize, FsError> {
     const SOL_SOCKET: u32 = 1;
     const SO_TYPE: u32 = 3;
@@ -1444,8 +1354,7 @@ pub fn getopt(core: &SocketHandle, level: u32, name: u32, out: &mut [u8]) -> Res
         return Err(FsError::OperationNotSupported);
     }
 
-    // `SO_PEERCRED` answers with `struct ucred`, three four-byte fields, not
-    // the single `int` the other options here use.
+    // `SO_PEERCRED` answers with `struct ucred`, three four-byte fields
     if name == SO_PEERCRED {
         let cred = {
             let g = core.inner.lock();
@@ -1457,8 +1366,7 @@ pub fn getopt(core: &SocketHandle, level: u32, name: u32, out: &mut [u8]) -> Res
             }
         };
         if out.len() < 12 {
-            // the caller cannot hold a `struct ucred`. refused rather than
-            // truncated, because a half-written credential is a wrong uid.
+            // the caller cannot hold a `struct ucred`.
             return Err(FsError::Invalid);
         }
         out[..4].copy_from_slice(&cred.pid.to_ne_bytes());
@@ -1468,8 +1376,7 @@ pub fn getopt(core: &SocketHandle, level: u32, name: u32, out: &mut [u8]) -> Res
     }
 
     if out.len() < 4 {
-        // the caller cannot hold the answer. reported rather than truncated,
-        // because a truncated `SO_ERROR` is indistinguishable from a real zero.
+        // the caller cannot hold the answer. reported rather than truncated
         return Err(FsError::Invalid);
     }
 
@@ -1478,16 +1385,14 @@ pub fn getopt(core: &SocketHandle, level: u32, name: u32, out: &mut [u8]) -> Res
         let listening = matches!(g.phase, Phase::Listening { .. });
         let v = match name {
             SO_TYPE => g.options.sock_type as i32,
-            // reading clears it, which is the whole contract of `SO_ERROR`
-            // and the reason a caller checks it exactly once after connecting.
+            // reading clears it
             SO_ERROR => {
                 let e = g.options.error;
                 g.options.error = 0;
                 e
             }
             SO_SNDBUF => g.options.sndbuf as i32,
-            // reported as given. the receive ring is not sized from this
-            // value, so a caller that reads it back gets what it set.
+            // reported as given. the receive ring is not sized from this value
             SO_RCVBUF => g.options.rcvbuf as i32,
             SO_PASSCRED => i32::from(g.options.passcred),
             SO_ACCEPTCONN => i32::from(listening),
@@ -1520,13 +1425,11 @@ fn readiness(core: &SocketHandle, interest: u16) -> u16 {
                 Side::A => (ba, ab),
                 Side::B => (ab, ba),
             };
-            // only the directions the caller asked about are reported, so a
-            // poller waiting to write is not woken by incoming data.
+            // only the directions the caller asked about are reported
             if want_read && rd.readable() {
                 events |= driver_common::POLLIN;
                 if !rd.has_data() && rd.source_gone {
-                    // end-of-file: a read returns zero at once, so the caller
-                    // needs the hangup as well as the readability.
+                    // end-of-file: a read returns zero at once
                     events |= driver_common::POLLHUP;
                 }
             }
@@ -1544,8 +1447,7 @@ fn readiness(core: &SocketHandle, interest: u16) -> u16 {
                 events |= driver_common::POLLIN;
             }
         }
-        // an unbound socket has no peer and no queue: nothing is ever ready,
-        // and reporting otherwise would spin a poller.
+        // an unbound socket has no peer and no queue: nothing is ever ready
         Phase::Unbound => {}
         Phase::Closed => {
             events |= driver_common::POLLHUP;
@@ -1576,8 +1478,7 @@ fn park(core: &SocketHandle, task: usize, interest: u16) -> bool {
             if want_write && wr.writable(limit) {
                 return true;
             }
-            // registered only for the direction asked about, for the same
-            // reason as readiness.
+            // registered only for the direction asked about, for the same reason as readiness.
             if want_read && !rd.read_pollers.contains(&cur) {
                 rd.read_pollers.push_back(cur);
             }
@@ -1593,15 +1494,14 @@ fn park(core: &SocketHandle, task: usize, interest: u16) -> bool {
                 g.accept_pollers.push_back(cur);
             }
         }
-        // nothing can become ready, so nothing is registered: a task waiting
-        // on unbound/closed would spin.
+        // nothing can become ready, so nothing is registered
         Phase::Unbound => return true,
         Phase::Closed => return true,
     }
     false
 }
 
-/// remove `task` from every poller list. idempotent.
+/// remove `task` from every poller list.
 fn cancel(core: &SocketHandle, task: usize) {
     let cur = TaskId(task);
     let mut g = core.inner.lock();
@@ -1632,8 +1532,7 @@ fn teardown(core: &SocketHandle) -> Vec<TaskId> {
         };
         g.phase = Phase::Closed;
         queued = g.pending.drain(..).collect();
-        // nothing on this endpoint can be served any more, so every waiter
-        // parked on it is released to fail rather than left sleeping.
+        // nothing on this endpoint can be served any more
         let Inner {
             accept_waiters,
             accept_pollers,

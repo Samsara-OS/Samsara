@@ -1,21 +1,12 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Harsh Nikarsa
-#
-# NBD/Samsara system installer.
-#
-# The live medium is deliberately small: it contains this dialog front end,
-# a KMS console, the kernel and enough tooling to partition the target,
-# create an ext2 filesystem, populate it from the live tree and hand the
-# bootloader to GRUB.  Optional software (Weston, SDDM, audio, editors, ...)
-# is fetched from Alpine's repositories while installing, so the image the
-# user boots is exactly the image they selected.
+# NBD/Samsara system installer. The live medium is small
 
 set -u
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-# kmscon sets TERM=kmscon but Alpine's ncurses does not ship that terminfo
-# entry; xterm-256color is the closest description and is present.
+# kmscon sets TERM=kmscon but Alpine's ncurses does not ship that terminfo entry
 export TERM=xterm-256color
 umask 022
 
@@ -98,20 +89,16 @@ fi
 
 welcome="Welcome to the NBD/Samsara system installer. Through this installer you can choose what you want installed exactly and install samsara into your system's disk permenantly"
 
-# The first screen is the promise: what this installer is for.  The text is
-# fixed by the product, not a prompt.
+# The first screen is the promise: what this installer is for.
 dialog --backtitle "$BACKTITLE" --title "Welcome" --msgbox \
     "$welcome" 12 76
 
-# Destruction is the one thing this program must never make quiet.  The
-# default is No, and the target is named again on the next screen.
+# Destruction is the one thing this program must never make quiet.
 dialog --backtitle "$BACKTITLE" --title "Warning" --defaultno --yesno \
     "WARNING\n\nInstalling Samsara will ERASE ALL DATA on the disk you select.\nThere is no undo and no recovery.\n\nBack up anything you care about before continuing.\n\nDo you want to continue?" \
     15 72 || exit 0
 
-# --------------------------------------------------------------------------
 # Target disk
-# --------------------------------------------------------------------------
 
 disk_list=()
 add_disk_candidate() {
@@ -167,9 +154,7 @@ case "$disk" in
     *[0-9]) partition="${disk}p1" ;;
 esac
 
-# --------------------------------------------------------------------------
 # Identity
-# --------------------------------------------------------------------------
 
 hostname="$(dialog --backtitle "$BACKTITLE" --title "Hostname" --inputbox \
     "Hostname for the installed system:" 9 60 "samsara" 3>&1 1>&2 2>&3)" || exit 0
@@ -216,13 +201,9 @@ if dialog --backtitle "$BACKTITLE" --title "User account" --yesno \
     done
 fi
 
-# --------------------------------------------------------------------------
 # Optional software
-# --------------------------------------------------------------------------
 
-# Tags are real Alpine package names, so the checklist is also the exact
-# apk command.  Package descriptions are short on purpose: the dialog fits
-# on an 80x25 console.
+# Tags are real Alpine package names, so the checklist is also the exact apk command.
 choice="$(dialog --backtitle "$BACKTITLE" --title "Software" --separate-output \
     --checklist "Select software to install from Alpine's repositories.\nSPACE toggles, ENTER confirms." \
     24 78 14 \
@@ -251,9 +232,7 @@ if printf '%s\n' "${selected[@]}" | grep -qx pipewire; then
     printf '%s\n' "${selected[@]}" | grep -qx wireplumber || selected+=(wireplumber)
 fi
 
-# --------------------------------------------------------------------------
 # Final confirmation
-# --------------------------------------------------------------------------
 
 package_summary="base system only"
 [ "${#selected[@]}" -gt 0 ] && package_summary="${selected[*]}"
@@ -261,9 +240,7 @@ summary="Disk:        $disk (${disk_size_label}, all data erased)\nHostname:    
 dialog --backtitle "$BACKTITLE" --title "Ready to install" --defaultno --yesno \
     "$summary" 0 76 || exit 0
 
-# --------------------------------------------------------------------------
 # Install
-# --------------------------------------------------------------------------
 
 step "Preparing the target filesystem tree..."
 
@@ -280,8 +257,7 @@ fi
 mkdir -p "$STAGE"/{proc,sys,dev,dev/pts,dev/shm,run,tmp,mnt,media,root,home}
 chmod 1777 "$STAGE/tmp"
 rm -f "$STAGE/etc/samsara-live"
-# The live message points at the installer medium; it makes no sense on the
-# installed system, so the target gets no motd at all.
+# The live message points at the installer medium
 rm -f "$STAGE/etc/motd"
 
 for spec in "null c 1 3" "zero c 1 5" "full c 1 7" "random c 1 8" \
@@ -299,8 +275,7 @@ cat > "$STAGE/etc/hosts" <<EOF
 127.0.1.1   $hostname
 EOF
 
-# The kernel mounts / itself from root=ext2; fstab keeps fsck and mount(8)
-# agreeing about which filesystem that is.
+# The kernel mounts / itself from root=ext2
 cat > "$STAGE/etc/fstab" <<EOF
 # <device> <mountpoint> <type> <options> <dump> <pass>
 $partition / ext2 rw,relatime 0 1
@@ -316,9 +291,7 @@ auto $iface
 iface $iface inet dhcp
 EOF
 
-# --------------------------------------------------------------------------
 # Passwords and accounts
-# --------------------------------------------------------------------------
 
 set_password() {
     local user="$1" password="$2" hash shadow kept
@@ -347,9 +320,7 @@ if [ "$want_user" -eq 1 ]; then
         || fatal "Could not set the password for $username."
 fi
 
-# --------------------------------------------------------------------------
 # Optional packages from Alpine
-# --------------------------------------------------------------------------
 
 if [ "${#selected[@]}" -gt 0 ]; then
     step "Installing selected packages from Alpine..."
@@ -368,9 +339,7 @@ if [ "${#selected[@]}" -gt 0 ]; then
         || fatal "apk could not install: ${selected[*]}"
 fi
 
-# --------------------------------------------------------------------------
 # Services for the installed system
-# --------------------------------------------------------------------------
 
 service_enable() {
     chroot "$STAGE" rc-update add "$1" "$2" >>"$LOG" 2>&1 || true
@@ -425,21 +394,16 @@ EOF
     chroot "$STAGE" rc-update add samsara-desktop default >>"$LOG" 2>&1 || true
 fi
 
-# --------------------------------------------------------------------------
 # Partition, filesystem, bootloader
-# --------------------------------------------------------------------------
 
 step "Partitioning $disk..."
 
-# One MBR partition from 1 MiB leaves the conventional hole GRUB's BIOS
-# core image needs, and keeps the installed filesystem addressable as a
-# normal block device (/dev/sda1) for mkfs, mount and GRUB.
+# One MBR partition from 1 MiB leaves the conventional hole GRUB's BIOS core image needs
 printf 'label: dos\nstart=2048, size=+, type=83, bootable\n' \
     | sfdisk --no-reread --wipe always "$disk" >>"$LOG" 2>&1 \
     || fatal "Could not write a partition table to $disk."
 
-# sfdisk is told not to re-read itself because that happens here, after the
-# table is complete.  The kernel's BLKRRPART then publishes /dev/sda1.
+# sfdisk is told not to re-read itself because that happens here
 blockdev --rereadpt "$disk" >>"$LOG" 2>&1 || true
 for _ in 1 2 3 4 5; do
     [ -b "$partition" ] && break
@@ -449,9 +413,7 @@ done
 
 step "Creating the ext2 filesystem on $partition..."
 
-# -d populates the fresh filesystem from the staged tree without mounting
-# it: symlinks, device nodes and ownership all survive, which a read-write
-# mount of a freshly created ext2 cannot guarantee in this kernel.
+# d populates the fresh filesystem from the staged tree without mounting it: symlinks
 mke2fs -q -F -t ext2 -E nodiscard -m 1 -L SAMSARA -d "$STAGE" "$partition" \
     >>"$LOG" 2>&1 || fatal "mke2fs could not create the filesystem on $partition."
 
@@ -463,10 +425,7 @@ mount -t ext2 "$partition" "$TARGET" >>"$LOG" 2>&1 \
 
 step "Installing GRUB..."
 
-# grub-install must see its boot directory on the target filesystem: it
-# reads /proc/self/mountinfo to learn which disk that directory lives on.
-# The kernel reports the ext2 mount source, so this resolves to $partition
-# and the boot sector is written to $disk.
+# grub-install must see its boot directory on the target filesystem
 grub-install --target=i386-pc --root-directory="$TARGET" \
     --boot-directory="$TARGET/boot" --no-floppy --recheck "$disk" \
     >>"$LOG" 2>&1 || fatal "grub-install failed."

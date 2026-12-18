@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! sata port implementation — ata command execution.
+//! sata port implementation - ata command execution.
 
 #![no_std]
 #![allow(missing_docs)]
@@ -107,10 +107,7 @@ impl SataPort {
         
         cmd_table.cfis.copy_from_slice(&fis);
         
-        // command header flags: cfl = 5 dwords (64-byte register h2d fis),
-        // plus the w bit for writes. a command with cfl == 0 is dropped by
-        // the controller without an error interrupt, leaving ci set and the
-        // wait below spinning to timeout.
+        // command header flags: cfl = 5 dwords (64-byte register h2d fis)
         cmd_header.opts = AHCI_CMD_FIS_LEN | if is_write { AHCI_CMD_WRITE } else { 0 };
         cmd_header.prdtl = prdt.len() as u16;
         cmd_header.prdbc = 0;
@@ -194,9 +191,7 @@ impl SataPort {
         
         let byte_count = count * 512;
 
-        // the caller's buffer is kernel-heap memory: outside the physmap
-        // (virt_to_phys can't map it) and not physically contiguous. stage
-        // through dma pages, chunked to one command's prdt (64 entries x 4k).
+        // the caller's buffer is kernel-heap memory
         const MAX_CHUNK: usize = 64 * 4096;
         let mut done = 0usize;
         let mut lba_cur = lba;
@@ -249,9 +244,7 @@ impl SataPort {
             unsafe {
                 core::ptr::copy_nonoverlapping(buf.as_ptr().add(done), staging_virt, chunk_bytes);
             }
-        // plain write_dma_ext: fua is only a write-ordering hint and
-        // flush_cache covers durability; some implementations (qemu's ide)
-        // don't do fua and abort every such write with abrt.
+        // plain write_dma_ext: fua is only a write-ordering hint and flush_cache covers durability
         let prdt = [PrdtEntry::new(staging_phys, chunk_bytes as u32, true)];
         let fis = build_write_dma_ext_fis(lba_cur, sectors as u16, false);
 

@@ -11,14 +11,13 @@ extern "C" {
     /// start/end of the .apboot section (linker script).
     static ap_boot_start: u8;
     static ap_boot_end: u8;
-    /// param block inside the blob: 0 = kernel cr3, 1 = ap_entry,
-    /// 2 = idle-stack base, 3 = idle-stack size.
+    /// param block inside the blob: 0 = kernel cr3, 1 = ap_entry, 2 = idle-stack base, 3 = idle-stack size.
     static ap_boot_params: u8;
     /// pml4 inside the blob; the position assert pins it at +0x1000.
     static ap_boot_pml4: u8;
 }
 
-/// where the blob is copied: sipi vector 8. must match boot/ap_boot.s.
+/// where the blob is copied: sipi vector 8.
 const BLOB_DEST: usize = 0x8000;
 
 /// reserved span around the blob: five pages, one of slack.
@@ -30,7 +29,7 @@ const PARAM_ENTRY: usize = 1;
 const PARAM_STACK_BASE: usize = 2;
 const PARAM_STACK_SIZE: usize = 3;
 
-// --- ICR delivery-mode constants (xAPIC) ------------------------------------
+// ICR delivery-mode constants (xAPIC)
 
 /// init delivery, level asserted.
 const ICR_DM_INIT: u32 = 0x0000_4500;
@@ -44,8 +43,7 @@ pub const IDLE_STACK_SIZE: usize = 16 * 1024;
 
 type Stack = [u8; IDLE_STACK_SIZE];
 
-/// one cpu's execution identity. written once by the bsp in prepare, read
-/// only by the target cpu after that: no locks, because no sharing.
+/// one cpu's execution identity. written once by the bsp in prepare
 #[repr(C, align(16))]
 struct CpuArea {
     /// gdt: null | kernel code 0x08 | kernel data 0x10 | user data 0x18 | tss 0x28.
@@ -73,8 +71,7 @@ pub fn cpu_tss(idx: usize) -> *mut crate::interrupts::gdt::TaskStateSegment {
     unsafe { &raw mut CPU_AREAS[idx].tss }
 }
 
-/// double-fault (ist 1) stacks, one per cpu: ist entries resolve through the
-/// cpu's own tss, so a shared stack is a disguised single point of failure.
+/// double-fault (ist 1) stacks, one per cpu: ist entries resolve through the cpu's own tss
 static mut DF_STACKS: [Stack; MAX_CPUS] = [[0; IDLE_STACK_SIZE]; MAX_CPUS];
 
 static ONLINE: [AtomicBool; MAX_CPUS] = {
@@ -87,12 +84,11 @@ pub(crate) fn online(index: usize) -> bool {
     ONLINE[index].load(Ordering::Acquire)
 }
 
-// -- bring-up ----------------------------------------------------------------
+// bring-up
 
 /// copy the trampoline to its sipi page and fill in the parameter block.
 pub fn prepare(ap_count: usize) -> usize {
-    // safety: single bsp thread and every ap still parked, so these statics
-    // have exactly one writer.
+    // safety: single bsp thread and every ap still parked
     unsafe {
         let start = &ap_boot_start as *const u8 as usize;
         let end = &ap_boot_end as *const u8 as usize;
@@ -106,8 +102,7 @@ pub fn prepare(ap_count: usize) -> usize {
             size
         );
 
-        // patch params into the linked blob: the copy below carries them and
-        // the ap reads only its own copied page.
+        // patch params into the linked blob
         let words = &ap_boot_params as *const u8 as *mut u64;
         *words.add(PARAM_CR3) = crate::memory::vmm::kernel_root() as u64;
         *words.add(PARAM_ENTRY) = ap_entry as usize as u64;
@@ -121,15 +116,12 @@ pub fn prepare(ap_count: usize) -> usize {
             *words.add(PARAM_STACK_SIZE)
         );
 
-        // per-cpu gdt+tss areas built before any ap runs: ap_entry then loads
-        // its own without taking a lock.
+        // per-cpu gdt+tss areas built before any ap runs
         for idx in 1..MAX_CPUS {
             let area = &raw mut CPU_AREAS[idx];
             let tss_addr = (&raw mut (*area).tss) as usize;
             (*area).tss.rsp[0] = (IDLE_STACKS[idx].as_mut_ptr() as usize) + IDLE_STACK_SIZE;
-            // idt::set_entry routes every fault through IST 1.  Leaving that
-            // slot zero on an AP sends the first exception through a null
-            // stack and triple-faults the machine.
+            // idt::set_entry routes every fault through IST 1.
             let df_top = (DF_STACKS[idx].as_mut_ptr() as usize) + IDLE_STACK_SIZE;
             (*area).tss.ist[0] = df_top;
             (*area).tss.ist[1] = df_top;
@@ -144,8 +136,7 @@ pub fn prepare(ap_count: usize) -> usize {
     ap_count
 }
 
-/// boot one ap. false unless it got through ap_entry's online flag; a core
-/// that misses is logged and the machine runs short of it.
+/// boot one ap. false unless it got through ap_entry's online flag
 pub fn wake(idx: usize) -> bool {
     let target = apic_id(idx);
     if target == APIC_ID_UNSET {
@@ -172,8 +163,7 @@ pub fn wake(idx: usize) -> bool {
     online(idx)
 }
 
-/// tsc-wait up to ms for a cpu's online flag. the ap stores it release-style
-/// as the last step of ap_entry, so true claims full setup.
+/// tsc-wait up to ms for a cpu's online flag.
 fn wait_online(idx: usize, ms: u64) -> bool {
     let deadline = crate::io::tsc::rdtsc() + ms * (crate::io::tsc::hz() / 1000).max(1);
     while crate::io::tsc::rdtsc() < deadline {
@@ -196,15 +186,14 @@ fn wait_ms(ms: u64) {
 
 /// the ap's landing point in the kernel.
 unsafe extern "C" fn ap_entry(apic_id: u8) -> ! {
-    // a cpu the table does not name cannot proceed: touching shared state
-    // would scribble over another core's. sleep instead.
+    // a cpu the table does not name cannot proceed
     let Some(idx) = index_of(apic_id) else {
         loop {
             asm!("cli", "hlt", options(nomem, nostack));
         }
     };
 
-    // ---- per-CPU execution state --------------------------------------
+    // per-CPU execution state
     unsafe {
         let area = &raw mut CPU_AREAS[idx];
         let gp = PseudoDescriptor {
@@ -218,8 +207,7 @@ unsafe extern "C" fn ap_entry(apic_id: u8) -> ! {
         asm!(
             "cli",
             "lgdt [{gp}]",
-            // reload cs via a far return; the cpu only considers the new gdt
-            // live once cs is actually loaded.
+            // reload cs via a far return; the cpu only considers the new gdt live once cs is loaded.
             "push {kcode}",
             "lea {tmp}, [rip + 2f]",
             "push {tmp}",
@@ -240,12 +228,10 @@ unsafe extern "C" fn ap_entry(apic_id: u8) -> ! {
         );
     }
 
-    // shared idt: gates are global, the table is loaded per cpu, and each
-    // cpu's exception gates resolve through its own tss's ist entries.
+    // shared idt: gates are global, the table is loaded per cpu
     crate::interrupts::idt::ap_load();
 
-    // lapic up, periodic timer armed with the bsp-calibrated bus frequency:
-    // the tick is a per-cpu facility now, not a bsp monopoly.
+    // lapic up, periodic timer armed with the bsp-calibrated bus frequency
     if crate::interrupts::apic::ap_enable() {
         if crate::interrupts::apic::ap_arm_timer() {
             crate::log::kdebug!("smp: ap {} lapic up, tick armed", apic_id);
@@ -262,8 +248,7 @@ unsafe extern "C" fn ap_entry(apic_id: u8) -> ! {
     ONLINE[idx].store(true, Ordering::Release);
     crate::log::kinfo!("smp: ap {} (apic id {}) online", idx, apic_id);
 
-    // hand this cpu to the scheduler. ipis (resched / shootdown) and the tick
-    // arrive over the lapic from here on.
+    // hand this cpu to the scheduler. ipis (resched / shootdown) and the tick arrive over
     crate::task::sched::ap_run(idx);
 }
 

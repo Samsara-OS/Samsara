@@ -82,18 +82,16 @@ static JOBS: [Job; crate::smp::MAX_CPUS] = [
     },
 ];
 
-// -- shootdown mailbox -------------------------------------------------------
+// shootdown mailbox
 
 /// shared one-slot mailbox: the shootdown posts the page then fires the ipi.
 static PAGE: AtomicU64 = AtomicU64::new(0);
 static ACKS: AtomicUsize = AtomicUsize::new(0);
 
-/// Serialise shootdowns so one target's ack cannot be mistaken for another
-/// request's, and so two senders cannot overwrite the single PAGE slot.
+/// Serialise shootdowns so one target's ack cannot be mistaken for another request's
 static SHOOTDOWN_LOCK: crate::sync::Spinlock<()> = crate::sync::Spinlock::new(());
 
-/// posted-job shape: one word arg, no return; completion comes via the ack
-/// counter, not the call itself.
+/// posted-job shape: one word arg, no return; completion comes via the ack counter
 pub type JobFn = unsafe extern "C" fn(usize);
 
 /// post f(arg) to cpu index and kick it with a resched ipi.
@@ -136,8 +134,7 @@ pub fn tlb_shootdown(page: usize) -> bool {
     let mut all = true;
     let me = crate::smp::this_cpu();
     for idx in 0..crate::smp::cpu_count() {
-        // The caller has already done its own invlpg; an IPI to this cpu
-        // would wait on an interrupt it may not be able to take.
+        // The caller has already done its own invlpg
         if idx == me || !crate::smp::online(idx) {
             continue;
         }
@@ -163,7 +160,7 @@ pub fn tlb_shootdown(page: usize) -> bool {
     all
 }
 
-// -- handlers, registered by `idt::init` -------------------------------------
+// handlers, registered by `idt::init`
 
 /// resched / posted-job handler.
 pub extern "x86-interrupt" fn resched_ipi(_frame: InterruptFrame) {
@@ -178,11 +175,9 @@ pub extern "x86-interrupt" fn resched_ipi(_frame: InterruptFrame) {
         if f != 0 {
             let arg = job.argument.swap(0, Ordering::Acquire);
             let f: JobFn = unsafe { core::mem::transmute(f) };
-            // the job runs before the ack, so an ack is proof, not a promise
-            // that something merely started.
+            // the job runs before the ack, so an ack is proof
             unsafe { f(arg as usize) };
-            // A bare resched IPI has no function and must not look like a
-            // completed posted job to a concurrent poster.
+            // A bare resched IPI has no function and must not look like a completed posted job
             job.done.fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -205,7 +200,7 @@ pub extern "x86-interrupt" fn shootdown_ipi(_frame: InterruptFrame) {
     crate::interrupts::apic::end_of_interrupt();
 }
 
-// -- self test ---------------------------------------------------------------
+// self test
 
 static CONTENDED: crate::sync::Spinlock<u64> = crate::sync::Spinlock::new(0);
 

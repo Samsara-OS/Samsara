@@ -1,15 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! timerfd: a timer as a readable file. linux event loops (`kmscon`'s
-//! `ev_timer`, `wayland`'s frame clock, `asyncio` backends) arm it with
-//! `timerfd_settime` and park on it through `epoll`; `read` reports how
-//! many expirations have happened since the last read.
-//!
-//! the node follows the *fd-driven readiness protocol* (see
-//! `Vnode::waits_in_io`): a read before the deadline reports
-//! `WouldBlock`, and `fdtab` owns the blocking wait. when a deadline
-//! passes, the scheduler tick wakes every parked reader and poller.
+//! timerfd: a timer as a readable file.
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
@@ -66,8 +58,7 @@ pub fn create(clock: u64) -> VnodeRef {
             pollers: VecDeque::new(),
         }),
     });
-    // the state map holds one reference and the node holds another, so the
-    // registry entry survives until the last descriptor closes.
+    // the state map holds one reference and the node holds another
     STATES.lock().insert(id, state);
     Arc::new(TimerfdNode { id })
 }
@@ -109,9 +100,7 @@ pub fn clock_now(clock: u64) -> u64 {
     }
 }
 
-/// count the expirations that have happened since the deadline, then
-/// advance the deadline past them for a periodic timer. one-shot timers
-/// disarm once they have fired.
+/// count the expirations that have happened since the deadline
 fn expire(g: &mut Inner, now: u64) -> u64 {
     let Some(deadline) = g.expiry else {
         return 0;
@@ -132,8 +121,7 @@ fn expire(g: &mut Inner, now: u64) -> u64 {
     count
 }
 
-/// the scheduler tick (100 Hz) wakes the readers and pollers whose deadline
-/// has passed. called before the scheduler lock is taken.
+/// the scheduler tick (100 Hz) wakes the readers and pollers whose deadline has passed.
 pub fn tick() {
     let mut woken = Vec::new();
     {
@@ -154,8 +142,7 @@ pub fn tick() {
     }
 }
 
-/// `timerfd_gettime`/`timerfd_settime` addresses the timer by fd; return
-/// its registry id and clock if the fd really is a timerfd.
+/// `timerfd_gettime`/`timerfd_settime` addresses the timer by fd
 pub fn handle_of_fd(task: usize, fd: usize) -> Option<(u64, u64)> {
     let node = crate::vfs::fdtab::node_of(task, fd).ok()?;
     let id = node.special_id()?;

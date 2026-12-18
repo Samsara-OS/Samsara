@@ -14,7 +14,7 @@ use alloc::sync::Arc;
 pub fn init_input() {
     let detected = ps2::init();
 
-    // the keyboard intentionally gets no legacy driver hook
+    // the keyboard gets no legacy driver hook
     let mouse_kind = mouse::init();
 
     // expose via devfs

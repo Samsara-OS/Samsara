@@ -105,7 +105,7 @@ impl PciDevice {
 
     pub fn enable_msi(&mut self, vector: u8) -> Result<(), ()> {
         if let Some(cap_ptr) = self.msi_cap_offset {
-            // message address (apic for now, simplified)
+            // message address (apic , simplified)
             self.write_config32(cap_ptr as u8 + 0x04, 0xFEE00000);
             self.write_config32(cap_ptr as u8 + 0x08, 0);
             

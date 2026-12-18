@@ -105,11 +105,9 @@ pub mod nr {
     pub const SHMAT: u64 = 204;
     pub const SHMDT: u64 = 205;
     pub const SHMCTL_R: u64 = 206;
-    /// `eventfd(2)`: the fd talks read/write/poll of exactly eight
-    /// little-endian bytes; see kernel/src/eventfd.rs.
+    /// `eventfd(2)`: the fd talks read/write/poll of exactly eight little-endian bytes
     pub const EVENTFD2: u64 = 207;
-    /// Return the number of online CPUs. `sysconf(_SC_NPROCESSORS_ONLN)`
-    /// uses this so libraries can size their worker pools correctly.
+    /// Return the number of online CPUs. `sysconf(_SC_NPROCESSORS_ONLN)` uses this so libraries can size
     pub const GETCPUCOUNT: u64 = 208;
     pub const WAITPID: u64 = 25;
     pub const PIPE: u64 = 26;
@@ -187,7 +185,7 @@ pub mod nr {
     pub const RENAME: u64 = 97;
     pub const LINK: u64 = 98;
 
-    // ---- sockets ----
+    // sockets
 
     /// create a socket: (domain, type, protocol) -> fd.
     pub const SOCKET: u64 = 99;
@@ -554,8 +552,7 @@ pub fn register_defaults() {
 
 // file descriptor syscalls
 
-/// safety: the returned slice is borrowed user memory; use it within the
-/// syscall, never store it.
+/// Safety: the returned slice is borrowed user memory; use it within the syscall, never store it.
 pub(crate) unsafe fn user_bytes(buf: u64, len: u64) -> Option<&'static mut [u8]> {
     let len = len.min(1 << 20) as usize;
     // a zero-length buffer is real: `ioctl(fd, TIOCSCTTY, 0)`.
@@ -564,8 +561,6 @@ pub(crate) unsafe fn user_bytes(buf: u64, len: u64) -> Option<&'static mut [u8]>
     }
     let ptr = buf as usize;
     // Validate every page of the range, faulting in lazily reserved pages.
-    // A bare translation check would reject a fresh anonymous mmap, which is
-    // exactly the buffer `read(fd, buf, n)` is expected to accept.
     if !crate::memory::user_map::ensure_user_range(ptr, len) {
         return None;
     }
@@ -607,16 +602,11 @@ fn user_str(ptr: u64, len: u64) -> Result<alloc::string::String, i64> {
 }
 
 /// The task's view of `path`, expressed as a global VFS path.
-///
-/// `root` and `cwd` are global paths.  A user path is resolved against the
-/// task's cwd when relative, then clamped so `..` can never climb above the
-/// task's root -- the defining property of chroot(2).
 fn join_clamped(root: &str, base: &str, path: &str) -> String {
     use alloc::string::ToString;
     let mut comps: Vec<&str> = Vec::new();
     if !path.starts_with('/') {
-        // Seed with `base` relative to `root`; a descriptor opened before a
-        // chroot is outside the new root, so it contributes nothing.
+        // Seed with `base` relative to `root`
         let rel = if root == "/" {
             Some(base)
         } else if base == root {
@@ -675,9 +665,7 @@ fn task_abs_path(path: &str) -> alloc::string::String {
     join_clamped(&root, &cwd, path)
 }
 
-/// Turn a `*at` syscall's `(dirfd, path)` pair into an absolute path. A path
-/// relative to a directory descriptor is joined onto the absolute path that
-/// descriptor was opened through, preserving mount crossings.
+/// Turn a `*at` syscall's `(dirfd, path)` pair into an absolute path.
 pub(super) fn dirfd_abs_path(task: usize, dirfd: u64, path: &str) -> Result<String, i64> {
     const AT_FDCWD: i64 = -100;
     let root = crate::task::sched::task_root(task);
@@ -798,8 +786,7 @@ pub(super) fn sys_open_abs(task: usize, abs: &str, flags: u64, mode: u64) -> i64
 
     // resolve (the final component is *not* access-checked by the resolver).
 
-    // the pty multiplexer allocates on open, so it is intercepted before the
-    // ordinary path walk: there is no node to resolve to a terminal.
+    // the pty multiplexer allocates on open
     if abs == "/dev/ptmx" {
         return match open_ptmx(task, accmode, flags & crate::vfs::F_SETFL_MASK, flags & crate::vfs::O_CLOEXEC != 0) {
             Some(fd) => fd,
@@ -807,13 +794,12 @@ pub(super) fn sys_open_abs(task: usize, abs: &str, flags: u64, mode: u64) -> i64
         };
     }
 
-    // `/dev/tty` names the calling session's controlling terminal, resolved
-    // per caller.
+    // `/dev/tty` names the calling session's controlling terminal, resolved per caller.
     if abs == "/dev/tty" {
         return open_ctty(task, accmode, flags & crate::vfs::F_SETFL_MASK, flags & crate::vfs::O_CLOEXEC != 0);
     }
 
-    // whether `O_CREAT` just made this file, which decides what `O_EXCL` means.
+    // whether `O_CREAT` made this file, which decides what `O_EXCL` means.
     let mut just_created = false;
 
     let node = match crate::vfs::resolve_checked(abs, &cred) {
@@ -941,7 +927,7 @@ fn read_iov(ptr: u64) -> Option<(u64, u64)> {
 }
 
 fn sys_readv(fd: u64, iov: u64, iovcnt: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    // bounded so a caller cannot make this walk the whole descriptor space.
+    // bounded so a caller cannot make this walk the descriptor space.
     const MAX_IOV: u64 = 1024;
     if iovcnt > MAX_IOV {
         return errno::EINVAL;
@@ -950,8 +936,7 @@ fn sys_readv(fd: u64, iov: u64, iovcnt: u64, _a4: u64, _a5: u64, _a6: u64) -> i6
         Ok(t) => t,
         Err(e) => return e,
     };
-    // decoded first, so a bad descriptor is not discovered halfway through
-    // and the buffers of the first few consumed with nothing to show for it.
+    // decoded first, so a bad descriptor is not discovered halfway through and the buffers
     let mut vecs: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
     for i in 0..iovcnt {
         match read_iov(iov + i * 16) {
@@ -986,8 +971,7 @@ fn sys_readv(fd: u64, iov: u64, iovcnt: u64, _a4: u64, _a5: u64, _a6: u64) -> i6
                 }
             };
             if n == 0 {
-                // end of file: what has been read is the answer; the rest of
-                // the vector is left alone, exactly as `read` would.
+                // end of file: what has been read is the answer; the rest of the vector is left alone
                 return total as i64;
             }
             total += n as u64;
@@ -1081,8 +1065,7 @@ fn sys_read(fd: u64, buf: u64, len: u64, _a3: u64, _a4: u64, _a5: u64) -> i64 {
         match crate::vfs::fdtab::read(task, fd as usize, mem) {
             Ok(n) => return n as i64,
             Err(e) if e.is_interrupted() => {
-                // `EINTR`: retry transparently when every deliverable signal
-                // requested `SA_RESTART`, otherwise surface it.
+                // `EINTR`: retry transparently when every deliverable signal requested `SA_RESTART`
                 if crate::sig::should_restart() {
                     crate::sig::defer_pending();
                     continue;
@@ -1331,8 +1314,7 @@ fn ioctl_arg_len(cmd: u32) -> Option<usize> {
         0x8008_1272 | 0x1260 => Some(8), // BLKGETSIZE64 / BLKGETSIZE
         0x1268 | 0x8008_1270 => Some(4), // BLKSSZGET / BLKBSZGET
         0x1261 | 0x125f => Some(0),      // BLKFLSBUF / BLKRRPART
-        // drm, type 'd': the command carries its own size (see abi::drm),
-        // read back out and bounded like every other copy length.
+        // drm, type 'd': the command carries its own size (see abi::drm)
         _ if cmd >> IOC_TYPE_SHIFT & IOC_TYPE_MASK == DRM_IOCTL_TYPE => Some(
             ((cmd >> IOC_SIZE_SHIFT) & IOC_SIZE_MASK).min(4096) as usize,
         ),
@@ -1341,9 +1323,7 @@ fn ioctl_arg_len(cmd: u32) -> Option<usize> {
             // copy length, bounded like everything else here.
             Some(((cmd >> IOC_SIZE_SHIFT) & IOC_SIZE_MASK).min(4096) as usize)
         }
-        // VT and keyboard ioctls.  `linux/vt.h` uses `_IO` for several of
-        // these even though the argument is an int, so the size is explicit
-        // here rather than read from the command word.
+        // VT and keyboard ioctls. `linux/vt.h` uses `_IO` for several of these even though
         0x5600 => Some(4),                     // VT_OPENQRY
         0x5601 | 0x5602 => Some(8),             // VT_GETMODE/VT_SETMODE
         0x5603 => Some(6),                      // VT_GETSTATE
@@ -1351,8 +1331,7 @@ fn ioctl_arg_len(cmd: u32) -> Option<usize> {
         0x5608 => Some(0),                      // VT_DISALLOCATE
         0x4B33 | 0x4B3A | 0x4B3B => Some(4),      // KDGKBTYPE/KDSETMODE/KDGETMODE
         0x4B44 | 0x4B45 | 0x4B64 | 0x4B65 => Some(4), // KDGKBMODE/KDSKBMODE/LEDs
-        // font and screen-map queries copy no scalar back; their arguments
-        // are buffers this kernel does not own.
+        // font and screen-map queries copy no scalar back
         0x4B40 | 0x4B41 | 0x4B60 | 0x4B61 => Some(0),
         _ => None,
     }
@@ -1365,7 +1344,6 @@ fn ioctl_arg_is_value(cmd: u32) -> bool {
         return (0x90..=0x9f).contains(&nr);
     }
     // VT and keyboard requests whose argument is an int, not a pointer.
-    // tcxonc/tcflsh take the operation in the argument word itself.
     matches!(
         cmd,
         0x4B3A | 0x4B45 | 0x4B65 | 0x540A | 0x540B | 0x5604..=0x5607
@@ -1406,8 +1384,7 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64, _a4: u64, _a5: u64, _a6: u64) -> i
         Ok(task) => task,
         Err(e) => return e,
     };
-    // the libc prototype takes an int request, so requests with the top bit
-    // set arrive sign-extended; linux truncates them to 32 bits, and so here.
+    // the libc prototype takes an int request
     let cmd = request as u32;
     let len = match ioctl_arg_len(cmd) {
         Some(len) => len,
@@ -1462,11 +1439,7 @@ fn sys_pipe(pair: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 
     0
 }
 
-/// `eventfd2(initval, flags)`: linux's eventfd counter behind an fd; the
-/// counter, blocking and semaphore semantics live in kernel/src/eventfd.rs.
-///
-/// the flag bits are deliberately linux's open(2) bits: EFD_NONBLOCK is
-/// O_NONBLOCK and EFD_CLOEXEC is O_CLOEXEC, so fd status lands bit-for-bit.
+/// `eventfd2(initval, flags)`: linux's eventfd counter behind an fd; the counter
 fn sys_eventfd2(initval: u64, flags: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     const EFD_SEMAPHORE: u64 = 1;
     // EFD_NONBLOCK == O_NONBLOCK, EFD_CLOEXEC == O_CLOEXEC.
@@ -1544,11 +1517,7 @@ fn sys_poll(fds: u64, nfds: u64, timeout_ms: u64, _a4: u64, _a5: u64, _a6: u64) 
     let sz = n * core::mem::size_of::<PollFd>();
     let pfsize = core::mem::size_of::<PollFd>();
 
-    // Copy the request into kernel memory first.  Never hold a `user_bytes`
-    // slice across `wait_on_polls`: that call parks the task, and while it is
-    // parked the address space can be replaced (exec, munmap, a dying worker
-    // thread).  Writing `revents` through the old slice would then fault from
-    // ring 0 and panic the kernel.
+    // Copy the request into kernel memory first.
     let mut polls: alloc::vec::Vec<PollFd> = alloc::vec::Vec::with_capacity(n);
     {
         let mem = match unsafe { user_bytes(fds, sz as u64) } {
@@ -1567,8 +1536,7 @@ fn sys_poll(fds: u64, nfds: u64, timeout_ms: u64, _a4: u64, _a5: u64, _a6: u64) 
 
     let ret = wait_on_polls(task, &mut polls, tmo);
 
-    // Re-translate after the wait.  If the buffer is gone, the caller is
-    // going away too: report EFAULT instead of faulting in kernel mode.
+    // Re-translate after the wait. If the buffer is gone, the caller is going away too
     let mem = match unsafe { user_bytes(fds, sz as u64) } {
         Some(m) => m,
         None => return crate::abi::errno::EFAULT,
@@ -1613,8 +1581,7 @@ pub(crate) fn wait_on_polls(task: usize, polls: &mut alloc::vec::Vec<PollFd>, tm
             nodes.push(crate::vfs::fdtab::get_with_access(task, p.fd as usize).ok());
         }
 
-        // readiness: POLLNVAL for bad fds, and a fd opened without the
-        // matching access can never fire that side.
+        // readiness: POLLNVAL for bad fds
         let mut ready = 0usize;
         for (i, p) in polls.iter_mut().enumerate() {
             let rev = match &nodes[i] {
@@ -1786,8 +1753,7 @@ fn sys_device_mmap(fd: u64, offset: u64, len: u64, prot: u64, _a5: u64, _a6: u64
     if len == 0 {
         return errno::EINVAL;
     }
-    // linux's PROT_* bits, unmodified, so a program computing them from its
-    // own <sys/mman.h> agrees with us.
+    // linux's PROT_* bits, unmodified
     const PROT_READ: u64 = 1;
     const PROT_WRITE: u64 = 2;
     const PROT_EXEC: u64 = 4;
@@ -1798,9 +1764,7 @@ fn sys_device_mmap(fd: u64, offset: u64, len: u64, prot: u64, _a5: u64, _a6: u64
         Ok(n) => n,
         Err(e) => return e.into(),
     };
-    // only a node that declares a physical range can be mapped this way;
-    // `mmap_phys_for` lets an offset-keyed device (drm's gem objects) answer
-    // per object, while the plain range devices take the default.
+    // only a node that declares a physical range can be mapped this way
     let (base_phys, base_len) = match node.mmap_phys_for(task as usize, offset) {
         Some(r) => r,
         None => return errno::ENODEV,
@@ -1818,17 +1782,14 @@ fn sys_device_mmap(fd: u64, offset: u64, len: u64, prot: u64, _a5: u64, _a6: u64
     if prot & PROT_WRITE != 0 {
         flags |= crate::memory::vmm::WRITABLE;
     }
-    // `map_phys` takes a frame count; round up so the final partial frame is
-    // covered.
+    // `map_phys` takes a frame count; round up so the final partial frame is covered.
     let frames = (len as usize).div_ceil(crate::memory::pmm::FRAME_SIZE);
 
     // the framebuffer is the one device whose map is a claim on the display.
     if let Ok(fbnode) = crate::vfs::resolve("/dev/fb0") {
         if alloc::sync::Arc::ptr_eq(&node, &fbnode) {
             crate::framebuffer::fb_taker_take(task);
-            // Hand the display over: the kernel's framebuffer console would
-            // otherwise keep drawing log lines over whatever the userspace
-            // graphics application renders, blanking the desktop.
+            // Hand the display over
             crate::console::detach();
         }
     }
@@ -1866,8 +1827,7 @@ fn sys_getrandom(buf: u64, len: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> 
         Some(m) => m,
         None => return errno::EFAULT,
     };
-    // any entropy instruction can report failure transiently; `fill` retries
-    // and reports false.
+    // any entropy instruction can report failure transiently
     if !crate::entropy::fill(mem) {
         return errno::ENOSYS;
     }
@@ -2179,8 +2139,7 @@ fn sys_getresuid(ruid: u64, euid: u64, suid: u64, _a4: u64, _a5: u64, _a6: u64) 
         Ok(c) => c,
         Err(e) => return e,
     };
-    // linux takes three separate pointers, not one array: a library that
-    // passes three locals must not have the second and third overwritten.
+    // linux takes three separate pointers, not one array
     if ruid != 0 {
         if let Err(e) = user_write_u32(ruid, c.uid) {
             return e;
@@ -2400,7 +2359,7 @@ fn sys_umask(mask: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64
 
 // signal syscalls
 
-/// safety: ptr must be a user buffer; validated inside, read unaligned.
+/// Safety: ptr must be a user buffer; validated inside, read unaligned.
 unsafe fn read_sigaction(ptr: u64, out: &mut crate::sig::SigAction) -> bool {
     let sz = core::mem::size_of::<crate::sig::SigAction>() as u64;
     match unsafe { user_bytes(ptr, sz) } {
@@ -2415,7 +2374,7 @@ unsafe fn read_sigaction(ptr: u64, out: &mut crate::sig::SigAction) -> bool {
     }
 }
 
-/// safety: ptr must be a user buffer; validated inside, written unaligned.
+/// Safety: ptr must be a user buffer; validated inside, written unaligned.
 unsafe fn write_sigaction(ptr: u64, a: &crate::sig::SigAction) -> bool {
     let sz = core::mem::size_of::<crate::sig::SigAction>() as u64;
     match unsafe { user_bytes(ptr, sz) } {
@@ -2430,7 +2389,7 @@ unsafe fn write_sigaction(ptr: u64, a: &crate::sig::SigAction) -> bool {
     }
 }
 
-/// safety: ptr must be a user buffer; validated inside.
+/// Safety: ptr must be a user buffer; validated inside.
 unsafe fn read_u64(ptr: u64, out: &mut u64) -> bool {
     match unsafe { user_bytes(ptr, 8) } {
         Some(buf) => {
@@ -2442,7 +2401,7 @@ unsafe fn read_u64(ptr: u64, out: &mut u64) -> bool {
     }
 }
 
-/// safety: ptr must be a user buffer; validated inside.
+/// Safety: ptr must be a user buffer; validated inside.
 unsafe fn write_u64(ptr: u64, v: u64) -> bool {
     match unsafe { user_bytes(ptr, 8) } {
         Some(buf) => {
@@ -2464,8 +2423,7 @@ fn sys_nanosleep(ms: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i
 }
 
 fn sys_get_pid(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    // getpid(2) returns the thread-group id: every thread of a process must
-    // see the same pid, and signal/permission logic keys on it.
+    // getpid(2) returns the thread-group id: every thread of a process must see the same pid
     match crate::task::sched::current_task_id() {
         Some(t) => crate::task::sched::tgid_of(t.0) as i64,
         None => errno::EPERM,
@@ -2642,7 +2600,7 @@ fn write_msg_frame(ptr: u64, f: &MsgFrame) -> Result<(), i64> {
     if validate_range(ptr as usize, sz) < sz {
         return Err(errno::EINVAL);
     }
-    // safety: the whole range is validated above.
+    // safety: the range is validated above.
     unsafe {
         core::ptr::copy_nonoverlapping(f as *const MsgFrame as *const u8, ptr as *mut u8, sz);
     }
@@ -2805,15 +2763,11 @@ fn sys_proc_exit(code: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) ->
         crate::task::sched::current_task_id().map(|t| t.0).unwrap_or(0),
         code as i32
     );
-    // wait(2) stores a normal exit as (code & 0xff) << 8; the low seven bits
-    // are reserved for the terminating signal.  Storing the raw code makes
-    // every small exit status decode as a signal (1 -> SIGHUP), which is
-    // exactly the "Hangup"/"Unknown signal" spam OpenRC printed.
+    // wait(2) stores a normal exit as (code & 0xff) << 8
     crate::task::sched::exit_group(((code as i32) & 0xff) << 8)
 }
 
-/// Linux `exit(2)`: terminate just the calling thread.  The process dies
-/// with its last thread, so a single-threaded caller is unchanged.
+/// Linux `exit(2)`: terminate the calling thread.
 fn sys_exit_thread(code: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     crate::task::sched::exit_current(((code as i32) & 0xff) << 8)
 }
@@ -2844,10 +2798,7 @@ fn sys_clone(
     tls: u64,
     _a6: u64,
 ) -> i64 {
-    // linux's CLONE_* bits. The sharing bits this kernel does not model are
-    // accepted because refusing them breaks pthread_create outright: musl
-    // passes CLONE_FS|CLONE_SIGHAND|CLONE_SYSVSEM|CLONE_DETACHED alongside
-    // CLONE_VM|CLONE_THREAD for every thread.
+    // linux's CLONE_* bits. The sharing bits this kernel does not model are accepted because
     const CLONE_VM: u64 = 0x0000_0100;
     const CLONE_FS: u64 = 0x0000_0200;
     const CLONE_FILES: u64 = 0x0000_0400;
@@ -2876,7 +2827,7 @@ fn sys_clone(
         // low byte is the exit signal, not a CLONE_* flag
         | 0xff;
     if flags & !known != 0 {
-        // logged, not just refused: the caller wants to know which flag.
+        // logged, not refused: the caller wants to know which flag.
         crate::log::kwarn!("clone: refused unsupported flags {:#x}", flags & !known);
         return errno::EINVAL;
     }
@@ -2910,10 +2861,7 @@ fn sys_clone(
     tid.0 as i64
 }
 
-/// Convert a futex `timespec` argument into a monotonic deadline in timer
-/// ticks.  `absolute` selects `FUTEX_WAIT_BITSET` semantics, where the time
-/// is an absolute `CLOCK_MONOTONIC` value (or `CLOCK_REALTIME` when the
-/// caller set `FUTEX_CLOCK_REALTIME`).
+/// Convert a futex `timespec` argument into a monotonic deadline in timer ticks.
 fn futex_deadline(timeout: u64, absolute: bool, realtime: bool) -> Result<Option<u64>, i64> {
     if timeout == 0 {
         return Ok(None);
@@ -2962,13 +2910,10 @@ fn sys_futex(
     const FUTEX_PRIVATE_FLAG: u64 = 128;
     const FUTEX_CLOCK_REALTIME: u64 = 256;
 
-    // Commands occupy the low seven bits; the private/realtime flags sit
-    // above them.  Masking the flags (rather than a fixed range of high
-    // bits) keeps every command number intact.
+    // Commands occupy the low seven bits; the private/realtime flags sit above them.
     let base_op = op & 0x7f;
 
-    // A futex word is a naturally aligned u32; an unaligned address is EINVAL
-    // before any mapping work, exactly as on Linux.
+    // A futex word is a naturally aligned u32
     if uaddr & 3 != 0 {
         return errno::EINVAL;
     }
@@ -3001,8 +2946,7 @@ fn sys_futex(
                 !0
             };
             if deadline == Some(0) {
-                // Already expired: the value check still takes precedence
-                // over the timeout, as it does on Linux.
+                // Already expired: the value check still takes precedence over the timeout
                 let current = unsafe {
                     (crate::memory::phys_to_virt(phys as usize) as *const u32).read_volatile()
                 };
@@ -3012,8 +2956,7 @@ fn sys_futex(
                     errno::ETIMEDOUT
                 };
             }
-            // The word is 32 bits but `val` arrives sign-extended in a
-            // register, so compare against the low half.
+            // The word is 32 bits but `val` arrives sign-extended in a register
             match crate::task::sched::futex_wait(phys as u64, val as u32, deadline, bitset) {
                 crate::task::sched::FutexWait::ValueChanged => errno::EAGAIN,
                 crate::task::sched::FutexWait::TimedOut => errno::ETIMEDOUT,
@@ -3063,9 +3006,7 @@ fn sys_futex(
             else {
                 return errno::EFAULT;
             };
-            // FUTEX_WAKE_OP evaluates an atomic operation on uaddr2 and wakes
-            // waiters on both words when its comparison succeeds.  glibc's
-            // semaphores use it; refusing it turned a wake into ENOSYS.
+            // FUTEX_WAKE_OP evaluates an atomic operation on uaddr2 and wakes waiters on both words
             let encoded = val3 as u32;
             let op = (encoded >> 28) & 0xf;
             let cmp = (encoded >> 24) & 0xf;
@@ -3155,7 +3096,7 @@ fn sys_execve(path: u64, path_len: u64, argv: u64, envp: u64, _a5: u64, _a6: u64
         return errno::EACCES;
     }
 
-    // read the whole file, then load from memory.
+    // read the file, then load from memory.
     let size = node.size_hint() as usize;
     if size == 0 {
         crate::log::kdebug!("EXECD bg: {} is empty", path_str);
@@ -3247,9 +3188,7 @@ fn sys_execve(path: u64, path_len: u64, argv: u64, envp: u64, _a5: u64, _a6: u64
 
 fn sys_waitpid(pid: u64, status_ptr: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     const WNOHANG: u64 = 1;
-    // Validate the status buffer before reaping: faulting afterwards threw
-    // away the exit status of a child that was already removed from the
-    // zombie table.
+    // Validate the status buffer before reaping
     if status_ptr != 0 && unsafe { user_bytes(status_ptr, 4) }.is_none() {
         return errno::EFAULT;
     }
@@ -3275,10 +3214,7 @@ fn sys_waitpid(pid: u64, status_ptr: u64, flags: u64, _a4: u64, _a5: u64, _a6: u
                 // the reaped pid rides in the return register.
                 return child.0 as i64;
             }
-            // WNOHANG: report "child still running" without parking. libev's
-            // child watcher and D-Bus's activation babysitter poll this way;
-            // parking first leaves the caller blocked forever even though the
-            // syscall returned 0.
+            // WNOHANG: report "child still running" without parking.
             crate::task::sched::WaitResult::StillRunning => return 0,
             // blocked, then the child died: retry to reap.
             crate::task::sched::WaitResult::Wait => continue,
@@ -3303,8 +3239,7 @@ fn sys_get_env(buf: u64, cap: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i6
         Ok(t) => t,
         Err(e) => return e,
     };
-    // a process spawned before the environment existed (or one that
-    // inherited none) gets the default.
+    // a process spawned before the environment existed (or one that inherited none) gets
     let env = crate::task::sched::task_env(task);
     let env = if env.is_empty() {
         crate::user::default_env(&crate::task::sched::task_cwd(task))
@@ -3412,9 +3347,7 @@ fn sys_chdir(path: u64, path_len: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -
     0
 }
 
-/// chroot(2): make `path` the task's filesystem root.  The cwd is pulled
-/// inside the new root when it would otherwise be outside, matching Linux's
-/// clamped view rather than leaving a dangling path.
+/// chroot(2): make `path` the task's filesystem root.
 fn sys_chroot(path: u64, path_len: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     let task = match current_task() {
         Ok(t) => t,
@@ -3678,8 +3611,7 @@ impl AbiSockAddr {
     fn decode(&self) -> Result<crate::socket::SockAddr, i64> {
         let raw = &self.path[..self.len];
         if self.family as u64 == crate::netlink::AF_NETLINK {
-            // struct sockaddr_nl: family, pad, pid, groups.  The pad is
-            // ignored, as Linux does.
+            // struct sockaddr_nl: family, pad, pid, groups.
             if raw.len() < 10 {
                 return Err(errno::EINVAL);
             }
@@ -3734,7 +3666,7 @@ fn render_addr(addr: &crate::socket::SockAddr, buf: &mut [u8]) -> usize {
     let n = match addr {
         crate::socket::SockAddr::UnixPath(p) => {
             let bytes = p.as_bytes();
-            // one byte of the budget is the terminator; SA_PATH_MAX-byte paths truncate with their NUL kept.
+            // one byte of the budget is the terminator
             let n = bytes.len().min(SA_PATH_MAX - 1);
             buf[2..2 + n].copy_from_slice(&bytes[..n]);
             buf[2 + n] = 0;
@@ -4294,8 +4226,7 @@ const MSG_CTRUNC: u32 = 0x8;
 /// `MSG_CMSG_CLOEXEC`: received descriptors get `FD_CLOEXEC`.
 const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
 
-/// byte offsets into `struct cmsghdr`. `HEADER` is also the offset of the
-/// descriptor array that follows the header.
+/// byte offsets into `struct cmsghdr`. `HEADER` is also the offset of the descriptor array that follows
 mod cmsghdr {
     pub const LEN: u64 = 0;
     pub const LEVEL: u64 = 8;
@@ -4379,7 +4310,6 @@ fn read_scm_rights(
 }
 
 /// write one `SCM_RIGHTS` message holding `fds` into the control buffer.
-/// returns the bytes written, or `None` when the buffer is too small.
 fn write_scm_rights(control: u64, controllen: u64, fds: &[i32]) -> Option<u64> {
     let need = cmsghdr::HEADER + 4 * fds.len() as u64;
     if control == 0 || controllen < need {
@@ -4469,8 +4399,7 @@ fn sys_sendmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
         Err(e) => return e,
     };
     if hdr.msg_iovlen == 0 {
-        // a message whose whole payload is a descriptor set: linux queues it
-        // and reports nothing sent, which is exactly seatd's device reply.
+        // a message whose whole payload is a descriptor set
         if attached.is_empty() {
             return 0;
         }
@@ -4483,8 +4412,7 @@ fn sys_sendmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
         };
     }
     if crate::socket::is_seqpacket(&core) {
-        // One sendmsg is one record: gather all iovecs into one message
-        // rather than queueing a separate packet per chunk.
+        // One sendmsg is one record
         let mut payload: Vec<u8> = Vec::new();
         for i in 0..hdr.msg_iovlen as u64 {
             let ent = hdr.msg_iov + i * 16;
@@ -4585,8 +4513,7 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
             Ok(v) => v,
             Err(e) => return e,
         };
-        // inet sockets never carry descriptors; still report an empty
-        // control message rather than leaving the caller's capacity there.
+        // inet sockets never carry descriptors
         set_msg_controllen(msg, 0);
         let nonblock = crate::vfs::fdtab::fd_nonblock(task, fd as usize).unwrap_or(false);
         let (n, from) = match crate::inet::recv_iov_from(id, &iov, nonblock) {
@@ -4622,11 +4549,7 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
     if hdr.msg_iovlen < 0 {
         return errno::EINVAL;
     }
-    // recvmsg's control buffer is an out-parameter.  Clear the reported
-    // length up front so a read that carries no descriptors reports an
-    // empty control message; otherwise the caller keeps its requested
-    // capacity and parses uninitialized control-buffer bytes as a cmsghdr
-    // (libwayland walks the bogus `cmsg_len` and closes garbage fds).
+    // recvmsg's control buffer is an out-parameter.
     set_msg_controllen(msg, 0);
     // peer name written back before the data, so a caller has it even at EOF.
     if hdr.msg_name != 0 {
@@ -4634,16 +4557,10 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
             let _ = write_addr(hdr.msg_name, hdr.msg_namelen as u64, &peer);
         }
     }
-    // room for the descriptors a message may carry, and whether the caller
-    // wants them close-on-exec.
+    // room for the descriptors a message may carry
     let capacity = scm_rights_capacity(hdr.msg_control, hdr.msg_controllen);
     let seqpacket = crate::socket::is_seqpacket(&core);
-    // One `recvmsg` can span several iovecs -- libwayland's read ring wraps
-    // mid-transfer -- and a descriptor set can ride with a byte in any of
-    // them.  Collect the sets the whole call consumed and report them once:
-    // taking only the first segment's set makes the later ones be popped with
-    // no room and silently dropped, so a request like `wl_shm.create_pool`
-    // reaches the compositor without its fd.
+    // One `recvmsg` can span several iovecs -- libwayland's read ring wraps mid-transfer
     let (ret, scm) = 'done: {
         let mut got = 0usize;
         let mut scm: Vec<crate::vfs::VnodeRef> = Vec::new();
@@ -4674,7 +4591,7 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
                 }) {
                     Ok(v) => v,
                     Err(e) => {
-                        // EAGAIN partway through just ends the transfer.
+                        // EAGAIN partway through ends the transfer.
                         break 'done (if got > 0 { got as i64 } else { e }, scm);
                     }
                 };
@@ -4685,8 +4602,7 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
                 got += r;
                 at += r as u64;
                 left -= r as u64;
-                // A seqpacket recvmsg consumes exactly one record; continuing
-                // into another iovec would merge the next record into it.
+                // A seqpacket recvmsg consumes exactly one record
                 if (r as u64) < chunk || seqpacket || flags as u32 & MSG_PEEK != 0 {
                     break 'done (got as i64, scm);
                 }
@@ -4704,8 +4620,7 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
     ret
 }
 
-/// install the descriptors a `recvmsg` carried into `task`, and report them in
-/// the caller's control buffer as one `SCM_RIGHTS` message.
+/// install the descriptors a `recvmsg` carried into `task`
 fn deliver_scm_rights(
     task: usize,
     msg: u64,
@@ -4722,16 +4637,14 @@ fn deliver_scm_rights(
             0,
             cloexec,
         );
-        // The installed descriptor holds its own reference; the socket queue
-        // kept one more while the set was in flight, so release that now.
+        // The installed descriptor holds its own reference
         node.on_close();
         numbers.push(fd as i32);
     }
     if let Some(written) = write_scm_rights(hdr.msg_control, hdr.msg_controllen, &numbers) {
         set_msg_controllen(msg, written);
     } else {
-        // the caller has no room to report them, so linux closes them and
-        // flags the truncation.
+        // the caller has no room to report them, so linux closes them and flags the truncation.
         for fd in &numbers {
             let _ = crate::vfs::fdtab::close(task, *fd as usize);
         }
@@ -5316,10 +5229,7 @@ fn sys_irq_unbind(irq: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) ->
 fn sys_map_anon(frames: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     match crate::memory::user_map::map_anon(frames as usize) {
         Some(va) => va as i64,
-        // The map is implemented; a failure here means the allocator is out
-        // of frames, not that this syscall is missing. Reporting ENOSYS made
-        // mlibc's PrepareStack hand ENOSYS back to pthread_create, so GLib
-        // diagnosed a resourcing a thread as "Operation not implemented".
+        // The map is implemented; a failure here means the allocator is out of frames
         None => errno::ENOMEM,
     }
 }
@@ -5359,8 +5269,7 @@ fn sys_shm_destroy(handle: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64
     }
 }
 
-/// sysv `shmget(key, size, flags)`. the key is signed like the abi presents
-/// it (IPC_PRIVATE is 0; caller keys are positive).
+/// sysv `shmget(key, size, flags)`. the key is signed like the abi presents it
 fn sys_shmget(key: u64, size: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     match crate::memory::user_map::sysv_shmget(key as i64, size, flags) {
         Ok(h) => h as i64,
@@ -5368,8 +5277,7 @@ fn sys_shmget(key: u64, size: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> 
     }
 }
 
-/// sysv `shmat(shmid, addr, shmflg)`. `addr` must be zero; the return is the
-/// virtual base the segment was mapped at.
+/// sysv `shmat(shmid, addr, shmflg)`. `addr` must be zero
 fn sys_shmat(shmid: u64, addr: u64, _shmflg: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     match crate::memory::user_map::sysv_shmat(shmid, addr) {
         Ok(va) => va as i64,
@@ -5385,9 +5293,7 @@ fn sys_shmdt(va: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     }
 }
 
-/// sysv `shmctl(shmid, cmd, buf)`. only `IPC_RMID` (0) is implemented: it is
-/// the one command MIT-SHM clients and the X server need. other commands
-/// return ENOSYS rather than accept a buf they will not fill.
+/// sysv `shmctl(shmid, cmd, buf)`. only `IPC_RMID` (0) is implemented
 fn sys_shmctl_r(shmid: u64, cmd: u64, _buf: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     const IPC_RMID: u64 = 0;
     if cmd != IPC_RMID {
@@ -5805,7 +5711,6 @@ core::arch::global_asm!(
     "push qword ptr [rsp + 48]",                 // a6 = user r9
     "call {dispatch}",
     // after the ret, rsp points at a6; the original-rax slot is at [rsp+8].
-    // stash the result there so the pop rax below returns it.
     "mov [rsp + 8], rax",					// stash result in original-rax slot
     "add rsp, 8",							// drop 7th argument
     // signal delivery hook: hand samsara_post_syscall the trap frame base.

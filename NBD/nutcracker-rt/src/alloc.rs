@@ -60,8 +60,7 @@ unsafe fn take_from_free(n: usize) -> Option<*mut u8> {
                 (*nb).magic = MAGIC;
                 (*nb).size = rem - HDR;
                 (*nb).next = (*cur).next;
-                // The front half no longer spans the tail; shrink its header
-                // so a later free() of it does not resurrect the split region.
+                // The front half no longer spans the tail
                 (*cur).size = n;
                 if prev.is_null() {
                     FREE = nb;
@@ -69,7 +68,7 @@ unsafe fn take_from_free(n: usize) -> Option<*mut u8> {
                     (*prev).next = nb;
                 }
             } else {
-                // Take the whole block out of the free list.
+                // Take the block out of the free list.
                 if prev.is_null() {
                     FREE = (*cur).next;
                 } else {
@@ -112,15 +111,13 @@ pub fn deallocate(p: *mut u8) {
     }
 }
 
-/// Diagnostics: snapshot the free list as `(block base address, payload
-/// size)` pairs. Unsafe: walks the raw list; caller must trust the state.
+/// Diagnostics: snapshot the free list as `(block base address, payload size)` pairs.
 pub unsafe fn free_walk() -> alloc::vec::Vec<(usize, usize)> {
     let mut v = alloc::vec::Vec::new();
     let mut cur = FREE;
     let mut n = 0usize;
     while !cur.is_null() && n < 64 {
-        // Defensive: blocks live in arena chunks mapped at >= 0x40000000 and
-        // are 16-aligned; a stray pointer is evidence of list corruption.
+        // Defensive: blocks live in arena chunks mapped at >= 0x40000000 and are 16-aligned
         let p = cur as usize;
         if p < 0x40000000 || p >= 0x50000000 || p & 15 != 0 {
             v.push((p, 0xFFFF));
@@ -134,7 +131,6 @@ pub unsafe fn free_walk() -> alloc::vec::Vec<(usize, usize)> {
 }
 
 /// Diagnostics: inspect the block header that precedes address `p`.
-/// Returns `(magic, payload size, next, magic_ok)`.
 pub unsafe fn probe(p: usize) -> (u64, usize, usize, bool) {
     let b = (p - HDR) as *mut Block;
     ((*b).magic, (*b).size, (*b).next as usize, (*b).magic == MAGIC)

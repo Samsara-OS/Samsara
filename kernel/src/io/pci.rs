@@ -118,16 +118,14 @@ impl PciDevice {
             return (!mask).wrapping_add(1);
         }
         self.write_config32(offset as u8, 0xFFFF_FFFF);
-        // 32-bit arithmetic: an unimplemented BAR (reads 0) must size to 0,
-        // and u64 `!0` would hand back 2^64-ish bytes
+        // 32-bit arithmetic: an unimplemented BAR (reads 0) must size to 0
         let mask = self.read_config32(offset as u8) & !0xF;
         self.write_config32(offset as u8, original);
         (!mask).wrapping_add(1) as u32 as u64
     }
 
     fn find_capability(&mut self, cap_id: u8) -> Option<u8> {
-        // same guard as enumerate's walk: a cyclic capability list would
-        // spin here forever
+        // same guard as enumerate's walk: a cyclic capability list would spin here forever
         let mut cap_ptr = self.read_config8(0x34);
         let mut taken: [bool; 256] = [false; 256];
         while cap_ptr != 0 && cap_ptr != 0xFF && !taken[cap_ptr as usize] {
@@ -228,8 +226,7 @@ pub fn enumerate() -> Vec<PciDevice> {
                 pci_dev.irq_line = pci_dev.read_config8(0x3C);
                 pci_dev.irq_pin = pci_dev.read_config8(0x3D);
                 
-                // capability walk bounded twice: config space holds at most
-                // 256 offsets, and the seen-set stops cycles
+                // capability walk bounded twice: config space holds at most 256 offsets
                 let mut cap_ptr = pci_dev.read_config8(0x34);
                 let mut cap_seen: [bool; 256] = [false; 256];
                 while cap_ptr != 0 && cap_ptr != 0xFF && !cap_seen[cap_ptr as usize] {

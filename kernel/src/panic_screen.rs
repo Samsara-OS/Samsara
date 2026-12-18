@@ -2,12 +2,6 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! graphical panic screen
-//!
-//! The renderer is deliberately lock-free and allocation-free.  A panic can
-//! happen while any kernel lock is held, including the console lock, so it
-//! paints the linear framebuffer directly and formats messages into stack
-//! buffers.  Non-fatal problems (detected hangs and deadlocks) show a ten
-//! second countdown and reset the machine; fatal failures stay on screen.
 
 use crate::console;
 use crate::framebuffer::Framebuffer;
@@ -152,8 +146,7 @@ pub fn fatal(args: fmt::Arguments<'_>) -> ! {
     park_this_cpu();
 }
 
-/// paint the non-fatal panic screen, count down for ten real seconds, and
-/// reboot.  Used for recoverable kernel failures such as deadlocks/hangs.
+/// paint the non-fatal panic screen, count down for ten real seconds, and reboot.
 pub fn nonfatal(args: fmt::Arguments<'_>) -> ! {
     let mut buf = [0u8; 1024];
     let detail = format_args_into(&mut buf, args);
@@ -168,7 +161,7 @@ pub fn nonfatal(args: fmt::Arguments<'_>) -> ! {
     let slot = fb.and_then(|fb| {
         render_static(fb, NONFATAL_HEADING, detail, NONFATAL_RGB, true)
     });
-    // Start the real ten-second countdown once the screen is actually up.
+    // Start the real ten-second countdown once the screen is up.
     let start = monotonic_millis();
     let mut last_remaining = u64::MAX;
     let mut last_dots = usize::MAX;
@@ -500,7 +493,7 @@ fn draw_glyph(
     }
 }
 
-// ---- Samsara mark, drawn from the geometry in samsara.svg ----------------
+// Samsara mark, drawn from the geometry in samsara.svg
 
 const fn ksq(v: i64) -> i64 {
     v * v

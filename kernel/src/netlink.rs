@@ -2,14 +2,6 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! AF_NETLINK `NETLINK_KOBJECT_UEVENT` sockets.
-//!
-//! Kernel uevents are broadcast by the kernel's device core to netlink
-//! sockets in the `NETLINK_KOBJECT_UEVENT` family.  A monitor opens one,
-//! binds it to group 1, installs a BPF filter, and polls it; this module
-//! supplies that socket ABI.  The kernel currently has no in-kernel udevd,
-//! so no multicast messages are generated: a monitor is still a real socket
-//! with the right family, type, addressing, and readiness behaviour, and
-//! libudev's startup succeeds without a shim.
 
 use crate::socket::SockAddr;
 use crate::sync::Spinlock;
@@ -50,8 +42,7 @@ struct Options {
     sndbuf: u32,
     /// Requested multicast groups, from `bind` or `NETLINK_ADD_MEMBERSHIP`.
     groups: u32,
-    /// Number of instructions in the attached BPF program; zero when no
-    /// filter is attached.
+    /// Number of instructions in the attached BPF program; zero when no filter is attached.
     filter_len: u16,
     /// `NETLINK_NO_ENOBUFS`.
     no_enobufs: bool,
@@ -64,8 +55,7 @@ struct NetlinkNode {
     options: Spinlock<Options>,
 }
 
-/// signalfd ids start at 1<<48, timerfd at 2<<48; netlink takes the next
-/// namespace so the three can never collide.
+/// signalfd ids start at 1<<48, timerfd at 2<<48
 static NEXT_ID: AtomicU64 = AtomicU64::new(3 << 48);
 static NEXT_PID: AtomicU32 = AtomicU32::new(1);
 static STATES: Spinlock<BTreeMap<u64, Weak<NetlinkNode>>> = Spinlock::new(BTreeMap::new());
@@ -117,9 +107,7 @@ impl Vnode for NetlinkNode {
     }
 
     fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
-        // No uevent has been multicast to this socket.  A nonblocking read
-        // reports EAGAIN; a blocking read would wait, and the generic fd
-        // layer parks until readable_now() turns true.
+        // No uevent has been multicast to this socket.
         Err(FsError::WouldBlock)
     }
 
@@ -132,8 +120,7 @@ impl Vnode for NetlinkNode {
     }
 
     fn poll_events(&self, interest: u16) -> u16 {
-        // A netlink socket is always writable; it is never readable until
-        // the kernel queues a uevent, and this kernel has none to queue.
+        // A netlink socket is always writable
         interest & POLLOUT
     }
 
@@ -142,15 +129,13 @@ impl Vnode for NetlinkNode {
     }
 }
 
-/// `bind(2)` for a netlink socket: record the group subscription and the
-/// requested local port id.
+/// `bind(2)` for a netlink socket: record the group subscription and the requested local port id.
 pub fn bind(node: &VnodeRef, addr: &SockAddr) -> Result<(), FsError> {
     let SockAddr::Netlink { pid, groups } = addr else {
         return Err(FsError::Invalid);
     };
     if *pid != 0 {
-        // A specific port id can only be bound once; this kernel never
-        // hands out a second socket with the same id.
+        // A specific port id can only be bound once
         return Err(FsError::Invalid);
     }
     let id = node.special_id().ok_or(FsError::Invalid)?;
@@ -162,8 +147,7 @@ pub fn bind(node: &VnodeRef, addr: &SockAddr) -> Result<(), FsError> {
     Ok(())
 }
 
-/// `connect(2)` on a netlink socket just records the default destination.
-/// The monitor socket never connects, so there is nothing to send to.
+/// `connect(2)` on a netlink socket records the default destination.
 pub fn connect(_node: &VnodeRef, addr: &SockAddr) -> Result<(), FsError> {
     match addr {
         SockAddr::Netlink { .. } => Ok(()),
@@ -214,10 +198,7 @@ pub fn setopt(node: &VnodeRef, level: u32, name: u32, value: &[u8]) -> Result<()
                 options.sndbuf = int()?.max(4608);
                 Ok(())
             }
-            // SO_ATTACH_FILTER: the monitor installs a filter that lets
-            // through only its subsystems.  It is validated and stored; the
-            // socket has no incoming messages, so there is nothing to run
-            // it over until the kernel gains a uevent source.
+            // SO_ATTACH_FILTER: the monitor installs a filter that lets through only its subsystems.
             26 => {
                 #[repr(C)]
                 #[derive(Clone, Copy)]
@@ -230,8 +211,7 @@ pub fn setopt(node: &VnodeRef, level: u32, name: u32, value: &[u8]) -> Result<()
                     return Err(FsError::Invalid);
                 }
                 let fprog = unsafe { core::ptr::read_unaligned(value.as_ptr() as *const SockFprog) };
-                // Linux caps filters at BPF_MAXINSNS and requires every
-                // instruction to be in the caller's address space.
+                // Linux caps filters at BPF_MAXINSNS and requires every instruction to be in the caller's
                 if fprog.len == 0 || fprog.len > 4096 || fprog.filter == 0 {
                     return Err(FsError::Invalid);
                 }
@@ -262,8 +242,7 @@ pub fn setopt(node: &VnodeRef, level: u32, name: u32, value: &[u8]) -> Result<()
                 options.no_enobufs = int()? != 0;
                 Ok(())
             }
-            // NETLINK_CAP_ACK/NETLINK_EXT_ACK: accepted flags, no
-            // message is ever truncated here.
+            // NETLINK_CAP_ACK/NETLINK_EXT_ACK: accepted flags, no message is ever truncated here.
             10 | 11 => {
                 int()?;
                 Ok(())

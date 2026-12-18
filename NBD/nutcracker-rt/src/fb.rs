@@ -8,7 +8,7 @@ extern crate alloc;
 
 use crate::syscall::{self, map_flags, FbInfo};
 
-// --- VGA palette (mirrors kernel framebuffer PALETTE_RGB) -----------------
+// VGA palette (mirrors kernel framebuffer PALETTE_RGB)
 pub const BLACK: u8 = 0;
 pub const BLUE: u8 = 1;
 pub const CYAN: u8 = 3;
@@ -37,8 +37,7 @@ pub const PALETTE_RGB: [(u8, u8, u8); 16] = [
     (0xFF, 0xFF, 0xFF),
 ];
 
-/// 8x8 cell glyphs for ASCII 0x20..=0x7E, copied from the kernel console
-/// font (kernel/src/console.rs) so user-space renders identically.
+/// 8x8 cell glyphs for ASCII 0x20..=0x7E
 pub const FONT: [[u8; 8]; 95] = {
     let rows = [
         // 0x20 space
@@ -148,7 +147,6 @@ pub const FONT: [[u8; 8]; 95] = {
 };
 
 /// Pack one 8-bit channel into the format's mask; mirrors the kernel's
-/// `PixelFormat::fit_channel` exactly so colors match the console output.
 fn fit_channel(value: u8, pos: u32, size: u32) -> u32 {
     let v = value as u32;
     let mask = (1u32 << size) - 1;
@@ -161,11 +159,9 @@ fn fit_channel(value: u8, pos: u32, size: u32) -> u32 {
     (scaled & mask) << pos
 }
 
-/// A direct view of the framebuffer. All draws are volatile writes to the
-/// mapped MMIO range (see `Display::new`).
+/// A direct view of the framebuffer. All draws are volatile writes to the mapped MMIO range
 pub struct Display {
-    /// Virtual address of the first visible pixel (mapping base + byte
-    /// offset reported by the kernel).
+    /// Virtual address of the first visible pixel (mapping base + byte offset reported by the kernel).
     pub first: usize,
     pub width: usize,
     pub height: usize,
@@ -180,8 +176,7 @@ pub struct Display {
 }
 
 impl Display {
-    /// Query the framebuffer geometry and map the (registered) device range
-    /// into this address space so we can paint it directly.
+    /// Query the framebuffer geometry and map the (registered) device range into this address space so we
     pub fn new() -> Option<Display> {
         let mut info = FbInfo::default();
         syscall::fb_info(&mut info).ok()?;
@@ -235,8 +230,7 @@ impl Display {
             return;
         }
         let p = self.px_addr(x, y) as *mut u8;
-        // SAFETY: the mapping covers `pitch * height` writable bytes starting
-        // at `first`; these addresses stay in range.
+        // SAFETY: the mapping covers `pitch * height` writable bytes starting at `first`
         unsafe {
             match self.pxsize {
                 4 => core::ptr::write_volatile(p as *mut u32, color),
@@ -295,8 +289,7 @@ impl Display {
         }
     }
 
-    /// Convert a toolkit-format pixel (`0x00RRGGBB`) to this display's native
-    /// packed format.
+    /// Convert a toolkit-format pixel (`0x00RRGGBB`) to this display's native packed format.
     fn pack_xrgb(&self, px: u32) -> u32 {
         self.pack_rgb((px >> 16) as u8, (px >> 8) as u8, px as u8)
     }
@@ -472,8 +465,7 @@ impl Display {
             let text = if line.len() > width { &line[..width] } else { line.as_str() };
             self.put_text(inner_left, row, text, LGREY, BLACK);
             row += 1;
-            // A blank line in the source becomes a real blank row on screen,
-            // and every line gets a little more vertical air between blocks.
+            // A blank line in the source becomes a real blank row on screen
         }
     }
 }

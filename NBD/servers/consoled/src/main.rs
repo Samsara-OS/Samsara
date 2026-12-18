@@ -31,7 +31,7 @@ fn session_holds_display() -> bool {
     let _ = syscall::close(fd);
 
     let (taker, is_terminal) = (answer[0], answer[1]);
-    // Nobody holds the display, or the console terminal does: feed as usual.
+    // Nobody holds the display, or the console terminal does: feed .
     taker != 0 && is_terminal == 0
 }
 

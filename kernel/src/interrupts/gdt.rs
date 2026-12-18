@@ -162,8 +162,7 @@ pub fn current_ist0() -> usize {
 }
 
 pub fn set_rsp0(rsp0: usize) {
-    // SAFETY: per-cpu selection as above; a plain ring-0 field write the
-    // scheduler does once per switch, interrupts off
+    // SAFETY: per-cpu selection as above
     unsafe {
         let cpu = crate::smp::this_cpu();
         let tss: *mut TaskStateSegment = if cpu == 0 {

@@ -540,8 +540,7 @@ pub fn on_segment(
 
     // peer data.
     if !seg.payload.is_empty() && !conn.recv_shut {
-        // Data proves the peer is alive. Restart the retransmit/idle timer so
-        // a long download is not eventually closed as a dead connection.
+        // Data proves the peer is alive. Restart the retransmit/idle timer so a long download
         conn.last_ack = driver_common::ticks();
         conn.retries = 0;
         conn.rto = base_rto();
@@ -659,10 +658,7 @@ pub fn tick(
         }
         return;
     }
-    // Nothing in flight means there is nothing to retransmit. In particular an
-    // established download waiting for the next segment must not be driven to
-    // Closed by the idle timer; only outstanding data (or a pending FIN) uses
-    // this timer.
+    // Nothing in flight means there is nothing to retransmit.
     let in_flight = conn.snd_nxt.wrapping_sub(conn.snd_una);
     if conn.established() && in_flight == 0 && !(conn.fin_sent && !conn.fin_acked) {
         return;

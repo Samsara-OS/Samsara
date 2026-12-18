@@ -40,8 +40,7 @@ pub struct Spinlock<T> {
     data: UnsafeCell<T>,
 }
 
-// safety: access is serialized by the atomic flag; T is only reachable
-// behind a guard that holds exclusive access for the lock lifetime.
+// safety: access is serialized by the atomic flag
 unsafe impl<T: Send> Sync for Spinlock<T> {}
 unsafe impl<T: Send> Send for Spinlock<T> {}
 
@@ -139,8 +138,7 @@ impl<T: fmt::Debug> fmt::Debug for SpinlockGuard<'_, T> {
 
 impl<T> Drop for SpinlockGuard<'_, T> {
     fn drop(&mut self) {
-        // clear the flag before re-enabling irqs: an irq firing while the
-        // lock is still held would re-enter the owner spinning forever.
+        // clear the flag before re-enabling irqs
         self.lock.locked.store(false, Ordering::Release);
         irq_enable(self.if_was_set);
     }
@@ -169,9 +167,7 @@ impl<T> OnceCell<T> {
 
     /// set `value`; err(value) if already initialized.
     pub fn set(&self, value: T) -> Result<(), T> {
-        // Claim the cell before writing.  Publishing READY first would let a
-        // concurrent get() observe the state while the value is still
-        // uninitialized; a third INITIALIZING state keeps that window closed.
+        // Claim the cell before writing. Publishing READY first would let a concurrent get()
         loop {
             match self.state.load(Ordering::Acquire) {
                 ONCE_READY => return Err(value),
@@ -192,8 +188,7 @@ impl<T> OnceCell<T> {
                 }
             }
         }
-        // safety: the INITIALIZING claim gives this thread exclusive init
-        // rights until READY is published.
+        // safety: the INITIALIZING claim gives this thread exclusive init rights until READY
         unsafe {
             (*self.value.get()).write(value);
         }

@@ -79,8 +79,7 @@ impl Controller {
 
     pub fn bring_up(device: &PciDevice) -> DriverResult<Arc<Self>> {
         let bar0 = device.bar0_64();
-        // the register map runs into the doorbell area (0x1000 + 2 doors per
-        // queue); a smaller bar isn't the map this code expects.
+        // the register map runs into the doorbell area (0x1000 + 2 doors per queue)
         if bar0 == 0 || device.bar0_size() < 0x2000 {
             return Err(DriverError::NotFound);
         }
@@ -136,7 +135,7 @@ impl Controller {
         Ok(controller)
     }
 
-    /// the whole disabled->enabled transition, in protocol order.
+    /// the disabled->enabled transition, in protocol order.
     fn reset(&self, caps: &Capabilities) -> DriverResult<()> {
         // disable first: config fields may only change while cc.en is 0.
         let cc0 = mmio_read32(self.regs, spec::REG_CC);
@@ -154,8 +153,7 @@ impl Controller {
             | ((admin_queue.depth() as u32 - 1) << spec::AQA_ACQS_SHIFT);
         mmio_write32(self.regs, spec::REG_AQA, aqa);
 
-        // queue base addresses: what the controller dmas through from now
-        // on. write before the enable, never after.
+        // queue base addresses: what the controller dmas through from now on.
         mmio_write64(self.regs, spec::REG_ASQ, admin_queue.sq_addr());
         mmio_write64(self.regs, spec::REG_ACQ, admin_queue.cq_addr());
 
@@ -168,14 +166,12 @@ impl Controller {
         cc |= (spec::SQ_ENTRY_SIZE.ilog2() as u32) << spec::CC_IOSQES_SHIFT;
         mmio_write32(self.regs, spec::REG_CC, cc);
 
-        // the enable write goes last and alone: the 0->1 edge is the reset
-        // point.
+        // the enable write goes last and alone: the 0->1 edge is the reset point.
         let cc = mmio_read32(self.regs, spec::REG_CC) | 1;
         mmio_write32(self.regs, spec::REG_CC, cc);
         drop(admin_queue);
 
-        // from here the controller owns the queue memories and admin
-        // commands may flow.
+        // from here the controller owns the queue memories and admin commands may flow.
         self.wait_ready(true, caps.reset_timeout_ms)?;
 
         // create the io completion queue first, then the sq bound to it.
@@ -350,8 +346,7 @@ impl Controller {
             lba_shift = 9;
         }
         if lba_shift < 9 {
-            // sub-512-byte lbas can't be expressed through the byte-addressed
-            // block interface.
+            // sub-512-byte lbas can't be expressed through the byte-addressed block interface.
             driver_common::kerror!("nvme: namespace {} reports unsupported {}-byte LBAs", nsid, 1usize << lba_shift);
             return Err(DriverError::NotSupported);
         }

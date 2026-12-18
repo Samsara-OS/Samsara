@@ -17,8 +17,7 @@ pub const EP_VFSD: EndpointId = 1;
 pub const EP_CONSOLED: EndpointId = 2;
 pub const EP_INPUTD: EndpointId = 3;
 pub const EP_DEMO: EndpointId = 4;
-/// endpoint 5 was the window-manager compositor (`wmsrv`); the id stays
-/// reserved
+/// endpoint 5 was the window-manager compositor (`wmsrv`); the id stays reserved
 pub const EP_RESERVED_WMSRV: EndpointId = 5;
 pub const EP_DYNAMIC_BASE: EndpointId = 6;
 
@@ -158,8 +157,7 @@ pub fn recv_wait(ep: EndpointId) -> RecvWait {
             }
         }
         if parked {
-            // a deliverable signal interrupts the block; drop our waiter slot
-            // so a later send can't wake a stale queue entry
+            // a deliverable signal interrupts the block
             if crate::sig::deliverable_now() {
                 let mut g = ENDPOINTS.lock();
                 if let Some(cur) = crate::task::sched::current_task_id() {

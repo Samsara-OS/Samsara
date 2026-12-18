@@ -13,13 +13,6 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Per-file size cap, so one bad writer cannot exhaust the heap.
-///
-/// The bootfs module carries whole npkg archives in ramfs. A runtime bundle
-/// can be several hundred MiB (GVfs, GTK and their helpers), and a cap below
-/// that silently drops the package from the cache before npkg can seed it --
-/// which is exactly the kind of failure a cap exists to prevent loudly. The
-/// limit is now a guard against a runaway multi-gigabyte writer, not a bound
-/// on anything this tree ships.
 const MAX_FILE: usize = 512 * 1024 * 1024;
 
 struct RamFile {
@@ -45,15 +38,14 @@ struct Meta {
     gid: u32,
     /// Access time, as (seconds, nanoseconds) since the Unix epoch.
     atime: (i64, u32),
-    /// Creation and content-change time, as (seconds, nanoseconds) since the
-    /// Unix epoch. Stamped from the RTC so `ls -l` shows a real date.
+    /// Creation and content-change time, as (seconds, nanoseconds) since the Unix epoch.
     mtime: (i64, u32),
 }
 
 /// Source of inode numbers.
 static NEXT_INODE: AtomicU64 = AtomicU64::new(1);
 
-/// The device number reported for the whole ramfs. One filesystem, one number.
+/// The device number reported for the ramfs.
 const RAMFS_DEV: u32 = 0x5241; // 'RA'
 
 /// A ramfs vnode.
@@ -147,8 +139,7 @@ impl Vnode for RamNode {
                 if size > MAX_FILE {
                     return Err(FsError::OutOfSpace);
                 }
-                // Growing zero-fills, shrinking drops the tail, exactly the
-                // contract ftruncate(2) promises.
+                // Growing zero-fills, shrinking drops the tail
                 f.data.lock().resize(size, 0);
                 self.touch();
                 Ok(())
@@ -169,7 +160,7 @@ impl Vnode for RamNode {
                 Ok(n)
             }
             Inner::Dir(_) => Err(FsError::IsADirectory),
-            // A symlink's target is deliberately not readable.
+            // A symlink's target is not readable.
             Inner::Symlink(_) => Err(FsError::AccessDenied),
         }
     }
@@ -290,8 +281,7 @@ impl Vnode for RamNode {
                 out.sort();
                 Ok(out)
             }
-            // The `f` binding is unused; taken so the match arm reads as a
-            // statement about the node type rather than about its contents.
+            // The `f` binding is unused
             Inner::File(_) | Inner::Symlink(_) => {
                 let _ = format!(""); // keep format import used on no_std paths
                 Err(FsError::NotADirectory)

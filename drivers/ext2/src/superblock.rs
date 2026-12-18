@@ -94,8 +94,7 @@ impl Ext2Super {
             return Err(FsError::NotSupported);
         }
 
-        // geometry must be sane or every block number below is fiction;
-        // the zero checks double as division guards.
+        // geometry must be sane or every block number below is fiction
         let group_count = raw.block_group_count();
         if group_count == 0 || raw.s_blocks_per_group == 0 || raw.s_inodes_per_group == 0 {
             kerror!("ext2: degenerate geometry, refusing to mount");
@@ -106,8 +105,7 @@ impl Ext2Super {
             return Err(FsError::Invalid);
         }
 
-        // bgdt sits just past the first data block (fs block 1; block 0 is
-        // only half used at 1 kib).
+        // bgdt sits past the first data block (fs block 1; block 0 is only half used at 1 kib).
         let bgdt_block = raw.s_first_data_block as u64 + 1;
         let total_blocks = raw.s_blocks_count as u64;
         if bgdt_block >= total_blocks {
@@ -171,7 +169,7 @@ impl Ext2Super {
         }))
     }
 
-    // ---- entries held only in memory ---------------------------------------
+    // entries held only in memory
 
     pub fn linked_lookup(&self, parent: u32, name: &str) -> Option<VnodeRef> {
         self.linked
@@ -232,7 +230,7 @@ impl Ext2Super {
         &self.device
     }
 
-    // ---- fs block level ----------------------------------------------------
+    // fs block level
 
     pub fn read_block(&self, block: u64, buf: &mut [u8]) -> Result<(), FsError> {
         if buf.len() < self.block_size {
@@ -274,7 +272,7 @@ impl Ext2Super {
         self.write_fs_block(block, &alloc::vec![0u8; self.block_size])
     }
 
-    // ---- inode table -------------------------------------------------------
+    // inode table
 
     fn inode_location(&self, ino: u32) -> Result<(u64, usize), FsError> {
         if ino == 0 {
@@ -366,7 +364,7 @@ impl Ext2Super {
         self.write_inode_locked(ino, &inode)
     }
 
-    // ---- indirect trees ----------------------------------------------------
+    // indirect trees
 
     fn read_block_ptr(&self, block: u64, index: usize) -> Result<u64, FsError> {
         let off = index * 4;
@@ -462,7 +460,7 @@ impl Ext2Super {
         Err(FsError::Invalid)
     }
 
-    // ---- allocator (all functions below assume `meta` is held) -------------
+    // allocator (all functions below assume `meta` is held)
 
     fn alloc_block_locked(&self, preferred_group: u32) -> Result<u64, FsError> {
         let mut bgdt = self.bgdt.lock();
@@ -520,7 +518,7 @@ impl Ext2Super {
         let byte_idx = index / 8;
         let bit = index % 8;
         if bitmap[byte_idx] & (1 << bit) == 0 {
-            // double free: on-media corruption, not a bug here. refuse and bail.
+            // double free: on-media corruption, not a bug here.
             kerror!("ext2: double free of block {}", block);
             return Err(FsError::IoError);
         }
@@ -619,8 +617,7 @@ impl Ext2Super {
         let was_dir = inode.is_dir();
         let sectors_per_block = (self.block_size / 512) as u32;
 
-        // fast symlinks keep their target inline in i_block and own no data
-        // blocks; clearing their pointers would destroy the target.
+        // fast symlinks keep their target inline in i_block and own no data blocks
         if !inode.is_fast_symlink() {
             for i in 0..EXT2_NDIR_BLOCKS {
                 let block = inode.i_block[i] as u64;
@@ -685,8 +682,7 @@ impl Ext2Super {
         let preferred_group = (ino - 1) / self.inodes_per_group;
         let new_block = self.alloc_block_locked(preferred_group)?;
 
-        // zero before anything points at the block: a concurrent reader must
-        // never see stale media data.
+        // zero before anything points at the block
         self.zero_block(new_block)?;
         let mut fresh_blocks: Vec<u64> = Vec::new();
         let added = match self.map_in_locked(
@@ -815,7 +811,7 @@ impl Ext2Super {
         )
     }
 
-    // ---- inode lifecycle (public wrappers over the locked internals) -------
+    // inode lifecycle (public wrappers over the locked internals)
 
     pub fn create_inode(
         &self,
@@ -921,8 +917,7 @@ impl Ext2Super {
         }
         let _guard = self.meta.lock();
         let (ino, mut inode) = self.create_inode_no_lock(S_IFLNK, 0o777, uid, gid, 1)?;
-        // the target rides where block pointers would; i_size is its length,
-        // and i_blocks == 0 marks it fast.
+        // the target rides where block pointers would; i_size is its length
         let bytes = unsafe {
             core::slice::from_raw_parts_mut(
                 inode.i_block.as_mut_ptr() as *mut u8,
@@ -935,7 +930,7 @@ impl Ext2Super {
         Ok((ino, inode))
     }
 
-    // ---- directory entries -------------------------------------------------
+    // directory entries
 
     pub fn read_dir_entries(&self, dir_ino: u32) -> Result<Vec<(u32, u8, Vec<u8>)>, FsError> {
         let inode = self.read_inode(dir_ino)?;
@@ -1125,8 +1120,7 @@ impl Ext2Super {
                                 buf[pp + 4..pp + 6].copy_from_slice(&merged.to_le_bytes());
                             }
                             None => {
-                                // first entry in the block: nothing before it to
-                                // merge into; keep the hole.
+                                // first entry in the block: nothing before it to merge into; keep the hole.
                                 buf[pos..pos + 4].copy_from_slice(&0u32.to_le_bytes());
                             }
                         }

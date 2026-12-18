@@ -129,8 +129,7 @@ pub fn log(level: Level, args: fmt::Arguments<'_>) {
     let _ = lw.write_str("\x1b[0m\n");
     let line_len = lw.pos;
 
-    // kernel diagnostics go to serial only: the framebuffer belongs to
-    // userspace (openrc, kmscon), so boot chatter does not fight it.
+    // kernel diagnostics go to serial only: the framebuffer belongs to userspace
     crate::io::uart::write(&line[..line_len]);
 }
 

@@ -13,8 +13,7 @@ pub const HUGE_PAGE: u64 = 1 << 7;
 pub const NO_EXECUTE: u64 = 1 << 63;
 pub const CACHE_DISABLE: u64 = 1 << 4;
 pub const WRITE_THROUGH: u64 = 1 << 3;
-/// Software bit in a leaf PTE: the page is shared read-only after fork and a
-/// write must copy it.  Bits 9-11 are available to the OS on x86-64.
+/// Software bit in a leaf PTE: the page is shared read-only after fork and a write must copy it.
 pub const COW: u64 = 1 << 9;
 
 #[repr(C, align(4096))]
@@ -119,9 +118,7 @@ impl AddressSpace {
         Some(&mut *(super::phys_to_virt(pt_phys) as *mut Table))
     }
 
-    /// map one page, reporting failure instead of panicking.  A false result
-    /// means the leaf was already present or a page-table frame could not be
-    /// allocated; the caller decides whether that is fatal.
+    /// map one page, reporting failure instead of panicking.
     pub unsafe fn try_map_page(&mut self, virt: usize, phys: usize, flags: u64) -> bool {
         debug_assert_eq!(virt & 0xFFF, 0);
         debug_assert_eq!(phys & 0xFFF, 0);
@@ -132,8 +129,7 @@ impl AddressSpace {
         let pt_index = (virt >> 12) & 0x1FF;
 
         let pml4 = &mut *(super::phys_to_virt(self.root_phys) as *mut Table);
-        // intermediate descriptors must carry the user bit too, or user-mode
-        // access to the leaf faults
+        // intermediate descriptors must carry the user bit too
         let mid = PRESENT | WRITABLE | if flags & USER_ACCESSIBLE != 0 { USER_ACCESSIBLE } else { 0 };
         if pml4.0[pml4_index] & PRESENT == 0 {
             let Some(f) = pmm::alloc_frame() else {
@@ -231,8 +227,7 @@ impl AddressSpace {
             return None;
         }
         if e & HUGE_PAGE != 0 {
-            // physical address bits only: the old mask carried the
-            // reserved/NX bits back into the translation.
+            // physical address bits only
             return Some(((e as usize & 0x000F_FFFF_C000_0000) | (virt & 0x3FFF_FFFF), e));
         }
         let pd = Self::table_at(e);
@@ -469,10 +464,7 @@ pub fn init() {
     ACTIVE_SPACE.get().unwrap().lock().switch_to();
 }
 
-/// Map `size` bytes at `virt`, returning false instead of panicking when the
-/// PMM runs dry or part of the range is already present.  On failure every
-/// page mapped by this call is unmapped and its frame returned, so the caller
-/// (the heap) can report OOM without leaving a half-mapped range behind.
+/// Map `size` bytes at `virt`
 pub fn map_range(virt: usize, size: usize, flags: u64) -> bool {
     let mut guard = match ACTIVE_SPACE.get() {
         Some(l) => l.lock(),
@@ -509,8 +501,7 @@ pub fn map_physical(virt: usize, phys: usize, frames: usize, flags: u64) {
         Some(l) => l.lock(),
         None => panic!("vmm used before initialization"),
     };
-    // SAFETY: caller guarantees the range is unmapped and the physical pages
-    // are valid to expose at the requested permission level
+    // SAFETY: caller guarantees the range is unmapped and the physical pages are valid
     unsafe {
         guard.map_contiguous(virt, phys, frames, flags);
     }

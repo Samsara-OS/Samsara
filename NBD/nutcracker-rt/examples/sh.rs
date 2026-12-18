@@ -50,8 +50,7 @@ fn errstr(e: i64) -> &'static str {
     }
 }
 
-/// Print a `user`-style prompt with the current working directory, bash/zsh
-/// fashion: `samsara:/cwd$ ` with the label green and the path blue.
+/// Print a `user`-style prompt with the current working directory, bash/zsh fashion
 fn prompt(fd: usize) {
     let cwd = syscall::getcwd().unwrap_or_else(|_| String::from("/"));
     let mut w = SlaveWriter { fd };
@@ -202,8 +201,7 @@ pub extern "C" fn _start() -> ! {
         }
     };
 
-    // Put the slave in canonical mode so the kernel discipline echoes, edits
-    // and delivers whole lines.
+    // Put the slave in canonical mode so the kernel discipline echoes
     set_tty(fd);
 
     write_all(

@@ -27,8 +27,7 @@ struct Hpet {
 impl Hpet {
     /// read one 32-bit register through a volatile alias
     fn read32(&self, offset: usize) -> u32 {
-        // SAFETY: base aliases a mapped, uncached device window covering the
-        // register block
+        // SAFETY: base aliases a mapped, uncached device window covering the register block
         unsafe { ptr::read_volatile((self.base as *mut u32).add(offset / 4)) }
     }
 
@@ -42,8 +41,7 @@ impl Hpet {
         loop {
             let hi = self.read32(COUNTER_HI) as u64;
             let lo = self.read32(COUNTER_LO) as u64;
-            // if the low half overflowed between reads, the high half may be
-            // one short; re-read until both halves agree
+            // if the low half overflowed between reads, the high half may be one short
             if hi == self.read32(COUNTER_HI) as u64 {
                 return (hi << 32) | lo;
             }

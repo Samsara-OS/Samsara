@@ -28,8 +28,7 @@ pub fn install_with(task: usize, node: VnodeRef, access: u32) -> usize {
     install_full(task, node, access, 0)
 }
 
-/// install node for task with access mode + status flags, the pair `open`
-/// derives from its flags argument.
+/// install node for task with access mode + status flags
 pub fn install_full(task: usize, node: VnodeRef, access: u32, status: u32) -> usize {
     let mut tables = TABLES.lock();
     let fd = tables
@@ -57,8 +56,7 @@ pub fn install_full_cloexec(
     fd
 }
 
-/// install node for task with access mode, status flags, cloexec, and the
-/// absolute path it was opened through.
+/// install node for task with access mode, status flags, cloexec
 pub fn install_full_path(
     task: usize,
     node: VnodeRef,
@@ -152,8 +150,7 @@ pub fn close_range(task: usize, first: usize, last: usize) -> Result<(), FsError
     Ok(())
 }
 
-/// mark every fd in the inclusive range close-on-exec, for
-/// close_range(..., CLOSE_RANGE_CLOEXEC).
+/// mark every fd in the inclusive range close-on-exec, for close_range(..., CLOSE_RANGE_CLOEXEC).
 pub fn set_cloexec_range(task: usize, first: usize, last: usize) -> Result<(), FsError> {
     let mut tables = TABLES.lock();
     let table = tables.get_mut(&key(task)).ok_or(FsError::BadDescriptor)?;
@@ -235,8 +232,7 @@ pub fn seek(task: usize, fd: usize, offset: i64, whence: u32) -> Result<u64, FsE
         .and_then(|t| t.get_mut(fd))
         .ok_or(FsError::BadDescriptor)?;
 
-    // Directories carry a listing cookie in the same offset field and Linux
-    // permits lseek on them, which is what getdents64 relies on.
+    // Directories carry a listing cookie in the same offset field and Linux permits lseek
     if !h.node.is_seekable() && h.node.kind() != super::NodeKind::Dir {
         return Err(FsError::IllegalSeek);
     }
@@ -247,8 +243,7 @@ pub fn seek(task: usize, fd: usize, offset: i64, whence: u32) -> Result<u64, FsE
         SEEK_END => h.node.file_size() as i64,
         _ => return Err(FsError::Invalid),
     };
-    // i128 math so a hostile offset near i64::max cannot wrap through a
-    // negative intermediate and slip past the bounds check.
+    // i128 math so a hostile offset near i64
     let target = base as i128 + offset as i128;
     if target < 0 {
         return Err(FsError::Invalid);
@@ -277,8 +272,7 @@ pub fn dup_at_least(task: usize, oldfd: usize, floor: usize) -> Result<usize, Fs
     dup_at_least_with_cloexec(task, oldfd, floor, false)
 }
 
-/// dup task's oldfd at or above floor, setting the new descriptor's
-/// close-on-exec flag atomically with installation.
+/// dup task's oldfd at or above floor
 pub fn dup_at_least_with_cloexec(
     task: usize,
     oldfd: usize,
@@ -290,7 +284,7 @@ pub fn dup_at_least_with_cloexec(
     let mut handle = table.description(oldfd)?;
     handle.cloexec = cloexec;
     let node = handle.node.clone();
-    // bounded so a caller cannot walk the whole fd space.
+    // bounded so a caller cannot walk the fd space.
     const MAX_SCAN: usize = 4096;
     let mut candidate = floor;
     while candidate < floor.saturating_add(MAX_SCAN) {
@@ -308,8 +302,7 @@ pub fn dup_at_least_with_cloexec(
 /// dup into a specific slot, for dup2(2).
 pub fn dup2(task: usize, oldfd: usize, newfd: usize) -> Result<usize, FsError> {
     if oldfd == newfd {
-        // still a validity check: dup2 on a bad descriptor is ebadf, not a
-        // silent success.
+        // still a validity check: dup2 on a bad descriptor is ebadf, not a silent success.
         let mut tables = TABLES.lock();
         let table = tables.get(&key(task)).ok_or(FsError::BadDescriptor)?;
         table.description(oldfd)?;
@@ -405,19 +398,12 @@ pub fn read(task: usize, fd: usize, buf: &mut [u8]) -> Result<usize, FsError> {
     if buf.is_empty() {
         return Ok(0);
     }
-    // terminals are the one node where "no input yet" is a normal state,
-    // not an error, so read_at must not be entered blind. the fd-driven
-    // nodes (!waits_in_io, see the trait) share the shape for the same
-    // reason plus one more: o_nonblock and the signal state are fd facts a
-    // vnode never sees, so the wait belongs here.
+    // terminals are the one node where "no input yet" is a normal state, not an error
     let n = if node.is_terminal() || !node.waits_in_io() {
         wait_readable(task, &node, status)?;
         loop {
             match node.read_at(offset, buf) {
-                // another reader of the same description won the race:
-                // restart the wait in blocking mode rather than report eagain
-                // out of nowhere. nonblocking fds got wouldblock from
-                // wait_readable first, so eagain there is honest.
+                // another reader of the same description won the race
                 Ok(n) => break n,
                 Err(FsError::WouldBlock) if status & super::O_NONBLOCK == 0 => continue,
                 Err(e) => return Err(e),
@@ -463,9 +449,7 @@ fn wait_readable(task: usize, node: &VnodeRef, status: u32) -> Result<(), FsErro
     }
 }
 
-/// block until node reports writable, or wouldblock if o_nonblock. fd-driven
-/// mirror of wait_readable: re-check via poll_park, honour signals, park only
-/// when registered.
+/// block until node reports writable, or wouldblock if o_nonblock.
 fn wait_writable(task: usize, node: &VnodeRef, status: u32, buf: &[u8]) -> Result<(), FsError> {
     loop {
         if node.writable_for(buf) {
@@ -509,10 +493,7 @@ pub fn write(task: usize, fd: usize, buf: &[u8]) -> Result<usize, FsError> {
         return Err(FsError::BadDescriptor);
     }
     let n = if !node.waits_in_io() {
-        // fd-driven nodes (see waits_in_io) never block inside write_at: the
-        // space wait happens here, honouring o_nonblock. wouldblock after a
-        // granted wait is a race with another writer of the same description:
-        // restart the wait rather than eagain out of nowhere.
+        // fd-driven nodes (see waits_in_io) never block inside write_at
         loop {
             wait_writable(task, &node, status, buf)?;
             match node.write_at(offset, buf) {
@@ -557,7 +538,7 @@ pub fn read_offset(task: usize, fd: usize, buf: &mut [u8], offset: i64) -> Resul
     node.read_at(offset as u64, buf)
 }
 
-/// Copy the whole descriptor table (with open file offsets) from `src` to
+/// Copy the descriptor table (with open file offsets) from `src` to
 pub fn copy_table(src: usize, dst: usize) {
     let (replaced, opened) = {
         let mut tables = TABLES.lock();
@@ -565,8 +546,7 @@ pub fn copy_table(src: usize, dst: usize) {
             Some(f) => f.fork(),
             None => return,
         };
-        // A destination that somehow already has a table must not lose its
-        // descriptors without a matching on_close: that leaks the node.
+        // A destination that somehow already has a table must not lose its descriptors without
         let replaced: Vec<VnodeRef> = tables
             .remove(&dst)
             .map(|t| t.fds.iter().flatten().map(|h| h.node.clone()).collect())
@@ -583,8 +563,7 @@ pub fn copy_table(src: usize, dst: usize) {
     for node in replaced {
         node.on_close();
     }
-    // Every duplicated open file description is one more reference to its
-    // vnode.
+    // Every duplicated open file description is one more reference to its vnode.
     for node in opened {
         node.on_open();
     }
@@ -596,8 +575,7 @@ pub fn close_all(task: usize) {
         let mut tables = TABLES.lock();
         let k = key(task);
         let table = tables.remove(&k);
-        // Drop this group's sharing map entries too; they would otherwise
-        // pin dead task ids forever and misroute a recycled id.
+        // Drop this group's sharing map entries too
         crate::task::sched::forget_fdtab_key(task, k);
         table
     };
@@ -608,7 +586,6 @@ pub fn close_all(task: usize) {
     }
     // Returning the display to the system if this task was drawing on it.
     crate::framebuffer::fb_taker_release(task);
-    // DRM client state (handles, master) dies here too, and a CRTC this task
-    // had scanned out from gets restored.
+    // DRM client state (handles, master) dies here too
     crate::drm::task_exit(task);
 }

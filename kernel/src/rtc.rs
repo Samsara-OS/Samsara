@@ -30,7 +30,7 @@ use core::sync::atomic::AtomicBool;
 
 fn read_reg(reg: u8) -> u8 {
     let flags: usize;
-    // safety: cpl 0, interrupts off for the whole select-then-read pair.
+    // safety: cpl 0, interrupts off for the select-then-read pair.
     unsafe {
         core::arch::asm!("pushfq; pop {0}; cli", out(reg) flags, options(nomem));
     }
@@ -120,14 +120,12 @@ fn decode_epoch(
         (year2 / 100) * 100
     };
     let full_year = century * 100 + (year2 % 100);
-    // a dying battery can make the century register disagree wildly with
-    // the year register, landing the date centuries away; reject those.
+    // a dying battery can make the century register disagree wildly with the year register
     if century_known && (century < 19 || century > 21) {
         return None;
     }
     if full_year < 1970 && !century_known {
-        // no century register and a year below 70: the 20th century is the
-        // only reading that makes this a plausible present-day clock.
+        // no century register and a year below 70
         let y = full_year + 100;
         if y < 1970 || y > 2099 {
             return None;
@@ -282,8 +280,7 @@ pub fn epoch_millis() -> i64 {
     if !VALID.load(Ordering::Acquire) {
         return 0;
     }
-    // millisecond resolution is more than the rtc has. adding uptime would
-    // give a number that looks precise and is not; whole seconds is the truth.
+    // millisecond resolution is more than the rtc has.
     EPOCH_SECS.load(Ordering::Relaxed).saturating_mul(1000)
 }
 
@@ -309,8 +306,7 @@ pub fn set_epoch(secs: i64) {
         }
     };
 
-    // status a bit 7 is the update-inhibit flag: stops the chip from
-    // updating registers mid-write.
+    // status a bit 7 is the update-inhibit flag
     write_reg(REG_STATUS_A, status_a | A_UPDATE_INHIBIT);
     write_reg(REG_YEAR, enc(y % 100));
     write_reg(REG_CENTURY, enc((y / 100) % 100));

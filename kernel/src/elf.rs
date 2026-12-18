@@ -209,8 +209,7 @@ fn parse_phdrs(img: &[u8], h: &Header) -> Option<Phdrs> {
                 }
             }
             PT_TLS => {
-                // `p_align` is a promise about `p_vaddr`, and an image is
-                // free to understate it.
+                // `p_align` is a promise about `p_vaddr`, and an image is free to understate it.
                 let a = (align as usize).max(TCB_ALIGN);
                 tls = Some(Tls {
                     vaddr: vaddr as usize,
@@ -311,8 +310,7 @@ fn map_segment(aspace: &mut vmm::AddressSpace, img: &[u8], s: &Seg) -> Result<()
         let phys = match pmm::alloc_frame() {
             Some(p) => p,
             None => {
-                // named rather than a bare `ok_or(ENOMEM)`, because "out of
-                // memory" deserves a location.
+                // named rather than a bare `ok_or(ENOMEM)`, because "out of memory" deserves a location.
                 let (used, total) = pmm::stats();
                 crate::log::kwarn!(
                     "elf: no frame at vaddr {:#x} (segment {:#x}+{:#x}, {}/{} pages in), pmm {used}/{total}",
@@ -325,19 +323,16 @@ fn map_segment(aspace: &mut vmm::AddressSpace, img: &[u8], s: &Seg) -> Result<()
                 return Err(ENOMEM);
             }
         };
-        // safety: `page` is freshly reserved in this address space; the frame
-        // is written through its global kernel alias before user exposure.
+        // safety: `page` is freshly reserved in this address space
         unsafe { aspace.map_page(page, phys, s.perms()) };
         let dst = phys_to_virt(phys) as *mut u8;
         unsafe { core::ptr::write_bytes(dst, 0, page_end.min(page + PAGE) - page) };
 
-        // copy this page's share of file bytes; the zero fill covers the
-        // .bss remainder of the segment.
+        // copy this page's share of file bytes
         let lo = page.max(s.vaddr);
         let hi = (page + PAGE).min(s.vaddr + s.file_sz);
         if hi > lo {
-            // safety: `hi - lo` is within `s.file_sz` (validated), and the
-            // destination page is our freshly allocated frame.
+            // safety: `hi - lo` is within `s.file_sz` (validated)
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     img.as_ptr().add(s.file_off + (lo - s.vaddr)),
@@ -390,16 +385,14 @@ fn parse_dynamic(
         guard += 1;
         off += 16;
     }
-    // a fully linked image needs no relocations: every absolute address is
-    // already final.
+    // a fully linked image needs no relocations: every absolute address is already final.
     if rela_sz == 0 || rela == 0 {
         return Ok((0, 0, 24, 0, 0, 24));
     }
     if rela_ent < 24 {
         return Err(ENOEXEC);
     }
-    // lower dt virtual addresses to file offsets so we never dereference
-    // user-space addresses from the kernel.
+    // lower dt virtual addresses to file offsets so we never dereference user-space addresses
     let rela = lower(rela).ok_or(ENOEXEC)?;
     let symtab = lower(symtab).ok_or(ENOEXEC)?;
     let strtab = lower(strtab).ok_or(ENOEXEC)?;
@@ -468,8 +461,7 @@ fn relocate(
             if img.get(km + name.len()) != Some(&0) {
                 return None;
             }
-            // `st_shndx` at offset 6; `SHN_UNDEF` is zero, so a zero means
-            // this entry imports the symbol rather than defining it.
+            // `st_shndx` at offset 6; `SHN_UNDEF` is zero
             if u16_at(img, ks + 6).unwrap_or(0) == 0 {
                 return None;
             }
@@ -506,8 +498,7 @@ fn relocate(
             R_X86_64_NONE => continue,
             R_X86_64_RELATIVE => (base as u64).wrapping_add(addend as u64),
             R_X86_64_IRELATIVE => {
-                // the slot is always `r_offset`, and the resolver comes from
-                // the symbol or from the slot itself.
+                // the slot is always `r_offset`
                 let resolver = if sym != 0 {
                     symbol_value(sym).map(|v| (base as u64).wrapping_add(v)) 
                 } else {
@@ -521,8 +512,7 @@ fn relocate(
                 if ty != STT_TLS {
                     return Err(ENOEXEC);
                 }
-                // the value is relative to the *thread pointer*; the thread
-                // block was sized so the tp lands at the tcb.
+                // the value is relative to the *thread pointer*
                 let from_thread_pointer = sval as i64 - tls_mem_sz as i64;
                 (base as u64).wrapping_add(from_thread_pointer as u64)
                     .wrapping_add(addend as u64)
@@ -546,8 +536,7 @@ fn relocate(
         if resolver == 0 {
             return Err(ENOEXEC);
         }
-        // the resolver takes no arguments and returns the address of the
-        // implementation.
+        // the resolver takes no arguments and returns the address of the implementation.
         let chosen: extern "C" fn() -> usize = unsafe { core::mem::transmute(resolver) };
         write_addr(aspace, slot, chosen() as u64)?;
         done += 1;
@@ -569,8 +558,7 @@ fn write_entry_stack(
     env: &[String],
 ) -> usize {
     let execfn: &str = args.first().map(|s| s.as_str()).unwrap_or("");
-    // linux x86_64 flag bits: fpu, sse, sse2 (qemu64-class cpus always have
-    // these; richer ids only add optional simd paths).
+    // linux x86_64 flag bits: fpu, sse, sse2
     let hwcap: u64 = (1 << 0) | (1 << 25) | (1 << 26);
     let auxv: [(u64, u64); 13] = [
         (AT_PHDR, phdr_vaddr as u64),
@@ -606,9 +594,7 @@ fn write_entry_stack(
         *cur -= 8;
     };
 
-    // strings first, at the very top. the auxv strings (random bytes for
-    // AT_RANDOM, platform name, executable path) sit above the env/argument
-    // strings; no further auxv changes below need care.
+    // strings first, at the very top. the auxv strings
     let mut env_ptrs = [0u64; MAX_ENV];
     let mut arg_ptrs = [0u64; MAX_ARG];
     let mut n_env = 0usize;
@@ -617,8 +603,7 @@ fn write_entry_stack(
     // AT_RANDOM: 16 entropy bytes (the stack-protector seed consumers want).
     let mut random16 = [0u8; 16];
     if !crate::entropy::fill(&mut random16) {
-        // no entropy source: nondeterministically-bad but nonzero bytes so a
-        // deref of AT_RANDOM still behaves; entropy::diag() reports sources.
+        // no entropy source
         for (i, b) in random16.iter_mut().enumerate() {
             *b = ((entry >> (i % 8)) as u8) ^ 0x5a;
         }
@@ -648,17 +633,14 @@ fn write_entry_stack(
         n_arg += 1;
     }
 
-    // everything below the strings is 8-byte words: the auxv pairs, both
-    // pointer arrays and argc.
+    // everything below the strings is 8-byte words: the auxv pairs
     let words = 2 * (auxv.len() + 1) + (1 + n_env) + (1 + n_arg) + 1;
     cur = (cur - words * 8) & !15;
     if words % 2 == 1 {
         cur += 8;
     }
 
-    // AT_NULL goes highest; auxv pairs follow in reverse so the first pair a
-    // loader sees is the last we list. the three string pointers were left
-    // zeroed above: patch them in now that the stack addresses exist.
+    // AT_NULL goes highest
     let mut auxv = auxv;
     auxv[10].1 = platform_ptr;
     auxv[11].1 = random_ptr;
@@ -668,8 +650,7 @@ fn write_entry_stack(
             put_word(&mut cur, word, aspace);
         }
     }
-    // envp: the null terminator sits at the *high* end of the block, above
-    // the string pointers.
+    // envp: the null terminator sits at the *high* end of the block
     put_word(&mut cur, 0, aspace);
     for p in env_ptrs.iter().take(n_env).rev() {
         put_word(&mut cur, *p, aspace);
@@ -691,7 +672,7 @@ fn write_entry_stack(
         cur,
         cur % 16,
     );
-    // the arguments themselves, not just how many there are.
+    // the arguments themselves, not how many there are.
     if !args.is_empty() {
         let shown: usize = args.len().min(8);
         crate::log::kdebug!(
@@ -701,8 +682,7 @@ fn write_entry_stack(
         );
     }
 
-    // the libc entry path reads the entry stack and then calls into c, where
-    // alignment becomes a hard requirement.
+    // the libc entry path reads the entry stack and then calls into c
     debug_assert_eq!(
         cur % 16,
         0,
@@ -712,8 +692,7 @@ fn write_entry_stack(
         crate::log::kwarn!("elf: entry-stack %rsp is {}-byte misaligned", cur % 16);
     }
 
-    // the caller jumps to `e_entry` with this `%rsp`, so hand back the
-    // aligned cursor rather than `stack_end`.
+    // the caller jumps to `e_entry` with this `%rsp`
     cur
 }
 
@@ -738,8 +717,7 @@ fn map_thread_block(
     tls: &Tls,
     image_name: &str,
 ) -> Result<usize, i64> {
-    // one alignment to satisfy both: the block's data starts aligned and
-    // the tcb too.
+    // one alignment to satisfy both: the block's data starts aligned and the tcb too.
     let overhead = TCB_ALIGN.max(tls.align);
     let total = tls
         .mem_sz
@@ -759,8 +737,7 @@ fn map_thread_block(
                 return Err(ENOMEM);
             }
         };
-        // safety: the region is reserved for this image alone and was never
-        // mapped before.
+        // safety: the region is reserved for this image alone and was never mapped before.
         unsafe {
             core::ptr::write_bytes(phys_to_virt(phys) as *mut u8, 0, PAGE);
             aspace.map_page(
@@ -771,9 +748,7 @@ fn map_thread_block(
         }
     }
 
-    // the invariant: thread-local data ends exactly where the
-    // thread-control block begins. everything else in this layout follows
-    // from it.
+    // the invariant: thread-local data ends exactly where the thread-control block begins.
     let fs_base = align_up(va + tls.mem_sz, overhead);
     let tls_base = fs_base - tls.mem_sz;
 
@@ -787,8 +762,7 @@ fn map_thread_block(
             );
             break;
         };
-        // safety: `src` translated, and the destination is the freshly
-        // mapped, zeroed thread block this function owns.
+        // safety: `src` translated, and the destination is the freshly mapped
         unsafe {
             let byte = (phys_to_virt(phys) as *const u8).read();
             ((tls_base + i) as *mut u8).write(byte);
@@ -819,8 +793,7 @@ pub fn load(
         .map(|range| read_interpreter_path(img, range))
         .transpose()?;
 
-    // the elf identity and program headers may live in a file page before
-    // the first load.
+    // the elf identity and program headers may live in a file page before the first load.
     let first = phdrs.segs[0];
     if first.file_off > 0 && first.file_off <= PAGE {
         let vaddr = first.vaddr.checked_sub(first.file_off).ok_or(ENOEXEC)?;
@@ -929,8 +902,7 @@ pub fn load(
                 continue;
             };
             let dst = phys_to_virt(pp) as *const u8;
-            // `off` is measured from the start of the segment; `dst` is the
-            // frame base.
+            // `off` is measured from the start of the segment; `dst` is the frame base.
             let within = s.vaddr + lo - v;
             for off in lo..hi {
                 let got = unsafe { core::ptr::read_volatile(dst.add(off - lo + within)) };
@@ -962,8 +934,7 @@ pub fn load(
         }
     };
 
-    // thread block, before the stack: an image with thread-local variables
-    // needs its fs_base at entry.
+    // thread block, before the stack
     let fs_base = if interp_path.is_some() {
         0
     } else {
@@ -1000,8 +971,7 @@ pub fn load(
         }
     }
 
-    // AT_PHDR: the phdr table sits at file offset `h.phoff`, which the
-    // lead-in segment may not cover.
+    // AT_PHDR: the phdr table sits at file offset `h.phoff`
     let phdr_file_end = h
         .phoff
         .checked_add(h.phentsize.checked_mul(h.phnum).ok_or(ENOEXEC)?)

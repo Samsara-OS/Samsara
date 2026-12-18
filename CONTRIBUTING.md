@@ -9,6 +9,7 @@ paths you change and understand the result before opening a merge request.
 ## Using AI tools
 
 AI is allowed as a tool, not as a substitute for review.
+(Note that none of Samsara's founders used artifical intelligence at any point of the project. Does not mean we are obligated to disallow the responsible usage of ai.)
 
 - You are responsible for every change you submit, including AI-assisted code.
 - Disclose AI use in the merge request. Include the model name when practical.

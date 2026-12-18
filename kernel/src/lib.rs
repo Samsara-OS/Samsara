@@ -78,65 +78,57 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
         log::kinfo!("cmdline: \"{}\"", cmdline);
     }
 
-    // ---- memory management -------------------------------------------------
+    // memory management
     memory::init(&boot_info);
-    // Copy the loader's command line now that the heap exists: `/proc/cmdline`
-    // is how plymouth (and anything else that reads boot policy) sees it.
+    // Copy the loader's command line now that the heap exists
     bootargs::set_cmdline(boot_info.command_line);
 
-    // ---- display -----------------------------------------------------------
+    // display
     framebuffer::init(boot_info.framebuffer.as_ref());
     console::init();
     log_console();
 
     interrupts::init();
 
-    // ---- PCI subsystem ------------------------------------------------------
+    // PCI subsystem
     io::pci::init();
 
-    // ---- framebuffer fallback ----------------------------------------------
+    // framebuffer fallback
     io::bochs::init();
     if framebuffer::active() && !console::active() {
         console::init();
         log_console();
     }
 
-    // ---- system call ABI ---------------------------------------------------
+    // system call ABI
     abi::register_defaults();
 
-    // ---- SMP ---------------------------------------------------------------
+    // SMP
     smp::init(&boot_info);
 
-    // ---- virtual filesystem ------------------------------------------------
+    // virtual filesystem
     vfs::init(vfs::ramfs::new_root());
     rtc::diag_dump();
     entropy::diag();
     let _ = vfs::mount("/dev", vfs::devfs::new_root());
-    // `/dev/shm`: POSIX shared memory (shm_open, named semaphores) needs a
-    // writable, memory-backed mount whose files support MAP_SHARED aliases.
+    // `/dev/shm`: POSIX shared memory (shm_open, named semaphores) needs a writable
     let _ = vfs::devfs::register_subdir(
         "shm",
         Arc::new(vfs::devfs::DevSubdir::new("shm")),
     );
     let _ = vfs::mount("/dev/shm", vfs::tmpfs::new_root());
     vfs::set_mount_source("/dev/shm", "tmpfs", "tmpfs");
-    // real Linux VTs: `/dev/tty0` and `/dev/tty1`..`/dev/tty63` with the
-    // `tty` major, VT_*/KD* ioctls, and termios/winsize queries.  A console
-    // program opens one of these to own the display; the framebuffer console
-    // remains the text renderer.
+    // real Linux VTs: `/dev/tty0` and `/dev/tty1`..`/dev/tty63` with the `tty` major
     vt::register();
     // `/dev/fb0`, for programs that want the display as a device.
     if framebuffer::active() {
         let _ = vfs::devfs::register("fb0", alloc::sync::Arc::new(vfs::devfs::FbDevice));
     }
-    // `/dev/dri/card0`, the drm card: master/auth, gem dumb buffers and kms
-    // over the same stdvga aperture the fbdev scanout lives in.
+    // `/dev/dri/card0`, the drm card: master/auth
     drm::init();
     let _ = vfs::mount("/proc", vfs::procfs::new_root());
     vfs::procfs::register_defaults();
-    // `/sys`: the kobject tree udev enumerates.  Every device directory
-    // has a real `uevent` and `subsystem` link, and `/sys/class` names the
-    // same devices as symlinks, exactly as libudev's scan expects.
+    // `/sys`: the kobject tree udev enumerates.
     let _ = vfs::mount("/sys", vfs::sysfs::new_root());
 
     // /dev/console backs the standard descriptors of kernel-started processes.
@@ -147,34 +139,30 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
         "console",
         alloc::sync::Arc::new(vfs::devfs::ConsoleDevice) as alloc::sync::Arc<dyn driver_common::CharDevice>,
     );
-    // ---- the userland ------------------------------------------------------
+    // the userland
     seed_userland(&boot_info);
 
-    // ---- block devices (NVMe, AHCI/SATA) ------------------------------------
+    // block devices (NVMe, AHCI/SATA)
     drivers::nvme::init();
     drivers::storage::init();
 
-    // Every disk is exposed whole; a DOS table also gets its partitions as
-    // /dev/sda1, /dev/nvme0n1p1, ... so mkfs and the installed root can
-    // address the filesystem where it actually lives.
+    // Every disk is exposed whole; a DOS table also gets its partitions as /dev/sda1
     vfs::devfs::scan_partitions();
 
-    // ---- network devices (virtio-net) ---------------------------------------
+    // network devices (virtio-net)
     drivers::netd::init();
 
     // every registered nic also becomes a character device (`/dev/eth0`, ...).
     vfs::nic::publish();
 
-    // ---- tcp/ip over the first registered nic --------------------------------
+    // tcp/ip over the first registered nic
     let mut spawn_resolver = false;
     let nics = vfs::devfs::net_devices();
     if let Some((name, dev)) = nics.first() {
         match drivers::tcpd::init(dev.clone()) {
             Ok(()) => {
                 log::kinfo!("tcpd: ipv4 stack on {}", name);
-                // dhcp completes on the timer tick, which cannot write
-                // /etc/resolv.conf; a task does it before the first name
-                // lookup reads the file.  Deferred until after init, below.
+                // dhcp completes on the timer tick, which cannot write /etc/resolv.conf
                 spawn_resolver = true;
             }
             Err(e) => log::kwarn!("tcpd: {} did not come up: {:?}", name, e),
@@ -183,27 +171,17 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
         log::kdebug!("tcpd: no nic to attach");
     }
 
-    // ---- character devices (PTY) --------------------------------------------
+    // character devices (PTY)
     drivers::pty::init();
 
-    // ---- power management and audio --------------------------------------
-    // These register device nodes, so they run after devfs exists.
+    // power management and audio These register device nodes, so they run after devfs exists.
     pm::init(boot_info.rsdp);
     ac97::init();
     hda::init();
-    // the boot pty gets the real screen geometry while the console can still
-    // answer for it; the pty driver itself cannot see the framebuffer.
+    // the boot pty gets the real screen geometry while the console can still answer for it
     crate::drivers::pty::set_boot_winsize(crate::console::winsize());
 
-    // ---- persistent filesystem (ext2) ---------------------------------------
-    // ramfs first: the session root is the unpacked rootfs module and stays
-    // the root; disk filesystems are detected (nvme/ahci probes above ran to
-    // completion and registered their block devices) but mounted only when
-    // the cmdline names `root=ext2`. a mount at "/" *replaces* the base
-    // filesystem, and the old unconditional mount put every write of every
-    // process on the disk the moment an ext2 signature was found -- the
-    // wrong default in the direction of disaster on unprepared hardware.
-    // ramfs is the default now; the disk-root boot is grub's second entry.
+    // persistent filesystem (ext2) ramfs first
     match crate::bootargs::root(boot_info.command_line) {
         crate::bootargs::Root::Ext2 => {
             let candidates = crate::vfs::devfs::block_devices();
@@ -220,7 +198,7 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
         }
     }
 
-    // ---- input drivers ------------------------------------------------------
+    // input drivers
     devices::init_input();
 
     // exercise the heap to prove the full stack works end-to-end.
@@ -237,16 +215,14 @@ pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
 
     log::kinfo!("Samsara initialized successfully");
 
-    // ---- scheduler takes over ----------------------------------------------
+    // scheduler takes over
     crate::user::start_first_user();
-    // Linux init programs require PID 1, so no kernel task may take the first
-    // process id.  Spawn the resolver only after init has claimed it.
+    // Linux init programs require PID 1, so no kernel task may take the first process id.
     if spawn_resolver {
         task::sched::spawn("net-resolver", net_resolver_task, 0);
     }
     log::kinfo!("scheduler online; handing over CPU");
-    // no idle task exists anymore: this loop context IS the bsp's idle, and
-    // every ap parks the same way from `ap_entry` once its lapic is up.
+    // no idle task exists anymore: this loop context IS the bsp's idle
     task::sched::enter_scheduler();
 }
 
@@ -429,8 +405,7 @@ pub extern "Rust" fn pci_write_config32(bus: u8, device: u8, function: u8, offse
 #[no_mangle]
 pub extern "Rust" fn pci_find_class(class_code: u16) -> alloc::vec::Vec<driver_common::PciDeviceInfo> {
     let bodies = crate::io::pci::pci_find_class(class_code);
-    // kernel-side logging (guaranteed serial): this is the exact bridge
-    // the ahci storage driver uses to reach pci.
+    // kernel-side logging (guaranteed serial)
     crate::log::kinfo!(
         "kern pci_find_class({:#06x}) -> {} device(s)",
         class_code,
@@ -510,8 +485,7 @@ pub extern "Rust" fn vfs_create(path: &str, kind: u8) -> Result<*mut (), i32> {
 
 #[no_mangle]
 pub extern "Rust" fn vfs_devfs_register(name: &str, dev: *mut ()) -> Result<(), i32> {
-    // safety: `dev` must be a `Box<Arc<dyn CharDevice>>` produced by the
-    // driver via `Box::into_raw`. the box is consumed, the `Arc` adopted.
+    // safety: `dev` must be a `Box<Arc<dyn CharDevice>>` produced by the driver via
     let boxed = unsafe { Box::from_raw(dev as *mut Arc<dyn CharDevice>) };
     crate::vfs::devfs::register(name, *boxed).map_err(|e| e.into())
 }
@@ -522,8 +496,7 @@ pub extern "Rust" fn vfs_devfs_register_in_dir(
     name: &str,
     dev: *mut (),
 ) -> Result<(), i32> {
-    // safety: `dev` must be a `Box<Arc<dyn CharDevice>>` produced by the
-    // driver via `Box::into_raw`. the box is consumed, the `Arc` adopted.
+    // safety: `dev` must be a `Box<Arc<dyn CharDevice>>` produced by the driver via
     let boxed = unsafe { Box::from_raw(dev as *mut Arc<dyn CharDevice>) };
     crate::vfs::devfs::register_in_dir(
         dir,
@@ -535,16 +508,14 @@ pub extern "Rust" fn vfs_devfs_register_in_dir(
 
 #[no_mangle]
 pub extern "Rust" fn vfs_devfs_register_block(name: &str, dev: *mut ()) -> Result<(), i32> {
-    // safety: `dev` must be a `Box<Arc<dyn BlockDevice>>` produced by the
-    // driver via `Box::into_raw`. the box is consumed, the `Arc` adopted.
+    // safety: `dev` must be a `Box<Arc<dyn BlockDevice>>` produced by the driver via
     let boxed = unsafe { Box::from_raw(dev as *mut Arc<dyn BlockDevice>) };
     crate::vfs::devfs::register_block(name, *boxed).map_err(|e| e.into())
 }
 
 #[no_mangle]
 pub extern "Rust" fn vfs_devfs_register_net(name: &str, dev: *mut ()) -> Result<(), i32> {
-    // safety: `dev` must be a `Box<Arc<dyn NetDevice>>` produced by the
-    // driver via `Box::into_raw`. the box is consumed, the `Arc` adopted.
+    // safety: `dev` must be a `Box<Arc<dyn NetDevice>>` produced by the driver via
     let boxed = unsafe { Box::from_raw(dev as *mut Arc<dyn NetDevice>) };
     crate::vfs::devfs::register_nic(name, *boxed).map_err(|e| e.into())
 }

@@ -2,10 +2,6 @@
 // Copyright (C) 2026 Harsh Nikarsa
 
 //! intel 8254x (e1000) network driver.
-//!
-//! qemu's default `-nic` model is an 82540EM, so this is the device a plain
-//! `qemu-system-x86_64` boot gets.  the driver polls the rings instead of
-//! taking interrupts: the stack already pumps the wire from the timer tick.
 
 #![allow(missing_docs)]
 
@@ -29,7 +25,7 @@ const TX_DESCS: usize = 16;
 /// receive buffers hold a whole frame; the descriptor buffer size must match.
 const RX_BUF_SIZE: usize = 2048;
 
-// ---- registers ---------------------------------------------------------
+// registers
 
 const CTRL: usize = 0x0000;
 const STATUS: usize = 0x0008;
@@ -84,7 +80,7 @@ const TX_CMD_IFCS: u8 = 1 << 1;
 const TX_CMD_RS: u8 = 1 << 3;
 const TX_STATUS_DD: u8 = 1 << 0;
 
-// ---- rings -------------------------------------------------------------
+// rings
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
@@ -126,8 +122,7 @@ struct Inner {
     tx_used: usize,
 }
 
-// the ring and mmio pointers are owned by the device, which serialises every
-// access through the mutex.
+// the ring and mmio pointers are owned by the device
 unsafe impl Send for Inner {}
 
 impl Inner {
@@ -247,7 +242,7 @@ impl E1000Device {
             RAH_AV | u32::from_le_bytes([mac[4], mac[5], 0, 0]),
         );
 
-        // ---- receive ring ------------------------------------------------
+        // receive ring
         dev.rx_ring_phys = unsafe { alloc_dma_pages(1) }.ok_or(DriverError::OutOfMemory)?;
         dev.rx_ring = unsafe { phys_to_virt(dev.rx_ring_phys) } as *mut RxDesc;
         unsafe { core::ptr::write_bytes(dev.rx_ring as *mut u8, 0, 4096) };
@@ -273,7 +268,7 @@ impl E1000Device {
             RCTL_EN | RCTL_BAM | RCTL_SECRC | bsize(RX_BUF_SIZE),
         );
 
-        // ---- transmit ring -----------------------------------------------
+        // transmit ring
         dev.tx_ring_phys = unsafe { alloc_dma_pages(1) }.ok_or(DriverError::OutOfMemory)?;
         dev.tx_ring = unsafe { phys_to_virt(dev.tx_ring_phys) } as *mut TxDesc;
         unsafe { core::ptr::write_bytes(dev.tx_ring as *mut u8, 0, 4096) };
@@ -316,8 +311,7 @@ impl E1000Device {
     }
 }
 
-/// rctl's buffer-size field counts *down* from 2048: 0 is 2048 bytes, 1 is
-/// 1024, and so on.  larger buffers are not encodable.
+/// rctl's buffer-size field counts *down* from 2048: 0 is 2048 bytes, 1 is 1024, and so on.
 fn bsize(bytes: usize) -> u32 {
     match bytes {
         256 => 3 << 16,
@@ -337,8 +331,7 @@ fn read_mac(inner: &Inner) -> [u8; 6] {
         return [low[0], low[1], low[2], low[3], high[0], high[1]];
     }
 
-    // qemu leaves the eeprom readable even when the address registers are
-    // empty; the 8254x stores the mac as the first three words.
+    // qemu leaves the eeprom readable even when the address registers are empty
     let mut words = [0u16; 3];
     let mut complete = true;
     for (i, word) in words.iter_mut().enumerate() {
@@ -438,7 +431,7 @@ impl NetDevice for E1000Device {
             );
         }
 
-        // hand the descriptor back and move the tail past the one just read.
+        // hand the descriptor back and move the tail past the one read.
         desc.status = 0;
         desc.addr = g.rx_bufs[slot];
         g.rx_next = (slot + 1) % RX_DESCS;

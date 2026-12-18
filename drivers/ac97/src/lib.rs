@@ -1,11 +1,6 @@
 #![no_std]
 
 //! Intel AC'97 controller (ICH NAB/NABM register layout).
-//!
-//! Playback is done with bus-master DMA. A 32-entry buffer descriptor list
-//! describes a circular 128 KiB sample buffer; the PCM-out engine is re-armed
-//! whenever the controller marks the list complete (SR_DCH). PIO sample
-//! writes do nothing on this hardware and are not used.
 
 use alloc::sync::Arc;
 use audio_common::Format;
@@ -15,7 +10,7 @@ use driver_common::{alloc_dma_pages, kwarn, phys_to_virt, CharDevice, FsError};
 
 extern crate alloc;
 
-// ---- Native Audio Bus (mixer), BAR0 I/O ports -----------------------------
+// Native Audio Bus (mixer), BAR0 I/O ports
 const NAB_RESET: u16 = 0x00;
 const NAB_MASTER_VOLUME: u16 = 0x02;
 const NAB_PCM_OUT_VOLUME: u16 = 0x18;
@@ -24,7 +19,7 @@ const NAB_EXT_AUDIO_CTRL: u16 = 0x2a;
 const NAB_FRONT_DAC_RATE: u16 = 0x2c;
 const EACS_VRA: u16 = 1 << 0;
 
-// ---- Native Audio Bus Master, BAR1 I/O ports ------------------------------
+// Native Audio Bus Master, BAR1 I/O ports
 const PO_BDBAR: u16 = 0x10;
 const PO_LVI: u16 = 0x15;
 const PO_SR: u16 = 0x16;
@@ -88,11 +83,9 @@ impl Ac97 {
     unsafe fn codec_init(&self) {
         // A zero written to the reset register resets the LM4549 mixer.
         audio_common::outw(self.nab + NAB_RESET, 0);
-        // Power up ADC/DAC and the mixer; the codec comes up partially
-        // powered down and stays silent otherwise.
+        // Power up ADC/DAC and the mixer
         audio_common::outw(self.nab + NAB_POWERDOWN, 0);
-        // Without variable-rate enable the codec ignores the DAC rate
-        // register and renders at a fixed 48 kHz.
+        // Without variable-rate enable the codec ignores the DAC rate register and renders
         audio_common::outw(self.nab + NAB_EXT_AUDIO_CTRL, EACS_VRA);
         audio_common::outw(self.nab + NAB_FRONT_DAC_RATE, self.format().rate as u16);
         // 0x8000 is mute; zero is maximum volume, unmuted.
@@ -109,7 +102,7 @@ impl Ac97 {
         audio_common::outb(self.nabm + PO_CR, CR_RR);
     }
 
-    /// Publish the whole descriptor list, then start PCM-out DMA.
+    /// Publish the descriptor list, then start PCM-out DMA.
     unsafe fn start(&self) {
         self.reset_engine();
 
@@ -117,8 +110,7 @@ impl Ac97 {
         for i in 0..BDL_ENTRIES {
             let address = self.buf_phys + (i * BUFFER_BYTES) as u64;
             let entry = bdl.add(i * 2);
-            // AC'97 BDLE: dword 0 is the 32-bit physical buffer address,
-            // dword 1 is the length in 16-bit samples (bit 31 = IOC).
+            // AC'97 BDLE: dword 0 is the 32-bit physical buffer address
             core::ptr::write_volatile(entry, (address as u32) & !3);
             core::ptr::write_volatile(entry.add(1), (BUFFER_BYTES / 2) as u32);
         }
@@ -137,7 +129,6 @@ impl Ac97 {
     }
 
     /// When the last BDLE completes the controller asserts SR_DCH and halts.
-    /// Re-arming from the current pivot restarts at the head of the list.
     unsafe fn rearm_if_halted(&self) {
         if audio_common::inw(self.nabm + PO_SR) & SR_DCH != 0 {
             audio_common::outw(self.nabm + PO_SR, SR_WCLEAR);
@@ -232,8 +223,7 @@ pub fn init() {
         let nab = (nab_bar & 0xfffc) as u16;
         let nabm = (nabm_bar & 0xfffc) as u16;
 
-        // Cold reset. QEMU ignores the request but real ICH hardware needs
-        // it; the status bit is read-only so the bounded wait is harmless.
+        // Cold reset. QEMU ignores the request but real ICH hardware needs it
         audio_common::outl(nabm + GLOB_CNT, 0);
         audio_common::outl(nabm + GLOB_CNT, GC_WR | GC_CR);
         let mut spins = 0;
@@ -257,8 +247,7 @@ pub fn init() {
                 return;
             }
         };
-        // The BDL page holds exactly the 32 eight-byte entries; the PCM
-        // buffer lives in the separate contiguous allocation after it.
+        // The BDL page holds exactly the 32 eight-byte entries
         let buffer = phys_to_virt(buffer_phys) as usize;
 
         let dev = Arc::new(Ac97 {

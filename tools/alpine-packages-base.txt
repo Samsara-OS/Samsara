@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Harsh Nikarsa
-#
-# The base system: just enough to boot to a working KMS console with a
-# shell and an editor.  `make base-system` packs this set into
-# samsara-base.iso; `make karma-system` packs the full set in
-# alpine-packages.txt instead.
+# The base system: enough to boot to a working KMS console with a shell and an editor.
 apk-tools
 apk-tools-static
 alpine-baselayout

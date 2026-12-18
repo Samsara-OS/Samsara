@@ -306,10 +306,7 @@ fn linux_memfd_create(name: u64, flags: u64) -> i64 {
     ) as i64
 }
 
-/// `fsync(2)`.  Writes in the VFS are synchronous and land in the backing
-/// file before `write(2)` returns, so there is nothing left to flush; all
-/// that remains is the descriptor check Linux performs first.  nano needs
-/// this to report a successful save.
+/// `fsync(2)`. Writes in the VFS are synchronous and land in the backing file before `write(2)` returns
 fn linux_fsync(fd: u64) -> i64 {
     let task = match super::current_task() {
         Ok(task) => task,
@@ -337,8 +334,7 @@ fn linux_ftruncate(fd: u64, length: u64) -> i64 {
 }
 
 fn linux_fallocate(fd: u64, mode: u64, offset: u64, len: u64) -> i64 {
-    // memfd has no backing store to run out of, so keeping the size is a
-    // no-op; every other mode (punch-hole and friends) is unsupported.
+    // memfd has no backing store to run out of, so keeping the size is a no-op
     const FALLOC_FL_KEEP_SIZE: u64 = 0x1;
     if mode & !FALLOC_FL_KEEP_SIZE != 0 {
         return errno::EOPNOTSUPP;
@@ -361,8 +357,7 @@ fn linux_fallocate(fd: u64, mode: u64, offset: u64, len: u64) -> i64 {
     if mode & FALLOC_FL_KEEP_SIZE != 0 {
         return 0;
     }
-    // Without KEEP_SIZE the file grows to cover the range, exactly the
-    // guarantee `posix_fallocate` relies on before it mmaps the result.
+    // Without KEEP_SIZE the file grows to cover the range
     match node.set_size(end) {
         Ok(()) => 0,
         Err(error) => error.into(),
@@ -370,8 +365,7 @@ fn linux_fallocate(fd: u64, mode: u64, offset: u64, len: u64) -> i64 {
 }
 
 fn linux_flock(fd: u64, _operation: u64) -> i64 {
-    // Advisory locks are not tracked: serial runlevel startup only uses one to
-    // keep two OpenRC invocations apart, and there is only ever one here.
+    // Advisory locks are not tracked
     let task = match super::current_task() {
         Ok(task) => task,
         Err(error) => return error,
@@ -483,8 +477,7 @@ fn decode_time(secs: i64, sub: i64, timeval: bool) -> Result<TimeValue, i64> {
     Ok(TimeValue::At(secs, sub as u32))
 }
 
-/// Read the two-element `times` array shared by utimensat and its older
-/// timeval-based siblings.  A NULL pointer means "set both to now".
+/// Read the two-element `times` array shared by utimensat and its older timeval-based siblings.
 fn read_times(ptr: u64, timeval: bool) -> Result<(TimeValue, TimeValue), i64> {
     if ptr == 0 {
         return Ok((TimeValue::Now, TimeValue::Now));
@@ -509,8 +502,7 @@ fn apply_times(
     let cred = crate::cred::get(task);
     let explicit = matches!(atime, TimeValue::At(..)) || matches!(mtime, TimeValue::At(..));
     let owner = cred.is_privileged() || node.uid() == cred.fsuid;
-    // Explicit timestamps need ownership; "now" is also allowed to a caller
-    // with write permission, the way touch(1) relies on.
+    // Explicit timestamps need ownership
     if !owner {
         if explicit {
             return errno::EACCES;
@@ -676,8 +668,7 @@ fn linux_mount(source: u64, target: u64, filesystem: u64, _flags: u64, _data: u6
         Err(error) => return error.into(),
     }
 
-    // The kernel mounts /proc before init starts. A second proc mount there is
-    // an idempotent success, the way init scripts expect it to behave.
+    // The kernel mounts /proc before init starts.
     if filesystem == "proc" && target_path == "/proc" && crate::vfs::is_mounted("/proc") {
         return 0;
     }
@@ -686,9 +677,7 @@ fn linux_mount(source: u64, target: u64, filesystem: u64, _flags: u64, _data: u6
         "tmpfs" => crate::vfs::tmpfs::new_root(),
         "ramfs" => crate::vfs::ramfs::new_root(),
         "ext2" => {
-            // Mounting the target disk read-write lets the installer place
-            // GRUB's modules and boot sector after mkfs, instead of trying to
-            // infer file locations from an unmounted image.
+            // Mounting the target disk read-write lets the installer place GRUB's modules and boot
             let source = match read_cstring(source) {
                 Ok(path) => path,
                 Err(error) => return error,
@@ -732,8 +721,7 @@ fn linux_mount(source: u64, target: u64, filesystem: u64, _flags: u64, _data: u6
     result
 }
 
-/// reboot(2).  The magic numbers are the kernel ABI's way of making an
-/// accidental call impossible; both legacy restart spellings are accepted.
+/// reboot(2). The magic numbers are the kernel ABI's way of making an accidental call impossible
 fn linux_reboot(magic1: u64, magic2: u64, cmd: u64) -> i64 {
     const MAGIC1: u64 = 0xfee1_dead;
     if magic1 != MAGIC1 || !matches!(magic2, 672274793 | 85072278 | 369367448 | 537993216) {
@@ -843,12 +831,7 @@ fn write_linux_stat(out: u64, node: &dyn crate::vfs::Vnode) -> i64 {
     0
 }
 
-// File monitoring is not implemented yet.  Rather than fail with ENOSYS,
-// which makes GLib disable monitoring and fall back to a polling timer, hand
-// back an eventfd that never fires.  Clients poll it like a real inotify
-// descriptor and simply see no changes, which matches a filesystem on which
-// nothing is being modified.  An eventfd is used because a bare pipe would
-// report POLLHUP once its write end closed and send the client into a spin.
+// File monitoring is not implemented yet.
 fn linux_inotify_init() -> i64 {
     super::sys_eventfd2(0, 0, 0, 0, 0, 0)
 }
@@ -874,8 +857,7 @@ fn linux_inotify_add_watch(fd: u64, path: u64, _mask: u64) -> i64 {
         Ok(path) => path,
         Err(error) => return error,
     };
-    // A stable, positive watch descriptor per path.  The value only has to be
-    // unique enough for the client's own path->wd bookkeeping.
+    // A stable, positive watch descriptor per path.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in path_text.as_bytes() {
         hash ^= *byte as u64;
@@ -979,8 +961,7 @@ struct LinuxStatx {
 
 const STATX_BASIC_STATS: u32 = 0x7ff;
 
-// Split a kernel dev_t into the major/minor pair statx reports.  This is
-// Linux's new_encode_dev layout, matching what st_dev already carries above.
+// Split a kernel dev_t into the major/minor pair statx reports.
 fn dev_major(dev: u64) -> u32 {
     (((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff)) as u32
 }
@@ -1175,8 +1156,7 @@ fn linux_linkat(
     };
     let cred = crate::cred::get(task);
     let node = if old_text.is_empty() && flags & AT_EMPTY_PATH != 0 {
-        // The descriptor itself is the source, the way apk can link a
-        // just-written temporary file into its final place.
+        // The descriptor itself is the source
         match crate::vfs::fdtab::node_of(task, old_dirfd as usize) {
             Ok(node) => node,
             Err(error) => return error.into(),
@@ -1251,8 +1231,7 @@ fn linux_renameat2(
         return errno::EINVAL;
     }
     if flags & RENAME_EXCHANGE != 0 {
-        // exchanging two entries needs a filesystem primitive this vfs does
-        // not provide; refusing is honest rather than a silent copy.
+        // exchanging two entries needs a filesystem primitive this vfs does not provide
         return errno::EINVAL;
     }
     if flags & RENAME_NOREPLACE != 0 {
@@ -1308,8 +1287,7 @@ struct OpenHow {
 }
 
 fn linux_openat2(dirfd: u64, path: u64, how: u64, size: u64) -> i64 {
-    // OPEN_HOW_SIZE_VER0 is the only shape v1 knows about; bigger sizes are
-    // forward-compatible zeros.
+    // OPEN_HOW_SIZE_VER0 is the only shape v1 knows about
     if size < core::mem::size_of::<OpenHow>() as u64 || size > 4096 {
         return errno::EINVAL;
     }
@@ -1321,8 +1299,7 @@ fn linux_openat2(dirfd: u64, path: u64, how: u64, size: u64) -> i64 {
     raw.copy_from_slice(&bytes[..24]);
     let open_how: OpenHow = unsafe { core::ptr::read_unaligned(raw.as_ptr() as *const OpenHow) };
     if open_how.resolve != 0 {
-        // the vfs resolver has one follow/nofollow switch, not openat2's
-        // path walk flags; refusing is better than silently loosening them.
+        // the vfs resolver has one follow/nofollow switch, not openat2's path walk flags
         return errno::EINVAL;
     }
     linux_openat(dirfd, path, open_how.flags, open_how.mode)
@@ -1488,9 +1465,7 @@ fn linux_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) 
     if (flags & MAP_SHARED != 0) == (flags & MAP_PRIVATE != 0) {
         return errno::EINVAL;
     }
-    // Large purely-virtual reservations are normal: Wasm/JIT guard regions
-    // reserve 4-6 GB with PROT_NONE and MAP_NORESERVE.  Only the architectural
-    // user address window bounds the request.
+    // Large purely-virtual reservations are normal
     let len = match usize::try_from(len) {
         Ok(len) if len <= 0x0000_7fff_f000_0000 => len,
         _ => return errno::ENOMEM,
@@ -1532,8 +1507,7 @@ fn linux_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) 
     };
 
     if flags & MAP_SHARED != 0 {
-        // A shared-memory vnode aliases the same frames in every process; the
-        // generic anon path below would give this process a private copy.
+        // A shared-memory vnode aliases the same frames in every process
         if let Some(node) = node.as_ref() {
             if let Some(handle) = node.shared_handle() {
                 if fixed {
@@ -1576,13 +1550,10 @@ fn linux_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) 
     }
     let has_node = node.is_some();
     let mapped = if has_node {
-        // File-backed private mappings are still populated eagerly: the file
-        // bytes are copied into the fresh pages below.
+        // File-backed private mappings are still populated eagerly
         crate::memory::user_map::map_anon_at(rounded / PAGE, base)
     } else {
-        // Anonymous mappings reserve address space and fault pages in on
-        // first touch, with the requested protection recorded immediately.
-        // PROT_NONE reservations install no PTEs and consume no RAM.
+        // Anonymous mappings reserve address space and fault pages in on first touch
         crate::memory::user_map::map_anon_at_lazy_prot(rounded / PAGE, base, prot as u32)
     };
     if let Err(error) = mapped {
@@ -1642,8 +1613,7 @@ fn copy_into_user_mapping(
         let (phys, _) = aspace.translate(address).ok_or(errno::EFAULT)?;
         let in_page = address & (PAGE - 1);
         let count = (PAGE - in_page).min(bytes.len() - copied);
-        // SAFETY: the translation is a fresh, writable mmap frame owned by
-        // this process, and the source slice is valid for `count` bytes.
+        // SAFETY: the translation is a fresh, writable mmap frame owned by this process
         unsafe {
             core::ptr::copy_nonoverlapping(
                 bytes.as_ptr().add(copied),
@@ -1735,11 +1705,7 @@ fn linux_sigprocmask(how: u64, set: u64, oldset: u64, sigsetsize: u64) -> i64 {
     super::sys_sigprocmask(how, set, oldset, 0, 0, 0)
 }
 
-/// `rt_sigsuspend(2)`: atomically replace the signal mask with `*mask` and
-/// sleep until a signal whose action is to run a handler or terminate the
-/// process is delivered, then restore the previous mask and return `EINTR`.
-/// musl's `sigwait`/`__synccall` and the shell job-control wait loop call
-/// this; returning `ENOSYS` leaves them spinning on an unsatisfied wait.
+/// `rt_sigsuspend(2)`
 fn linux_rt_sigsuspend(mask: u64, sigsetsize: u64) -> i64 {
     if sigsetsize != 8 {
         return errno::EINVAL;
@@ -1755,11 +1721,7 @@ fn linux_clone(flags: u64, child_stack: u64, ptid: u64, ctid: u64, tls: u64) -> 
     const CLONE_THREAD: u64 = 0x0001_0000;
     const CLONE_SETTLS: u64 = 0x0008_0000;
 
-    // A process clone (`posix_spawn` uses CLONE_VM|CLONE_VFORK|SIGCHLD) is
-    // served by a copy-on-fork address space, but the child must still begin
-    // on the stack the caller supplied: musl's clone trampoline pops its
-    // argument from that stack. Ignoring child_stack here made the spawn
-    // child read the parent's stack and fault in ring 3.
+    // A process clone (`posix_spawn` uses CLONE_VM|CLONE_VFORK|SIGCHLD) is served
     if flags & CLONE_THREAD == 0 && flags & CLONE_SETTLS == 0 {
         let stack = (child_stack != 0).then_some(child_stack as usize);
         let _ = (ptid, ctid);
@@ -1771,8 +1733,7 @@ fn linux_clone(flags: u64, child_stack: u64, ptid: u64, ctid: u64, tls: u64) -> 
     super::sys_clone(flags, child_stack, ptid, ctid, tls, 0)
 }
 
-/// `madvise(2)`: DONTNEED really drops lazily backed anonymous pages, WILLNEED
-/// prefaults them, and the other hints stay advisory no-ops as before.
+/// `madvise(2)`: DONTNEED drops lazily backed anonymous pages, WILLNEED prefaults them
 fn linux_madvise(addr: u64, len: u64, advice: u64) -> i64 {
     const MADV_WILLNEED: u64 = 3;
     const MADV_DONTNEED: u64 = 4;
@@ -1796,18 +1757,12 @@ fn linux_madvise(addr: u64, len: u64, advice: u64) -> i64 {
             Ok(()) => 0,
             Err(error) => error,
         },
-        // MADV_FREE and the rest stay no-ops.  Freeing immediately would
-        // discard bytes the caller may still read, which is not what Linux's
-        // lazily reclaimed FREE promises.
+        // MADV_FREE and the rest stay no-ops. Freeing immediately would discard bytes the caller
         _ => 0,
     }
 }
 
-/// `mincore(2)`: report which pages of a range are resident.  Nothing is
-/// ever swapped here, so every mapped page is resident and the vector is
-/// all ones; an unmapped page in the range is the `ENOMEM` Linux returns.
-/// libEGL calls this from `_eglPointerIsDereferencable()`, which gates
-/// `eglGetProcAddress()` and the extension-function table.
+/// `mincore(2)`: report which pages of a range are resident.
 fn linux_mincore(addr: u64, length: u64, vec: u64) -> i64 {
     let start = addr as usize;
     let len = match usize::try_from(length) {
@@ -1885,8 +1840,7 @@ fn linux_nanosleep(req: u64, rem: u64) -> i64 {
 /// `ITIMER_REAL`: wall-clock timer that raises `SIGALRM`.
 const ITIMER_REAL: u64 = 0;
 
-/// convert a user `timeval` (seconds + microseconds) to milliseconds,
-/// rounding a nonzero remainder up so sub-millisecond timers still arm.
+/// convert a user `timeval` (seconds + microseconds) to milliseconds
 fn timeval_to_ms(sec: u64, usec: u64) -> u64 {
     sec.saturating_mul(1000)
         .saturating_add((usec + 999) / 1000)
@@ -2016,10 +1970,7 @@ fn linux_getppid() -> i64 {
 }
 
 fn linux_set_tid_address(tidptr: u64) -> i64 {
-    // Linux records `tidptr` as the word to clear on exit and returns the
-    // calling thread's tid -- not the process id.  Returning the tgid here
-    // made musl store the group leader's id for a worker, so a later
-    // pthread_kill(tgkill) addressed the leader instead of the thread.
+    // Linux records `tidptr` as the word to clear on exit and returns the calling thread's tid
     let Some(cur) = crate::task::sched::current_task_id() else {
         return errno::EPERM;
     };
@@ -2103,17 +2054,14 @@ fn linux_prctl(option: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i64 {
             0
         }
         PR_SET_PDEATHSIG => {
-            // Signal numbers are validated even though parent-death delivery
-            // is not implemented; an out-of-range signal is a real EINVAL.
+            // Signal numbers are validated even though parent-death delivery is not implemented
             if arg2 > 64 {
                 return errno::EINVAL;
             }
             0
         }
         PR_GET_PDEATHSIG => write_user_u32(arg2, 0),
-        // These getters return their value as the syscall result; they do
-        // not write through an argument.  Treating them as pointers made
-        // callers that pass a null second argument see EFAULT.
+        // These getters return their value as the syscall result
         PR_GET_DUMPABLE => 1,
         PR_SET_DUMPABLE => {
             if !matches!(arg2, 0 | 1 | 2) {
@@ -2231,9 +2179,7 @@ fn linux_clock_gettime(clock: u64, out: u64) -> i64 {
     const CLOCK_REALTIME_COARSE: u64 = 5;
     const CLOCK_MONOTONIC_COARSE: u64 = 6;
     const CLOCK_BOOTTIME: u64 = 7;
-    // only one CPU rate and one clock source exist here: the coarse and raw
-    // monotonic clocks are the monotonic clock, and both CPU clocks count the
-    // single wall clock this scheduler preempts on.
+    // only one CPU rate and one clock source exist here
     let millis = match clock {
         CLOCK_REALTIME | CLOCK_REALTIME_COARSE => crate::rtc::epoch_millis(),
         CLOCK_MONOTONIC
@@ -2247,11 +2193,7 @@ fn linux_clock_gettime(clock: u64, out: u64) -> i64 {
     write_timespec(out, millis.max(0) as u64 * 1_000_000)
 }
 
-/// `clock_getres(2)`: the tick-derived clock ticks at 100 Hz, but reporting a
-/// 1 ns kernel resolution is what `clock_gettime` actually provides (the
-/// millisecond value is exact, so a 1 ms granularity would be a lie in the
-/// other direction). Mesa and musl both only use this to size a sleep, and a
-/// finer resolution just means a shorter sleep.
+/// `clock_getres(2)`: the tick-derived clock ticks at 100 Hz
 fn linux_clock_getres(clock: u64, res: u64) -> i64 {
     const CLOCK_REALTIME: u64 = 0;
     const CLOCK_MONOTONIC: u64 = 1;
@@ -2280,10 +2222,7 @@ fn linux_clock_getres(clock: u64, res: u64) -> i64 {
     write_timespec(res, 1)
 }
 
-/// `sysinfo(2)`.  musl answers `sysconf(_SC_PHYS_PAGES)` and
-/// `_SC_AVPHYS_PAGES)` out of this, and Mesa sizes its driver limits from
-/// those, so returning `ENOSYS` here made every allocator decision downstream
-/// guess.  `mem_unit` stays 1, so the frame counts are reported as bytes.
+/// `sysinfo(2)`. musl answers `sysconf(_SC_PHYS_PAGES)` and `_SC_AVPHYS_PAGES)` out
 fn linux_sysinfo(out: u64) -> i64 {
     const SYSINFO_BYTES: u64 = 112;
     let Some(bytes) = (unsafe { super::user_ptr_bytes(out, SYSINFO_BYTES) }) else {
@@ -2411,9 +2350,7 @@ fn epoll_state(
     crate::epoll::state(id).ok_or(errno::EINVAL)
 }
 
-/// Translate an epoll interest mask into the poll bits the wait machinery
-/// understands. EOF and error conditions are always reported, so they need
-/// not be part of the requested mask.
+/// Translate an epoll interest mask into the poll bits the wait machinery understands.
 fn epoll_poll_interest(events: u32) -> u16 {
     let mut poll = 0u16;
     if events & EPOLLIN != 0 {
@@ -2481,8 +2418,7 @@ fn linux_signalfd4(fd: u64, mask: u64, size: u64, flags: u64) -> i64 {
         ) as i64;
     }
 
-    // replacing the mask of an existing signalfd is linux's `signalfd(-1)`
-    // counterpart; any other descriptor is EINVAL.
+    // replacing the mask of an existing signalfd is linux's `signalfd(-1)` counterpart
     let node = match crate::vfs::fdtab::node_of(task, fd as usize) {
         Ok(node) => node,
         Err(error) => return error.into(),
@@ -2676,8 +2612,7 @@ fn linux_epoll_ctl(epfd: u64, op: u64, fd: u64, event: u64) -> i64 {
             Err(error) => error.into(),
         },
         EPOLL_CTL_ADD | EPOLL_CTL_MOD => {
-            // Linux refuses descriptors without a poll method (regular files,
-            // directories, /dev/null, ...).  GLib probes pollability this way.
+            // Linux refuses descriptors without a poll method
             if !node.pollable() {
                 return errno::EPERM;
             }
@@ -2725,8 +2660,7 @@ fn linux_epoll_wait(epfd: u64, events: u64, maxevents: u64, timeout: u64) -> i64
     }
     let max = (max as usize).min(MAX_EPOLL_EVENTS);
     let size = max * EPOLL_EVENT_SIZE;
-    // Validate the output buffer before parking.  The slice itself must not
-    // be held across the wait: exec/munmap can replace the address space.
+    // Validate the output buffer before parking.
     if unsafe { super::user_bytes(events, size as u64) }.is_none() {
         return errno::EFAULT;
     }
@@ -2831,8 +2765,7 @@ fn linux_sched_getaffinity(pid: u64, size: u64, mask: u64) -> i64 {
         let Some(current) = crate::task::sched::current_task_id() else {
             return errno::ESRCH;
         };
-        // getpid in a worker returns the thread-group id, not the tid this
-        // call is running on; both name the same affinity set here.
+        // getpid in a worker returns the thread-group id, not the tid this call is running
         let tgid = crate::task::sched::tgid_of(current.0);
         if pid != current.0 as u64 && pid != tgid as u64 {
             return errno::ESRCH;
@@ -2843,8 +2776,7 @@ fn linux_sched_getaffinity(pid: u64, size: u64, mask: u64) -> i64 {
         return errno::EFAULT;
     };
     bytes.fill(0);
-    // every online CPU is fair game: libc and Mesa size their worker pools
-    // from this mask, so claiming CPU 0 alone makes llvmpipe single-threaded.
+    // every online CPU is fair game: libc and Mesa size their worker pools from this mask
     let cpus = crate::smp::cpu_count().max(1).min(size * 8);
     for cpu in 0..cpus {
         bytes[cpu / 8] |= 1 << (cpu % 8);
@@ -2852,8 +2784,7 @@ fn linux_sched_getaffinity(pid: u64, size: u64, mask: u64) -> i64 {
     size as i64
 }
 
-/// `struct statfs` on x86_64: six 64-bit counters in the front, an 8-byte
-/// fsid, then name length, fragment size, flags, and spare space.
+/// `struct statfs` on x86_64: six 64-bit counters in the front, an 8-byte fsid, then name length
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct LinuxStatFs {
@@ -2941,9 +2872,7 @@ fn linux_fstatfs(fd: u64, out: u64) -> i64 {
 }
 
 fn linux_getdents64(fd: u64, out: u64, count: u64) -> i64 {
-    // `d_type` values from linux's dirent.h.  libudev's sysfs scan only
-    // descends into DT_DIR/DT_LNK, so a real type is part of the contract,
-    // not a hint.
+    // `d_type` values from linux's dirent.h.
     const DT_FIFO: u8 = 1;
     const DT_CHR: u8 = 2;
     const DT_DIR: u8 = 4;

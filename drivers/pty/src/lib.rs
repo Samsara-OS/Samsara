@@ -281,10 +281,6 @@ pub fn init() {
 }
 
 /// set the boot console pty's (pair 0) window size.
-///
-/// the pty driver can't see the framebuffer, and the console device falls
-/// back to 24x80 once the kernel takes the display over, so the kernel
-/// calls this while the console is still attached.
 pub fn set_boot_winsize(ws: Winsize) {
     if let Some(slave) = get_slave(0) {
         slave.set_winsize(ws);
@@ -352,16 +348,13 @@ impl PtyMaster {
                 break;
             }
         }
-        // the slave is gone and nothing is buffered: the master must see
-        // end-of-file, exactly as closing the last slave descriptor does on
-        // linux.  terminals rely on this to close their window when the
-        // shell exits.
+        // the slave is gone and nothing is buffered: the master must see end-of-file
         let eof = n == 0 && self.slave.closed.load(Ordering::Acquire);
         drop(output);
         if eof {
             return 0;
         }
-        // whatever was just taken is room a blocked writer can use.
+        // whatever was taken is room a blocked writer can use.
         if n > 0 {
             self.write_waiters.wake_all();
         }
@@ -389,11 +382,7 @@ impl PtyMaster {
         }
 
         if !echo.is_empty() {
-            // Echo is the terminal drawing what was just typed. It must never
-            // block the terminal's own write: the only task that can drain
-            // this buffer is the one asking for room, which would deadlock
-            // until a timeout. Linux drops echo under backpressure, and so
-            // does this path.
+            // Echo is the terminal drawing what was typed.
             {
                 let mut master_out = self.output_buffer.lock();
                 for &byte in echo.iter() {
@@ -409,8 +398,7 @@ impl PtyMaster {
         if let Some(sig) = signal {
             let pgid = self.slave.foreground_pgid.load(Ordering::Acquire);
             if pgid != 0 {
-                // safety: the kernel exports this symbol (kernel/src/lib.rs);
-                // it delivers to every task in the foreground group.
+                // safety: the kernel exports this symbol (kernel/src/lib.rs)
                 unsafe { tty_signal(pgid, sig as u32) };
             }
         }
@@ -435,10 +423,7 @@ impl PtyMaster {
         self.closed.store(true, Ordering::Release);
         self.slave.closed.store(true, Ordering::Release);
         
-        // a blocked reader must not stay parked on a terminal that will never
-        // produce another byte; eof is the only way out. a writer parked for
-        // output room must be released too, or it waits on a buffer nobody
-        // will drain again.
+        // a blocked reader must not stay parked on a terminal that will never produce another byte
         self.slave.read_waiters.wake_all();
         self.read_waiters.wake_all();
         self.write_waiters.wake_all();
@@ -467,8 +452,7 @@ impl PtySlave {
         if self.closed.load(Ordering::Acquire) {
             return 0;
         }
-        // xon/xoff: hold output while stopped, but keep accepting it so the
-        // data isn't lost; tcxonc(tcoon) replays it to the master.
+        // xon/xoff: hold output while stopped, but keep accepting it so the data isn't lost
         if self.ldisc.lock().output_stopped() {
             self.ldisc.lock().hold_output(buf);
             return buf.len();
@@ -495,8 +479,7 @@ impl PtySlave {
                     n += 1;
                 }
             }
-            // wake the terminal for what was just queued, before deciding
-            // whether to park.
+            // wake the terminal for what was queued, before deciding whether to park.
             master.read_waiters.wake_all();
             if n == out.len() {
                 break;
@@ -585,8 +568,7 @@ impl PtySlave {
                 if pgid == 0 {
                     return Err(DriverError::InvalidArgument);
                 }
-                // posix: only a member of the terminal's own session may set
-                // the pgid.
+                // posix: only a member of the terminal's own session may set the pgid.
                 let ok = unsafe { tty_check_pgrp(pgid as u64, self.get_sid() as u64) };
                 if !ok {
                     return Err(DriverError::InvalidArgument);
@@ -609,8 +591,7 @@ impl PtySlave {
                 self.tcflush(queue)
             }
             ioctl::TCSBRK => {
-                // a real break needs a uart; on a pty there's no line to
-                // break, so a successful no-op rather than an error.
+                // a real break needs a uart; on a pty there's no line to break
                 let _dur: u32 = copy_in(data)?;
                 Ok(())
             }
@@ -650,7 +631,7 @@ impl PtySlave {
     }
 
     fn tcflow(&self, action: u32) -> DriverResult<()> {
-        // tcooff, tcoon, tcioff, tcion — linux values.
+        // tcooff, tcoon, tcioff, tcion - linux values.
         const TCOOFF: u32 = 0;
         const TCOON: u32 = 1;
         const TCIOFF: u32 = 2;
@@ -662,8 +643,7 @@ impl PtySlave {
                 // replay whatever was written while stopped.
                 let pending = core::mem::take(&mut self.ldisc.lock().held_output);
                 if !pending.is_empty() {
-                    // held output is the program's own bytes, waiting for the
-                    // master.
+                    // held output is the program's own bytes, waiting for the master.
                     if let Some(master) = self.master.lock().as_ref() {
                         let mut mo = master.output_buffer.lock();
                         for b in pending {
@@ -685,7 +665,7 @@ impl PtySlave {
     }
 
     fn tcflush(&self, queue: u32) -> DriverResult<()> {
-        // tciflush / tcoflush / tcioflush — linux values.
+        // tciflush / tcoflush / tcioflush - linux values.
         const TCIFLUSH: u32 = 0;
         const TCOFLUSH: u32 = 1;
         match queue {
@@ -702,14 +682,12 @@ impl PtySlave {
     fn signal_winsize_change(&self) {
         let pgid = self.foreground_pgid.load(Ordering::Acquire);
         if pgid != 0 {
-            // sigwinch
-            // safety: the kernel exports this symbol (kernel/src/lib.rs).
+            // sigwinch safety: the kernel exports this symbol (kernel/src/lib.rs).
             unsafe { tty_signal(pgid, 28) };
         }
     }
     
-    /// The slave side is gone: the master sees end-of-file, but the master
-    /// descriptor itself stays open so it can still be drained.
+    /// The slave side is gone: the master sees end-of-file
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
         if let Some(master) = self.master.lock().as_ref() {
@@ -776,9 +754,7 @@ impl CharDevice for PtyMasterDevice {
     }
 
     fn poll_events(&self, interest: u16) -> u16 {
-        // when the last slave descriptor closes and nothing is buffered, the
-        // master is at end-of-file.  Terminals poll for this to close their
-        // window when the shell exits; without it they spin on read()==0.
+        // when the last slave descriptor closes and nothing is buffered
         let eof = self.master.closed.load(Ordering::Acquire)
             || self.master.slave.closed.load(Ordering::Acquire);
         let mut ready = 0u16;
@@ -803,14 +779,12 @@ impl CharDevice for PtyMasterDevice {
                 data[..4].copy_from_slice(&n.to_ne_bytes());
                 Ok(())
             }
-            // linux gates the slave on an unlock via tiocsptlck; we accept
-            // it as a no-op.
+            // linux gates the slave on an unlock via tiocsptlck; we accept it as a no-op.
             ioctl::TIOCSPTLCK => Ok(()),
             // the window size, on the master as well as the slave.
             ioctl::TIOCGWINSZ | ioctl::TIOCSWINSZ => {
                 self.master.slave.ioctl(cmd, data).map_err(|e| match e {
-                    // translated rather than flattened, for the reason the
-                    // slave's own wrapper gives.
+                    // translated rather than flattened, for the reason the slave's own wrapper gives.
                     DriverError::InvalidArgument => FsError::Invalid,
                     _ => FsError::NotSupported,
                 })
@@ -831,7 +805,7 @@ impl CharDevice for PtyMasterDevice {
             // register before looking for data, not after.
             self.master.read_waiters.register(unsafe { tty_current_task() });
             if self.master.has_data() {
-                // left registered on purpose.
+                // left registered .
                 return true;
             }
         }
@@ -914,8 +888,7 @@ impl CharDevice for PtySlaveDevice {
     }
 
     fn park(&self, task: usize, interest: u16) -> bool {
-        // gated on pollin, like the master: only report the direction the
-        // caller asked about.
+        // gated on pollin, like the master: only report the direction the caller asked about.
         let want_read = interest & driver_common::POLLIN != 0;
         if want_read {
             if self.slave.closed.load(Ordering::Acquire) {
@@ -925,7 +898,7 @@ impl CharDevice for PtySlaveDevice {
             // register before checking, as on the master.
             self.slave.read_waiters.register(unsafe { tty_current_task() });
             if self.slave.has_data() {
-                // left registered on purpose, as on the master.
+                // left registered , as on the master.
                 return true;
             }
         }
@@ -996,8 +969,7 @@ pub fn session_has_controlling_tty(sid: u32) -> bool {
 }
 
 pub fn register_devices() -> DriverResult<()> {
-    // pair 0 is the boot console's terminal, published under a fixed name
-    // because the installer and terminal refer to `/dev/pts/0` directly.
+    // pair 0 is the boot console's terminal
     let (_master0, slave0) = allocate()?;
     // the boot pair's slave lives in /dev/pts with the later pairs.
     register_char_device_in_dir("pts", "0", Arc::new(PtySlaveDevice { slave: slave0.clone() }))?;
@@ -1008,7 +980,7 @@ pub fn register_devices() -> DriverResult<()> {
     }
     register_char_device("ptmx", Arc::new(PtmxDevice))?;
     driver_common::kinfo!("pty: registered ptmx (multiplexer) and pts/0 (boot console)");
-    // `/dev/tty` is deliberately not registered here.
+    // `/dev/tty` is not registered here.
     Ok(())
 }
 

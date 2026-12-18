@@ -22,10 +22,7 @@ STAGE = ROOT / "target" / "alpine-rootfs"
 INSTALLER_MEDIUM = True
 PACKAGES = ROOT / "tools" / "alpine-packages.txt"
 TESTING_REPOSITORY = "https://dl-cdn.alpinelinux.org/alpine/edge/testing"
-# Alpine 3.22 still ships gdk-pixbuf 2.42, whose PNG/JPEG decoders live in
-# the library instead of glycin's helper process.  The karma image pins that
-# build (see tools/alpine-packages.txt), so its repository has to be visible
-# to the resolver.
+# Alpine 3.22 still ships gdk-pixbuf 2.42
 LEGACY_REPOSITORY = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main"
 
 
@@ -90,8 +87,7 @@ def configure_openrc():
     if not (STAGE / "bin" / "bash").is_file():
         die("the Alpine package set did not install bash")
 
-    # D-Bus refuses to start a bus without a machine id, and programs that
-    # look at /var/lib/dbus expect the legacy path as well.
+    # D-Bus refuses to start a bus without a machine id
     machine_id = STAGE / "etc" / "machine-id"
     if not machine_id.is_file() or machine_id.stat().st_size == 0:
         machine_id.write_text(uuid.uuid4().hex + "\n", encoding="utf-8")
@@ -113,9 +109,7 @@ def configure_openrc():
     )
     inittab.chmod(0o644)
 
-    # openrc-init execs inittab commands directly, so a shell redirection in
-    # inittab would just become an argument.  Put the redirection in a wrapper:
-    # boot-stage output then reaches the serial-backed kernel console.
+    # openrc-init execs inittab commands directly
     openrc = STAGE / "sbin" / "openrc"
     openrc_bin = STAGE / "sbin" / "openrc.bin"
     if openrc.is_file() and not openrc_bin.exists():
@@ -132,9 +126,7 @@ def configure_openrc():
         init_link.unlink()
     init_link.symlink_to("openrc-init")
 
-    # The live medium is a signpost, not a destination.  The session starts
-    # the installer; an installed system removes this marker and gets a shell
-    # (or a desktop, if one was selected in the installer).
+    # The live medium is a signpost, not a destination.
     live_marker = STAGE / "etc" / "samsara-live"
     if globals().get("INSTALLER_MEDIUM", True):
         live_marker.write_text(
@@ -175,18 +167,7 @@ def configure_openrc():
         "#!/sbin/openrc-run\n"
         "description=\"Samsara KMS console and Bash login\"\n"
         "command=/usr/bin/kmscon\n"
-        # kmscon activates the VT so its DRM output is what the display
-        # shows; --no-switchvt would leave the kernel console visible.
-        # --no-libseat: kmscon 10.0.0 has an upstream-fixed bug where libseat
-        # reads the seatd enable_seat event into its buffer during
-        # libseat_open_seat(), so the libseat fd never becomes readable and
-        # enable_seat never fires; the seat never wakes and DRM is never
-        # initialised.  The real-VT backend takes DRM master directly and
-        # reaches the modeset deterministically.
-        # Alpine's ncurses ships no kmscon terminfo entry, and kmscon's
-        # default $TERM is literally "kmscon": clear(1) and every other
-        # terminfo consumer fail until the shell is told what to look up.
-        # The emulation is xterm compatible, so name that entry instead.
+        # kmscon activates the VT so its DRM output is what the display shows
         "command_args=\"--vt=1 --no-hwaccel --no-libseat "
         "--term xterm-256color --login -- /usr/bin/samsara-session\"\n"
         "command_background=true\n"
@@ -195,10 +176,7 @@ def configure_openrc():
         "pidfile=/run/samsara-console.pid\n"
         "\n"
         "start_pre() {\n"
-        # Wait for the splash daemon to release the VT before kmscon takes it;
-        # starting on top of a still-running plymouthd leaves an empty console.
-        # Keep the wait short and bounded: this runs on the critical path to
-        # the shell, and a daemon that ignores quit is killed below anyway.
+        # Wait for the splash daemon to release the VT before kmscon takes it
         "    /usr/bin/plymouth quit 2>/dev/null || true\n"
         "    i=0\n"
         "    while /usr/bin/plymouth --ping 2>/dev/null && [ \"$i\" -lt 10 ]; do\n"
@@ -212,13 +190,7 @@ def configure_openrc():
         "    fi\n"
         "}\n"
         "\n"
-        # No depend() here on purpose.  The splash is a sysinit service and
-        # this console is a default service, so runlevel ordering already
-        # guarantees Plymouth has started first.  Declaring 'after
-        # samsara-plymouth' makes OpenRC treat the one-shot splash script as
-        # a live dependency and restart it every time it looks at the console;
-        # because the script exits after showing the splash, that dependency
-        # never settles and the boot hangs in a restart loop before kmscon.
+        # No depend() here . The splash is a sysinit service and this console is a default service
         ,
         encoding="utf-8",
     )
@@ -237,10 +209,7 @@ def configure_openrc():
     splash_service.write_text(
         "#!/sbin/openrc-run\n"
         "description=\"Samsara Plymouth boot splash\"\n"
-        # Supervise plymouthd itself.  The old one-shot wrapper backgrounded
-        # the daemon and exited, so OpenRC had nothing to track, decided the
-        # service had crashed, and restarted it in every later runlevel.  A
-        # real pidfile makes started/stopped truthful and stops the repeats.
+        # Supervise plymouthd itself. The old one-shot wrapper backgrounded the daemon and exited
         "command=/usr/sbin/plymouthd\n"
         "command_args=\"--mode=boot --graphical-boot --no-daemon "
         "--pid-file=/run/plymouth/pid --debug "
@@ -849,10 +818,7 @@ def main():
 
     command = [
         podman, "run", "--rm", "--pull=missing",
-        # The build tree is bind-mounted read-only.  On an SELinux host the
-        # default container label denies access to the user's home, so opt out
-        # of label separation for this throwaway build container rather than
-        # relabelling the whole checkout with :Z.
+        # The build tree is bind-mounted read-only.
         "--security-opt", "label=disable",
         # the DRM smoke test is built from the tree, not from a package
         "-v", f"{ROOT}:/src:ro",
@@ -866,9 +832,7 @@ def main():
             f"{repository_options} -- "
             + " ".join(packages)
             + " >/dev/stderr; "
-            # apk was told --no-scripts so a package trigger could not run;
-            # busybox's trigger is what creates its applet links (tar, grep,
-            # sed, awk, adduser, cryptpw, ...).  Create them explicitly.
+            # apk was told --no-scripts so a package trigger could not run
             "chroot /tmp/rootfs /bin/busybox --install -s; "
             "cp /etc/apk/repositories /tmp/rootfs/etc/apk/repositories; "
             "printf '%s\\n' " + repository_lines

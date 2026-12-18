@@ -17,9 +17,7 @@ pub const PHYSMAP_BASE: usize = 0xFFFFFFC000000000;
 
 pub const HEAP_VIRT_BASE: usize = 0xFFFF_FF00_0000_0000;
 
-// heap address-space reservation (mapped on demand, see memory/heap.rs);
-// the device MMIO window begins behind it. 4 GiB matches the physmap window
-// boot.s builds, so the heap never wants address space the PMM can't fill
+// heap address-space reservation (mapped on demand, see memory/heap.rs)
 pub const HEAP_SIZE: usize = 4 * 1024 * 1024 * 1024;
 
 /// base virtual address of the device MMIO window allocator
@@ -27,8 +25,7 @@ pub const DEVICE_MMIO_VIRT_BASE: usize = HEAP_VIRT_BASE + HEAP_SIZE;
 
 static DEVICE_MMIO_NEXT: AtomicUsize = AtomicUsize::new(DEVICE_MMIO_VIRT_BASE);
 
-/// map a device MMIO region at `phys` (page-aligned) into the kernel
-/// address space; returns the adjusted virtual address
+/// map a device MMIO region at `phys` (page-aligned) into the kernel address space
 pub fn map_device_mmio(phys: usize, size: usize) -> usize {
     let base_page = phys & !(pmm::FRAME_SIZE - 1);
     let offset = phys - base_page;
@@ -102,8 +99,7 @@ pub fn kernel_phys_end() -> usize {
 static mut BOOT_MODULES: [Option<crate::multiboot2::BootModule>; 8] = [None; 8];
 
 pub fn boot_modules() -> &'static [Option<crate::multiboot2::BootModule>; 8] {
-    // SAFETY: written once in `init` (single-threaded boot, before any
-    // allocation), read-only from there on
+    // SAFETY: written once in `init` (single-threaded boot, before any allocation)
     unsafe { &*core::ptr::addr_of!(BOOT_MODULES) }
 }
 

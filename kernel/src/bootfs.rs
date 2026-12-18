@@ -115,8 +115,7 @@ pub fn unpack_module(module: &BootModule) -> Result<usize, &'static str> {
                 let parent = if parent.is_empty() {
                     "/"
                 } else {
-                    // The archive path has no leading slash; parent is
-                    // converted to the absolute VFS path below.
+                    // The archive path has no leading slash
                     parent
                 };
                 let parent_path = if parent == "/" {

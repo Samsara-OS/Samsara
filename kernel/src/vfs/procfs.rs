@@ -92,8 +92,7 @@ impl Vnode for ProcDir {
     }
 }
 
-/// `/proc/mounts`, the table `mount(8)` reads back. The rootfs, devfs and
-/// procfs mounts are always present; /run appears once its tmpfs is mounted.
+/// `/proc/mounts`, the table `mount(8)` reads back.
 fn mounts_text() -> Vec<u8> {
     let sources = crate::vfs::mount_sources();
     let mut out = String::new();
@@ -239,9 +238,7 @@ pub fn register_defaults() {
     // `/proc/mounts` is what mount(8) and OpenRC's mountinfo read.
     add_file("mounts", Box::new(mounts_text));
     add_file("mountinfo", Box::new(mountinfo_text));
-    // `/proc/cmdline` is the bootloader's line verbatim, so a program that
-    // reads boot policy (plymouth's `plymouth.ignore-udev`) sees the same
-    // words the kernel parsed.
+    // `/proc/cmdline` is the bootloader's line verbatim
     add_file("cmdline", Box::new(crate::bootargs::cmdline));
 
     // `/proc/uptime`, in the format that path is specified to have: the uptime

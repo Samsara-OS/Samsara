@@ -247,8 +247,7 @@ pub fn init() -> bool {
         dcr = DCR_DIV16;
         count = (count / 16).max(1);
     }
-    // A zero initial count stops the periodic timer forever, freezing the
-    // scheduler tick.  Clamp instead of trusting the division.
+    // A zero initial count stops the periodic timer forever, freezing the scheduler tick.
     let count = count.min(0xFFFF_FFFF) as u32;
     write(REG_TIMER_DCR, dcr);
     // periodic, vector 0x20 (timer irq), unmasked
@@ -290,8 +289,7 @@ pub fn ap_arm_timer() -> bool {
 pub fn send_ipi(target: u8, icr_low: u32) {
     write(REG_ICR_HI, (target as u32) << 24);
     write(REG_ICR_LO, icr_low);
-    // delivery status is read-only; poll until the send completes.  A dead
-    // or mis-addressed AP must not wedge the sending cpu forever.
+    // delivery status is read-only; poll until the send completes.
     let deadline = crate::io::tsc::rdtsc()
         + 10 * (crate::io::tsc::hz() / 1000).max(1);
     while read(REG_ICR_LO) & (1 << 12) != 0 {

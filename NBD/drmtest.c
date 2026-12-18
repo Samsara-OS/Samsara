@@ -1,32 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-// drmtest: drive the `/dev/dri/card0` UAPI the way X and libdrm actually
-// will, and count the checks the same way eventfdtest does.
-//
-// Fourteen questions, all answered from the machine:
-//
-//   1.  VERSION passes two ways: lengths first (null buffers), strings after
-//   2.  GET_CAP reports a dumb buffer; an unknown capability is EINVAL
-//   3.  SET_MASTER claims, repeats, drops, re-claims
-//   4.  CREATE_DUMB answers pitch 4096 for 1024 @32bpp and a fitting size
-//   5.  CREATE_DUMB with a zero width is EINVAL
-//   6.  MAP_DUMB + mmap: the window is writable, the bytes come back
-//   7.  ADD_FB over that handle hands back a framebuffer id
-//   8.  GETRESOURCES reports the one pipe: one crtc, encoder, connector, fb
-//   9.  GETCONNECTOR / GETENCODER / GETCRTC agree on the same objects
-//  10.  GETFB plays the framebuffer back with its geometry
-//  11.  SETCRTC takes the framebuffer to the pipe (the bars appear on the
-//       display; when the process exits, the kernel gives fbdev the pipe
-//       back)
-//  12.  DIRTYFB is accepted
-//  13.  RMFB turns the pipe's framebuffer loose and the console is restored
-//  14.  DESTROY_DUMB takes the handle, and the dead handle can't be mapped
-//
-// Uses the ioctl command words composed with the same _IOC algebra from
-// <sys/ioctl.h> that libdrm uses; the kernel composes its constants the same
-// way from the same sizes, so every one of these calls is also a cross-check
-// of the two sides.
+// drmtest: drive the `/dev/dri/card0` UAPI the way X and libdrm will
 
 #include <errno.h>
 #include <fcntl.h>
@@ -39,10 +14,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-// The ioctl command words are composed with the _IOC algebra from
-// <sys/ioctl.h> (the same 14-bit-size/x86_64 encoding the kernels' own
-// constants use), so every call is also an agreement test between this
-// userland view and the kernel's table.
+// The ioctl command words are composed with the _IOC algebra from <sys/ioctl.h>
 #define DRM_IOCTL_BASE 'd'
 #define DRM_IOCTL_VERSION _IOWR(DRM_IOCTL_BASE, 0x00, struct drm_version)
 #define DRM_IOCTL_GET_CAP _IOWR(DRM_IOCTL_BASE, 0x0c, struct drm_get_cap)
@@ -169,9 +141,7 @@ struct drm_mode_destroy_dumb {
 	uint32_t handle;
 };
 
-// Byte-for-byte agreement tests: the kernel asserts these same sizes in
-// Rust (kernel/src/abi/drm.rs), so a compiler disagreement here is caught
-// before the binary ever reaches the machine.
+// Byte-for-byte agreement tests
 _Static_assert(sizeof(struct drm_version) == 64, "drm_version is 64 bytes on x86_64");
 _Static_assert(sizeof(struct drm_get_cap) == 16, "drm_get_cap is 16 bytes");
 _Static_assert(sizeof(struct drm_mode_modeinfo) == 68, "drm_mode_modeinfo is 68 bytes");
@@ -213,8 +183,7 @@ int main(void) {
 
 	int r;
 
-	// 1. VERSION, the libdrm way: one call with null buffers to learn the
-	// string lengths, one with real buffers to bring the strings back.
+	// 1. VERSION, the libdrm way: one call with null buffers to learn the string lengths
 	struct drm_version q = {0};
 	int qok = xioctl(DRM_IOCTL_VERSION, &q) == 0;
 	size_t nlen = q.name_len, dlen = q.date_len, glen = q.desc_len;
@@ -231,8 +200,7 @@ int main(void) {
 	          && strcmp(name, "samsara-drm") == 0 && desc[0] != 0,
 	    "VERSION passes two ways (lengths, then strings)");
 
-	// 2. GET_CAP: dumb buffer support is the baseline; an unknown cap id is
-	// rejected rather than reported as something it isn't.
+	// 2. GET_CAP: dumb buffer support is the baseline
 	struct drm_get_cap cap = {.capability = DRM_CAP_DUMB_BUFFER, .value = 0};
 	r = xioctl(DRM_IOCTL_GET_CAP, &cap);
 	check(r == 0 && cap.value == 1, "GET_CAP reports a dumb buffer");
@@ -265,8 +233,7 @@ int main(void) {
 	check(xioctl(DRM_IOCTL_MODE_CREATE_DUMB, &bad) == -1 && errno == EINVAL,
 	    "CREATE_DUMB with a zero width is EINVAL");
 
-	// 6. The object's map: MAP_DUMB gives the offset, mmap on the card fd
-	// gives the bytes, and they are the same bytes on the way out and in.
+	// 6. The object's map: MAP_DUMB gives the offset, mmap on the card fd gives the bytes
 	struct drm_mode_map_dumb md = {.handle = cd.handle, .pad = 0, .offset = 0};
 	r = xioctl(DRM_IOCTL_MODE_MAP_DUMB, &md);
 	check(r == 0 && md.offset != 0, "MAP_DUMB answers a nonzero offset");
@@ -274,8 +241,7 @@ int main(void) {
 	    MAP_SHARED, fd, (long)md.offset);
 	check(map != MAP_FAILED, "mmap over the object offset maps the buffer");
 	if (map != MAP_FAILED) {
-		// Eight vertical bars, each its own color; the pipe will show
-		// these to eyes when SETCRTC binds them to the scanout.
+		// Eight vertical bars, each its own color
 		uint32_t bars[8] = {0xFF0000FF, 0xFF00FFFF, 0xFFFF0000, 0xFFFFFF00,
 		    0xFF00FF00, 0xFF808080, 0xFFFFFFFF, 0xFF000000};
 		for (int bar = 0; bar < 8; bar++) {
@@ -287,9 +253,7 @@ int main(void) {
 		}
 	}
 	if (map != MAP_FAILED) {
-		// Row 767 is the last one the fill loop wrote (y < 768); an
-		// earlier revision indexed row 768, one element past the map's
-		// end, and faulted. Column 700 sits in the fifth bar, gray.
+		// Row 767 is the last one the fill loop wrote (y < 768)
 		check(map[0] == 0xFF0000FF
 		          && map[(size_t)767 * (cd.pitch / 4) + 700] == 0xFF808080,
 		    "the mapped bytes come back exactly as written");
@@ -306,8 +270,7 @@ int main(void) {
 	r = xioctl(DRM_IOCTL_MODE_ADDFB, &fb);
 	check(r == 0 && fb.fb_id != 0, "ADD_FB binds the buffer as a framebuffer");
 
-	// 8. The card inventory, the standard single-pipe card: first pass for
-	// the counts, second pass for the arrays behind them.
+	// 8. The card inventory, the standard single-pipe card: first pass for the counts
 	struct drm_mode_card_res res = {0};
 	int res_ok = xioctl(DRM_IOCTL_MODE_GETRESOURCES, &res) == 0
 	    && res.count_crtcs == 1 && res.count_connectors == 1
@@ -349,8 +312,7 @@ int main(void) {
 	          && back.bpp == 32,
 	    "GETFB plays back the geometry");
 
-	// 11. SETCRTC: bind fb to pipe. mode_valid=0 means "mode as reported",
-	// which anything driving a single pipe through a query uses anyway.
+	// 11. SETCRTC: bind fb to pipe. mode_valid=0 means "mode as reported"
 	struct drm_mode_crtc sc = {0};
 	sc.crtc_id = 1;
 	sc.fb_id = fb.fb_id;
@@ -368,8 +330,7 @@ int main(void) {
 	// Give the eyes a beat with the bars on screen before tearing down.
 	sleep(2);
 
-	// 13. RMFB unbinds the pipe's framebuffer; the kernel restores the
-	// fbdev scanout its region keeps.
+	// 13. RMFB unbinds the pipe's framebuffer
 	uint32_t gone = fb.fb_id;
 	r = xioctl(DRM_IOCTL_MODE_RMFB, &gone);
 	check(r == 0, "RMFB turns the framebuffer loose");

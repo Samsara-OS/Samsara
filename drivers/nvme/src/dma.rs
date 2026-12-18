@@ -20,7 +20,7 @@ impl DmaBuf {
         }
         let phys = unsafe { alloc_dma_pages(pages) }.ok_or(DriverError::OutOfMemory)?;
         let virt = unsafe { phys_to_virt(phys) } as *mut u8;
-        // safety: the physmap window covers the whole allocation.
+        // safety: the physmap window covers the allocation.
         unsafe { core::ptr::write_bytes(virt, 0, pages * 0x1000) };
         Ok(Self { phys, len, pages })
     }
@@ -34,8 +34,7 @@ impl DmaBuf {
     }
 
     pub fn as_slice(&self) -> &[u8] {
-        // safety: the buffer is kernel-mapped and only dropped after the
-        // transfer it backs has completed.
+        // safety: the buffer is kernel-mapped and only dropped after the transfer it backs has
         unsafe { core::slice::from_raw_parts(self.ptr(), self.len) }
     }
 
