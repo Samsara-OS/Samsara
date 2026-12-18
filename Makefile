@@ -99,17 +99,20 @@ target/rootfs.tar: $(ROOTFS)/.configured $(KERNEL_ELF) tools/gen-rootfs.py
 	    --kernel $(KERNEL_ELF) \
 	    --grub-config grub/installed-grub.cfg
 
+# kmscon (used by both the installer medium and the test image via
+# $(APK_PACKAGES)) is published in Alpine edge/testing, so the testing
+# repository must stay enabled for these package sets.
 $(TEST_ROOTFS)/.installed: $(APK_PACKAGES) $(TEST_APK_PACKAGES) tools/bootstrap-alpine-rootfs.py $(ENKI_CONFIG_FILE)
 	@python3 tools/bootstrap-alpine-rootfs.py --image "$(APK_IMAGE)" \
 	    --packages $(APK_PACKAGES) --extra-packages $(TEST_APK_PACKAGES) $(ENKI_EXTRA_PKG_ARG) \
 	    --stage $(TEST_ROOTFS) --version "$(VERSION)" --test-profile \
-	    --no-legacy-repository --no-testing-repository $(ENKI_BOOTSTRAP_IMAGE)
+	    --no-legacy-repository $(ENKI_BOOTSTRAP_IMAGE)
 
 $(TEST_ROOTFS)/.configured: $(TEST_ROOTFS)/.installed tools/bootstrap-alpine-rootfs.py \
 	                              kernel/Cargo.toml $(TEST_APK_PACKAGES)
 	@python3 tools/bootstrap-alpine-rootfs.py --refresh --stage $(TEST_ROOTFS) \
 	    --version "$(VERSION)" --test-profile --no-legacy-repository \
-	    --no-testing-repository $(ENKI_BOOTSTRAP_IMAGE)
+	    $(ENKI_BOOTSTRAP_IMAGE)
 	@touch $@
 
 $(TEST_ROOTFS_TAR): $(TEST_ROOTFS)/.configured $(KERNEL_ELF) tools/gen-rootfs.py
