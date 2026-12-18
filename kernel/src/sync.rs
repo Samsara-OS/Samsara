@@ -57,12 +57,25 @@ impl<T> Spinlock<T> {
     /// acquire, spinning, irqs off.
     pub fn lock(&self) -> SpinlockGuard<'_, T> {
         let if_was_set = irq_disable();
+        let mut wait_start: Option<u64> = None;
+        let mut spins: u32 = 0;
         while self
             .locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
             core::hint::spin_loop();
+            spins = spins.wrapping_add(1);
+            if spins & 0x00FF_FFFF == 0 {
+                if let Some(now) = crate::time::monotonic_millis() {
+                    let start = *wait_start.get_or_insert(now);
+                    if now.saturating_sub(start) >= 5_000 {
+                        crate::panic_screen::nonfatal(format_args!(
+                            "deadlock: spinlock unavailable for 5 seconds"
+                        ));
+                    }
+                }
+            }
         }
         SpinlockGuard {
             lock: self,

@@ -6,8 +6,8 @@
 use crate::framebuffer;
 use crate::sync::Spinlock;
 
-const GLYPH_W: usize = 8;
-const GLYPH_H: usize = 8;
+pub(crate) const GLYPH_W: usize = 8;
+pub(crate) const GLYPH_H: usize = 8;
 const FONT_SCALE_X: usize = 1;
 // cells are 8x16, the same geometry the terminal emulator draws once it
 // takes the display: a doubled glyph fills the cell with no gap line. a
@@ -23,7 +23,7 @@ const PEN_DEFAULT: u8 = 0x07;
 
 const ANSI_TO_VGA: [u8; 8] = [0, 4, 2, 6, 1, 5, 3, 7];
 
-const FONT: [[u8; GLYPH_H]; 128] = [
+pub(crate) const FONT: [[u8; GLYPH_H]; 128] = [
     [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // 0x00
     [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // 0x01
     [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // 0x02
@@ -445,6 +445,7 @@ fn xterm_rgb(idx: usize) -> (u8, u8, u8) {
 }
 
 static CONSOLE: Spinlock<Option<Console>> = Spinlock::new(None);
+static FROZEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 pub fn init() {
     let mut guard = CONSOLE.lock();
@@ -474,6 +475,9 @@ pub fn init() {
 }
 
 pub fn write(bytes: &[u8]) {
+    if FROZEN.load(core::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     // every byte bound for the console reaches the serial line exactly once,
     // whether or not the framebuffer is still ours. this is the single place
     // the mirror happens; callers must not send to the uart themselves.
@@ -512,4 +516,6 @@ pub fn detach() {
 }
 
 /// final safety net for the panic path: best-effort, lock-free.
-pub fn freeze_output() {}
+pub fn freeze_output() {
+    FROZEN.store(true, core::sync::atomic::Ordering::Release);
+}

@@ -167,6 +167,9 @@ pub fn tlb_shootdown(page: usize) -> bool {
 
 /// resched / posted-job handler.
 pub extern "x86-interrupt" fn resched_ipi(_frame: InterruptFrame) {
+    if crate::panic_screen::halt_if_background() {
+        crate::panic_screen::park_this_cpu();
+    }
     // slot index comes from the local apic id we're running on.
     let cpu = crate::smp::index_of(crate::interrupts::apic::local_id());
     if let Some(idx) = cpu {
@@ -188,6 +191,9 @@ pub extern "x86-interrupt" fn resched_ipi(_frame: InterruptFrame) {
 
 /// shootdown handler: invlpg the posted page if any, ack, eoi.
 pub extern "x86-interrupt" fn shootdown_ipi(_frame: InterruptFrame) {
+    if crate::panic_screen::halt_if_background() {
+        crate::panic_screen::park_this_cpu();
+    }
     let page = PAGE.swap(0, Ordering::Acquire);
     if page != 0 {
         let va = page as usize;

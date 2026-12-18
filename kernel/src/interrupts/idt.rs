@@ -634,6 +634,9 @@ static mut REG_DUMP: [[usize; 15]; crate::smp::MAX_CPUS] =
     [[0; 15]; crate::smp::MAX_CPUS];
 
 extern "x86-interrupt" fn timer(_frame: InterruptFrame) {
+    if crate::panic_screen::halt_if_background() {
+        crate::panic_screen::park_this_cpu();
+    }
     // EOI first: the scheduler may switch away mid-handler
     unsafe {
         core::arch::asm!("cli", options(nostack));

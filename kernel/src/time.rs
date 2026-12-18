@@ -20,6 +20,20 @@ pub fn ticks() -> u64 {
 /// timer frequency configured by [`crate::interrupts::pit`].
 pub const TIMER_HZ: u64 = 100;
 
+/// monotonic ms from a free-running clock, usable with interrupts disabled.
+/// prefers the calibrated tsc, then the hpet counter.
+pub fn monotonic_millis() -> Option<u64> {
+    let ns = crate::io::tsc::nanos();
+    if ns != 0 {
+        return Some(ns / 1_000_000);
+    }
+    let ns = crate::io::hpet::nanos();
+    if ns != 0 {
+        return Some(ns / 1_000_000);
+    }
+    None
+}
+
 /// uptime in ms: tsc once calibrated, else the tick counter.
 pub fn millis() -> u64 {
     let ns = crate::io::tsc::nanos();

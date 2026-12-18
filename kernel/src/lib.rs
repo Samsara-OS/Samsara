@@ -35,6 +35,7 @@ pub mod log;
 pub mod memory;
 pub mod multiboot2;
 pub mod netlink;
+pub mod panic_screen;
 pub mod pipe;
 pub mod rtc;
 pub mod sig;
@@ -49,7 +50,6 @@ pub mod user;
 pub mod vfs;
 pub mod vt;
 
-use core::arch::asm;
 use core::panic::PanicInfo;
 
 pub const MB2_BOOTLOADER_MAGIC: u32 = 0x36D76289;
@@ -278,11 +278,7 @@ static REPORT_LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    log::kemerg!("KERNEL PANIC: {}", info);
-    crate::console::freeze_output();
-    loop {
-        unsafe { asm!("cli; hlt", options(nomem, nostack)) };
-    }
+    crate::panic_screen::fatal(format_args!("{}", info));
 }
 
 #[no_mangle]

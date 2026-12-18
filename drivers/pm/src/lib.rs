@@ -87,11 +87,9 @@ impl PmDevice {
         unsafe {
             if let Some(p) = self.reset_port {
                 outb(p, self.reset_value);
-            } else {
-                outb(0x64, 0xfe);
             }
         }
-        loop { core::hint::spin_loop(); }
+        fallback_reboot()
     }
 }
 
@@ -101,8 +99,45 @@ pub fn power_off() {
     unsafe { if let Some(d) = DEVICE { d.power_off(); } }
 }
 
-pub fn reboot() {
-    unsafe { if let Some(d) = DEVICE { d.reboot(); } }
+pub fn reboot() -> ! {
+    unsafe {
+        if let Some(d) = DEVICE {
+            d.reboot();
+        }
+    }
+    fallback_reboot()
+}
+
+/// Last-resort reset paths: PCI reset control, 8042 pulse, then triple fault.
+fn fallback_reboot() -> ! {
+    let mut tries = 0u32;
+    loop {
+        unsafe {
+            match tries {
+                0 => {
+                    outb(0xCF9, 0x02);
+                    outb(0xCF9, 0x06);
+                }
+                1 => {
+                    outb(0x64, 0xFE);
+                }
+                2 => {
+                    let null_idt: [u8; 10] = [0; 10];
+                    core::arch::asm!(
+                        "lidt [{}]",
+                        in(reg) null_idt.as_ptr(),
+                        options(nostack, readonly)
+                    );
+                    core::arch::asm!("int3", options(nostack));
+                }
+                _ => {}
+            }
+        }
+        for _ in 0..1_000_000 {
+            core::hint::spin_loop();
+        }
+        tries = tries.saturating_add(1);
+    }
 }
 
 impl CharDevice for PmDevice {
