@@ -568,14 +568,12 @@ impl Vnode for DevDir {
 
     fn create_child(
         &self,
-        name: &str,
-        kind: NodeKind,
+        _name: &str,
+        _kind: NodeKind,
         _uid: u32,
         _gid: u32,
         _mode: u32,
     ) -> Result<VnodeRef, FsError> {
-        let _ = name;
-        let _ = kind;
         Err(FsError::Permission)
     }
 
