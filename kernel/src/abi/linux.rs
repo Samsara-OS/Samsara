@@ -1724,7 +1724,6 @@ fn linux_clone(flags: u64, child_stack: u64, ptid: u64, ctid: u64, tls: u64) -> 
     // A process clone (`posix_spawn` uses CLONE_VM|CLONE_VFORK|SIGCHLD) is served
     if flags & CLONE_THREAD == 0 && flags & CLONE_SETTLS == 0 {
         let stack = (child_stack != 0).then_some(child_stack as usize);
-        let _ = (ptid, ctid);
         return match crate::task::sched::fork_current_with_stack(stack) {
             Ok(pid) => pid.0 as i64,
             Err(error) => error,
@@ -2149,7 +2148,6 @@ fn write_user_u64(ptr: u64, value: u64) -> i64 {
 }
 
 fn linux_fadvise64(fd: u64, offset: u64, len: u64, advice: u64) -> i64 {
-    const POSIX_FADV_NORMAL: u64 = 0;
     const POSIX_FADV_NOREUSE: u64 = 5;
     if advice > POSIX_FADV_NOREUSE {
         return errno::EINVAL;
@@ -2163,7 +2161,6 @@ fn linux_fadvise64(fd: u64, offset: u64, len: u64, advice: u64) -> i64 {
     };
     match crate::vfs::fdtab::node_of(task, fd as usize) {
         Ok(_) => {
-            let _ = POSIX_FADV_NORMAL;
             0
         }
         Err(error) => error.into(),
