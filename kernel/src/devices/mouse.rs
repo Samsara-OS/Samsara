@@ -299,7 +299,7 @@ pub(crate) fn irq_handler() {
 }
 
 fn feed(b: u8) {
-    let (pkt, size, overflow, buttons, wheel) = {
+    let (pkt, overflow, buttons, wheel) = {
         let mut s = STATE.lock();
 
         // first byte always has bit 3 set; use it to resync the stream
@@ -314,7 +314,6 @@ fn feed(b: u8) {
         }
 
         let pkt = s.pkt;
-        let size = s.pkt_size;
         s.pkt_len = 0;
         s.buttons = pkt[0] & 0x07;
         // byte 4: bits 3-4 are buttons 4-5, the wheel is the top nibble
@@ -342,7 +341,6 @@ fn feed(b: u8) {
     // wheel: 4-bit two's complement in the top nibble
     let wheel = ((wheel >> 4) & 0x0F) as i8;
     let wheel = if wheel >= 8 { wheel - 16 } else { wheel };
-    let _ = size;
 
     push_event(buttons, wheel as u8, dx, dy);
 }
