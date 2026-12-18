@@ -6,7 +6,6 @@
 use super::{FsError, NodeKind, Vnode, VnodeRef};
 use crate::sync::Spinlock;
 use alloc::collections::BTreeMap;
-use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -281,9 +280,7 @@ impl Vnode for RamNode {
                 out.sort();
                 Ok(out)
             }
-            // The `f` binding is unused
             Inner::File(_) | Inner::Symlink(_) => {
-                let _ = format!(""); // keep format import used on no_std paths
                 Err(FsError::NotADirectory)
             }
         }
