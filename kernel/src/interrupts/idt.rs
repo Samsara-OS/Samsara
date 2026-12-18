@@ -4,7 +4,7 @@
 //! interrupt descriptor table with full exception coverage.
 
 use crate::sync::OnceCell;
-use core::arch::asm;
+use core::arch::{asm, global_asm};
 
 const ENTRY_COUNT: usize = 256;
 
@@ -326,6 +326,266 @@ extern "x86-interrupt" fn page_fault(frame: InterruptFrame, error: u64) {
 
 const PF_USER: u64 = 1 << 2;
 
+/// Full register context saved by the unified user-exception stubs.  The
+/// assembly below pushes registers in exactly this order (low addresses
+/// first), then the vector and error code, then the CPU's iretq frame.
+#[repr(C)]
+pub struct FaultFrame {
+    pub rax: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub rbx: u64,
+    pub rbp: u64,
+    pub vector: u64,
+    pub error: u64,
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+}
+
+extern "C" {
+    fn fault_stub_0();
+    fn fault_stub_3();
+    fn fault_stub_4();
+    fn fault_stub_5();
+    fn fault_stub_6();
+    fn fault_stub_11();
+    fn fault_stub_12();
+    fn fault_stub_13();
+    fn fault_stub_14();
+    fn fault_stub_17();
+    fn fault_stub_19();
+}
+
+global_asm!(
+    ".section .text",
+    ".globl fault_stub_0",
+    ".type fault_stub_0, @function",
+    "fault_stub_0:",
+    "push qword ptr 0",
+    "push qword ptr 0",
+    "jmp fault_common",
+    ".size fault_stub_0, . - fault_stub_0",
+    ".globl fault_stub_3",
+    ".type fault_stub_3, @function",
+    "fault_stub_3:",
+    "push qword ptr 0",
+    "push qword ptr 3",
+    "jmp fault_common",
+    ".size fault_stub_3, . - fault_stub_3",
+    ".globl fault_stub_4",
+    ".type fault_stub_4, @function",
+    "fault_stub_4:",
+    "push qword ptr 0",
+    "push qword ptr 4",
+    "jmp fault_common",
+    ".size fault_stub_4, . - fault_stub_4",
+    ".globl fault_stub_5",
+    ".type fault_stub_5, @function",
+    "fault_stub_5:",
+    "push qword ptr 0",
+    "push qword ptr 5",
+    "jmp fault_common",
+    ".size fault_stub_5, . - fault_stub_5",
+    ".globl fault_stub_6",
+    ".type fault_stub_6, @function",
+    "fault_stub_6:",
+    "push qword ptr 0",
+    "push qword ptr 6",
+    "jmp fault_common",
+    ".size fault_stub_6, . - fault_stub_6",
+    ".globl fault_stub_11",
+    ".type fault_stub_11, @function",
+    "fault_stub_11:",
+    "push qword ptr 11",
+    "jmp fault_common",
+    ".size fault_stub_11, . - fault_stub_11",
+    ".globl fault_stub_12",
+    ".type fault_stub_12, @function",
+    "fault_stub_12:",
+    "push qword ptr 12",
+    "jmp fault_common",
+    ".size fault_stub_12, . - fault_stub_12",
+    ".globl fault_stub_13",
+    ".type fault_stub_13, @function",
+    "fault_stub_13:",
+    "push qword ptr 13",
+    "jmp fault_common",
+    ".size fault_stub_13, . - fault_stub_13",
+    ".globl fault_stub_14",
+    ".type fault_stub_14, @function",
+    "fault_stub_14:",
+    "push qword ptr 14",
+    "jmp fault_common",
+    ".size fault_stub_14, . - fault_stub_14",
+    ".globl fault_stub_17",
+    ".type fault_stub_17, @function",
+    "fault_stub_17:",
+    "push qword ptr 17",
+    "jmp fault_common",
+    ".size fault_stub_17, . - fault_stub_17",
+    ".globl fault_stub_19",
+    ".type fault_stub_19, @function",
+    "fault_stub_19:",
+    "push qword ptr 0",
+    "push qword ptr 19",
+    "jmp fault_common",
+    ".size fault_stub_19, . - fault_stub_19",
+    ".globl fault_common",
+    ".type fault_common, @function",
+    "fault_common:",
+    "push rbp",
+    "push rbx",
+    "push r15",
+    "push r14",
+    "push r13",
+    "push r12",
+    "push r11",
+    "push r10",
+    "push r9",
+    "push r8",
+    "push rdi",
+    "push rsi",
+    "push rdx",
+    "push rcx",
+    "push rax",
+    "mov r12, rsp",
+    "mov rdi, rsp",
+    "and rsp, -16",
+    "call {dispatch}",
+    "mov rsp, r12",
+    "pop rax",
+    "pop rcx",
+    "pop rdx",
+    "pop rsi",
+    "pop rdi",
+    "pop r8",
+    "pop r9",
+    "pop r10",
+    "pop r11",
+    "pop r12",
+    "pop r13",
+    "pop r14",
+    "pop r15",
+    "pop rbx",
+    "pop rbp",
+    "add rsp, 16",
+    "iretq",
+    ".size fault_common, . - fault_common",
+    dispatch = sym samsara_fault_dispatch,
+);
+
+fn fault_trap_frame(f: &FaultFrame) -> crate::sig::TrapFrame {
+    crate::sig::TrapFrame {
+        rax: f.rax,
+        rcx: f.rcx,
+        rdx: f.rdx,
+        rsi: f.rsi,
+        rdi: f.rdi,
+        r8: f.r8,
+        r9: f.r9,
+        r10: f.r10,
+        r12: f.r12,
+        r13: f.r13,
+        r14: f.r14,
+        r15: f.r15,
+        rbx: f.rbx,
+        rbp: f.rbp,
+        nr: 0,
+        rip: f.rip,
+        cs: f.cs,
+        rflags: f.rflags,
+        rsp: f.rsp,
+        ss: f.ss,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn samsara_fault_dispatch(frame: *mut FaultFrame) {
+    let f = unsafe { &mut *frame };
+    let vector = f.vector;
+    let error = f.error;
+    let user = f.cs & 3 == 3;
+    let cr2: usize;
+    unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack)) };
+
+    if vector == 14 && user {
+        // Lazy anonymous reservations populate on first touch and resume.
+        if crate::memory::user_map::handle_page_fault(cr2, error) {
+            return;
+        }
+    }
+
+    if !user {
+        crate::log::kerror!(
+            "kernel exception vector={} err={:#x} rip={:#x} cr2={:#x} rsp={:#x}",
+            vector,
+            error,
+            f.rip,
+            cr2,
+            f.rsp
+        );
+        panic!("unhandled kernel exception vector={}", vector);
+    }
+
+    let (sig, code, addr) = match vector {
+        0 => (crate::sig::SIGFPE, 1, f.rip),        // FPE_INTDIV
+        3 => (crate::sig::SIGTRAP, 1, f.rip),       // TRAP_BRKPT
+        4 => (crate::sig::SIGFPE, 2, f.rip),        // FPE_INTOVF
+        5 => (crate::sig::SIGSEGV, 2, cr2 as u64),  // BOUND: SEGV_ACCERR
+        6 => (crate::sig::SIGILL, 2, f.rip),        // ILL_ILLOPN
+        11 => (crate::sig::SIGBUS, 2, cr2 as u64),  // BUS_ADRERR
+        12 => (crate::sig::SIGSEGV, 2, cr2 as u64), // stack fault
+        13 => (crate::sig::SIGSEGV, 2, f.rip),      // #GP: SEGV_ACCERR
+        14 => (
+            crate::sig::SIGSEGV,
+            if error & 1 != 0 { 2 } else { 1 }, // ACCERR vs MAPERR
+            cr2 as u64,
+        ),
+        17 => (crate::sig::SIGFPE, 1, f.rip),       // alignment check
+        19 => (crate::sig::SIGFPE, 7, f.rip),       // FPE_FLTINV
+        _ => (crate::sig::SIGSEGV, 2, cr2 as u64),
+    };
+
+    let mut tf = fault_trap_frame(f);
+    let info = crate::sig::FaultInfo { code, addr };
+    if crate::sig::handle_sync_fault(sig, info, &mut tf) {
+        f.rax = tf.rax;
+        f.rcx = tf.rcx;
+        f.rdx = tf.rdx;
+        f.rsi = tf.rsi;
+        f.rdi = tf.rdi;
+        f.r8 = tf.r8;
+        f.r9 = tf.r9;
+        f.r10 = tf.r10;
+        f.r12 = tf.r12;
+        f.r13 = tf.r13;
+        f.r14 = tf.r14;
+        f.r15 = tf.r15;
+        f.rbx = tf.rbx;
+        f.rbp = tf.rbp;
+        f.rip = tf.rip;
+        f.cs = tf.cs;
+        f.rflags = tf.rflags;
+        f.rsp = tf.rsp;
+        f.ss = tf.ss;
+        return;
+    }
+    crate::task::sched::exit_current(sig as i32);
+}
+
 fn handle_user_fault(frame: InterruptFrame, cr2: usize, error: u64) {
     if error & PF_USER == 0 {
         return;
@@ -582,22 +842,22 @@ pub fn init() {
     // specific gates below overwrite the ones that matter
     install_default_gates();
 
-    set_entry(0, divide_error as usize);
+    set_entry(0, fault_stub_0 as usize);
     set_entry(1, debug_trap as usize);
     // int3/int4 are user-callable on linux (G_BREAKPOINT, into) — DPL 3 gates
-    set_entry_user(3, breakpoint as usize);
-    set_entry_user(4, overflow as usize);
-    set_entry(5, bound_range as usize);
-    set_entry(6, invalid_opcode as usize);
+    set_entry_user(3, fault_stub_3 as usize);
+    set_entry_user(4, fault_stub_4 as usize);
+    set_entry(5, fault_stub_5 as usize);
+    set_entry(6, fault_stub_6 as usize);
     set_entry(7, device_not_available as usize);
     set_entry(8, double_fault as usize);
     set_entry(10, invalid_tss as usize);
-    set_entry(11, segment_not_present as usize);
-    set_entry(12, stack_fault as usize);
-    set_entry(13, general_protection as usize);
-    set_entry(14, page_fault as usize);
-    set_entry(17, alignment_check as usize);
-    set_entry(19, simd_floating_point as usize);
+    set_entry(11, fault_stub_11 as usize);
+    set_entry(12, fault_stub_12 as usize);
+    set_entry(13, fault_stub_13 as usize);
+    set_entry(14, fault_stub_14 as usize);
+    set_entry(17, fault_stub_17 as usize);
+    set_entry(19, fault_stub_19 as usize);
     set_entry(20, virtualization as usize);
     set_entry(21, control_protection as usize);
     set_entry(30, security as usize);

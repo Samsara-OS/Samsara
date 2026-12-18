@@ -255,6 +255,8 @@ pub mod sa_flags {
     pub const SA_RESTART: u32 = 1 << 1;
     /// Do not block the signal while its own handler runs.
     pub const SA_NODEFER: u32 = 1 << 2;
+    /// Invoke the handler as `(sig, siginfo_t *, void *)`.
+    pub const SA_SIGINFO: u32 = 1 << 3;
 }
 
 /// `sigaltstack` `ss_flags` values.

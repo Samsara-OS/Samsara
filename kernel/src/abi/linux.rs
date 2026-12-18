@@ -1488,8 +1488,11 @@ fn linux_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) 
     if (flags & MAP_SHARED != 0) == (flags & MAP_PRIVATE != 0) {
         return errno::EINVAL;
     }
+    // Large purely-virtual reservations are normal: Wasm/JIT guard regions
+    // reserve 4-6 GB with PROT_NONE and MAP_NORESERVE.  Only the architectural
+    // user address window bounds the request.
     let len = match usize::try_from(len) {
-        Ok(len) if len <= (1 << 30) => len,
+        Ok(len) if len <= 0x0000_7fff_f000_0000 => len,
         _ => return errno::ENOMEM,
     };
     let rounded = match len.checked_add(PAGE - 1) {
@@ -1571,14 +1574,16 @@ fn linux_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) 
             return error;
         }
     }
-    let mapped = if node.is_some() {
+    let has_node = node.is_some();
+    let mapped = if has_node {
         // File-backed private mappings are still populated eagerly: the file
         // bytes are copied into the fresh pages below.
         crate::memory::user_map::map_anon_at(rounded / PAGE, base)
     } else {
         // Anonymous mappings reserve address space and fault pages in on
-        // first touch.
-        crate::memory::user_map::map_anon_at_lazy(rounded / PAGE, base)
+        // first touch, with the requested protection recorded immediately.
+        // PROT_NONE reservations install no PTEs and consume no RAM.
+        crate::memory::user_map::map_anon_at_lazy_prot(rounded / PAGE, base, prot as u32)
     };
     if let Err(error) = mapped {
         return error;
@@ -1613,9 +1618,11 @@ fn linux_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) 
             copied += read;
         }
     }
-    if let Err(error) = crate::memory::user_map::protect_range(base, rounded, prot as u32) {
-        let _ = crate::memory::user_map::unmap_range(base, rounded);
-        return error;
+    if has_node {
+        if let Err(error) = crate::memory::user_map::protect_range(base, rounded, prot as u32) {
+            let _ = crate::memory::user_map::unmap_range(base, rounded);
+            return error;
+        }
     }
     base as i64
 }

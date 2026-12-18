@@ -57,11 +57,17 @@ pub const SIG_IGN: usize = 1;
 pub const SA_ONSTACK: u32 = 1 << 0;
 pub const SA_RESTART: u32 = 1 << 1;
 pub const SA_NODEFER: u32 = 1 << 2;
+pub const SA_SIGINFO: u32 = 1 << 3;
+
+// Linux's rt_sigaction flag positions.  Accept them alongside the runtime's
+// compact flag values so programs built against standard Linux headers work.
+const SA_ONSTACK_LINUX: u32 = 0x0800_0000;
+const SA_RESTART_LINUX: u32 = 0x1000_0000;
+const SA_NODEFER_LINUX: u32 = 0x4000_0000;
 
 pub const SS_ONSTACK: u32 = 1 << 0;
 pub const SS_DISABLE: u32 = 1 << 1;
 pub const SIGSTKSZ_MIN: usize = 512;
-pub const SIGFRAME_TOTAL: usize = 200 + 8;
 
 pub const SIG_BLOCK: u64 = 0;
 pub const SIG_UNBLOCK: u64 = 1;
@@ -128,6 +134,52 @@ const TRAP_FRAME_SIZE: usize = core::mem::size_of::<TrapFrame>();
 
 const SIGFRAME_MAGIC: u64 = u64::from_le_bytes(*b"SAMS_SIG");
 
+/// `siginfo_t` as delivered to an `SA_SIGINFO` handler.  Linux x86-64 places
+/// `si_signo` at 0, `si_errno` at 4, `si_code` at 8 and the `_sigfault`
+/// address at 16.  The rest of the 128-byte union stays zeroed.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Siginfo {
+    pub si_signo: i32,
+    pub si_errno: i32,
+    pub si_code: i32,
+    pub pad0: i32,
+    pub si_addr: u64,
+    pub rest: [u8; 104],
+}
+
+const _: () = assert!(core::mem::size_of::<Siginfo>() == 128);
+const _: () = assert!(core::mem::offset_of!(Siginfo, si_addr) == 16);
+
+/// Linux `mcontext_t` prefix: 23 general registers followed by the fp state
+/// pointer and reserved words.  `gregs` starts at offset 40 in `ucontext_t`,
+/// which is where libc and SpiderMonkey read `REG_RIP` (`gregs[16]`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MContext {
+    gregs: [u64; 23],
+    fpregs: u64,
+    reserved: [u64; 8],
+}
+
+const _: () = assert!(core::mem::size_of::<MContext>() == 256);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct UContext {
+    uc_flags: u64,
+    uc_link: u64,
+    ss_sp: u64,
+    ss_flags: i32,
+    ss_pad: i32,
+    ss_size: u64,
+    mcontext: MContext,
+    uc_sigmask: [u8; 128],
+}
+
+const _: () = assert!(core::mem::size_of::<UContext>() == 424);
+const _: () = assert!(core::mem::offset_of!(UContext, mcontext) == 40);
+
 /// one delivered signal's saved state, written to the recipient's stack.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -137,13 +189,24 @@ struct SigFrame {
     mask: u64,
     sig: u32,
     pad: u32,
-    ucontext: [u8; TRAP_FRAME_SIZE],
+    ucontext: UContext,
+    siginfo: Siginfo,
 }
 
+const SIGFRAME_SIZE: usize = core::mem::size_of::<SigFrame>();
+pub const SIGFRAME_TOTAL: usize = SIGFRAME_SIZE + 8;
+
 const _: () = assert!(
-    core::mem::size_of::<SigFrame>() == 8 + 8 + 8 + 4 + 4 + 160,
+    core::mem::size_of::<SigFrame>() == 32 + 424 + 128,
     "SigFrame layout changed; delivery offsets depend on it"
 );
+
+/// Fault metadata used to fill `siginfo_t` for a synchronous signal.
+#[derive(Clone, Copy)]
+pub struct FaultInfo {
+    pub code: i32,
+    pub addr: u64,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Disposition {
@@ -266,7 +329,9 @@ pub fn should_restart() -> bool {
         let b = c & c.wrapping_neg();
         let sig = b.trailing_zeros() as u32;
         let a = st.actions[sig as usize];
-        if a.sa_handler <= 1 || (a.sa_flags & SA_RESTART) == 0 {
+        if a.sa_handler <= 1
+            || (a.sa_flags & (SA_RESTART | SA_RESTART_LINUX)) == 0
+        {
             return false;
         }
         c &= !b;
@@ -657,15 +722,41 @@ pub fn sigreturn() -> i64 {
     if sf.magic != SIGFRAME_MAGIC {
         return crate::abi::errno::EINVAL;
     }
+    // Rebuild the trap frame from the Linux-shaped ucontext.  A handler that
+    // adjusts `uc_mcontext.gregs` (e.g. skipping a faulting instruction or
+    // redirecting RIP) therefore controls where execution resumes.
+    let g = &sf.ucontext.mcontext.gregs;
+    let mut tf: TrapFrame = unsafe { core::mem::zeroed() };
+    tf.r8 = g[0];
+    tf.r9 = g[1];
+    tf.r10 = g[2];
+    tf.r12 = g[4];
+    tf.r13 = g[5];
+    tf.r14 = g[6];
+    tf.r15 = g[7];
+    tf.rdi = g[8];
+    tf.rsi = g[9];
+    tf.rbp = g[10];
+    tf.rbx = g[11];
+    tf.rdx = g[12];
+    tf.rax = g[13];
+    tf.rcx = g[14];
+    tf.rsp = g[15];
+    tf.rip = g[16];
+    tf.rflags = g[17];
+    tf.cs = g[18] & 0xffff;
+    let saved_rax = tf.rax as i64;
+
     // overwrite the current (trampoline) trap frame with the saved context.
     let kframe =
         crate::task::sched::current_kstack_top() - crate::task::context::SYSCALL_FRAME_SIZE;
     unsafe {
-        core::ptr::copy_nonoverlapping(sf.ucontext.as_ptr(), kframe as *mut u8, TRAP_FRAME_SIZE);
+        core::ptr::copy_nonoverlapping(
+            &tf as *const TrapFrame as *const u8,
+            kframe as *mut u8,
+            TRAP_FRAME_SIZE,
+        );
     }
-    // hand the restored `rax` back to the syscall stub: it stashes the
-    // syscall result in the original-rax slot.
-    let saved_rax = u64::from_le_bytes(sf.ucontext[..8].try_into().unwrap());
     {
         let mut s = STATES.lock();
         if let Some(st) = s.get_mut(&cur) {
@@ -692,7 +783,7 @@ fn stack_slot(st: &SigState, frame: &TrapFrame, want_alt: bool) -> Option<(usize
         if (alt.ss_flags & SS_DISABLE) != 0 || alt.ss_size < SIGFRAME_TOTAL + 8 {
             return None;
         }
-        let x = (alt.ss_base + alt.ss_size - SIGFRAME_TOTAL - 8) & !7;
+        let x = (alt.ss_base + alt.ss_size - SIGFRAME_TOTAL - 8) & !15;
         if region_mapped(x - 8, SIGFRAME_TOTAL) {
             Some(x)
         } else {
@@ -704,7 +795,7 @@ fn stack_slot(st: &SigState, frame: &TrapFrame, want_alt: bool) -> Option<(usize
             return Some((x, true));
         }
     }
-    let x = (frame.rsp as usize - SIGFRAME_TOTAL - 8) & !7;
+    let x = (frame.rsp as usize - SIGFRAME_TOTAL - 8) & !15;
     if region_mapped(x - 8, SIGFRAME_TOTAL) {
         return Some((x, false));
     }
@@ -714,9 +805,52 @@ fn stack_slot(st: &SigState, frame: &TrapFrame, want_alt: bool) -> Option<(usize
     None
 }
 
-fn deliver(st: &mut SigState, frame: &mut TrapFrame, sig: u32, handler: usize) -> bool {
+fn build_ucontext(st: &SigState, frame: &TrapFrame, old_blocked: u64) -> UContext {
+    let mut uc: UContext = unsafe { core::mem::zeroed() };
+    if let Some(alt) = st.alt_stack {
+        if (alt.ss_flags & SS_DISABLE) == 0 {
+            uc.ss_sp = alt.ss_base as u64;
+            uc.ss_flags = alt.ss_flags as i32;
+            uc.ss_size = alt.ss_size as u64;
+        }
+    }
+    let g = &mut uc.mcontext.gregs;
+    // x86-64 Linux gregset_t order.
+    g[0] = frame.r8;
+    g[1] = frame.r9;
+    g[2] = frame.r10;
+    g[3] = 0; // r11 is not carried in TrapFrame
+    g[4] = frame.r12;
+    g[5] = frame.r13;
+    g[6] = frame.r14;
+    g[7] = frame.r15;
+    g[8] = frame.rdi;
+    g[9] = frame.rsi;
+    g[10] = frame.rbp;
+    g[11] = frame.rbx;
+    g[12] = frame.rdx;
+    g[13] = frame.rax;
+    g[14] = frame.rcx;
+    g[15] = frame.rsp;
+    g[16] = frame.rip;
+    g[17] = frame.rflags;
+    g[18] = frame.cs | (frame.ss << 16);
+    let mask_bytes = old_blocked.to_le_bytes();
+    uc.uc_sigmask[..8].copy_from_slice(&mask_bytes);
+    uc
+}
+
+fn deliver(
+    st: &mut SigState,
+    frame: &mut TrapFrame,
+    sig: u32,
+    handler: usize,
+    info: Option<FaultInfo>,
+) -> bool {
     let action = st.actions[sig as usize];
-    let (fbase, on_alt) = match stack_slot(st, frame, (action.sa_flags & SA_ONSTACK) != 0) {
+    let want_alt =
+        (action.sa_flags & (SA_ONSTACK | SA_ONSTACK_LINUX)) != 0;
+    let (fbase, on_alt) = match stack_slot(st, frame, want_alt) {
         Some(v) => v,
         None => {
             crate::log::kwarn!(
@@ -728,7 +862,7 @@ fn deliver(st: &mut SigState, frame: &mut TrapFrame, sig: u32, handler: usize) -
         }
     };
     let old_blocked = st.blocked;
-    let handler_mask = if (action.sa_flags & SA_NODEFER) != 0 {
+    let handler_mask = if (action.sa_flags & (SA_NODEFER | SA_NODEFER_LINUX)) != 0 {
         old_blocked
     } else {
         old_blocked | (1u64 << sig)
@@ -736,26 +870,83 @@ fn deliver(st: &mut SigState, frame: &mut TrapFrame, sig: u32, handler: usize) -
     st.blocked = handler_mask;
     st.frame_base = Some(fbase);
 
+    let uc = build_ucontext(st, frame, old_blocked);
+    let mut si = Siginfo {
+        si_signo: sig as i32,
+        si_errno: 0,
+        si_code: info.map(|i| i.code).unwrap_or(0),
+        pad0: 0,
+        si_addr: info.map(|i| i.addr).unwrap_or(0),
+        rest: [0; 104],
+    };
+    if let Some(i) = info {
+        // Linux _sigfault stores the faulting address in _sigfault._addr.
+        si.si_addr = i.addr;
+    }
+    let si_ptr = (fbase + core::mem::offset_of!(SigFrame, siginfo)) as u64;
+    let uc_ptr = (fbase + core::mem::offset_of!(SigFrame, ucontext)) as u64;
+
     // layout is the linux rt_sigframe shape, and the shape is not cosmetic:
     // the rt stub reads these offsets.
-    let saved: &[u8] = unsafe { core::slice::from_raw_parts(frame as *const TrapFrame as *const u8, TRAP_FRAME_SIZE) };
     unsafe {
         let f = fbase as *mut SigFrame;
         core::ptr::addr_of_mut!((*f).magic).write(SIGFRAME_MAGIC);
-        core::ptr::addr_of_mut!((*f).flags).write(if on_alt { SS_ONSTACK as u64 } else { 0 });
+        core::ptr::addr_of_mut!((*f).flags)
+            .write(if on_alt { SS_ONSTACK as u64 } else { 0 });
         core::ptr::addr_of_mut!((*f).mask).write(old_blocked);
         core::ptr::addr_of_mut!((*f).sig).write(sig);
         core::ptr::addr_of_mut!((*f).pad).write(0);
-        let uc = core::ptr::addr_of_mut!((*f).ucontext) as *mut u8;
-        core::ptr::copy_nonoverlapping(saved.as_ptr(), uc, TRAP_FRAME_SIZE);
+        core::ptr::addr_of_mut!((*f).ucontext).write(uc);
+        core::ptr::addr_of_mut!((*f).siginfo).write(si);
         *((fbase - 8) as *mut u64) = action.sa_restorer as u64;
     }
-    // land in the handler: rdi = signal number, rsp = 8 below the frame with
-    // the restorer in the first slot.
+    // land in the handler: rdi = signal, rsi = siginfo, rdx = ucontext.
+    // rsp carries the restorer return address and is 8 mod 16, matching the
+    // SysV ABI at function entry.
     frame.rax = 0;
     frame.rdi = sig as u64;
+    frame.rsi = si_ptr;
+    frame.rdx = uc_ptr;
     frame.rip = handler as u64;
     frame.rsp = (fbase - 8) as u64;
+    true
+}
+
+/// Deliver a synchronous hardware fault (SIGSEGV/SIGBUS/SIGILL/SIGFPE) to the
+/// running task, populating `siginfo_t.si_addr` and the Linux ucontext so a
+/// user handler can inspect the fault and resume or redirect execution.
+/// Returns true when a handler was installed into `frame`; otherwise the
+/// caller must terminate the task.
+pub fn handle_sync_fault(sig: u32, info: FaultInfo, frame: &mut TrapFrame) -> bool {
+    let cur = match crate::task::sched::current_task_id() {
+        Some(t) => t.0,
+        None => return false,
+    };
+    let mut st = match STATES.lock().get(&cur) {
+        Some(s) => s.clone(),
+        None => return false,
+    };
+    let bit = 1u64 << sig;
+    let disp = disposition(&st, sig);
+    let addr = match disp {
+        Disposition::Handler(addr) if (st.blocked & bit) == 0 && st.frame_base.is_none() => addr,
+        _ => {
+            let status = sig as i32;
+            crate::log::kinfo!(
+                "sig: pid {} killed by synchronous sig {} (status {})",
+                cur,
+                sig,
+                status
+            );
+            crate::task::sched::exit_group(status)
+        }
+    };
+    if !deliver(&mut st, frame, sig, addr, Some(info)) {
+        return false;
+    }
+    if let Some(s) = STATES.lock().get_mut(&cur) {
+        *s = st;
+    }
     true
 }
 
@@ -807,7 +998,7 @@ pub unsafe extern "C" fn samsara_post_syscall(frame: *mut TrapFrame) -> i64 {
                     break;
                 }
                 st.pending &= !bit;
-                if deliver(&mut st, unsafe { &mut *frame }, sig, addr) {
+                if deliver(&mut st, unsafe { &mut *frame }, sig, addr, None) {
                     break;
                 }
                 // no stack: the bit was cleared, so the signal is dropped.

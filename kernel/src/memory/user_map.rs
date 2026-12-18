@@ -132,8 +132,22 @@ fn alloc_va(frames: usize) -> Option<usize> {
 /// A lazily populated grant has reserved the address without installing PTEs,
 /// so the page tables alone are not enough: the grant record counts as use.
 fn va_range_free(aspace: &vmm::AddressSpace, va: usize, frames: usize) -> bool {
-    (0..frames).all(|i| aspace.translate(va + i * FRAME_SIZE).is_none())
-        && !range_reserved(aspace.root() as u64, va, frames)
+    let Some(len) = frames.checked_mul(FRAME_SIZE) else {
+        return false;
+    };
+    let Some(end) = va.checked_add(len) else {
+        return false;
+    };
+    // Walk only present leaves instead of probing every 4 KiB of a multi-GB
+    // reservation (a 6 GB Wasm guard would otherwise take 1.5M page-table
+    // translations just to choose an address).
+    let mut occupied = false;
+    aspace.for_each_user_leaf(&mut |a: usize, _phys: usize, _flags: u64| {
+        if va <= a && a < end {
+            occupied = true;
+        }
+    });
+    !occupied && !range_reserved(aspace.root() as u64, va, frames)
 }
 
 /// whether any grant of `owner` overlaps `va .. va + frames * PAGE`.
@@ -249,16 +263,39 @@ fn discard_range(va: usize, frames: usize) -> Result<(), i64> {
         // a forked or split mapping need not be physically contiguous.
         let first = (cut_lo - gva) / FRAME_SIZE;
         let last = (cut_hi - gva) / FRAME_SIZE;
-        for i in first..last {
-            let a = gva + i * FRAME_SIZE;
-            // SAFETY: these frames are this process's, named by its grant
-            unsafe {
-                let phys = aspace.unmap_page(a);
-                vmm::invlpg(a);
-                if m.kind == GrantKind::Anon {
+        if m.kind == GrantKind::Anon && m.lazy {
+            // Multi-GB reservations can be unmapped with only a handful of
+            // faulted pages; walk the present user leaves instead of every
+            // page of the reservation.
+            let mut present = Vec::new();
+            aspace.for_each_user_leaf(&mut |a: usize, _phys: usize, _flags: u64| {
+                if cut_lo <= a && a < cut_hi {
+                    present.push(a);
+                }
+            });
+            for a in present {
+                unsafe {
+                    let phys = aspace.unmap_page(a);
+                    vmm::invlpg(a);
                     if let Some(p) = phys {
                         if cow_drop(p) {
                             pmm::free_frame(p);
+                        }
+                    }
+                }
+            }
+        } else {
+            for i in first..last {
+                let a = gva + i * FRAME_SIZE;
+                // SAFETY: these frames are this process's, named by its grant
+                unsafe {
+                    let phys = aspace.unmap_page(a);
+                    vmm::invlpg(a);
+                    if m.kind == GrantKind::Anon {
+                        if let Some(p) = phys {
+                            if cow_drop(p) {
+                                pmm::free_frame(p);
+                            }
                         }
                     }
                 }
@@ -340,15 +377,25 @@ fn discard_range(va: usize, frames: usize) -> Result<(), i64> {
 /// callers that must have the pages present immediately (the file-backed
 /// `mmap` path copies into them before returning).
 pub fn map_anon_at(frames: usize, va: usize) -> Result<usize, i64> {
-    map_anon_at_mode(frames, va, false)
+    map_anon_at_mode(frames, va, false, PROT_READ | PROT_WRITE)
 }
 
 /// Reserve anonymous address space and populate its pages on first touch.
 pub fn map_anon_at_lazy(frames: usize, va: usize) -> Result<usize, i64> {
-    map_anon_at_mode(frames, va, true)
+    map_anon_at_lazy_prot(frames, va, PROT_READ | PROT_WRITE)
 }
 
-fn map_anon_at_mode(frames: usize, va: usize, lazy: bool) -> Result<usize, i64> {
+/// Like `map_anon_at_lazy`, recording the caller's protection immediately.
+/// This is the multi-gigabyte reservation path (Wasm/JIT guard regions): it
+/// installs no PTEs and commits no physical RAM until a page faults in.
+pub fn map_anon_at_lazy_prot(frames: usize, va: usize, prot: u32) -> Result<usize, i64> {
+    if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
+        return Err(crate::abi::errno::EINVAL);
+    }
+    map_anon_at_mode(frames, va, true, prot)
+}
+
+fn map_anon_at_mode(frames: usize, va: usize, lazy: bool, prot: u32) -> Result<usize, i64> {
     if frames == 0 {
         return Err(crate::abi::errno::EINVAL);
     }
@@ -364,7 +411,6 @@ fn map_anon_at_mode(frames: usize, va: usize, lazy: bool) -> Result<usize, i64> 
     reserve_above(va + frames * FRAME_SIZE);
 
     let owner = cur_id();
-    let prot = PROT_READ | PROT_WRITE;
     if lazy {
         record_full(
             va, 0, frames, GrantKind::Anon, owner, 0, prot, true,
@@ -647,6 +693,19 @@ pub fn protect_range(va: usize, size: usize, prot: u32) -> Result<(), i64> {
     let root = crate::task::sched::current_as_root().ok_or(crate::abi::errno::EPERM)?;
     protect_lazy_metadata(root as u64, va, end, prot);
 
+    // Snapshot reservations once: checking the grant map inside the page loop
+    // turned mprotect of a multi-GB lazily reserved range into O(pages * grants)
+    // lock acquisitions and made PROT_NONE -> RW transitions unusably slow.
+    let owner = root as u64;
+    let reserved: Vec<(usize, usize)> = MAPPINGS
+        .lock()
+        .iter()
+        .filter_map(|(&(o, gva), m)| {
+            let gend = gva + m.frames * FRAME_SIZE;
+            (o == owner && gva < end && va < gend).then_some((gva, gend))
+        })
+        .collect();
+
     let mut aspace = vmm::AddressSpace::from_root(root);
     let flags = pte_flags(prot);
     let mut page = va;
@@ -676,13 +735,9 @@ pub fn protect_range(va: usize, size: usize, prot: u32) -> Result<(), i64> {
             None => {
                 // A lazy grant may have no PTE yet.  Anything else absent is
                 // the EFAULT mprotect has always reported here.
-                let owner = root as u64;
-                let reserved = MAPPINGS
-                    .lock()
+                let reserved = reserved
                     .iter()
-                    .any(|(&(o, gva), m)| {
-                        o == owner && gva <= page && page < gva + m.frames * FRAME_SIZE
-                    });
+                    .any(|&(gva, gend)| gva <= page && page < gend);
                 if !reserved {
                     return Err(crate::abi::errno::EFAULT);
                 }
