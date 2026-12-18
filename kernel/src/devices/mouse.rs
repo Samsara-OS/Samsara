@@ -385,13 +385,11 @@ impl driver_common::CharDevice for MouseDevice {
         STATE.lock().queue.has_data()
     }
 
-    fn park(&self, task: usize, interest: u16) -> bool {
-        let _ = task;
+    fn park(&self, _task: usize, _interest: u16) -> bool {
         STATE.lock().queue.poll_park()
     }
 
-    fn unpark(&self, task: usize) {
-        let _ = task;
+    fn unpark(&self, _task: usize) {
         STATE.lock().queue.poll_cancel()
     }
 
