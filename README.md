@@ -92,11 +92,13 @@ rustup toolchain install nightly
 make
 ```
 
-ENKI is the menuconfig-style build configuration tool. Run `make enki` (or `tools/enki.py`) to select the build profile and optional userspace components, and to check for missing host toolchains and tools:
+ENKI 1.1 is Samsara's build configuration tool. It provides a `dialog(1)` interface when available and a built-in ncurses fallback. Run `make enki` (or `tools/enki.py`) to choose the image type, build profile, userspace components such as Weston/Wayland, and extra Alpine packages, and to check for missing host toolchains and tools:
 
 ```
 make enki
-tools/enki.py --check
+tools/enki.py --ui curses      # force the ncurses interface
+tools/enki.py --check          # check tools without opening the TUI
+tools/enki.py --version
 ```
 
 Selections are saved to `enki.config`; ENKI writes `target/enki-config.mk` and `target/enki-extra-packages.txt`, which the Makefile uses for the build target and extra Alpine packages. Enable strict checking to make builds stop when required host tools are missing.
