@@ -19,6 +19,7 @@ from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent.parent
 STAGE = ROOT / "target" / "alpine-rootfs"
+INSTALLER_MEDIUM = True
 PACKAGES = ROOT / "tools" / "alpine-packages.txt"
 TESTING_REPOSITORY = "https://dl-cdn.alpinelinux.org/alpine/edge/testing"
 # Alpine 3.22 still ships gdk-pixbuf 2.42, whose PNG/JPEG decoders live in
@@ -135,9 +136,12 @@ def configure_openrc():
     # the installer; an installed system removes this marker and gets a shell
     # (or a desktop, if one was selected in the installer).
     live_marker = STAGE / "etc" / "samsara-live"
-    live_marker.write_text(
-        "This is the Samsara installer medium.\n", encoding="utf-8")
-    live_marker.chmod(0o644)
+    if globals().get("INSTALLER_MEDIUM", True):
+        live_marker.write_text(
+            "This is the Samsara installer medium.\n", encoding="utf-8")
+        live_marker.chmod(0o644)
+    elif live_marker.exists():
+        live_marker.unlink()
 
     session = STAGE / "usr" / "bin" / "samsara-session"
     session.write_text(
@@ -490,6 +494,12 @@ def install_plymouth():
     config.chmod(0o644)
 
 
+def install_version(version):
+    version_file = STAGE / "etc" / "samsara-version"
+    version_file.write_text(version + "\n", encoding="utf-8")
+    version_file.chmod(0o644)
+
+
 def install_installer(version):
     source = ROOT / "NBD" / "installer"
     destination = STAGE / "usr" / "share" / "samsara" / "installer"
@@ -504,9 +514,7 @@ def install_installer(version):
     shutil.copyfile(source / "samsara-installer", launcher)
     launcher.chmod(0o755)
 
-    version_file = STAGE / "etc" / "samsara-version"
-    version_file.write_text(version + "\n", encoding="utf-8")
-    version_file.chmod(0o644)
+    install_version(version)
 
 
 def configure_network(include_legacy_repository=True, include_testing_repository=True):
@@ -596,7 +604,7 @@ def configure_shell():
     bashrc.chmod(0o644)
 
 
-def configure_motd(version):
+def configure_motd(version, installer_medium=True):
     """Write the live medium's welcome message.
 
     The first screen after the splash is a shell, so this text has to do the
@@ -607,14 +615,21 @@ def configure_motd(version):
     """
     reset = "\x1b[0m"
     title = f"\x1b[1;31mNBD/Samsara {version}" + reset
-    body = (
-        "Welcome to the Samsara x84_64 installation medium. You can explore "
-        "the operating system and initially install stuff with APK. Note that "
-        "everything you install takes space of the flash drive the medium is "
-        "installed on until you install Samsara on the hard disk. To do that "
-        "simply run the installer script via \"samsara-installer\" and the "
-        "installation script should guide you through everything"
-    )
+    if installer_medium:
+        body = (
+            "Welcome to the Samsara x84_64 installation medium. You can explore "
+            "the operating system and initially install stuff with APK. Note that "
+            "everything you install takes space of the flash drive the medium is "
+            "installed on until you install Samsara on the hard disk. To do that "
+            "simply run the installer script via \"samsara-installer\" and the "
+            "installation script should guide you through everything"
+        )
+    else:
+        body = (
+            "Welcome to Samsara. This is a preconfigured Samsara OS image with "
+            "the components and packages selected in ENKI. Use APK to install "
+            "additional software from Alpine repositories."
+        )
     wrapped = textwrap.fill(
         body, width=78, initial_indent="  ", subsequent_indent="  ",
         break_long_words=False, break_on_hyphens=False,
@@ -784,7 +799,11 @@ def main():
                         help="do not add Alpine edge/testing to the package resolver or staged repositories")
     parser.add_argument("--test-profile", action="store_true",
                         help="configure this rootfs for the SDDM/Weston/audio/Firefox test image")
+    parser.add_argument("--image-type", choices=("os", "installer"), default="installer",
+                        help="os: standalone OS image with no installer; installer: installation medium")
     args = parser.parse_args()
+    global INSTALLER_MEDIUM
+    INSTALLER_MEDIUM = args.image_type == "installer"
 
     STAGE = Path(args.stage).resolve()
 
@@ -793,13 +812,15 @@ def main():
             die(f"{STAGE} has no .installed marker; run the package bootstrap first")
         configure_openrc()
         install_plymouth()
-        install_installer(args.version)
+        install_version(args.version)
+        if INSTALLER_MEDIUM:
+            install_installer(args.version)
         configure_network(
             not args.no_legacy_repository,
             not args.no_testing_repository,
         )
         configure_shell()
-        configure_motd(args.version)
+        configure_motd(args.version, INSTALLER_MEDIUM)
         if args.test_profile:
             configure_test_profile()
         print(f"bootstrap-alpine: refreshed configuration in {STAGE} (no APK install)")
@@ -864,13 +885,15 @@ def main():
             extract_rootfs(archive)
         configure_openrc()
         install_plymouth()
-        install_installer(args.version)
+        install_version(args.version)
+        if INSTALLER_MEDIUM:
+            install_installer(args.version)
         configure_network(
             not args.no_legacy_repository,
             not args.no_testing_repository,
         )
         configure_shell()
-        configure_motd(args.version)
+        configure_motd(args.version, INSTALLER_MEDIUM)
         if args.test_profile:
             configure_test_profile()
     except FileNotFoundError:
