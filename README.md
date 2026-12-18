@@ -92,6 +92,15 @@ rustup toolchain install nightly
 make
 ```
 
+ENKI is the menuconfig-style build configuration tool. Run `make enki` (or `tools/enki.py`) to select the build profile and optional userspace components, and to check for missing host toolchains and tools:
+
+```
+make enki
+tools/enki.py --check
+```
+
+Selections are saved to `enki.config`; ENKI writes `target/enki-config.mk` and `target/enki-extra-packages.txt`, which the Makefile uses for the build target and extra Alpine packages. Enable strict checking to make builds stop when required host tools are missing.
+
 `make` builds the bootable ISO. The build uses Podman to install Alpine packages
 into a disposable root, then packs that root and the kernel into an ISO.
 
