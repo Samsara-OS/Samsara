@@ -766,7 +766,7 @@ fn sched_loop(cpu: usize) -> ! {
 
 /// enter the scheduler loop on the bootstrap processor.
 pub fn enter_scheduler() -> ! {
-    // record the kernel as as the loaded mmu state before the first switch
+    // record the kernel as the loaded mmu state before the first switch
     CPUS[0].active_cr3.store(crate::memory::vmm::kernel_root(), Ordering::Release);
     // from here the tick's idle branch may pick for this cpu: before it
     SCHED_ONLINE.store(true, Ordering::Release);
@@ -2363,7 +2363,7 @@ pub fn current_visible_cwd() -> String {
     }
 }
 
-/// filesystem root of task task.
+/// filesystem root of task `task`.
 pub fn task_root(task: usize) -> String {
     SCHED
         .lock()
@@ -2384,7 +2384,7 @@ pub fn set_current_root(root: String) {
     }
 }
 
-/// argv of kernel task task.
+/// argv of kernel task `task`.
 pub fn task_args(task: usize) -> alloc::vec::Vec<String> {
     SCHED
         .lock()
@@ -2394,7 +2394,7 @@ pub fn task_args(task: usize) -> alloc::vec::Vec<String> {
         .unwrap_or_default()
 }
 
-/// envp of kernel task task.
+/// envp of kernel task `task`.
 pub fn task_env(task: usize) -> alloc::vec::Vec<String> {
     SCHED
         .lock()
@@ -2404,7 +2404,7 @@ pub fn task_env(task: usize) -> alloc::vec::Vec<String> {
         .unwrap_or_default()
 }
 
-/// cwd of kernel task task.
+/// cwd of kernel task `task`.
 pub fn task_cwd(task: usize) -> String {
     SCHED
         .lock()
@@ -2461,7 +2461,7 @@ pub struct Groups {
     pub sid: u32,
 }
 
-/// group and session of kernel task task.
+/// group and session of kernel task `task`.
 pub fn task_groups(task: usize) -> Groups {
     SCHED
         .lock()
