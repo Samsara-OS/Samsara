@@ -4144,7 +4144,6 @@ fn sys_recvfrom(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, addrlen: u64
     };
     if crate::netlink::is_netlink(&node) {
         // No uevent has been multicast to this socket.
-        let _ = (buf, len, flags, addr, addrlen);
         return errno::EAGAIN;
     }
     if let Some(id) = crate::inet::id_of(&node) {
