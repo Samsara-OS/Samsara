@@ -12,7 +12,6 @@ import struct
 import subprocess
 import sys
 import tarfile
-import tempfile
 import textwrap
 import uuid
 from pathlib import Path, PurePosixPath
@@ -73,6 +72,24 @@ def extract_rootfs(stream):
                 with source, destination.open("wb") as output:
                     shutil.copyfileobj(source, output)
                 destination.chmod(member.mode & 0o7777)
+            elif member.islnk():
+                # tar stores hard links (zoneinfo files, for example) as a
+                # reference to an earlier member rather than as file data.
+                link = PurePosixPath(member.linkname)
+                link_parts = tuple(
+                    part for part in link.parts if part not in ("", ".")
+                )
+                if link.is_absolute() or not link_parts or ".." in link_parts:
+                    die(f"unsafe hard link in Alpine root archive: {member.linkname!r}")
+                if any(posixpath.join(*link_parts[:index]) in seen_symlinks
+                       for index in range(1, len(link_parts))):
+                    die(f"hard link traverses a symlink: {member.linkname!r}")
+                source = STAGE.joinpath(*link_parts)
+                if not source.exists():
+                    die(f"hard link target missing from Alpine root archive: {member.linkname!r}")
+                if destination.exists() or destination.is_symlink():
+                    destination.unlink()
+                os.link(source, destination)
             else:
                 die(f"unsupported Alpine archive member type: {member.name!r}")
 
@@ -843,9 +860,17 @@ def main():
         ),
     ]
     try:
-        with tempfile.TemporaryFile(dir=STAGE.parent) as archive:
-            subprocess.run(command, cwd=ROOT, stdout=archive, check=True)
-            archive.seek(0)
+        # Keep the container's tar stream on disk so a failure while
+        # extracting or configuring does not force another full APK download.
+        archive_path = STAGE.parent / f"{STAGE.name}.tar"
+        if archive_path.is_file():
+            print(f"bootstrap-alpine: reusing rootfs archive {archive_path}")
+        else:
+            partial = archive_path.with_name(archive_path.name + ".partial")
+            with partial.open("wb") as archive:
+                subprocess.run(command, cwd=ROOT, stdout=archive, check=True)
+            partial.replace(archive_path)
+        with archive_path.open("rb") as archive:
             extract_rootfs(archive)
         configure_openrc()
         install_plymouth()
@@ -860,6 +885,7 @@ def main():
         configure_motd(args.version, INSTALLER_MEDIUM)
         if args.test_profile:
             configure_test_profile()
+        archive_path.unlink(missing_ok=True)
     except FileNotFoundError:
         die(f"could not start {podman}")
     except subprocess.CalledProcessError as error:
