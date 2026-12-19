@@ -4,6 +4,7 @@
 //! 16550 uart driver for the COM1 debug serial port (0x3F8).
 
 use super::{inb, io_wait, outb};
+use crate::sync::Spinlock;
 
 const COM1: u16 = 0x3F8;
 
@@ -18,6 +19,9 @@ const LINE_STATUS_TX_EMPTY: u8 = 0x20;
 
 static INITIALIZED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+// Serializes complete writes across CPUs; each log line must reach the port
+// contiguously instead of interleaving byte-by-byte with other CPUs.
+static UART_LOCK: Spinlock<()> = Spinlock::new(());
 
 pub fn init() {
     outb(COM1 + INT_ENABLE, 0x00); // disable interrupts
@@ -31,7 +35,7 @@ pub fn init() {
     INITIALIZED.store(true, core::sync::atomic::Ordering::Release);
 }
 
-pub fn send(byte: u8) {
+fn send_unlocked(byte: u8) {
     if !INITIALIZED.load(core::sync::atomic::Ordering::Acquire) {
         return;
     }
@@ -41,11 +45,17 @@ pub fn send(byte: u8) {
     outb(COM1 + DATA, byte);
 }
 
+pub fn send(byte: u8) {
+    let _guard = UART_LOCK.lock();
+    send_unlocked(byte);
+}
+
 pub fn write(bytes: &[u8]) {
+    let _guard = UART_LOCK.lock();
     for &b in bytes {
         if b == b'\n' {
-            send(b'\r');
+            send_unlocked(b'\r');
         }
-        send(b);
+        send_unlocked(b);
     }
 }
