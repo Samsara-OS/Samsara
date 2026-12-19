@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Harsh Nikarsa
 # Extra packages for the isolated desktop/audio/browser test image.
-sddm
+sddm-weston
 weston
-xorg-server
-xf86-video-modesetting
-xf86-input-libinput
+weston-backend-drm
+weston-shell-desktop
+weston-shell-kiosk
 dbus
-dbus-x11
 elogind
 pipewire
 pipewire-pulse

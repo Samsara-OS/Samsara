@@ -403,7 +403,7 @@ def configure_test_profile():
     sddm_config.parent.mkdir(parents=True, exist_ok=True)
     sddm_config.write_text(
         "[General]\n"
-        "DisplayServer=x11\n"
+        "DisplayServer=wayland\n"
         "\n"
         "[Wayland]\n"
         "SessionDir=/usr/share/wayland-sessions\n"
@@ -456,7 +456,7 @@ def configure_test_profile():
         "done\n"
         "wireplumber >/tmp/samsara-wireplumber.log 2>&1 &\n"
         "pipewire-pulse >/tmp/samsara-pipewire-pulse.log 2>&1 &\n"
-        "exec /usr/bin/weston --backend=drm-backend.so --tty=1 --idle-time=0\n",
+        "exec /usr/bin/weston --backend=drm-backend.so --idle-time=0\n",
         encoding="utf-8",
     )
     weston_session.chmod(0o755)
