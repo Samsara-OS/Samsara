@@ -400,11 +400,11 @@ pub fn read(task: usize, fd: usize, buf: &mut [u8]) -> Result<usize, FsError> {
     }
     // terminals are the one node where "no input yet" is a normal state, not an error
     let n = if node.is_terminal() || !node.waits_in_io() {
-        wait_readable(task, &node, status)?;
         loop {
+            wait_readable(task, &node, status)?;
             match node.read_at(offset, buf) {
-                // another reader of the same description won the race
                 Ok(n) => break n,
+                // another reader of the same description won the race
                 Err(FsError::WouldBlock) if status & super::O_NONBLOCK == 0 => continue,
                 Err(e) => return Err(e),
             }
@@ -465,7 +465,7 @@ fn wait_writable(task: usize, node: &VnodeRef, status: u32, buf: &[u8]) -> Resul
                 return Err(FsError::Interrupted);
             }
         }
-        if node.poll_park(task, driver_common::POLLOUT) {
+        if node.poll_park_write(task, buf) {
             continue;
         }
         if crate::task::sched::current_task_id().is_none() {

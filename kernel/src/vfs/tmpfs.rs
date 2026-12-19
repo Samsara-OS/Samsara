@@ -26,6 +26,7 @@ struct TmpInner {
     dir: Option<TmpDir>,
     file_handle: Option<u64>,
     symlink: Option<Spinlock<String>>,
+    fifo: Option<crate::pipe::Fifo>,
 }
 
 #[derive(Clone)]
@@ -80,6 +81,7 @@ impl TmpNode {
                 }),
                 file_handle: None,
                 symlink: None,
+                fifo: None,
             },
             meta: Spinlock::new(Meta {
                 mode,
@@ -102,6 +104,7 @@ impl TmpNode {
                 dir: None,
                 file_handle: Some(handle),
                 symlink: None,
+                fifo: None,
             },
             meta: Spinlock::new(Meta {
                 mode,
@@ -121,6 +124,27 @@ impl TmpNode {
                 dir: None,
                 file_handle: None,
                 symlink: Some(Spinlock::new(String::from(target))),
+                fifo: None,
+            },
+            meta: Spinlock::new(Meta {
+                mode,
+                uid,
+                gid,
+                atime: stamp,
+                mtime: stamp,
+            }),
+            ino: NEXT_INODE.fetch_add(1, Ordering::Relaxed),
+        })
+    }
+
+    fn new_fifo(uid: u32, gid: u32, mode: u32) -> VnodeRef {
+        let stamp = now();
+        Arc::new(TmpNode {
+            inner: TmpInner {
+                dir: None,
+                file_handle: None,
+                symlink: None,
+                fifo: Some(crate::pipe::Fifo::new()),
             },
             meta: Spinlock::new(Meta {
                 mode,
@@ -148,6 +172,8 @@ impl Vnode for TmpNode {
             NodeKind::Dir
         } else if self.inner.symlink.is_some() {
             NodeKind::Symlink
+        } else if self.inner.fifo.is_some() {
+            NodeKind::Pipe
         } else {
             NodeKind::File
         }
@@ -185,6 +211,7 @@ impl Vnode for TmpNode {
         let Some(handle) = self.file_handle() else {
             return match self.kind() {
                 NodeKind::Dir => Err(FsError::IsADirectory),
+                NodeKind::Pipe => Err(FsError::Invalid),
                 _ => Err(FsError::AccessDenied),
             };
         };
@@ -197,6 +224,7 @@ impl Vnode for TmpNode {
         let Some(handle) = self.file_handle() else {
             return match self.kind() {
                 NodeKind::Dir => Err(FsError::IsADirectory),
+                NodeKind::Pipe => Err(FsError::Invalid),
                 _ => Err(FsError::AccessDenied),
             };
         };
@@ -212,6 +240,7 @@ impl Vnode for TmpNode {
         let Some(handle) = self.file_handle() else {
             return match self.kind() {
                 NodeKind::Dir => Err(FsError::IsADirectory),
+                NodeKind::Pipe => Err(FsError::Invalid),
                 _ => Err(FsError::AccessDenied),
             };
         };
@@ -222,6 +251,7 @@ impl Vnode for TmpNode {
         let Some(handle) = self.file_handle() else {
             return match self.kind() {
                 NodeKind::Dir => Err(FsError::IsADirectory),
+                NodeKind::Pipe => Err(FsError::Invalid),
                 _ => Err(FsError::AccessDenied),
             };
         };
@@ -275,6 +305,18 @@ impl Vnode for TmpNode {
         self.inner.symlink.as_ref().map(|t| t.lock().clone())
     }
 
+    fn open_fifo(
+        &self,
+        access: u32,
+        nonblock: bool,
+        inode: VnodeRef,
+    ) -> Result<VnodeRef, FsError> {
+        match &self.inner.fifo {
+            Some(fifo) => fifo.open(access, nonblock, inode),
+            None => Err(FsError::NotSupported),
+        }
+    }
+
     fn create_symlink(
         &self,
         name: &str,
@@ -312,6 +354,7 @@ impl Vnode for TmpNode {
         let node = match kind {
             NodeKind::Dir => TmpNode::new_dir(uid, gid, mode),
             NodeKind::Symlink => TmpNode::new_symlink("", uid, gid, mode),
+            NodeKind::Pipe => TmpNode::new_fifo(uid, gid, mode),
             _ => TmpNode::new_file(uid, gid, mode)?,
         };
         let mut kids = dir.children.lock();

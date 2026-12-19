@@ -1349,7 +1349,9 @@ fn linux_mkdirat(dirfd: u64, path: u64, mode: u64) -> i64 {
     super::sys_mkdir_abs(task, &abs, mode)
 }
 
-fn linux_mknodat(dirfd: u64, path: u64, _mode: u64, _device: u64, _flags: u64) -> i64 {
+fn linux_mknodat(dirfd: u64, path: u64, mode: u64, _device: u64, _flags: u64) -> i64 {
+    const S_IFMT: u32 = 0o170000;
+    const S_IFIFO: u32 = 0o010000;
     let path_text = match read_cstring(path) {
         Ok(path) => path,
         Err(error) => return error,
@@ -1362,10 +1364,21 @@ fn linux_mknodat(dirfd: u64, path: u64, _mode: u64, _device: u64, _flags: u64) -
         Ok(abs) => abs,
         Err(error) => return error,
     };
+    let mode = mode as u32;
+    if mode & S_IFMT != S_IFIFO {
+        return errno::ENOSYS;
+    }
     let cred = crate::cred::get(task);
-    match crate::vfs::resolve_checked(&abs, &cred) {
-        Ok(_) => errno::EEXIST,
-        Err(crate::vfs::FsError::NotFound) => errno::ENOSYS,
+    let perms = (mode & driver_common::S_PERM_MASK) & !crate::cred::umask_of(task);
+    match crate::vfs::create_checked(
+        &abs,
+        crate::vfs::NodeKind::Pipe,
+        cred.fsuid,
+        cred.fsgid,
+        perms,
+        &cred,
+    ) {
+        Ok(_) => 0,
         Err(error) => error.into(),
     }
 }

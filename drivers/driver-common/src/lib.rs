@@ -355,6 +355,8 @@ impl core::fmt::Display for NodeKind {
 #[repr(i32)]
 pub enum FsError {
     NotFound = -2,
+    /// posix ENXIO: opening a FIFO for writing with no reader, nonblocking.
+    NoDevice = -6,
     Busy = -16,
     Exists = -17,
     NotSupported = -38,
@@ -585,6 +587,21 @@ pub trait Vnode: Send + Sync {
     /// whether this node's own `read_at`/`write_at` block until io is possible.
     fn waits_in_io(&self) -> bool {
         true
+    }
+    /// Open a named FIFO node as a stream endpoint sharing its pipe state.
+    ///
+    /// `inode` is the filesystem node itself, kept for stat/chmod metadata.
+    fn open_fifo(
+        &self,
+        _access: u32,
+        _nonblock: bool,
+        _inode: VnodeRef,
+    ) -> Result<VnodeRef, FsError> {
+        Err(FsError::NotSupported)
+    }
+    /// Park a write waiter that needs room for this particular buffer.
+    fn poll_park_write(&self, task: usize, _buf: &[u8]) -> bool {
+        self.poll_park(task, POLLOUT)
     }
     fn on_open(&self) {}
     fn on_close(&self) {}

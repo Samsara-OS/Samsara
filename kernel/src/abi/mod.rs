@@ -852,6 +852,21 @@ pub(super) fn sys_open_abs(task: usize, abs: &str, flags: u64, mode: u64) -> i64
         }
     }
 
+    // A named FIFO node is the inode; descriptors talk to a stream endpoint
+    // sharing the FIFO's pipe state.
+    let node = if node.kind() == crate::vfs::NodeKind::Pipe {
+        match node.open_fifo(
+            accmode,
+            flags & crate::vfs::O_NONBLOCK != 0,
+            node.clone(),
+        ) {
+            Ok(endpoint) => endpoint,
+            Err(e) => return e.into(),
+        }
+    } else {
+        node
+    };
+
     acquire_controlling_tty(task, &node);
 
     crate::vfs::fdtab::install_full_path(

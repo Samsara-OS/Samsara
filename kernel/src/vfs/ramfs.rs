@@ -27,6 +27,8 @@ enum Inner {
     Dir(RamDir),
     /// A symbolic link.
     Symlink(Spinlock<String>),
+    /// A named FIFO.
+    Fifo(crate::pipe::Fifo),
 }
 
 /// Permission/ownership metadata shared by files and directories.
@@ -87,6 +89,7 @@ impl Vnode for RamNode {
             Inner::File(_) => NodeKind::File,
             Inner::Dir(_) => NodeKind::Dir,
             Inner::Symlink(_) => NodeKind::Symlink,
+            Inner::Fifo(_) => NodeKind::Pipe,
         }
     }
 
@@ -126,6 +129,7 @@ impl Vnode for RamNode {
                 Ok(())
             }
             Inner::Dir(_) => Err(FsError::IsADirectory),
+            Inner::Fifo(_) => Err(FsError::Invalid),
             // Truncating a symlink has nothing to truncate.
             Inner::Symlink(_) => Err(FsError::AccessDenied),
         }
@@ -144,6 +148,7 @@ impl Vnode for RamNode {
                 Ok(())
             }
             Inner::Dir(_) => Err(FsError::IsADirectory),
+            Inner::Fifo(_) => Err(FsError::Invalid),
             Inner::Symlink(_) => Err(FsError::AccessDenied),
         }
     }
@@ -159,6 +164,8 @@ impl Vnode for RamNode {
                 Ok(n)
             }
             Inner::Dir(_) => Err(FsError::IsADirectory),
+            // A FIFO is reached through an opened stream endpoint, not the inode.
+            Inner::Fifo(_) => Err(FsError::Invalid),
             // A symlink's target is not readable.
             Inner::Symlink(_) => Err(FsError::AccessDenied),
         }
@@ -166,6 +173,8 @@ impl Vnode for RamNode {
 
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, FsError> {
         match &self.inner {
+            // A FIFO is reached through an opened stream endpoint, not the inode.
+            Inner::Fifo(_) => Err(FsError::Invalid),
             // A symlink is immutable through the normal file path, for the same
             Inner::Symlink(_) => Err(FsError::AccessDenied),
             Inner::File(f) => {
@@ -197,7 +206,9 @@ impl Vnode for RamNode {
                 .get(name)
                 .cloned()
                 .ok_or(FsError::NotFound),
-            Inner::File(_) | Inner::Symlink(_) => Err(FsError::NotADirectory),
+            Inner::File(_) | Inner::Symlink(_) | Inner::Fifo(_) => {
+                Err(FsError::NotADirectory)
+            }
         }
     }
 
@@ -205,6 +216,18 @@ impl Vnode for RamNode {
         match &self.inner {
             Inner::Symlink(t) => Some(t.lock().clone()),
             _ => None,
+        }
+    }
+
+    fn open_fifo(
+        &self,
+        access: u32,
+        nonblock: bool,
+        inode: VnodeRef,
+    ) -> Result<VnodeRef, FsError> {
+        match &self.inner {
+            Inner::Fifo(fifo) => fifo.open(access, nonblock, inode),
+            _ => Err(FsError::NotSupported),
         }
     }
 
@@ -232,7 +255,9 @@ impl Vnode for RamNode {
                 Ok(node)
             }
             // A symlink is not a directory, whatever its target happens to be.
-            Inner::File(_) | Inner::Symlink(_) => Err(FsError::NotADirectory),
+            Inner::File(_) | Inner::Symlink(_) | Inner::Fifo(_) => {
+                Err(FsError::NotADirectory)
+            }
         }
     }
 
@@ -252,6 +277,12 @@ impl Vnode for RamNode {
                         gid,
                         mode,
                     ),
+                    NodeKind::Pipe => RamNode::new(
+                        Inner::Fifo(crate::pipe::Fifo::new()),
+                        uid,
+                        gid,
+                        mode,
+                    ),
                     _ => RamNode::new(
                         Inner::File(RamFile {
                             data: Spinlock::new(Vec::new()),
@@ -264,7 +295,9 @@ impl Vnode for RamNode {
                 kids.insert(String::from(name), node.clone());
                 Ok(node)
             }
-            Inner::File(_) | Inner::Symlink(_) => Err(FsError::NotADirectory),
+            Inner::File(_) | Inner::Symlink(_) | Inner::Fifo(_) => {
+                Err(FsError::NotADirectory)
+            }
         }
     }
 
@@ -280,7 +313,7 @@ impl Vnode for RamNode {
                 out.sort();
                 Ok(out)
             }
-            Inner::File(_) | Inner::Symlink(_) => {
+            Inner::File(_) | Inner::Symlink(_) | Inner::Fifo(_) => {
                 Err(FsError::NotADirectory)
             }
         }
@@ -295,7 +328,9 @@ impl Vnode for RamNode {
                     .map(|_| ())
                     .ok_or(FsError::NotFound)
             }
-            Inner::File(_) | Inner::Symlink(_) => Err(FsError::NotADirectory),
+            Inner::File(_) | Inner::Symlink(_) | Inner::Fifo(_) => {
+                Err(FsError::NotADirectory)
+            }
         }
     }
 
@@ -310,7 +345,9 @@ impl Vnode for RamNode {
                 kids.insert(String::from(name), node);
                 Ok(())
             }
-            Inner::File(_) | Inner::Symlink(_) => Err(FsError::NotADirectory),
+            Inner::File(_) | Inner::Symlink(_) | Inner::Fifo(_) => {
+                Err(FsError::NotADirectory)
+            }
         }
     }
 
@@ -319,7 +356,7 @@ impl Vnode for RamNode {
             Inner::File(f) => f.data.lock().len() as u64,
             // A symlink's size is its target's length, as on every other system.
             Inner::Symlink(t) => t.lock().len() as u64,
-            Inner::Dir(_) => 0,
+            Inner::Dir(_) | Inner::Fifo(_) => 0,
         }
     }
 
