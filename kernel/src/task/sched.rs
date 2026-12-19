@@ -2137,11 +2137,9 @@ pub fn waitpid(cpid: usize, no_hang: bool) -> WaitResult {
             .map(|t| t.parent == Some(self_tgid))
             .unwrap_or(false);
         if !wants_child {
-            return if cpid == cur {
-                WaitResult::Err(crate::abi::errno::ECHILD)
-            } else {
-                WaitResult::Err(crate::abi::errno::ESRCH)
-            };
+            // POSIX/Linux waitpid reports ECHILD for any pid that is not a
+            // child of the caller (including one already reaped), never ESRCH.
+            return WaitResult::Err(crate::abi::errno::ECHILD);
         }
     }
 
