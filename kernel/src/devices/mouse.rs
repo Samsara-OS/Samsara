@@ -314,6 +314,7 @@ fn feed(b: u8) {
         }
 
         let pkt = s.pkt;
+        let size = s.pkt_size;
         s.pkt_len = 0;
         s.buttons = pkt[0] & 0x07;
         // byte 4: bits 3-4 are buttons 4-5, the wheel is the top nibble
@@ -323,13 +324,7 @@ fn feed(b: u8) {
         } else {
             s.wheel = 0;
         }
-        (
-            pkt,
-            size,
-            pkt[0] & 0xC0 != 0,
-            s.buttons,
-            s.wheel,
-        )
+        (pkt, pkt[0] & 0xC0 != 0, s.buttons, s.wheel)
     };
 
     if overflow {
