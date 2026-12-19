@@ -2458,13 +2458,9 @@ fn sys_sigaction(sig: u64, act: u64, oldact: u64, _a4: u64, _a5: u64, _a6: u64) 
         Ok(t) => t,
         Err(e) => return e,
     };
-    if sig == 0 {
-        // signal 0 is the existence probe, not installable: EINVAL.
+    if sig == 0 || sig > crate::sig::SIG_MAX as u64 {
+        // Linux accepts signals 1..=64, including the real-time range.
         return errno::EINVAL;
-    }
-    if sig > crate::sig::SIG_MAX as u64 {
-        // signal numbers the kernel does not have (glibc's SIGCANCEL and friends): ENOSYS.
-        return errno::ENOSYS;
     }
     let mut a = crate::sig::SigAction {
         sa_handler: 0,

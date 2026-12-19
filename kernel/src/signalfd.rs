@@ -117,7 +117,7 @@ impl Vnode for SignalfdNode {
         if pending == 0 {
             return Err(FsError::WouldBlock);
         }
-        let signo = pending.trailing_zeros();
+        let signo = pending.trailing_zeros() + 1;
         let sender = crate::sig::take_signal(state.task, signo).ok_or(FsError::WouldBlock)?;
 
         let mut info = [0u8; SIGINFO_SIZE];

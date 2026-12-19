@@ -42,12 +42,19 @@ pub const SIGIO: u32 = 29;
 pub const SIGPWR: u32 = 30;
 pub const SIGSYS: u32 = 31;
 
-pub const SIG_MAX: u32 = 31;
+/// highest signal number Linux defines; real-time signals 32..=64 occupy the upper bits
+pub const SIG_MAX: u32 = 64;
 
-pub const VALID_MASK: u64 = (1u64 << 32) - 2;
+/// Linux sigset bit layout: bit `sig - 1` represents signal `sig`.
+pub const VALID_MASK: u64 = u64::MAX;
 
-const STOP_PENDINGS: u64 =
-    (1u64 << SIGSTOP) | (1u64 << SIGTSTP) | (1u64 << SIGTTIN) | (1u64 << SIGTTOU);
+pub const BLOCKABLE_MASK: u64 =
+    !((1u64 << (SIGKILL - 1)) | (1u64 << (SIGSTOP - 1)));
+
+const STOP_PENDINGS: u64 = (1u64 << (SIGSTOP - 1))
+    | (1u64 << (SIGTSTP - 1))
+    | (1u64 << (SIGTTIN - 1))
+    | (1u64 << (SIGTTOU - 1));
 
 // abi structs and constants shared with user space (see `kernel/src/abi/mod.rs`)
 
@@ -239,10 +246,10 @@ fn disposition(st: &SigState, sig: u32) -> Disposition {
 
 #[derive(Clone)]
 struct SigState {
-    actions: [SigAction; 32],
+    actions: [SigAction; SIG_MAX as usize + 1],
     pending: u64,
     /// pid of the last sender for each pending signal, as signalfd's `ssi_pid` reports it.
-    senders: [u32; 32],
+    senders: [u32; SIG_MAX as usize + 1],
     blocked: u64,
     deferred: u64,
     alt_stack: Option<AltStack>,
@@ -253,9 +260,9 @@ struct SigState {
 
 fn default_state() -> SigState {
     SigState {
-        actions: [DEFAULT_ACTION; 32],
+        actions: [DEFAULT_ACTION; SIG_MAX as usize + 1],
         pending: 0,
-        senders: [0; 32],
+        senders: [0; SIG_MAX as usize + 1],
         blocked: 0,
         deferred: 0,
         alt_stack: None,
@@ -273,9 +280,8 @@ fn actionable(st: &SigState) -> u64 {
     let mut c = candidates;
     while c != 0 {
         let b = c & c.wrapping_neg();
-        let sig = b.trailing_zeros() as u32;
-        if sig > 0
-            && sig <= SIG_MAX
+        let sig = b.trailing_zeros() + 1;
+        if sig <= SIG_MAX
             && !matches!(disposition(st, sig), Disposition::Ignore | Disposition::Stop)
         {
             out |= b;
@@ -318,7 +324,7 @@ pub fn should_restart() -> bool {
     let mut c = d;
     while c != 0 {
         let b = c & c.wrapping_neg();
-        let sig = b.trailing_zeros() as u32;
+        let sig = b.trailing_zeros() + 1;
         let a = st.actions[sig as usize];
         if a.sa_handler <= 1
             || (a.sa_flags & (SA_RESTART | SA_RESTART_LINUX)) == 0
@@ -353,7 +359,7 @@ pub fn fork_state(src: usize, dst: usize) {
     let mut s = STATES.lock();
     let mut st = s.get(&src).cloned().unwrap_or_else(default_state);
     st.pending = 0;
-    st.senders = [0; 32];
+    st.senders = [0; SIG_MAX as usize + 1];
     st.deferred = 0;
     st.frame_base = None;
     st.suspended = false;
@@ -363,9 +369,9 @@ pub fn fork_state(src: usize, dst: usize) {
 
 pub fn exec_reset(task: usize) {
     if let Some(st) = STATES.lock().get_mut(&task) {
-        st.actions = [DEFAULT_ACTION; 32];
+        st.actions = [DEFAULT_ACTION; SIG_MAX as usize + 1];
         st.pending = 0;
-        st.senders = [0; 32];
+        st.senders = [0; SIG_MAX as usize + 1];
         st.blocked = 0;
         st.deferred = 0;
         st.alt_stack = None;
@@ -470,7 +476,7 @@ fn queue(pid: usize, sig: u32, sender: u32) -> (bool, bool) {
     {
         let mut map = STATES.lock();
         let st = map.entry(pid).or_insert_with(default_state);
-        let bit = 1u64 << sig;
+        let bit = 1u64 << (sig - 1);
         st.pending |= bit;
         st.senders[sig as usize] = sender;
         if sig == SIGCONT {
@@ -523,12 +529,12 @@ pub fn pending(task: usize) -> u64 {
 
 /// consume one pending occurrence of `sig` for a signalfd read, returning the pid of the last sender.
 pub fn take_signal(task: usize, sig: u32) -> Option<u32> {
-    if sig == 0 || sig > 31 {
+    if sig == 0 || sig > SIG_MAX {
         return None;
     }
     let mut s = STATES.lock();
     let st = s.get_mut(&task)?;
-    let bit = 1u64 << sig;
+    let bit = 1u64 << (sig - 1);
     if st.pending & bit == 0 {
         return None;
     }
@@ -539,7 +545,7 @@ pub fn take_signal(task: usize, sig: u32) -> Option<u32> {
 
 /// a child of `parent` has exited
 pub fn child_exit(parent: usize, child: usize) {
-    let bit = 1u64 << SIGCHLD;
+    let bit = 1u64 << (SIGCHLD - 1);
     let mut queued = false;
     let mut wake = false;
     {
@@ -592,7 +598,7 @@ pub fn sigaction(
             st.actions[idx] = *a;
             if a.sa_handler == SIG_IGN {
                 // posix: ignoring a signal discards its pending occurrences.
-                st.pending &= !(1u64 << sig);
+                st.pending &= !(1u64 << (sig - 1));
             }
         }
     }
@@ -609,7 +615,7 @@ pub fn sigprocmask(task: usize, how: u64, set: Option<u64>, old: Option<&mut u64
         *o = st.blocked;
     }
     if let Some(v) = set {
-        let v = v & VALID_MASK;
+        let v = v & VALID_MASK & BLOCKABLE_MASK;
         st.blocked = match how {
             SIG_BLOCK => st.blocked | v,
             SIG_UNBLOCK => st.blocked & !v,
@@ -636,7 +642,7 @@ pub fn sigsuspend(mask: u64) -> i64 {
         let mut s = STATES.lock();
         let st = s.entry(cur).or_insert_with(default_state);
         st.suspend_prev = st.blocked;
-        st.blocked = mask & VALID_MASK;
+        st.blocked = mask & VALID_MASK & BLOCKABLE_MASK;
         st.suspended = true;
     }
     loop {
@@ -735,7 +741,7 @@ pub fn sigreturn() -> i64 {
     {
         let mut s = STATES.lock();
         if let Some(st) = s.get_mut(&cur) {
-            st.blocked = sf.mask & VALID_MASK;
+            st.blocked = sf.mask & VALID_MASK & BLOCKABLE_MASK;
             st.deferred = 0;
             st.frame_base = None;
             st.suspended = false;
@@ -839,7 +845,7 @@ fn deliver(
     let handler_mask = if (action.sa_flags & (SA_NODEFER | SA_NODEFER_LINUX)) != 0 {
         old_blocked
     } else {
-        old_blocked | (1u64 << sig)
+        old_blocked | (1u64 << (sig - 1))
     };
     st.blocked = handler_mask;
     st.frame_base = Some(fbase);
@@ -893,7 +899,7 @@ pub fn handle_sync_fault(sig: u32, info: FaultInfo, frame: &mut TrapFrame) -> bo
         Some(s) => s.clone(),
         None => return false,
     };
-    let bit = 1u64 << sig;
+    let bit = 1u64 << (sig - 1);
     let disp = disposition(&st, sig);
     let addr = match disp {
         Disposition::Handler(addr) if (st.blocked & bit) == 0 && st.frame_base.is_none() => addr,
@@ -938,8 +944,8 @@ pub unsafe extern "C" fn samsara_post_syscall(frame: *mut TrapFrame) -> i64 {
         if act == 0 {
             break;
         }
-        let sig = act.trailing_zeros() as u32;
-        let bit = 1u64 << sig;
+        let sig = act.trailing_zeros() + 1;
+        let bit = 1u64 << (sig - 1);
         match disposition(&st, sig) {
             Disposition::Default => {
                 // fatal default: the thread group dies here (never returns).
