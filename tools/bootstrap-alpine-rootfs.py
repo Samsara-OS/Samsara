@@ -94,6 +94,64 @@ def extract_rootfs(stream):
                 die(f"unsupported Alpine archive member type: {member.name!r}")
 
 
+def ensure_system_group(name):
+    """Ensure a system group exists, mirroring an APK pre-install script."""
+    group = STAGE / "etc" / "group"
+    lines = group.read_text(encoding="utf-8").splitlines()
+    for line in lines:
+        if line.split(":", 1)[0] == name:
+            return int(line.split(":")[2])
+    gids = {int(fields[2]) for line in lines
+            for fields in (line.split(":"),)
+            if len(fields) > 2 and fields[2].isdigit()}
+    gid = 100
+    while gid in gids:
+        gid += 1
+    lines.append(f"{name}:x:{gid}:")
+    group.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return gid
+
+
+def ensure_system_user(name, home="/dev/null", shell="/sbin/nologin",
+                       gecos="", groups=()):
+    """Ensure a system user exists; APK was run with --no-scripts."""
+    etc = STAGE / "etc"
+    passwd = etc / "passwd"
+    shadow = etc / "shadow"
+    group = etc / "group"
+    gid = ensure_system_group(name)
+    passwd_lines = passwd.read_text(encoding="utf-8").splitlines()
+    if not any(line.split(":", 1)[0] == name for line in passwd_lines):
+        uids = {int(fields[2]) for line in passwd_lines
+                for fields in (line.split(":"),)
+                if len(fields) > 2 and fields[2].isdigit()}
+        uid = 100
+        while uid in uids:
+            uid += 1
+        passwd_lines.append(f"{name}:x:{uid}:{gid}:{gecos}:{home}:{shell}")
+        passwd.write_text("\n".join(passwd_lines) + "\n", encoding="utf-8")
+    if shadow.is_file():
+        shadow_lines = shadow.read_text(encoding="utf-8").splitlines()
+        if not any(line.split(":", 1)[0] == name for line in shadow_lines):
+            shadow_lines.append(f"{name}:!::0:::::")
+            shadow.write_text("\n".join(shadow_lines) + "\n", encoding="utf-8")
+    for group_name in groups:
+        ensure_system_group(group_name)
+        group_lines = group.read_text(encoding="utf-8").splitlines()
+        for index, line in enumerate(group_lines):
+            fields = line.split(":")
+            if fields[0] == group_name:
+                members = fields[3].split(",") if fields[3] else []
+                if name not in members:
+                    members.append(name)
+                    fields[3] = ",".join(members)
+                    group_lines[index] = ":".join(fields)
+                break
+        group.write_text("\n".join(group_lines) + "\n", encoding="utf-8")
+    if home not in ("", "/dev/null"):
+        (STAGE / home.lstrip("/")).mkdir(parents=True, exist_ok=True)
+
+
 def configure_openrc():
     initd = STAGE / "etc" / "init.d"
     if not (initd / "kmsconvt").is_file():
@@ -103,6 +161,9 @@ def configure_openrc():
         die("the Alpine package set did not install openrc-init")
     if not (STAGE / "bin" / "bash").is_file():
         die("the Alpine package set did not install bash")
+
+    # APK runs with --no-scripts, so busybox's post-install klogd account is ours
+    ensure_system_user("klogd", gecos="klogd")
 
     # D-Bus refuses to start a bus without a machine id
     machine_id = STAGE / "etc" / "machine-id"
@@ -279,6 +340,15 @@ def configure_test_profile():
     etc = STAGE / "etc"
     default = etc / "runlevels" / "default"
     initd = etc / "init.d"
+
+    # APK's pre/post-install scripts create these accounts and groups. The
+    # bootstrap disables scripts, so dbus/sddm/weston/pipewire would otherwise
+    # fail on missing users (dbus: "checkpath: owner 'root:messagebus' not found").
+    ensure_system_user("messagebus", gecos="messagebus")
+    ensure_system_user("sddm", home="/var/lib/sddm", groups=("video",))
+    ensure_system_group("weston-launch")
+    ensure_system_group("pipewire")
+
     (STAGE / "etc" / "runlevels" / "default" / "samsara-console").unlink(missing_ok=True)
     (etc / "samsara-live").unlink(missing_ok=True)
 
@@ -441,6 +511,7 @@ def configure_test_profile():
         encoding="utf-8",
     )
     sddm_service.chmod(0o755)
+
     for name in ("samsara-test-display", "elogind", "dbus", "sddm", "alsasound"):
         service = initd / name
         if service.is_file():

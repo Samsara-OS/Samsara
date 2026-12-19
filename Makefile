@@ -82,7 +82,7 @@ target/rootfs.tar: $(ROOTFS)/.configured $(KERNEL_ELF) tools/gen-rootfs.py
 	    --grub-config grub/installed-grub.cfg
 
 # kmscon (used by both the installer medium and the test image via $(APK_PACKAGES))
-$(TEST_ROOTFS)/.installed: $(APK_PACKAGES) $(TEST_APK_PACKAGES) tools/bootstrap-alpine-rootfs.py $(ENKI_CONFIG_FILE)
+$(TEST_ROOTFS)/.installed: $(APK_PACKAGES) $(TEST_APK_PACKAGES) $(ENKI_CONFIG_FILE)
 	@python3 tools/bootstrap-alpine-rootfs.py --image "$(APK_IMAGE)" \
 	    --packages $(APK_PACKAGES) --extra-packages $(TEST_APK_PACKAGES) $(ENKI_EXTRA_PKG_ARG) \
 	    --stage $(TEST_ROOTFS) --version "$(VERSION)" --test-profile \
