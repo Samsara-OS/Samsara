@@ -550,7 +550,13 @@ pub unsafe extern "C" fn samsara_fault_dispatch(frame: *mut FaultFrame) {
     };
 
     let mut tf = fault_trap_frame(f);
-    let info = crate::sig::FaultInfo { code, addr };
+    let info = crate::sig::FaultInfo {
+        code,
+        addr,
+        cr2: cr2 as u64,
+        error,
+        vector: vector as u64,
+    };
     if crate::sig::handle_sync_fault(sig, info, &mut tf) {
         f.rax = tf.rax;
         f.rcx = tf.rcx;

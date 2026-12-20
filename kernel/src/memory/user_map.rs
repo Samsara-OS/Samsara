@@ -60,6 +60,148 @@ static NEXT_ANON_VA: AtomicUsize = AtomicUsize::new(0x0000_4000_0000);
 /// Grants are keyed by `(address-space root, virtual address)`.
 static MAPPINGS: Spinlock<BTreeMap<(u64, usize), Mapping>> = Spinlock::new(BTreeMap::new());
 
+const FILE_NAME_MAX: usize = 96;
+
+/// A file- or image-backed range, used to attribute faulting instructions to a
+/// file and offset in crash diagnostics. Kept separate from anonymous grants so
+/// the grant accounting stays unchanged.
+#[derive(Clone, Copy)]
+struct FileRegion {
+    owner: u64,
+    start: usize,
+    end: usize,
+    /// file offset of `start`
+    file_offset: u64,
+    name_len: u8,
+    name: [u8; FILE_NAME_MAX],
+}
+
+static FILE_REGIONS: Spinlock<Vec<FileRegion>> = Spinlock::new(Vec::new());
+
+/// Record a mapped file/image segment for crash attribution.
+pub fn record_file_region(
+    owner: usize,
+    start: usize,
+    end: usize,
+    file_offset: u64,
+    name: &str,
+) {
+    if start >= end {
+        return;
+    }
+    let mut region = FileRegion {
+        owner: owner as u64,
+        start,
+        end,
+        file_offset,
+        name_len: 0,
+        name: [0; FILE_NAME_MAX],
+    };
+    let bytes = name.as_bytes();
+    let n = bytes.len().min(FILE_NAME_MAX);
+    region.name[..n].copy_from_slice(&bytes[..n]);
+    region.name_len = n as u8;
+    let mut g = FILE_REGIONS.lock();
+    g.retain(|r| !(r.owner == region.owner && r.start == region.start && r.end == region.end));
+    g.push(region);
+}
+
+fn trim_file_regions(owner: u64, va: usize, end: usize) {
+    let mut g = FILE_REGIONS.lock();
+    let mut next = Vec::with_capacity(g.len());
+    for r in g.iter().copied() {
+        if r.owner != owner || r.end <= va || r.start >= end {
+            next.push(r);
+            continue;
+        }
+        if r.start < va {
+            let mut left = r;
+            left.end = va;
+            next.push(left);
+        }
+        if r.end > end {
+            let mut right = r;
+            right.start = end;
+            right.file_offset = r.file_offset + (end - r.start) as u64;
+            next.push(right);
+        }
+    }
+    *g = next;
+}
+
+fn clone_file_regions(parent: u64, child: u64) {
+    let copied: Vec<FileRegion> = FILE_REGIONS
+        .lock()
+        .iter()
+        .filter(|r| r.owner == parent)
+        .copied()
+        .collect();
+    if copied.is_empty() {
+        return;
+    }
+    let mut g = FILE_REGIONS.lock();
+    for mut r in copied {
+        r.owner = child;
+        g.push(r);
+    }
+}
+
+fn clear_file_regions(owner: u64) {
+    FILE_REGIONS.lock().retain(|r| r.owner != owner);
+}
+
+/// Human-readable attribution of a user virtual address for fault logging.
+pub fn describe_va(va: usize) -> alloc::string::String {
+    let Some(root) = crate::task::sched::current_as_root() else {
+        return alloc::format!("va={:#x} (no address space)", va);
+    };
+    let owner = root as u64;
+    {
+        let g = FILE_REGIONS.lock();
+        if let Some(r) = g
+            .iter()
+            .find(|r| r.owner == owner && r.start <= va && va < r.end)
+        {
+            let name = core::str::from_utf8(&r.name[..r.name_len as usize]).unwrap_or("?");
+            let offset = r.file_offset + (va - r.start) as u64;
+            return alloc::format!(
+                "file={}+{:#x} ({:#x}-{:#x})",
+                name,
+                offset,
+                r.start,
+                r.end
+            );
+        }
+    }
+    {
+        let g = MAPPINGS.lock();
+        if let Some((start, m)) = lookup_containing_locked(&g, owner, va) {
+            let kind = match m.kind {
+                GrantKind::Anon => "anon",
+                GrantKind::Device => "device",
+                GrantKind::Dma => "dma",
+                GrantKind::Shared => "shared",
+            };
+            return alloc::format!(
+                "{} {:#x}-{:#x}",
+                kind,
+                start,
+                start + m.frames * FRAME_SIZE
+            );
+        }
+    }
+    if va >= crate::user::USER_STACK_END - crate::user::USER_STACK_SIZE
+        && va < crate::user::USER_STACK_END
+    {
+        return alloc::format!(
+            "stack {:#x}-{:#x}",
+            crate::user::USER_STACK_END - crate::user::USER_STACK_SIZE,
+            crate::user::USER_STACK_END
+        );
+    }
+    alloc::format!("unmapped@{:#x}", va)
+}
+
 /// Extra references to a physical frame beyond the first mapping.
 static COW_SHARES: Spinlock<BTreeMap<usize, u32>> = Spinlock::new(BTreeMap::new());
 
@@ -209,6 +351,7 @@ fn discard_range(va: usize, frames: usize) -> Result<(), i64> {
 
     // overlapping grants of this address space, collected up front
     let me = cur_id();
+    trim_file_regions(me, va, end);
     let overlapping: Vec<(usize, Mapping)> = MAPPINGS
         .lock()
         .iter()
@@ -1857,6 +2000,7 @@ pub fn clone_user_as(parent_root: usize) -> Result<usize, i64> {
             shm_retain(m.handle);
         }
     }
+    clone_file_regions(parent_owner, child.root() as u64);
     Ok(child.root())
 }
 
@@ -1933,5 +2077,6 @@ fn teardown_user_space(root: usize, drop_root: bool) {
         shm_release_n(h, n);
     }
     // The root is finished
+    clear_file_regions(owner);
     MAPPINGS.lock().retain(|&(o, _), _| o != owner);
 }

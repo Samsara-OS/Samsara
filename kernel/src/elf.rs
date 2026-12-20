@@ -874,9 +874,27 @@ pub fn load(
     for s in segs.iter() {
         map_segment(&mut aspace, img, s)?;
     }
+    for s in segs.iter() {
+        crate::memory::user_map::record_file_region(
+            aspace.root(),
+            s.vaddr,
+            s.vaddr + s.mem_sz,
+            s.file_off as u64,
+            image_name,
+        );
+    }
     if let Some((image, interp_segs)) = interp_image.as_ref() {
         for s in interp_segs {
             map_segment(&mut aspace, image, s)?;
+        }
+        for s in interp_segs {
+            crate::memory::user_map::record_file_region(
+                aspace.root(),
+                s.vaddr,
+                s.vaddr + s.mem_sz,
+                s.file_off as u64,
+                interp_path.as_deref().unwrap_or("?"),
+            );
         }
         crate::log::kinfo!(
             "elf: interpreter {} loaded at {:#x}, entry {:#x}",

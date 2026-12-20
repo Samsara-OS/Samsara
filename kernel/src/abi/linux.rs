@@ -1515,6 +1515,7 @@ fn linux_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) 
         Err(error) => return error,
     };
 
+    let mut file_path: Option<String> = None;
     let node = if flags & MAP_ANONYMOUS == 0 {
         match crate::vfs::fdtab::node_of(task, fd as usize) {
             Ok(node) => {
@@ -1527,6 +1528,10 @@ fn linux_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) 
                 if node.kind() != crate::vfs::NodeKind::File {
                     return errno::ENODEV;
                 }
+                file_path = Some(
+                    crate::vfs::fdtab::path_of(task, fd as usize)
+                        .unwrap_or_else(|_| alloc::format!("fd:{}", fd)),
+                );
                 Some(node)
             }
             Err(error) => return error.into(),
@@ -1548,7 +1553,18 @@ fn linux_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) 
                     len as u64,
                     prot as u32,
                 ) {
-                    Ok(va) => va as i64,
+                    Ok(va) => {
+                        if let Some(root) = crate::task::sched::current_as_root() {
+                            crate::memory::user_map::record_file_region(
+                                root,
+                                va,
+                                va + rounded,
+                                offset,
+                                file_path.as_deref().unwrap_or("memfd"),
+                            );
+                        }
+                        va as i64
+                    }
                     Err(error) => error,
                 };
             }
@@ -1622,6 +1638,15 @@ fn linux_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) 
         if let Err(error) = crate::memory::user_map::protect_range(base, rounded, prot as u32) {
             let _ = crate::memory::user_map::unmap_range(base, rounded);
             return error;
+        }
+        if let Some(root) = crate::task::sched::current_as_root() {
+            crate::memory::user_map::record_file_region(
+                root,
+                base,
+                base + rounded,
+                offset,
+                file_path.as_deref().unwrap_or("file"),
+            );
         }
     }
     base as i64

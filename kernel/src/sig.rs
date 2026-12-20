@@ -205,6 +205,9 @@ const _: () = assert!(
 pub struct FaultInfo {
     pub code: i32,
     pub addr: u64,
+    pub cr2: u64,
+    pub error: u64,
+    pub vector: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -905,11 +908,17 @@ pub fn handle_sync_fault(sig: u32, info: FaultInfo, frame: &mut TrapFrame) -> bo
         Disposition::Handler(addr) if (st.blocked & bit) == 0 && st.frame_base.is_none() => addr,
         _ => {
             let status = sig as i32;
+            let rip = frame.rip;
             crate::log::kinfo!(
-                "sig: pid {} killed by synchronous sig {} (status {})",
+                "sig: pid {} killed by synchronous sig {} (status {}) rip={:#x} cr2={:#x} error={:#x} vector={} map={}",
                 cur,
                 sig,
-                status
+                status,
+                rip,
+                info.cr2,
+                info.error,
+                info.vector,
+                crate::memory::user_map::describe_va(rip as usize)
             );
             crate::task::sched::exit_group(status)
         }
