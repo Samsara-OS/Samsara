@@ -61,13 +61,13 @@ INSTALLER_FILES := $(wildcard NBD/installer/*)
 PLYMOUTH_FILES  := $(wildcard NBD/plymouth/samsara/*)
 TEST_APK_PACKAGES := tools/alpine-packages-test.txt
 
-$(ROOTFS)/.installed: $(APK_PACKAGES) $(ENKI_CONFIG_FILE)
+$(ROOTFS)/.installed: $(APK_PACKAGES)
 	@python3 tools/bootstrap-alpine-rootfs.py --image "$(APK_IMAGE)" \
 	    --packages $(APK_PACKAGES) $(ENKI_EXTRA_PKG_ARG) --stage $(ROOTFS) --version "$(VERSION)" \
 	    --no-legacy-repository $(ENKI_BOOTSTRAP_IMAGE)
 
 $(ROOTFS)/.configured: $(ROOTFS)/.installed tools/bootstrap-alpine-rootfs.py \
-					   kernel/Cargo.toml $(INSTALLER_FILES) $(PLYMOUTH_FILES)
+					   kernel/Cargo.toml $(INSTALLER_FILES) $(PLYMOUTH_FILES) $(ENKI_CONFIG_FILE)
 	@python3 tools/bootstrap-alpine-rootfs.py --refresh --stage $(ROOTFS) \
 	    --version "$(VERSION)" --no-legacy-repository $(ENKI_BOOTSTRAP_IMAGE)
 	@touch $@
@@ -82,14 +82,14 @@ target/rootfs.tar: $(ROOTFS)/.configured $(KERNEL_ELF) tools/gen-rootfs.py
 	    --grub-config grub/installed-grub.cfg
 
 # kmscon (used by both the installer medium and the test image via $(APK_PACKAGES))
-$(TEST_ROOTFS)/.installed: $(APK_PACKAGES) $(TEST_APK_PACKAGES) $(ENKI_CONFIG_FILE)
+$(TEST_ROOTFS)/.installed: $(APK_PACKAGES) $(TEST_APK_PACKAGES)
 	@python3 tools/bootstrap-alpine-rootfs.py --image "$(APK_IMAGE)" \
 	    --packages $(APK_PACKAGES) --extra-packages $(TEST_APK_PACKAGES) $(ENKI_EXTRA_PKG_ARG) \
 	    --stage $(TEST_ROOTFS) --version "$(VERSION)" --test-profile \
 	    --no-legacy-repository $(ENKI_BOOTSTRAP_IMAGE)
 
 $(TEST_ROOTFS)/.configured: $(TEST_ROOTFS)/.installed tools/bootstrap-alpine-rootfs.py \
-	                              kernel/Cargo.toml $(TEST_APK_PACKAGES)
+	                              kernel/Cargo.toml $(TEST_APK_PACKAGES) $(ENKI_CONFIG_FILE)
 	@python3 tools/bootstrap-alpine-rootfs.py --refresh --stage $(TEST_ROOTFS) \
 	    --version "$(VERSION)" --test-profile --no-legacy-repository \
 	    $(ENKI_BOOTSTRAP_IMAGE)
