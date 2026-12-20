@@ -57,7 +57,7 @@ pub const MB2_BOOTLOADER_MAGIC: u32 = 0x36D76289;
 #[no_mangle]
 pub extern "C" fn kmain(magic: u32, mbi_phys: u64) -> ! {
     io::uart::init();
-    log::init(log::Level::Debug);
+    log::init(log::Level::Info);
 
     log::kinfo!("Samsara/Nutcracker booting");
     log::kinfo!("kernel: Samsara, userspace: Nutcracker; (C) 2026 Harsh Nikarsa - GPLv3+");
