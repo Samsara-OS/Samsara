@@ -2826,7 +2826,7 @@ fn linux_epoll_wait(epfd: u64, events: u64, maxevents: u64, timeout: u64) -> i64
         });
     }
 
-    let ret = super::wait_on_polls(task, &mut polls, timeout as i64);
+    let ret = super::wait_on_polls(task, &mut polls, (timeout as i32) as i64);
     if ret <= 0 {
         return ret;
     }

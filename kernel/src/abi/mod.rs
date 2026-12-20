@@ -1501,8 +1501,8 @@ fn sys_poll(fds: u64, nfds: u64, timeout_ms: u64, _a4: u64, _a5: u64, _a6: u64) 
         Ok(t) => t,
         Err(e) => return e,
     };
-    // timeout_ms is signed: -1 waits forever.
-    let tmo = timeout_ms as i64;
+    // timeout is a signed 32-bit int; syscall callers leave it zero-extended.
+    let tmo = (timeout_ms as i32) as i64;
     let n = nfds as usize;
     if n > MAX_POLLFDS {
         return crate::abi::errno::EINVAL;
@@ -1596,9 +1596,13 @@ pub(crate) fn wait_on_polls(task: usize, polls: &mut alloc::vec::Vec<PollFd>, tm
             nodes.push(crate::vfs::fdtab::get_with_access(task, p.fd as usize).ok());
         }
 
-        // readiness: POLLNVAL for bad fds
+        // readiness: POLLNVAL for closed fds; negative fds are ignored
         let mut ready = 0usize;
         for (i, p) in polls.iter_mut().enumerate() {
+            if p.fd < 0 {
+                p.revents = 0;
+                continue;
+            }
             let rev = match &nodes[i] {
                 None => driver_common::POLLNVAL,
                 Some((node, access)) => {
