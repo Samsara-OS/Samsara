@@ -3652,16 +3652,45 @@ impl AbiSockAddr {
     }
 }
 
-fn write_addr(addr: u64, addrlen: u64, value: &crate::socket::SockAddr) -> Result<(), i64> {
-    if addr == 0 || addrlen < 2 {
-        return Err(errno::EINVAL);
+/// Copy as much of a rendered sockaddr as `max_len` allows, returning its full length.
+fn write_sockaddr_bytes(addr: u64, max_len: usize, framed: &[u8]) -> Result<usize, i64> {
+    let room = max_len.min(framed.len());
+    if room > 0 {
+        let bytes = unsafe { user_bytes(addr, room as u64) }.ok_or(errno::EFAULT)?;
+        bytes[..room].copy_from_slice(&framed[..room]);
     }
-    let room = (addrlen as usize).min(2 + SA_PATH_MAX);
-    let bytes = unsafe { user_bytes(addr, room as u64) }.ok_or(errno::EFAULT)?;
+    Ok(framed.len())
+}
+
+/// write a sockaddr for the syscalls whose `addrlen` argument is a `socklen_t *`.
+fn write_addr(addr: u64, addrlen: u64, value: &crate::socket::SockAddr) -> Result<(), i64> {
+    if addr == 0 || addrlen == 0 {
+        return Err(errno::EFAULT);
+    }
+    let room = match user_read_u32(addrlen) {
+        Some(n) => n as usize,
+        None => return Err(errno::EFAULT),
+    };
     let mut framed = [0u8; 2 + SA_PATH_MAX];
     let written = render_addr(value, &mut framed);
-    bytes[..written.min(room)].copy_from_slice(&framed[..written.min(room)]);
-    user_write_u32(addrlen, written as u32)
+    let full = write_sockaddr_bytes(addr, room, &framed[..written])?;
+    user_write_u32(addrlen, full as u32)
+}
+
+/// write a sockaddr into `recvmsg`'s inline `msg_name`/`msg_namelen` fields.
+fn write_addr_to_msg(
+    msg: u64,
+    name: u64,
+    namelen: u32,
+    value: &crate::socket::SockAddr,
+) -> Result<(), i64> {
+    if name == 0 {
+        return Ok(());
+    }
+    let mut framed = [0u8; 2 + SA_PATH_MAX];
+    let written = render_addr(value, &mut framed);
+    let full = write_sockaddr_bytes(name, namelen as usize, &framed[..written])?;
+    user_write_u32(msg + msghdr::MSG_NAMELEN, full as u32)
 }
 
 fn render_addr(addr: &crate::socket::SockAddr, buf: &mut [u8]) -> usize {
@@ -3721,20 +3750,43 @@ fn read_inet_addr(ptr: u64, addrlen: u64) -> Result<tcpd::Addr, i64> {
     Ok(tcpd::Addr::new(ip, port))
 }
 
-/// write a `struct sockaddr_in` and its length back to user memory.
+fn render_inet_addr(value: tcpd::Addr, buf: &mut [u8; 16]) -> usize {
+    buf[..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+    buf[2..4].copy_from_slice(&value.port.to_be_bytes());
+    buf[4..8].copy_from_slice(&value.ip.octets());
+    buf[8..16].fill(0);
+    16
+}
+
+/// write a `struct sockaddr_in` and its length to a `socklen_t *addrlen`.
 fn write_inet_addr(ptr: u64, addrlen: u64, value: tcpd::Addr) -> Result<(), i64> {
     if ptr == 0 || addrlen == 0 {
-        return Ok(());
+        return Err(errno::EFAULT);
     }
-    let bytes = match unsafe { user_bytes(ptr, 16) } {
-        Some(b) => b,
+    let room = match user_read_u32(addrlen) {
+        Some(n) => n as usize,
         None => return Err(errno::EFAULT),
     };
-    bytes[..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
-    bytes[2..4].copy_from_slice(&value.port.to_be_bytes());
-    bytes[4..8].copy_from_slice(&value.ip.octets());
-    bytes[8..16].fill(0);
+    let mut framed = [0u8; 16];
+    render_inet_addr(value, &mut framed);
+    write_sockaddr_bytes(ptr, room, &framed)?;
     user_write_u32(addrlen, 16)
+}
+
+/// write a `struct sockaddr_in` into `recvmsg`'s inline name fields.
+fn write_inet_addr_to_msg(
+    msg: u64,
+    ptr: u64,
+    namelen: u32,
+    value: tcpd::Addr,
+) -> Result<(), i64> {
+    if ptr == 0 {
+        return Ok(());
+    }
+    let mut framed = [0u8; 16];
+    render_inet_addr(value, &mut framed);
+    write_sockaddr_bytes(ptr, namelen as usize, &framed)?;
+    user_write_u32(msg + msghdr::MSG_NAMELEN, 16)
 }
 
 fn socket_status(flags: u64) -> u32 {
@@ -4533,9 +4585,10 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
         if hdr.msg_name != 0 {
             if let Some(from) = from {
                 // `msg_namelen` is the field itself, not a pointer to it.
-                if let Err(e) = write_inet_addr(
+                if let Err(e) = write_inet_addr_to_msg(
+                    msg,
                     hdr.msg_name,
-                    msg + msghdr::MSG_NAMELEN,
+                    hdr.msg_namelen,
                     from,
                 ) {
                     return e;
@@ -4564,7 +4617,7 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
     // peer name written back before the data, so a caller has it even at EOF.
     if hdr.msg_name != 0 {
         if let Ok(peer) = crate::socket::peername(&core) {
-            let _ = write_addr(hdr.msg_name, hdr.msg_namelen as u64, &peer);
+            let _ = write_addr_to_msg(msg, hdr.msg_name, hdr.msg_namelen, &peer);
         }
     }
     // room for the descriptors a message may carry
