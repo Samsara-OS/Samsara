@@ -64,6 +64,7 @@ pub(super) fn dispatch(
         231 => super::sys_exit_group(a1, 0, 0, 0, 0, 0),
         61 => super::sys_waitpid(a1, a2, a3, 0, 0, 0),
         62 => super::sys_kill(a1, a2, 0, 0, 0, 0),
+        247 => linux_waitid(a1, a2, a3, a4),
         157 => linux_prctl(a1, a2, a3, a4, a5),
         133 => linux_mknodat(AT_FDCWD as u64, a1, a2, a3, 0),
         132 => linux_utime(a1, a2),
@@ -390,6 +391,89 @@ fn linux_fchmod(fd: u64, mode: u64) -> i64 {
     };
     let cred = crate::cred::get(task);
     super::chmod_node(&cred, node.as_ref(), mode as u32)
+}
+
+fn linux_waitid(which: u64, id: u64, infop: u64, options: u64) -> i64 {
+    const P_ALL: u32 = 0;
+    const P_PID: u32 = 1;
+    const P_PGID: u32 = 2;
+    const P_PIDFD: u32 = 3;
+    const WNOHANG: u64 = 1;
+    const WSTOPPED: u64 = 2;
+    const WEXITED: u64 = 4;
+    const WCONTINUED: u64 = 8;
+    const WNOWAIT: u64 = 0x0100_0000;
+    const __WNOTHREAD: u64 = 0x2000_0000;
+    const __WALL: u64 = 0x4000_0000;
+    let which = which as u32;
+    let options = options as u32 as u64;
+    let id = id as u32 as i32;
+    if options & !(WNOHANG | WSTOPPED | WEXITED | WCONTINUED | WNOWAIT | __WNOTHREAD | __WALL) != 0
+        || options & (WEXITED | WSTOPPED | WCONTINUED) == 0
+    {
+        return errno::EINVAL;
+    }
+    let resolved = match which {
+        P_ALL => 0usize,
+        P_PID => {
+            if id <= 0 {
+                return errno::EINVAL;
+            }
+            id as usize
+        }
+        P_PGID => {
+            if id < 0 {
+                return errno::EINVAL;
+            }
+            id as usize
+        }
+        P_PIDFD => {
+            // pidfds are not implemented; a descriptor that is not a pidfd is EBADF.
+            return errno::EBADF;
+        }
+        _ => return errno::EINVAL,
+    };
+    if infop != 0 {
+        match unsafe { super::user_ptr_bytes(infop, 128) } {
+            Some(bytes) => bytes.fill(0),
+            None => return errno::EFAULT,
+        }
+    }
+    loop {
+        if crate::sig::deliverable_now() {
+            if crate::sig::should_restart() {
+                crate::sig::defer_pending();
+            } else {
+                return errno::EINTR;
+            }
+        }
+        match crate::task::sched::waitid(which as u64, resolved, options) {
+            crate::task::sched::WaitIdResult::Event { pid, uid, status } => {
+                if infop != 0 {
+                    let bytes = match unsafe { super::user_ptr_bytes(infop, 128) } {
+                        Some(bytes) => bytes,
+                        None => return errno::EFAULT,
+                    };
+                    bytes.fill(0);
+                    let lower = status & 0x7f;
+                    let (code, value) = if lower == 0 {
+                        (1i32, ((status >> 8) & 0xff) as i32) // CLD_EXITED
+                    } else {
+                        (2i32, lower) // CLD_KILLED
+                    };
+                    bytes[0..4].copy_from_slice(&17i32.to_le_bytes()); // SIGCHLD
+                    bytes[8..12].copy_from_slice(&code.to_le_bytes());
+                    bytes[16..20].copy_from_slice(&(pid as i32).to_le_bytes());
+                    bytes[20..24].copy_from_slice(&uid.to_le_bytes());
+                    bytes[24..28].copy_from_slice(&value.to_le_bytes());
+                }
+                return 0;
+            }
+            crate::task::sched::WaitIdResult::StillRunning => return 0,
+            crate::task::sched::WaitIdResult::Wait => continue,
+            crate::task::sched::WaitIdResult::Err(e) => return e,
+        }
+    }
 }
 
 fn linux_fchmodat(dirfd: u64, path: u64, mode: u64, flags: u64) -> i64 {

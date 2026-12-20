@@ -31,7 +31,7 @@ struct Scheduler {
     /// (task, deadline tick) pairs for sleeping threads.
     sleepers: Vec<(TaskId, u64)>,
     /// dead children awaiting waitpid: child -> (parent, status).
-    zombies: BTreeMap<TaskId, (TaskId, i32, u32)>,
+    zombies: BTreeMap<TaskId, (TaskId, i32, u32, u32)>,
     /// (waiter, target) pairs for processes blocked in waitpid.
     waiters: Vec<(TaskId, TaskId)>,
     next_id: usize,
@@ -1288,6 +1288,7 @@ pub fn terminate(pid: usize, status: i32) {
 
     purge_futex(id);
     crate::vfs::fdtab::close_all(pid);
+    let exit_uid = crate::cred::get(pid).uid;
     crate::cred::drop_creds(pid);
     crate::sig::drop_state(pid);
     // interval timers belong to the process, not one thread of it.
@@ -1321,7 +1322,7 @@ pub fn terminate(pid: usize, status: i32) {
 
     // zombie record, for a possibly later waitpid.
     if let Some(p) = parent {
-        g.zombies.insert(id, (p, status, pgid));
+        g.zombies.insert(id, (p, status, pgid, exit_uid));
     }
     // wake waiters on this pid, and any-child waiters parked on usize::MAX.
     let woken: Vec<TaskId> = {
@@ -1811,6 +1812,7 @@ pub fn exit_current(status: i32) -> ! {
     let last_in_group = thread_group(tgid).len() <= 1;
     // per-task signal state and credential copy go away with every thread.
     crate::sig::drop_state(cur);
+    let exit_uid = crate::cred::get(cur).uid;
     crate::cred::drop_creds(cur);
     if last_in_group {
         // release the open file descriptions before tearing down the process.
@@ -1842,7 +1844,7 @@ pub fn exit_current(status: i32) -> ! {
 
     // zombie record, for a possibly later waitpid.
     if let Some(p) = parent {
-        g.zombies.insert(id, (p, status, pgid));
+        g.zombies.insert(id, (p, status, pgid, exit_uid));
     }
     // wake waiters on this pid, and any-child waiters parked on usize::MAX.
     let woken: Vec<TaskId> = {
@@ -2124,7 +2126,7 @@ pub fn waitpid(cpid: usize, no_hang: bool) -> WaitResult {
 
     let mut g = SCHED.lock();
     if specific {
-        if let Some(&(owner, status, _)) = g.zombies.get(&target) {
+        if let Some(&(owner, status, _, _)) = g.zombies.get(&target) {
             if owner == self_tgid {
                 g.zombies.remove(&target);
                 return WaitResult::Reaped(target, status);
@@ -2148,10 +2150,10 @@ pub fn waitpid(cpid: usize, no_hang: bool) -> WaitResult {
         let zombie = g
             .zombies
             .iter()
-            .find(|(_, &(owner, _, zpgid))| {
+            .find(|(_, &(owner, _, zpgid, _))| {
                 owner == self_tgid && (any_child || group_child == Some(zpgid))
             })
-            .map(|(&tid, &(_, status, _))| (tid, status));
+            .map(|(&tid, &(_, status, _, _))| (tid, status));
         if let Some((tid, status)) = zombie {
             g.zombies.remove(&tid);
             return WaitResult::Reaped(tid, status);
@@ -2203,6 +2205,117 @@ pub fn waitpid(cpid: usize, no_hang: bool) -> WaitResult {
         .expect("unknown task")
         .wake_pending = false;
     WaitResult::Wait
+}
+
+/// Outcome of one `waitid` step.
+pub enum WaitIdResult {
+    Event { pid: usize, uid: u32, status: i32 },
+    StillRunning,
+    Wait,
+    Err(i64),
+}
+
+/// waitid(2): wait for a child state change selected by `which`/`id`/`options`.
+/// Returns the event fields and reaps the zombie unless WNOWAIT was set.
+pub fn waitid(which: u64, id: usize, options: u64) -> WaitIdResult {
+    const P_ALL: u64 = 0;
+    const P_PID: u64 = 1;
+    const P_PGID: u64 = 2;
+    const WNOHANG: u64 = 1;
+    const WEXITED: u64 = 4;
+    const WNOWAIT: u64 = 0x0100_0000;
+
+    let cur = current_raw();
+    if cur == SCHEDULER_ID {
+        return WaitIdResult::Err(crate::abi::errno::EPERM);
+    }
+    let self_id = TaskId(cur);
+    let self_tgid = TaskId(tgid_of(cur));
+    let w_exited = options & WEXITED != 0;
+    let any = which == P_ALL;
+    let pid_filter = if which == P_PID { Some(TaskId(id)) } else { None };
+    let pgid_filter = if which == P_PGID {
+        Some(if id == 0 { current_pgid() } else { id as u32 })
+    } else {
+        None
+    };
+    let matches_live = |tid: &TaskId, t: &Task| -> bool {
+        if t.parent != Some(self_tgid) {
+            return false;
+        }
+        if any {
+            true
+        } else if let Some(target) = pid_filter {
+            *tid == target
+        } else if let Some(pg) = pgid_filter {
+            t.pgid == pg
+        } else {
+            false
+        }
+    };
+
+    let mut g = SCHED.lock();
+    let zombie = if w_exited {
+        g.zombies
+            .iter()
+            .find(|(&tid, &(owner, _, zpgid, _))| {
+                owner == self_tgid
+                    && if any {
+                        true
+                    } else if let Some(target) = pid_filter {
+                        tid == target
+                    } else if let Some(pg) = pgid_filter {
+                        zpgid == pg
+                    } else {
+                        false
+                    }
+            })
+            .map(|(&tid, &(_, status, _, uid))| (tid, uid, status))
+    } else {
+        None
+    };
+    if let Some((tid, uid, status)) = zombie {
+        if options & WNOWAIT == 0 {
+            g.zombies.remove(&tid);
+        }
+        return WaitIdResult::Event {
+            pid: tid.0,
+            uid,
+            status,
+        };
+    }
+
+    let child = g
+        .tasks
+        .iter()
+        .find_map(|(&tid, t)| matches_live(&tid, t).then_some(tid));
+    let Some(child) = child else {
+        return WaitIdResult::Err(crate::abi::errno::ECHILD);
+    };
+    if options & WNOHANG != 0 {
+        return WaitIdResult::StillRunning;
+    }
+    let parked_on = if pid_filter.is_some() { child } else { TaskId(usize::MAX) };
+    g.tasks.get_mut(&self_id).expect("unknown task").state = State::Blocked;
+    g.waiters.retain(|&(w, _)| w != self_id);
+    g.waiters.push((self_id, parked_on));
+    drop(g);
+    if let Some(n) = pick_next() {
+        do_switch(n);
+    } else {
+        unsafe {
+            core::arch::asm!("sti", options(nomem, nostack));
+            core::arch::asm!("hlt", options(nomem, nostack));
+            core::arch::asm!("cli", options(nomem, nostack));
+        }
+    }
+    SCHED
+        .lock()
+        .tasks
+        .get_mut(&self_id)
+        .expect("unknown task")
+        .wake_pending = false;
+    WaitIdResult::Wait
 }
 
 fn with_program_name(name: &str, args: Vec<String>) -> Vec<String> {
