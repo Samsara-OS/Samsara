@@ -96,6 +96,7 @@ pub(super) fn dispatch(
             super::sys_readlink(ptr, len, a2, a3, 0, 0)
         }),
         90 => linux_path_call(a1, |ptr, len| super::sys_chmod(ptr, len, a2, 0, 0, 0)),
+        91 => linux_fchmod(a1, a2),
         92 => linux_path_call(a1, |ptr, len| super::sys_chown(ptr, len, a2, a3, 0, 0)),
         93 => super::sys_fchown(a1, a2, a3, 0, 0, 0),
         94 => linux_path_call(a1, |ptr, len| super::sys_chown(ptr, len, a2, a3, 0, 0)),
@@ -376,6 +377,19 @@ fn linux_flock(fd: u64, _operation: u64) -> i64 {
         Ok(_) => 0,
         Err(error) => error.into(),
     }
+}
+
+fn linux_fchmod(fd: u64, mode: u64) -> i64 {
+    let task = match super::current_task() {
+        Ok(task) => task,
+        Err(error) => return error,
+    };
+    let node = match crate::vfs::fdtab::node_of(task, fd as usize) {
+        Ok(node) => node,
+        Err(error) => return error.into(),
+    };
+    let cred = crate::cred::get(task);
+    super::chmod_node(&cred, node.as_ref(), mode as u32)
 }
 
 fn linux_fchmodat(dirfd: u64, path: u64, mode: u64, flags: u64) -> i64 {
