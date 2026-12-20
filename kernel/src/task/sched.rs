@@ -2402,6 +2402,43 @@ pub fn task_env(task: usize) -> alloc::vec::Vec<String> {
         .unwrap_or_default()
 }
 
+/// Summary used to generate `/proc/<pid>` entries.
+pub struct ProcTaskInfo {
+    pub pid: usize,
+    pub tgid: usize,
+    pub name: String,
+    pub state: &'static str,
+    pub ppid: i64,
+    pub pgid: u32,
+    pub sid: u32,
+    pub kthread: bool,
+}
+
+/// Look up a task's `/proc/<pid>` metadata.
+pub fn proc_task_info(pid: usize) -> Option<ProcTaskInfo> {
+    let g = SCHED.lock();
+    let t = g.tasks.get(&TaskId(pid))?;
+    let state = match t.state {
+        State::Running | State::Ready => "R",
+        State::Blocked => "S",
+    };
+    Some(ProcTaskInfo {
+        pid: t.id.0,
+        tgid: t.tgid,
+        name: t.name.clone(),
+        state,
+        ppid: t.parent.map_or(0, |p| p.0 as i64),
+        pgid: t.pgid,
+        sid: t.sid,
+        kthread: t.as_root.is_none(),
+    })
+}
+
+/// All live task ids, for `/proc` and cgroup listings.
+pub fn proc_task_pids() -> Vec<usize> {
+    SCHED.lock().tasks.keys().map(|id| id.0).collect()
+}
+
 /// cwd of kernel task `task`.
 pub fn task_cwd(task: usize) -> String {
     SCHED

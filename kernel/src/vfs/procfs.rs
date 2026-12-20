@@ -69,6 +69,13 @@ impl Vnode for ProcDir {
                 .ok_or(FsError::NotFound)?;
             return Ok(Arc::new(ProcTaskDir { task }));
         }
+        if name.bytes().all(|b| b.is_ascii_digit()) && !name.is_empty() {
+            let pid: usize = name.parse().map_err(|_| FsError::NotFound)?;
+            if pid == 1 || crate::task::sched::proc_task_info(pid).is_some() {
+                return Ok(Arc::new(ProcTaskDir { task: pid }));
+            }
+            return Err(FsError::NotFound);
+        }
         if let Some(f) = self.files.lock().get(name) {
             return Ok(f.clone());
         }
@@ -85,6 +92,9 @@ impl Vnode for ProcDir {
         }
         for k in self.dirs.keys() {
             out.push((k.clone(), NodeKind::Dir));
+        }
+        for pid in crate::task::sched::proc_task_pids() {
+            out.push((alloc::format!("{}", pid), NodeKind::Dir));
         }
         out.push((String::from("self"), NodeKind::Dir));
         out.sort();
@@ -160,6 +170,50 @@ impl Vnode for ProcTaskDir {
     fn lookup(&self, name: &str) -> Result<VnodeRef, FsError> {
         let task = self.task;
         let generate: Generator = match name {
+            "cgroup" => Box::new(move || {
+                let cg = if task == 1 {
+                    "/"
+                } else if let Ok(path) = crate::vfs::resolve("/sys/fs/cgroup/elogind") {
+                    let _ = path;
+                    "/elogind"
+                } else {
+                    "/"
+                };
+                alloc::format!("0::{}\n", cg).into_bytes()
+            }),
+            "stat" => Box::new(move || {
+                let info = crate::task::sched::proc_task_info(task);
+                let name = info
+                    .as_ref()
+                    .map(|i| i.name.clone())
+                    .unwrap_or_else(|| String::from("init"));
+                let state = info.as_ref().map_or("S", |i| i.state);
+                let ppid = info.as_ref().map_or(0, |i| i.ppid);
+                let pgid = info.as_ref().map_or(task as u32, |i| i.pgid);
+                let sid = info.as_ref().map_or(task as u32, |i| i.sid);
+                let flags: u64 = if info.as_ref().is_some_and(|i| i.kthread) {
+                    0x20_0000
+                } else {
+                    0
+                };
+                let mut fields: Vec<String> = alloc::vec![String::from("0"); 50];
+                fields[0] = String::from(state);
+                fields[1] = alloc::format!("{}", ppid);
+                fields[2] = alloc::format!("{}", pgid);
+                fields[3] = alloc::format!("{}", sid);
+                fields[4] = String::from("0");
+                fields[5] = String::from("-1");
+                fields[6] = alloc::format!("{}", flags);
+                fields[19] = String::from("1");
+                alloc::format!("{} ({}) {}\n", task, name, fields.join(" ")).into_bytes()
+            }),
+            "comm" => Box::new(move || {
+                let name = crate::task::sched::proc_task_info(task)
+                    .map(|i| i.name)
+                    .unwrap_or_else(|| String::from("init"));
+                alloc::format!("{}\n", name).into_bytes()
+            }),
+            "fdinfo" => Box::new(|| Vec::new()),
             "environ" => Box::new(move || {
                 let mut out = Vec::new();
                 for entry in crate::task::sched::task_env(task) {
@@ -177,9 +231,13 @@ impl Vnode for ProcTaskDir {
 
     fn list(&self) -> Result<Vec<(String, NodeKind)>, FsError> {
         Ok(alloc::vec![
+            (String::from("cgroup"), NodeKind::File),
+            (String::from("comm"), NodeKind::File),
             (String::from("environ"), NodeKind::File),
+            (String::from("fdinfo"), NodeKind::File),
             (String::from("mountinfo"), NodeKind::File),
             (String::from("mounts"), NodeKind::File),
+            (String::from("stat"), NodeKind::File),
         ])
     }
 }
@@ -220,7 +278,7 @@ pub fn register_defaults() {
     add_file(
         "filesystems",
         Box::new(|| {
-            b"nodev ramfs\nnodev devfs\nnodev proc\nnodev sysfs\next2\n".to_vec()
+            b"nodev ramfs\nnodev devfs\nnodev proc\nnodev sysfs\nnodev cgroup2\next2\n".to_vec()
         }),
     );
 
@@ -273,6 +331,11 @@ pub fn register_defaults() {
             out.push_str(&alloc::format!("{id} {name} {state} {level}\n"));
         }
         out.into_bytes()
+    }));
+
+    add_file("cgroups", Box::new(|| {
+        b"#subsys_name\thierarchy\tnum_cgroups\tenabled\n          cpuset\t0\t1\t1\n          cpu\t0\t1\t1\n          io\t0\t1\t1\n          memory\t0\t1\t1\n          pids\t0\t1\t1\n"
+            .to_vec()
     }));
 
     add_file("devices", Box::new(|| {
