@@ -131,6 +131,152 @@ impl Vnode for SysDir {
     }
 }
 
+/// `CGROUP2_SUPER_MAGIC`: what `statfs("/sys/fs/cgroup")` must report.
+pub const CGROUP2_MAGIC: u64 = 0x6367_7270;
+
+struct CgroupFile {
+    data: Spinlock<String>,
+}
+
+impl CgroupFile {
+    fn new(initial: &str) -> VnodeRef {
+        Arc::new(CgroupFile {
+            data: Spinlock::new(String::from(initial)),
+        })
+    }
+}
+
+impl Vnode for CgroupFile {
+    fn kind(&self) -> NodeKind {
+        NodeKind::File
+    }
+
+    fn mode(&self) -> u32 {
+        0o666
+    }
+
+    fn fs_type(&self) -> u64 {
+        CGROUP2_MAGIC
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let data = self.data.lock();
+        let content = data.as_bytes();
+        let start = (offset as usize).min(content.len());
+        let end = (start + buf.len()).min(content.len());
+        let n = end - start;
+        buf[..n].copy_from_slice(&content[start..end]);
+        Ok(n)
+    }
+
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, FsError> {
+        if offset != 0 {
+            return Ok(0);
+        }
+        let text = core::str::from_utf8(buf).map_err(|_| FsError::Invalid)?;
+        let mut data = self.data.lock();
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            *data = String::from(trimmed);
+        }
+        Ok(buf.len())
+    }
+
+    fn truncate(&self) -> Result<(), FsError> {
+        self.data.lock().clear();
+        Ok(())
+    }
+
+    fn size_hint(&self) -> u64 {
+        self.data.lock().len() as u64
+    }
+}
+
+struct CgroupDir {
+    files: BTreeMap<String, VnodeRef>,
+    children: Spinlock<BTreeMap<String, VnodeRef>>,
+}
+
+fn cgroup_dir() -> Arc<CgroupDir> {
+    let mut files = BTreeMap::new();
+    for (name, value) in [
+        ("cgroup.controllers", "cpuset cpu io memory pids\n"),
+        ("cgroup.subtree_control", ""),
+        ("cgroup.procs", ""),
+        ("cgroup.threads", ""),
+        ("cgroup.events", "populated 0\n"),
+        ("cgroup.type", "domain\n"),
+    ] {
+        files.insert(String::from(name), CgroupFile::new(value));
+    }
+    Arc::new(CgroupDir {
+        files,
+        children: Spinlock::new(BTreeMap::new()),
+    })
+}
+
+impl Vnode for CgroupDir {
+    fn kind(&self) -> NodeKind {
+        NodeKind::Dir
+    }
+
+    fn mode(&self) -> u32 {
+        0o755
+    }
+
+    fn fs_type(&self) -> u64 {
+        CGROUP2_MAGIC
+    }
+
+    fn lookup(&self, name: &str) -> Result<VnodeRef, FsError> {
+        if let Some(node) = self.children.lock().get(name) {
+            return Ok(node.clone());
+        }
+        self.files.get(name).cloned().ok_or(FsError::NotFound)
+    }
+
+    fn list(&self) -> Result<Vec<(String, NodeKind)>, FsError> {
+        let mut out: Vec<(String, NodeKind)> = self
+            .files
+            .iter()
+            .map(|(name, node)| (name.clone(), node.kind()))
+            .collect();
+        for (name, node) in self.children.lock().iter() {
+            out.push((name.clone(), node.kind()));
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    fn create_child(
+        &self,
+        name: &str,
+        kind: NodeKind,
+        _uid: u32,
+        _gid: u32,
+        _mode: u32,
+    ) -> Result<VnodeRef, FsError> {
+        let mut children = self.children.lock();
+        if children.contains_key(name) || self.files.contains_key(name) {
+            return Err(FsError::Exists);
+        }
+        let node: VnodeRef = match kind {
+            NodeKind::Dir => cgroup_dir(),
+            _ => CgroupFile::new(""),
+        };
+        children.insert(String::from(name), node.clone());
+        Ok(node)
+    }
+
+    fn remove_child(&self, name: &str) -> Result<(), FsError> {
+        self.children
+            .lock()
+            .remove(name)
+            .map(|_| ())
+            .ok_or(FsError::NotFound)
+    }
+}
+
 fn dir(entries: Vec<(&str, VnodeRef)>) -> VnodeRef {
     let mut map = BTreeMap::new();
     for (name, node) in entries {
@@ -367,6 +513,9 @@ pub fn new_root() -> VnodeRef {
         ("bus", bus),
         ("devices", devices),
         ("dev", dev),
+        ("fs", dir(alloc::vec![
+            ("cgroup", cgroup_dir() as VnodeRef),
+        ])),
     ])
 }
 

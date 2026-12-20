@@ -639,7 +639,7 @@ fn linux_utime(path: u64, times: u64) -> i64 {
     apply_times(task, &node, pair.0, pair.1)
 }
 
-fn linux_mount(source: u64, target: u64, filesystem: u64, _flags: u64, _data: u64) -> i64 {
+fn linux_mount(source: u64, target: u64, filesystem: u64, flags: u64, _data: u64) -> i64 {
     let target_path = match read_cstring(target) {
         Ok(path) => path,
         Err(error) => return error,
@@ -670,8 +670,16 @@ fn linux_mount(source: u64, target: u64, filesystem: u64, _flags: u64, _data: u6
         Err(error) => return error.into(),
     }
 
+    const MS_REMOUNT: u64 = 0x20;
     // The kernel mounts /proc before init starts.
     if filesystem == "proc" && target_path == "/proc" && crate::vfs::is_mounted("/proc") {
+        return 0;
+    }
+    if filesystem == "cgroup2" && target_path == "/sys/fs/cgroup" {
+        crate::vfs::set_mount_source("/sys/fs/cgroup", "cgroup2", "cgroup2");
+        return 0;
+    }
+    if flags & MS_REMOUNT != 0 && crate::vfs::is_mounted(&target_path) {
         return 0;
     }
     let root = match filesystem.as_str() {
@@ -707,6 +715,12 @@ fn linux_mount(source: u64, target: u64, filesystem: u64, _flags: u64, _data: u6
             if filesystem == "tmpfs" || filesystem == "ramfs" {
                 crate::vfs::procfs::record_tmpfs_mount(&target_path);
             }
+            let source_text = if source != 0 {
+                read_cstring(source).unwrap_or_else(|_| String::from("none"))
+            } else {
+                String::from("none")
+            };
+            crate::vfs::set_mount_source(&target_path, &source_text, &filesystem);
             0
         }
         Err(crate::vfs::FsError::Exists) => errno::EBUSY,
