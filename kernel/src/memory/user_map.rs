@@ -76,7 +76,8 @@ struct FileRegion {
     name: [u8; FILE_NAME_MAX],
 }
 
-static FILE_REGIONS: Spinlock<Vec<FileRegion>> = Spinlock::new(Vec::new());
+static FILE_REGIONS: Spinlock<BTreeMap<(u64, usize), FileRegion>> =
+    Spinlock::new(BTreeMap::new());
 
 /// Record a mapped file/image segment for crash attribution.
 pub fn record_file_region(
@@ -101,53 +102,59 @@ pub fn record_file_region(
     let n = bytes.len().min(FILE_NAME_MAX);
     region.name[..n].copy_from_slice(&bytes[..n]);
     region.name_len = n as u8;
-    let mut g = FILE_REGIONS.lock();
-    g.retain(|r| !(r.owner == region.owner && r.start == region.start && r.end == region.end));
-    g.push(region);
+    FILE_REGIONS.lock().insert((region.owner, region.start), region);
 }
 
 fn trim_file_regions(owner: u64, va: usize, end: usize) {
     let mut g = FILE_REGIONS.lock();
-    let mut next = Vec::with_capacity(g.len());
-    for r in g.iter().copied() {
-        if r.owner != owner || r.end <= va || r.start >= end {
-            next.push(r);
-            continue;
+    let mut keys = Vec::new();
+    if let Some((&(o, s), r)) = g.range(..(owner, va)).next_back() {
+        if o == owner && r.end > va {
+            keys.push((o, s));
         }
+    }
+    for (&key, _) in g.range((owner, va)..(owner, end)) {
+        keys.push(key);
+    }
+    for key in keys {
+        let Some(r) = g.remove(&key) else {
+            continue;
+        };
         if r.start < va {
             let mut left = r;
             left.end = va;
-            next.push(left);
+            g.insert((owner, left.start), left);
         }
         if r.end > end {
             let mut right = r;
             right.start = end;
             right.file_offset = r.file_offset + (end - r.start) as u64;
-            next.push(right);
+            g.insert((owner, right.start), right);
         }
     }
-    *g = next;
 }
 
 fn clone_file_regions(parent: u64, child: u64) {
-    let copied: Vec<FileRegion> = FILE_REGIONS
-        .lock()
-        .iter()
-        .filter(|r| r.owner == parent)
-        .copied()
-        .collect();
-    if copied.is_empty() {
-        return;
-    }
     let mut g = FILE_REGIONS.lock();
+    let copied: Vec<FileRegion> = g
+        .range((parent, 0)..=(parent, usize::MAX))
+        .map(|(_, r)| *r)
+        .collect();
     for mut r in copied {
         r.owner = child;
-        g.push(r);
+        g.insert((child, r.start), r);
     }
 }
 
 fn clear_file_regions(owner: u64) {
-    FILE_REGIONS.lock().retain(|r| r.owner != owner);
+    let mut g = FILE_REGIONS.lock();
+    let keys: Vec<(u64, usize)> = g
+        .range((owner, 0)..=(owner, usize::MAX))
+        .map(|(&key, _)| key)
+        .collect();
+    for key in keys {
+        g.remove(&key);
+    }
 }
 
 /// Human-readable attribution of a user virtual address for fault logging.
@@ -158,19 +165,18 @@ pub fn describe_va(va: usize) -> alloc::string::String {
     let owner = root as u64;
     {
         let g = FILE_REGIONS.lock();
-        if let Some(r) = g
-            .iter()
-            .find(|r| r.owner == owner && r.start <= va && va < r.end)
-        {
-            let name = core::str::from_utf8(&r.name[..r.name_len as usize]).unwrap_or("?");
-            let offset = r.file_offset + (va - r.start) as u64;
-            return alloc::format!(
-                "file={}+{:#x} ({:#x}-{:#x})",
-                name,
-                offset,
-                r.start,
-                r.end
-            );
+        if let Some((_, r)) = g.range(..=(owner, va)).next_back() {
+            if r.owner == owner && r.start <= va && va < r.end {
+                let name = core::str::from_utf8(&r.name[..r.name_len as usize]).unwrap_or("?");
+                let offset = r.file_offset + (va - r.start) as u64;
+                return alloc::format!(
+                    "file={}+{:#x} ({:#x}-{:#x})",
+                    name,
+                    offset,
+                    r.start,
+                    r.end
+                );
+            }
         }
     }
     {
@@ -263,12 +269,10 @@ fn va_range_free(aspace: &vmm::AddressSpace, va: usize, frames: usize) -> bool {
     let Some(end) = va.checked_add(len) else {
         return false;
     };
-    // Walk only present leaves instead of probing every 4 KiB of a multi-GB reservation
+    // Walk only present leaves in the requested range instead of the whole AS
     let mut occupied = false;
-    aspace.for_each_user_leaf(&mut |a: usize, _phys: usize, _flags: u64| {
-        if va <= a && a < end {
-            occupied = true;
-        }
+    aspace.for_each_user_leaf_in(va, end, &mut |a: usize, _phys: usize, _flags: u64| {
+        occupied = true;
     });
     !occupied && !range_reserved(aspace.root() as u64, va, frames)
 }
@@ -282,9 +286,13 @@ fn range_reserved(owner: u64, va: usize, frames: usize) -> bool {
         Some(end) => end,
         None => return true,
     };
-    MAPPINGS.lock().iter().any(|(&(o, gva), m)| {
-        o == owner && gva < end && va < gva + m.frames * FRAME_SIZE
-    })
+    let map = MAPPINGS.lock();
+    if let Some((&(o, s), m)) = map.range(..(owner, va)).next_back() {
+        if o == owner && s + m.frames * FRAME_SIZE > va {
+            return true;
+        }
+    }
+    map.range((owner, va)..(owner, end)).next().is_some()
 }
 
 /// A range is free for a new mapping when neither page tables nor grant metadata already describe it.
@@ -349,18 +357,22 @@ fn discard_range(va: usize, frames: usize) -> Result<(), i64> {
     let end = va + frames * FRAME_SIZE;
     let as_root = crate::task::sched::current_as_root().ok_or(crate::abi::errno::EPERM)?;
 
-    // overlapping grants of this address space, collected up front
+    // overlapping grants of this address space, collected up front by key range
     let me = cur_id();
     trim_file_regions(me, va, end);
-    let overlapping: Vec<(usize, Mapping)> = MAPPINGS
-        .lock()
-        .iter()
-        .filter(|(&(owner, gva), m)| {
-            let gend = gva + m.frames * FRAME_SIZE;
-            owner == me && gva < end && va < gend
-        })
-        .map(|(&(_, gva), &m)| (gva, m))
-        .collect();
+    let overlapping: Vec<(usize, Mapping)> = {
+        let map = MAPPINGS.lock();
+        let mut out = Vec::new();
+        if let Some((&(o, s), m)) = map.range(..(me, va)).next_back() {
+            if o == me && s + m.frames * FRAME_SIZE > va {
+                out.push((s, *m));
+            }
+        }
+        for (&(_, s), m) in map.range((me, va)..(me, end)) {
+            out.push((s, *m));
+        }
+        out
+    };
 
     let mut aspace = vmm::AddressSpace::from_root(as_root);
 
@@ -377,11 +389,13 @@ fn discard_range(va: usize, frames: usize) -> Result<(), i64> {
         if m.kind == GrantKind::Anon && m.lazy {
             // Multi-GB reservations can be unmapped with only a handful of faulted pages
             let mut present = Vec::new();
-            aspace.for_each_user_leaf(&mut |a: usize, _phys: usize, _flags: u64| {
-                if cut_lo <= a && a < cut_hi {
+            aspace.for_each_user_leaf_in(
+                cut_lo,
+                cut_hi,
+                &mut |a: usize, _phys: usize, _flags: u64| {
                     present.push(a);
-                }
-            });
+                },
+            );
             for a in present {
                 unsafe {
                     let phys = aspace.unmap_page(a);
@@ -462,10 +476,8 @@ fn discard_range(va: usize, frames: usize) -> Result<(), i64> {
 
     // whatever is still present in the range was never a grant
     let mut present: Vec<usize> = Vec::new();
-    aspace.for_each_user_leaf(&mut |a: usize, _phys: usize, _flags: u64| {
-        if va <= a && a < end {
-            present.push(a);
-        }
+    aspace.for_each_user_leaf_in(va, end, &mut |a: usize, _phys: usize, _flags: u64| {
+        present.push(a);
     });
     for a in present {
         // SAFETY: the page is mapped in this process's page table at an address the caller got

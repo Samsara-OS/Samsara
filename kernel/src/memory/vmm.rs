@@ -344,6 +344,108 @@ impl AddressSpace {
         }
     }
 
+    /// Visit only the present user leaves in `[start, end)`, skipping the rest
+    /// of the address space. This keeps per-range unmap/query paths O(range).
+    pub fn for_each_user_leaf_in(
+        &self,
+        start: usize,
+        end: usize,
+        f: &mut dyn FnMut(usize, usize, u64),
+    ) {
+        const USER_END: usize = 1 << 47;
+        let end = end.min(USER_END);
+        if start >= end {
+            return;
+        }
+        let pml4 = unsafe { &*(super::phys_to_virt(self.root_phys) as *const Table) };
+        for (i, &pml4e) in pml4.0[..256].iter().enumerate() {
+            if pml4e & PRESENT == 0 {
+                continue;
+            }
+            let gb_pml4_base = i << 39;
+            if gb_pml4_base + (1 << 39) <= start || gb_pml4_base >= end {
+                continue;
+            }
+            let pdpt = Self::table_at(pml4e);
+            for (j, &e2) in pdpt.0.iter().enumerate() {
+                if e2 & PRESENT == 0 {
+                    continue;
+                }
+                let gb_base = gb_pml4_base | (j << 30);
+                if gb_base + (1 << 30) <= start || gb_base >= end {
+                    continue;
+                }
+                if e2 & HUGE_PAGE != 0 {
+                    let phys_base = (e2 as usize) & 0x000F_FFFF_C000_0000;
+                    let flags = e2 & (0xFFF | (1 << 63));
+                    let lo = start.max(gb_base);
+                    let hi = end.min(gb_base + (1 << 30));
+                    if lo >= hi {
+                        continue;
+                    }
+                    let first = (lo - gb_base) / pmm::FRAME_SIZE;
+                    let last = ((hi - gb_base) + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE;
+                    for k in first..last.min(1 << 18) {
+                        f(
+                            gb_base + k * pmm::FRAME_SIZE,
+                            phys_base + k * pmm::FRAME_SIZE,
+                            flags,
+                        );
+                    }
+                    continue;
+                }
+                let pd = Self::table_at(e2);
+                for (k, &e3) in pd.0.iter().enumerate() {
+                    if e3 & PRESENT == 0 {
+                        continue;
+                    }
+                    let mb_base = gb_base | (k << 21);
+                    if mb_base + (1 << 21) <= start || mb_base >= end {
+                        continue;
+                    }
+                    if e3 & HUGE_PAGE != 0 {
+                        let phys_base = (e3 as usize) & 0x000F_FFFF_FFE0_0000;
+                        let flags = e3 & (0xFFF | (1 << 63));
+                        let lo = start.max(mb_base);
+                        let hi = end.min(mb_base + (1 << 21));
+                        if lo >= hi {
+                            continue;
+                        }
+                        let first = (lo - mb_base) / pmm::FRAME_SIZE;
+                        let last = ((hi - mb_base) + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE;
+                        for m in first..last.min(512) {
+                            f(
+                                mb_base + m * pmm::FRAME_SIZE,
+                                phys_base + m * pmm::FRAME_SIZE,
+                                flags,
+                            );
+                        }
+                        continue;
+                    }
+                    let pt = Self::table_at(e3);
+                    let lo = start.max(mb_base);
+                    let hi = end.min(mb_base + (1 << 21));
+                    if lo >= hi {
+                        continue;
+                    }
+                    let first = (lo - mb_base) / pmm::FRAME_SIZE;
+                    let last = ((hi - mb_base) + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE;
+                    for m in first..last.min(512) {
+                        let e4 = pt.0[m];
+                        if e4 & PRESENT == 0 {
+                            continue;
+                        }
+                        f(
+                            mb_base + m * pmm::FRAME_SIZE,
+                            (e4 as usize) & 0x000F_FFFF_FFFF_F000,
+                            e4 & (0xFFF | (1 << 63)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     pub fn for_each_user_table(&self, f: &mut dyn FnMut(usize)) {
         let pml4 = unsafe { &*(super::phys_to_virt(self.root_phys) as *const Table) };
         for (i, &pml4e) in pml4.0[..256].iter().enumerate() {
