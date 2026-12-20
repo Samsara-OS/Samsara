@@ -629,6 +629,14 @@ pub trait Vnode: Send + Sync {
     fn fs_type(&self) -> u64 {
         0
     }
+    /// Filesystem device number reported in `st_dev`.
+    fn fs_dev(&self) -> u32 {
+        self.device()
+    }
+    /// Device-node number reported in `st_rdev`; zero for non-device nodes.
+    fn rdev(&self) -> u32 {
+        0
+    }
     fn mtime(&self) -> Option<(i64, u32)> {
         None
     }

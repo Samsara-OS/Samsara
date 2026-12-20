@@ -344,6 +344,10 @@ impl Vnode for PipeEnd {
         self.inode_ref().map_or(0, |node| node.device())
     }
 
+    fn rdev(&self) -> u32 {
+        self.inode_ref().map_or(0, |node| node.rdev())
+    }
+
     fn fs_type(&self) -> u64 {
         self.inode_ref().map_or(0, |node| node.fs_type())
     }

@@ -34,6 +34,14 @@ impl Vnode for CharDeviceNode {
         self.rdev
     }
 
+    fn fs_dev(&self) -> u32 {
+        0
+    }
+
+    fn rdev(&self) -> u32 {
+        self.rdev
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         debug_assert_eq!(offset, 0, "char devices ignore offsets");
         if buf.is_empty() {
