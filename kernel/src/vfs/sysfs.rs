@@ -13,6 +13,94 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// `SEQNUM` for kernel uevents. Linux increments it for every emitted event.
+static UEVENT_SEQNUM: AtomicU64 = AtomicU64::new(1);
+
+/// A writable sysfs `uevent` attribute.
+///
+/// Reading returns the device properties. Writing an action such as `add` or
+/// `change` emits a kobject uevent to the kernel netlink group, exactly as the
+/// sysfs attribute does on Linux.
+struct UeventFile {
+    devpath: String,
+    subsystem: String,
+    properties: String,
+}
+
+impl Vnode for UeventFile {
+    fn kind(&self) -> NodeKind {
+        NodeKind::File
+    }
+
+    fn mode(&self) -> u32 {
+        0o644
+    }
+
+    fn fs_type(&self) -> u64 {
+        SYSFS_MAGIC
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let content = self.properties.as_bytes();
+        let start = (offset as usize).min(content.len());
+        let end = (start + buf.len()).min(content.len());
+        let n = end - start;
+        buf[..n].copy_from_slice(&content[start..end]);
+        Ok(n)
+    }
+
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, FsError> {
+        if offset != 0 {
+            return Ok(0);
+        }
+        let action = core::str::from_utf8(buf)
+            .map_err(|_| FsError::Invalid)?
+            .trim();
+        if action.is_empty() {
+            return Err(FsError::Invalid);
+        }
+        // The kernel rejects an action that would break the uevent framing.
+        if action.bytes().any(|b| b == b'/' || b == b'\0' || b.is_ascii_whitespace()) {
+            return Err(FsError::Invalid);
+        }
+        let seq = UEVENT_SEQNUM.fetch_add(1, Ordering::Relaxed);
+        let mut data = Vec::new();
+        // The netlink payload starts with `action@devpath\0`; libudev uses it
+        // to reject messages that did not come from the kernel.
+        data.extend_from_slice(action.as_bytes());
+        data.push(b'@');
+        data.extend_from_slice(self.devpath.as_bytes());
+        data.push(0);
+        for (key, value) in [
+            ("ACTION", action),
+            ("DEVPATH", self.devpath.as_str()),
+            ("SUBSYSTEM", self.subsystem.as_str()),
+        ] {
+            data.extend_from_slice(key.as_bytes());
+            data.push(b'=');
+            data.extend_from_slice(value.as_bytes());
+            data.push(b'\n');
+        }
+        data.extend_from_slice(alloc::format!("SEQNUM={}\n", seq).as_bytes());
+        data.extend_from_slice(self.properties.as_bytes());
+        crate::netlink::broadcast_kernel_uevent(&data);
+        Ok(buf.len())
+    }
+
+    fn size_hint(&self) -> u64 {
+        self.properties.len() as u64
+    }
+}
+
+fn uevent_file(devpath: &str, subsystem: &str, properties: &str) -> VnodeRef {
+    Arc::new(UeventFile {
+        devpath: String::from(devpath),
+        subsystem: String::from(subsystem),
+        properties: String::from(properties),
+    })
+}
 
 /// A static sysfs file. `size_hint` is its exact length, and reads after eof return zero
 struct SysFile {
@@ -320,48 +408,8 @@ const DRM_MAJOR: u32 = 226;
 const FB_MAJOR: u32 = 29;
 const INPUT_MAJOR: u32 = 13;
 
-fn uevent(major: u32, minor: u32, devname: &str, devtype: Option<&str>) -> Vec<u8> {
-    let mut out = alloc::format!("MAJOR={}\nMINOR={}\nDEVNAME={}\n", major, minor, devname);
-    if let Some(devtype) = devtype {
-        out.push_str(&alloc::format!("DEVTYPE={}\n", devtype));
-    }
-    out.into_bytes()
-}
-
 /// Build `/sys` from the devices this kernel has.
 pub fn new_root() -> VnodeRef {
-    // PCI function, DRM card and framebuffer
-    let mut pci_entries: Vec<(&str, VnodeRef)> = alloc::vec![
-        (
-            "uevent",
-            file(b"DRIVER=bochs-drm\nPCI_CLASS=30000\nPCI_ID=1234:1111\nPCI_SLOT_NAME=0000:00:02.0\n"),
-        ),
-        ("subsystem", link("../../../bus/pci")),
-        ("boot_vga", file(b"1\n")),
-    ];
-
-    let card = dir(alloc::vec![
-        (
-            "uevent",
-            file(b"MAJOR=226\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor\n"),
-        ),
-        ("dev", file(b"226:0\n")),
-        ("subsystem", link("../../../../../class/drm")),
-        ("device", link("../..")),
-    ]);
-    let fb = dir(alloc::vec![
-        (
-            "uevent",
-            file(b"MAJOR=29\nMINOR=0\nDEVNAME=fb0\nDEVTYPE=graphics\n"),
-        ),
-        ("dev", file(b"29:0\n")),
-        ("subsystem", link("../../../../../class/graphics")),
-        ("device", link("../..")),
-    ]);
-    pci_entries.push(("drm", dir(alloc::vec![("card0", card)])));
-    pci_entries.push(("graphics", dir(alloc::vec![("fb0", fb)])));
-    let pci = dir(pci_entries);
-
     let (root_bus_name, device_name) = match pci_path() {
         Some(path) => {
             let mut parts = path.splitn(2, '/');
@@ -372,8 +420,60 @@ pub fn new_root() -> VnodeRef {
         }
         None => (String::from("pci0000:00"), String::from("0000:00:02.0")),
     };
+    let pci_devpath = alloc::format!("/devices/{}/{}", root_bus_name, device_name);
+    let card_devpath = alloc::format!("{}/drm/card0", pci_devpath);
+    let fb_devpath = alloc::format!("{}/graphics/fb0", pci_devpath);
+
+    // PCI function, DRM card and framebuffer
+    let mut pci_entries: Vec<(&str, VnodeRef)> = alloc::vec![
+        (
+            "uevent",
+            uevent_file(
+                &pci_devpath,
+                "pci",
+                "DRIVER=bochs-drm\nPCI_CLASS=30000\nPCI_ID=1234:1111\nPCI_SLOT_NAME=0000:00:02.0\n",
+            ),
+        ),
+        ("subsystem", link("../../../bus/pci")),
+        ("boot_vga", file(b"1\n")),
+    ];
+
+    let card = dir(alloc::vec![
+        (
+            "uevent",
+            uevent_file(
+                &card_devpath,
+                "drm",
+                "MAJOR=226\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor\n",
+            ),
+        ),
+        ("dev", file(b"226:0\n")),
+        ("subsystem", link("../../../../../class/drm")),
+        ("device", link("../..")),
+    ]);
+    let fb = dir(alloc::vec![
+        (
+            "uevent",
+            uevent_file(
+                &fb_devpath,
+                "graphics",
+                "MAJOR=29\nMINOR=0\nDEVNAME=fb0\nDEVTYPE=graphics\n",
+            ),
+        ),
+        ("dev", file(b"29:0\n")),
+        ("subsystem", link("../../../../../class/graphics")),
+        ("device", link("../..")),
+    ]);
+    pci_entries.push(("drm", dir(alloc::vec![("card0", card)])));
+    pci_entries.push(("graphics", dir(alloc::vec![("fb0", fb)])));
+    let pci = dir(pci_entries);
+
+    let root_bus_devpath = alloc::format!("/devices/{}", root_bus_name);
     let root_bus = dir(alloc::vec![
-        ("uevent", file(b"SUBSYSTEM=pci\n")),
+        (
+            "uevent",
+            uevent_file(&root_bus_devpath, "pci", "SUBSYSTEM=pci\n"),
+        ),
         ("subsystem", link("../../bus/pci")),
         (device_name.as_str(), pci),
     ]);
@@ -386,6 +486,8 @@ pub fn new_root() -> VnodeRef {
         INPUT_MAJOR,
         65,
         b"120013",
+        "/devices/platform/i8042/serio0/input/input0",
+        "/devices/platform/i8042/serio0/input/input0/event1",
     );
     let mouse = input_node(
         "event0",
@@ -394,11 +496,17 @@ pub fn new_root() -> VnodeRef {
         INPUT_MAJOR,
         64,
         b"17",
+        "/devices/platform/i8042/serio1/input/input1/input0",
+        "/devices/platform/i8042/serio1/input/input1/event0",
     );
     let serio0 = dir(alloc::vec![
         (
             "uevent",
-            file(b"DRIVER=atkbd\nSERIO_PROTO=0x00\nSERIO_TYPE=0x06\n"),
+            uevent_file(
+                "/devices/platform/i8042/serio0",
+                "serio",
+                "DRIVER=atkbd\nSERIO_PROTO=0x00\nSERIO_TYPE=0x06\n",
+            ),
         ),
         ("subsystem", link("../../../../bus/serio")),
         ("input", dir(alloc::vec![("input0", keyboard)])),
@@ -406,13 +514,20 @@ pub fn new_root() -> VnodeRef {
     let serio1 = dir(alloc::vec![
         (
             "uevent",
-            file(b"DRIVER=psmouse\nSERIO_PROTO=0x02\nSERIO_TYPE=0x00\n"),
+            uevent_file(
+                "/devices/platform/i8042/serio1",
+                "serio",
+                "DRIVER=psmouse\nSERIO_PROTO=0x02\nSERIO_TYPE=0x00\n",
+            ),
         ),
         ("subsystem", link("../../../../bus/serio")),
         ("input", dir(alloc::vec![("input1", mouse)])),
     ]);
     let i8042 = dir(alloc::vec![
-        ("uevent", file(b"SUBSYSTEM=platform\n")),
+        (
+            "uevent",
+            uevent_file("/devices/platform/i8042", "platform", "SUBSYSTEM=platform\n"),
+        ),
         ("subsystem", link("../../../bus/platform")),
         ("serio0", serio0),
         ("serio1", serio1),
@@ -527,17 +642,17 @@ fn input_node(
     major: u32,
     event_minor: u32,
     ev: &[u8],
+    input_devpath: &str,
+    event_devpath: &str,
 ) -> VnodeRef {
+    let event_props = alloc::format!(
+        "MAJOR={}\nMINOR={}\nDEVNAME=input/{}\n",
+        major,
+        event_minor,
+        event_name
+    );
     let event = dir(alloc::vec![
-        (
-            "uevent",
-            {
-                let text = uevent(major, event_minor, &alloc::format!("input/{}", event_name), None);
-                // The generated bytes are 'static for the lifetime of the tree
-                let text: &'static [u8] = Box::leak(text.into_boxed_slice());
-                file(text)
-            },
-        ),
+        ("uevent", uevent_file(event_devpath, "input", &event_props)),
         ("dev", {
             let text = alloc::format!("{}:{}", major, event_minor).into_bytes();
             let text: &'static [u8] = Box::leak(text.into_boxed_slice());
@@ -546,21 +661,14 @@ fn input_node(
         ("subsystem", link("/sys/class/input")),
         ("device", link("../..")),
     ]);
+    let parent_props = alloc::format!(
+        "PRODUCT={}\nNAME=\"{}\"\nPROP=0\nEV={}\n",
+        core::str::from_utf8(product).unwrap_or("11/1/1/ab41"),
+        name,
+        core::str::from_utf8(ev).unwrap_or("0")
+    );
     let mut entries: Vec<(&str, VnodeRef)> = alloc::vec![
-        (
-            "uevent",
-            {
-                let text = alloc::format!(
-                    "PRODUCT={}\nNAME=\"{}\"\nPROP=0\nEV={}\n",
-                    core::str::from_utf8(product).unwrap_or("11/1/1/ab41"),
-                    name,
-                    core::str::from_utf8(ev).unwrap_or("0")
-                )
-                .into_bytes();
-                let text: &'static [u8] = Box::leak(text.into_boxed_slice());
-                file(text)
-            },
-        ),
+        ("uevent", uevent_file(input_devpath, "input", &parent_props)),
         ("subsystem", link("/sys/class/input")),
         ("name", {
             let text = alloc::format!("{}\n", name).into_bytes();
