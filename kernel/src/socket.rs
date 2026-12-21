@@ -116,6 +116,7 @@ impl Drop for Ancillary {
 struct Packet {
     len: usize,
     fds: Vec<VnodeRef>,
+    cred: Option<PeerCred>,
 }
 
 impl Drop for Packet {
@@ -187,11 +188,12 @@ impl Direction {
     }
 
     /// queue one complete `SOCK_SEQPACKET` message.
-    fn push_packet(&mut self, bytes: &[u8]) {
+    fn push_packet(&mut self, bytes: &[u8], cred: PeerCred) {
         self.push(bytes);
         self.packets.push_back(Packet {
             len: bytes.len(),
             fds: core::mem::take(&mut self.pending_fds),
+            cred: Some(cred),
         });
     }
 
@@ -211,20 +213,24 @@ impl Direction {
         peek: bool,
         want_control: bool,
         max_fds: usize,
-    ) -> (usize, Vec<VnodeRef>) {
+    ) -> (usize, Vec<VnodeRef>, Option<PeerCred>) {
         if self.seqpacket {
-            let Some(total) = self.packets.front().map(|p| p.len) else {
-                return (0, Vec::new());
+            let Some((total, peek_cred)) = self
+                .packets
+                .front()
+                .map(|p| (p.len, p.cred))
+            else {
+                return (0, Vec::new(), None);
             };
             if out.is_empty() {
-                return (0, Vec::new());
+                return (0, Vec::new(), None);
             }
             let n = total.min(out.len());
             for i in 0..n {
                 out[i] = self.buf[(self.head + i) & RING_MASK];
             }
             if peek {
-                return (n, Vec::new());
+                return (n, Vec::new(), peek_cred);
             }
             // A short receive truncates and consumes the rest of the message
             let discard = total;
@@ -238,20 +244,21 @@ impl Direction {
             } else {
                 Vec::new()
             };
+            let cred = packet.cred;
             // `packet` drops any fds not delivered, releasing their refs.
-            return (n, fds);
+            return (n, fds, cred);
         }
         let n = self.len.min(out.len());
         for i in 0..n {
             out[i] = self.buf[(self.head + i) & RING_MASK];
         }
         if peek {
-            return (n, Vec::new());
+            return (n, Vec::new(), None);
         }
         self.head = (self.head + n) & RING_MASK;
         self.len -= n;
         self.read_offset += n as u64;
-        (n, self.take_control(want_control, max_fds))
+        (n, self.take_control(want_control, max_fds), None)
     }
 
     /// attach `fds` to the next byte this direction sends.
@@ -378,8 +385,8 @@ fn drain_pair(a: &mut VecDeque<TaskId>, b: &mut VecDeque<TaskId>) -> Vec<TaskId>
 enum Step {
     /// finished; carries the byte count.
     Done(usize),
-    /// a `recvmsg` finished; carries the byte count and the descriptor sets the read delivered.
-    DoneFds(usize, Vec<VnodeRef>),
+    /// a `recvmsg` finished; carries the byte count, descriptors and sender credentials.
+    DoneFds(usize, Vec<VnodeRef>, Option<PeerCred>),
     /// registered as a waiter. the caller checks for a signal and then parks.
     Parked,
 }
@@ -438,12 +445,12 @@ impl Default for Options {
     }
 }
 
-/// what `SO_PEERCRED` reports about the process at the other end.
+/// credentials reported by `SO_PEERCRED` and `SCM_CREDENTIALS`.
 #[derive(Clone, Copy)]
-struct PeerCred {
-    pid: i32,
-    uid: u32,
-    gid: u32,
+pub struct PeerCred {
+    pub pid: i32,
+    pub uid: u32,
+    pub gid: u32,
 }
 
 impl PeerCred {
@@ -588,7 +595,7 @@ pub fn create() -> (VnodeRef, SocketHandle) {
 
 /// `socketpair(2)`: two endpoints connected to each other, with no name on either side.
 pub fn create_pair_type(sock_type: u32) -> ((VnodeRef, SocketHandle), (VnodeRef, SocketHandle)) {
-    let stream = Stream::new(sock_type == 5);
+    let stream = Stream::new(sock_type == 5 || sock_type == 3);
     let listener = SocketCore::new();
     let caller = SocketCore::new();
 
@@ -849,7 +856,7 @@ fn link(
     let from = caller_addr.clone().unwrap_or_else(SockAddr::unnamed);
 
     let server_type = server.inner.lock().options.sock_type;
-    let stream = Stream::new(server_type == 5);
+    let stream = Stream::new(server_type == 5 || server_type == 3);
     let accepted = SocketCore::new();
     // read before taking another endpoint's lock
     let server_owner = server.inner.lock().owner;
@@ -936,15 +943,31 @@ pub fn accept(listener: &SocketHandle) -> Result<(VnodeRef, SocketHandle), FsErr
 
 /// whether this endpoint was created as `SOCK_SEQPACKET`.
 pub fn is_seqpacket(core: &SocketHandle) -> bool {
-    core.inner.lock().options.sock_type == 5
+    matches!(core.inner.lock().options.sock_type, 3 | 5)
+}
+
+/// Whether this endpoint has `SO_PASSCRED` set.
+pub fn passcred(core: &SocketHandle) -> bool {
+    core.inner.lock().options.passcred
 }
 
 /// `recv(2)`.
 pub fn recv(core: &SocketHandle, buf: &mut [u8], flags: u32, nonblock: bool) -> Result<usize, FsError> {
-    recv_inner(core, buf, flags, nonblock, None).map(|(n, _)| n)
+    recv_inner(core, buf, flags, nonblock, None).map(|(n, _, _)| n)
 }
 
-/// `recvmsg(2)` with room for `max_fds` descriptors
+/// `recvmsg(2)` with room for `max_fds` descriptors and message credentials.
+pub fn recv_with_fds_cred(
+    core: &SocketHandle,
+    buf: &mut [u8],
+    flags: u32,
+    nonblock: bool,
+    max_fds: usize,
+) -> Result<(usize, Vec<VnodeRef>, Option<PeerCred>), FsError> {
+    recv_inner(core, buf, flags, nonblock, Some(max_fds))
+}
+
+/// `recvmsg(2)` with room for `max_fds` descriptors.
 pub fn recv_with_fds(
     core: &SocketHandle,
     buf: &mut [u8],
@@ -952,7 +975,7 @@ pub fn recv_with_fds(
     nonblock: bool,
     max_fds: usize,
 ) -> Result<(usize, Vec<VnodeRef>), FsError> {
-    recv_inner(core, buf, flags, nonblock, Some(max_fds))
+    recv_inner(core, buf, flags, nonblock, Some(max_fds)).map(|(n, fds, _)| (n, fds))
 }
 
 fn recv_inner(
@@ -961,7 +984,7 @@ fn recv_inner(
     flags: u32,
     nonblock: bool,
     control: Option<usize>,
-) -> Result<(usize, Vec<VnodeRef>), FsError> {
+) -> Result<(usize, Vec<VnodeRef>, Option<PeerCred>), FsError> {
     let peek = flags & msg::PEEK != 0;
     let wait = !nonblock && flags & msg::DONTWAIT == 0;
 
@@ -981,17 +1004,18 @@ fn recv_inner(
                 Side::B => &mut s.ab,
             };
             if d.has_data() {
-                let (n, fds) = d.pop_into(buf, peek, control.is_some(), control.unwrap_or(0));
+                let (n, fds, cred) =
+                    d.pop_into(buf, peek, control.is_some(), control.unwrap_or(0));
                 // space freed, so a blocked sender may proceed.
                 let woke = wake_batch(&mut d.write_waiters, &mut d.write_pollers);
-                (Step::DoneFds(n, fds), woke)
+                (Step::DoneFds(n, fds, cred), woke)
             } else if control.is_some() && d.control_ready() {
                 // a descriptor set queued with no payload: recvmsg returns zero bytes and the descriptors
                 let fds = d.take_control(true, control.unwrap_or(0));
-                (Step::DoneFds(0, fds), Vec::new())
+                (Step::DoneFds(0, fds, None), Vec::new())
             } else if d.source_gone {
                 // the peer will send nothing more. eof is a successful read of zero bytes, not an error.
-                return Ok((0, Vec::new()));
+                return Ok((0, Vec::new(), None));
             } else if !wait {
                 return Err(FsError::WouldBlock);
             } else {
@@ -1005,8 +1029,8 @@ fn recv_inner(
             crate::task::sched::wake(t);
         }
         match step {
-            Step::Done(_) => return Ok((0, Vec::new())),
-            Step::DoneFds(n, fds) => return Ok((n, fds)),
+            Step::Done(_) => return Ok((0, Vec::new(), None)),
+            Step::DoneFds(n, fds, cred) => return Ok((n, fds, cred)),
             Step::Parked => {
                 if crate::sig::deliverable_now() {
                     remove_read_waiter(core, side_of(core));
@@ -1042,6 +1066,7 @@ fn send_inner(
     fds: Vec<VnodeRef>,
 ) -> Result<usize, FsError> {
     let wait = !nonblock && flags & msg::DONTWAIT == 0;
+    let sender_cred = PeerCred::current();
     // an empty send transfers nothing and must not block or report a dead peer for stream
     if buf.is_empty() && fds.is_empty() {
         let seqpacket = match &core.inner.lock().phase {
@@ -1084,7 +1109,7 @@ fn send_inner(
                     }
                 }
                 if d.seqpacket {
-                    d.push_packet(&[]);
+                    d.push_packet(&[], sender_cred);
                 }
                 let woke = wake_batch(&mut d.read_waiters, &mut d.read_pollers);
                 (Step::Done(0), woke)
@@ -1107,7 +1132,7 @@ fn send_inner(
                             d.attach(carry);
                         }
                     }
-                    d.push_packet(buf);
+                    d.push_packet(buf, sender_cred);
                     let woke = wake_batch(&mut d.read_waiters, &mut d.read_pollers);
                     (Step::Done(buf.len()), woke)
                 }
@@ -1147,7 +1172,7 @@ fn send_inner(
             return Err(FsError::BrokenPipe);
         }
         match step {
-            Step::Done(n) | Step::DoneFds(n, _) => return Ok(n),
+            Step::Done(n) | Step::DoneFds(n, _, _) => return Ok(n),
             Step::Parked => {
                 if crate::sig::deliverable_now() {
                     remove_write_waiter(core, side_of(core));
@@ -1328,7 +1353,7 @@ pub fn setopt(core: &SocketHandle, level: u32, name: u32, value: &[u8]) -> Resul
         SO_REUSEADDR => g.options.reuse = v != 0,
         // The ring is a fixed allocation
         SO_SNDBUF => g.options.sndbuf = (v.max(0) as usize).clamp(MIN_BUF, RING_ALLOC),
-        SO_RCVBUF => g.options.rcvbuf = (v.max(0) as usize).clamp(MIN_BUF, RING_ALLOC),
+        SO_RCVBUF | 33 => g.options.rcvbuf = (v.max(0) as usize).clamp(MIN_BUF, RING_ALLOC),
         // Servers such as plymouthd enable this before `listen`
         SO_PASSCRED => g.options.passcred = v != 0,
         // setting `SO_ERROR` to clear it is not a thing; only reading clears it

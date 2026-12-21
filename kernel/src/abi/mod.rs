@@ -3577,6 +3577,7 @@ fn sys_rename(
 // linux's values, so a program computing them from its own headers agrees.
 const AF_UNIX: u64 = 1;
 const SOCK_STREAM: u64 = 1;
+const SOCK_DGRAM: u64 = 2;
 const SOCK_RAW: u64 = 3;
 const SOCK_SEQPACKET: u64 = 5;
 const SOCK_NONBLOCK: u64 = 0o4000;
@@ -3848,7 +3849,7 @@ fn sys_socket(domain: u64, ty: u64, _protocol: u64, _a4: u64, _a5: u64, _a6: u64
     if domain != AF_UNIX {
         return errno::EAFNOSUPPORT;
     }
-    if base != SOCK_STREAM && base != SOCK_SEQPACKET {
+    if base != SOCK_STREAM && base != SOCK_DGRAM && base != SOCK_SEQPACKET {
         // family understood, type not.
         return errno::EPROTOTYPE;
     }
@@ -3871,7 +3872,7 @@ fn sys_socketpair(domain: u64, ty: u64, _protocol: u64, fds: u64, _a5: u64, _a6:
     if domain != AF_UNIX {
         return errno::EAFNOSUPPORT;
     }
-    if base != SOCK_STREAM && base != SOCK_SEQPACKET {
+    if base != SOCK_STREAM && base != SOCK_DGRAM && base != SOCK_SEQPACKET {
         return errno::EPROTOTYPE;
     }
     if fds == 0 {
@@ -4799,13 +4800,14 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
     let capacity = scm_rights_capacity(hdr.msg_control, hdr.msg_controllen);
     let seqpacket = crate::socket::is_seqpacket(&core);
     // One `recvmsg` can span several iovecs -- libwayland's read ring wraps mid-transfer
-    let (ret, scm) = 'done: {
+    let (ret, scm, cred) = 'done: {
         let mut got = 0usize;
         let mut scm: Vec<crate::vfs::VnodeRef> = Vec::new();
+        let mut cred: Option<crate::socket::PeerCred> = None;
         for i in 0..hdr.msg_iovlen as u64 {
             let ent = hdr.msg_iov + i * 16;
             let (Some(base), Some(len)) = (user_read_ptr(ent), user_read_u64(ent + 8)) else {
-                break 'done (if got > 0 { got as i64 } else { errno::EFAULT }, scm);
+                break 'done (if got > 0 { got as i64 } else { errno::EFAULT }, scm, cred);
             };
             let mut left = len;
             let mut at = base;
@@ -4815,10 +4817,10 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
                 let chunk = left.min(1 << 20) as u64;
                 let bytes = match unsafe { user_bytes(at, chunk) } {
                     Some(b) => b,
-                    None => break 'done (if got > 0 { got as i64 } else { errno::EFAULT }, scm),
+                    None => break 'done (if got > 0 { got as i64 } else { errno::EFAULT }, scm, cred),
                 };
-                let (r, fds) = match with_restart(|| {
-                    crate::socket::recv_with_fds(
+                let (r, fds, msg_cred) = match with_restart(|| {
+                    crate::socket::recv_with_fds_cred(
                         &core,
                         bytes,
                         flags as u32,
@@ -4830,30 +4832,56 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
                     Ok(v) => v,
                     Err(e) => {
                         // EAGAIN partway through ends the transfer.
-                        break 'done (if got > 0 { got as i64 } else { e }, scm);
+                        break 'done (if got > 0 { got as i64 } else { e }, scm, cred);
                     }
                 };
+                if msg_cred.is_some() {
+                    cred = msg_cred;
+                }
                 scm.extend(fds);
                 if r == 0 {
-                    break 'done (got as i64, scm);
+                    break 'done (got as i64, scm, cred);
                 }
                 got += r;
                 at += r as u64;
                 left -= r as u64;
                 // A seqpacket recvmsg consumes exactly one record
                 if (r as u64) < chunk || seqpacket || flags as u32 & MSG_PEEK != 0 {
-                    break 'done (got as i64, scm);
+                    break 'done (got as i64, scm, cred);
                 }
             }
             if flags as u32 & MSG_PEEK != 0 {
                 // peeking past one segment would repeat the same bytes.
-                break 'done (got as i64, scm);
+                break 'done (got as i64, scm, cred);
             }
         }
-        (got as i64, scm)
+        (got as i64, scm, cred)
     };
     if !scm.is_empty() {
         deliver_scm_rights(task, msg, &hdr, scm, flags as u32 & MSG_CMSG_CLOEXEC != 0);
+    } else if let Some(cred) = cred {
+        if crate::socket::passcred(&core) {
+            const SCM_CREDENTIALS: i32 = 2;
+            let need = cmsghdr::HEADER + 12;
+            let space = (need + 7) & !7;
+            if hdr.msg_control != 0 && hdr.msg_controllen >= space {
+                if let Some(bytes) = unsafe { user_bytes(hdr.msg_control, space) } {
+                    bytes[0..8].copy_from_slice(&(need as u64).to_le_bytes());
+                    bytes[8..12].copy_from_slice(&SOL_SOCKET.to_le_bytes());
+                    bytes[12..16].copy_from_slice(&SCM_CREDENTIALS.to_le_bytes());
+                    bytes[16..20].copy_from_slice(&cred.pid.to_le_bytes());
+                    bytes[20..24].copy_from_slice(&cred.uid.to_le_bytes());
+                    bytes[24..28].copy_from_slice(&cred.gid.to_le_bytes());
+                    bytes[28..32].fill(0);
+                    set_msg_controllen(msg, space as u64);
+                }
+            } else {
+                let flags_out = hdr.msg_flags | MSG_CTRUNC;
+                if let Some(bytes) = unsafe { user_bytes(msg + msghdr::MSG_FLAGS, 4) } {
+                    bytes.copy_from_slice(&flags_out.to_le_bytes());
+                }
+            }
+        }
     }
     ret
 }
