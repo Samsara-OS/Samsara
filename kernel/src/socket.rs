@@ -222,9 +222,6 @@ impl Direction {
             else {
                 return (0, Vec::new(), None);
             };
-            if out.is_empty() {
-                return (0, Vec::new(), None);
-            }
             let n = total.min(out.len());
             for i in 0..n {
                 out[i] = self.buf[(self.head + i) & RING_MASK];

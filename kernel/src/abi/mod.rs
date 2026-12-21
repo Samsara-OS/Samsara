@@ -4807,6 +4807,32 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
         let mut got = 0usize;
         let mut scm: Vec<crate::vfs::VnodeRef> = Vec::new();
         let mut cred: Option<crate::socket::PeerCred> = None;
+        // A zero-length iovec still receives one message on a datagram socket:
+        // eudev's workers signal completion with an empty SOCK_DGRAM packet and
+        // the main daemon reads it with a zero-length iovec to get the sender's
+        // credentials. An empty receive must consume that packet, not fabricate
+        // an immediate EOF.
+        let total_len: u64 = read_msghdr_iov(&hdr)
+            .map(|iov| iov.iter().map(|&(_, len)| len).sum())
+            .unwrap_or(0);
+        if total_len == 0 {
+            match with_restart(|| {
+                crate::socket::recv_with_fds_cred(
+                    &core,
+                    &mut [],
+                    flags as u32,
+                    nonblock,
+                    capacity,
+                )
+            }) {
+                Ok((n, fds, msg_cred)) => {
+                    scm = fds;
+                    cred = msg_cred;
+                    break 'done (n as i64, scm, cred);
+                }
+                Err(e) => break 'done (e, Vec::new(), None),
+            }
+        }
         for i in 0..hdr.msg_iovlen as u64 {
             let ent = hdr.msg_iov + i * 16;
             let (Some(base), Some(len)) = (user_read_ptr(ent), user_read_u64(ent + 8)) else {
