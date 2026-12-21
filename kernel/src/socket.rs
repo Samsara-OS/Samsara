@@ -418,7 +418,7 @@ enum Phase {
 /// the options this layer carries.
 #[derive(Clone, Copy)]
 struct Options {
-    /// Linux `SOCK_STREAM` (1) or `SOCK_SEQPACKET` (5).
+    /// Linux `SOCK_STREAM` (1), `SOCK_DGRAM` (2) or `SOCK_SEQPACKET` (5).
     sock_type: u32,
     /// `SO_REUSEADDR`.
     reuse: bool,
@@ -595,7 +595,7 @@ pub fn create() -> (VnodeRef, SocketHandle) {
 
 /// `socketpair(2)`: two endpoints connected to each other, with no name on either side.
 pub fn create_pair_type(sock_type: u32) -> ((VnodeRef, SocketHandle), (VnodeRef, SocketHandle)) {
-    let stream = Stream::new(sock_type == 5 || sock_type == 3);
+    let stream = Stream::new(matches!(sock_type, 2 | 5));
     let listener = SocketCore::new();
     let caller = SocketCore::new();
 
@@ -856,7 +856,7 @@ fn link(
     let from = caller_addr.clone().unwrap_or_else(SockAddr::unnamed);
 
     let server_type = server.inner.lock().options.sock_type;
-    let stream = Stream::new(server_type == 5 || server_type == 3);
+    let stream = Stream::new(matches!(server_type, 2 | 5));
     let accepted = SocketCore::new();
     // read before taking another endpoint's lock
     let server_owner = server.inner.lock().owner;
@@ -941,9 +941,9 @@ pub fn accept(listener: &SocketHandle) -> Result<(VnodeRef, SocketHandle), FsErr
 
 // transfer
 
-/// whether this endpoint was created as `SOCK_SEQPACKET`.
+/// whether this endpoint carries discrete messages (`SOCK_DGRAM` or `SOCK_SEQPACKET`).
 pub fn is_seqpacket(core: &SocketHandle) -> bool {
-    matches!(core.inner.lock().options.sock_type, 3 | 5)
+    matches!(core.inner.lock().options.sock_type, 2 | 5)
 }
 
 /// Whether this endpoint has `SO_PASSCRED` set.
