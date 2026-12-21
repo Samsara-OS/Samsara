@@ -81,10 +81,17 @@ impl Vnode for UeventFile {
             data.extend_from_slice(key.as_bytes());
             data.push(b'=');
             data.extend_from_slice(value.as_bytes());
-            data.push(b'\n');
+            data.push(0);
         }
-        data.extend_from_slice(alloc::format!("SEQNUM={}\n", seq).as_bytes());
-        data.extend_from_slice(self.properties.as_bytes());
+        data.extend_from_slice(alloc::format!("SEQNUM={}", seq).as_bytes());
+        data.push(0);
+        for line in self.properties.split('\n') {
+            if line.is_empty() {
+                continue;
+            }
+            data.extend_from_slice(line.as_bytes());
+            data.push(0);
+        }
         crate::netlink::broadcast_kernel_uevent(&data);
         Ok(buf.len())
     }
