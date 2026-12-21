@@ -333,6 +333,13 @@ def configure_openrc():
             stale.unlink()
     (default / "samsara-console").symlink_to("../../init.d/samsara-console")
     (sysinit / "samsara-plymouth").symlink_to("../../init.d/samsara-plymouth")
+    (STAGE / "etc" / "udev" / "rules.d").mkdir(parents=True, exist_ok=True)
+    for name in ("udev", "udev-trigger", "udev-settle"):
+        if (initd / name).is_file():
+            link = sysinit / name
+            if link.exists() or link.is_symlink():
+                link.unlink()
+            link.symlink_to(f"../../init.d/{name}")
 
 
 def configure_test_profile():
