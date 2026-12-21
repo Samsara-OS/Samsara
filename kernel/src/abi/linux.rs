@@ -165,7 +165,7 @@ pub(super) fn dispatch(
         273 => 0, // robust-list bookkeeping is unused by this single-threaded init.
         253 => linux_inotify_init(),
         254 => linux_inotify_add_watch(a1, a2, a3),
-        255 => 0, // inotify_rm_watch: no watches are tracked, so nothing to drop.
+        255 => linux_inotify_rm_watch(a1, a2),
         293 => linux_pipe2(a1, a2),
         294 => linux_inotify_init1(a1),
         303 => errno::EOPNOTSUPP,
@@ -967,6 +967,21 @@ fn linux_inotify_init1(flags: u64) -> i64 {
         (flags & IN_NONBLOCK) as u32,
         flags & IN_CLOEXEC != 0,
     ) as i64
+}
+
+fn linux_inotify_rm_watch(fd: u64, wd: u64) -> i64 {
+    let task = match super::current_task() {
+        Ok(task) => task,
+        Err(error) => return error,
+    };
+    let node = match crate::vfs::fdtab::node_of(task, fd as usize) {
+        Ok(node) => node,
+        Err(error) => return error.into(),
+    };
+    match crate::inotify::remove_watch(&node, wd as i32) {
+        Ok(()) => 0,
+        Err(error) => error.into(),
+    }
 }
 
 fn linux_inotify_add_watch(fd: u64, path: u64, mask: u64) -> i64 {

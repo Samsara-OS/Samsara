@@ -36,6 +36,8 @@ pub const IN_DELETE: u32 = 0x0000_0200;
 pub const IN_DELETE_SELF: u32 = 0x0000_0400;
 /// `IN_MOVE_SELF`.
 pub const IN_MOVE_SELF: u32 = 0x0000_0800;
+/// `IN_IGNORED`: the watch was removed or the watched object disappeared.
+pub const IN_IGNORED: u32 = 0x0000_8000;
 /// `IN_ISDIR`.
 pub const IN_ISDIR: u32 = 0x4000_0000;
 /// `IN_MASK_ADD`.
@@ -127,6 +129,26 @@ pub fn add_watch(node: &VnodeRef, path: &str, mask: u32) -> Result<i32, FsError>
         mask: mask & EVENT_MASK,
     });
     Ok(wd)
+}
+
+/// Remove the watch `wd` from an inotify instance.
+pub fn remove_watch(node: &VnodeRef, wd: i32) -> Result<(), FsError> {
+    let inst = node_of(node)?;
+    let woke = {
+        let mut g = inst.inner.lock();
+        let Some(pos) = g.watches.iter().position(|w| w.wd == wd) else {
+            return Err(FsError::Invalid);
+        };
+        g.watches.remove(pos);
+        g.queue.push_back(frame(wd, IN_IGNORED, 0, None));
+        let mut out: Vec<TaskId> = g.waiters.drain(..).collect();
+        out.extend(g.pollers.drain(..));
+        out
+    };
+    for task in woke {
+        crate::task::sched::wake(task);
+    }
+    Ok(())
 }
 
 /// Deliver a directory-entry event to every instance watching `parent`.
