@@ -370,7 +370,10 @@ pub fn symlink_as(
     if dir.lookup(name).is_ok() {
         return Err(FsError::Exists);
     }
-    dir.create_symlink(name, target, uid, gid, mode).map(|_| ())
+    let node = dir.create_symlink(name, target, uid, gid, mode)?;
+    crate::inotify::notify(parent, name, false, crate::inotify::IN_CREATE);
+    let _ = node;
+    Ok(())
 }
 
 /// An open file description held by a task's descriptor table.
@@ -667,7 +670,14 @@ pub fn create_checked(
     ) {
         return Err(FsError::AccessDenied);
     }
-    dir.create_child(name, kind, uid, gid, mode)
+    let node = dir.create_child(name, kind, uid, gid, mode)?;
+    crate::inotify::notify(
+        parent,
+        name,
+        kind == NodeKind::Dir,
+        crate::inotify::IN_CREATE,
+    );
+    Ok(node)
 }
 
 /// Create a character or block device node, as `mknod(2)` does on devtmpfs.
@@ -705,7 +715,9 @@ pub fn mknod_checked(
     if dir.lookup(name).is_ok() {
         return Err(FsError::Exists);
     }
-    dir.create_device_child(name, is_block, rdev, uid, gid, mode)
+    let node = dir.create_device_child(name, is_block, rdev, uid, gid, mode)?;
+    crate::inotify::notify(parent, name, false, crate::inotify::IN_CREATE);
+    Ok(node)
 }
 
 /// Publish `node` at `path` as a socket, after permission checks.
@@ -785,7 +797,14 @@ pub fn remove_checked(
             return Err(FsError::AccessDenied);
         }
     }
+    let removed = dir.lookup(name)?;
     dir.remove_child(name)?;
+    crate::inotify::notify(
+        parent,
+        name,
+        removed.kind() == NodeKind::Dir,
+        crate::inotify::IN_DELETE,
+    );
     Ok((dir,))
 }
 

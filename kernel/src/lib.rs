@@ -28,6 +28,7 @@ pub mod eventfd;
 pub mod framebuffer;
 pub mod interrupts;
 pub mod inet;
+pub mod inotify;
 pub mod ipc;
 pub mod io;
 pub mod itimer;

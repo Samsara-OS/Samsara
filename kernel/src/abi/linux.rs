@@ -945,9 +945,8 @@ fn write_linux_stat(out: u64, node: &dyn crate::vfs::Vnode) -> i64 {
     0
 }
 
-// File monitoring is not implemented yet.
 fn linux_inotify_init() -> i64 {
-    super::sys_eventfd2(0, 0, 0, 0, 0, 0)
+    linux_inotify_init1(0)
 }
 
 fn linux_inotify_init1(flags: u64) -> i64 {
@@ -956,28 +955,42 @@ fn linux_inotify_init1(flags: u64) -> i64 {
     if flags & !(IN_NONBLOCK | IN_CLOEXEC) != 0 {
         return errno::EINVAL;
     }
-    super::sys_eventfd2(0, flags, 0, 0, 0, 0)
+    let task = match super::current_task() {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let node = crate::inotify::create();
+    crate::vfs::fdtab::install_full_cloexec(
+        task,
+        node,
+        crate::vfs::O_RDONLY,
+        (flags & IN_NONBLOCK) as u32,
+        flags & IN_CLOEXEC != 0,
+    ) as i64
 }
 
-fn linux_inotify_add_watch(fd: u64, path: u64, _mask: u64) -> i64 {
+fn linux_inotify_add_watch(fd: u64, path: u64, mask: u64) -> i64 {
     let task = match super::current_task() {
         Ok(task) => task,
         Err(error) => return error,
     };
-    if crate::vfs::fdtab::node_of(task, fd as usize).is_err() {
-        return errno::EBADF;
-    }
+    let node = match crate::vfs::fdtab::node_of(task, fd as usize) {
+        Ok(node) => node,
+        Err(error) => return error.into(),
+    };
     let path_text = match read_cstring(path) {
         Ok(path) => path,
         Err(error) => return error,
     };
-    // A stable, positive watch descriptor per path.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in path_text.as_bytes() {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    let abs = crate::vfs::normalize_abs(&super::task_abs_path(&path_text));
+    let cred = crate::cred::get(task);
+    if let Err(error) = crate::vfs::resolve_checked(&abs, &cred) {
+        return error.into();
     }
-    ((hash & 0x3fff_ffff) as i64) + 1
+    match crate::inotify::add_watch(&node, &abs, mask as u32) {
+        Ok(wd) => wd as i64,
+        Err(error) => error.into(),
+    }
 }
 
 fn linux_fstat(fd: u64, out: u64) -> i64 {
