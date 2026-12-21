@@ -4175,6 +4175,31 @@ fn sys_sendto(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, _addrlen: u64)
             Err(e) => e,
         };
     }
+    if crate::netlink::is_netlink(&node) {
+        let dest = if addr != 0 {
+            let raw = match AbiSockAddr::read(addr, _addrlen) {
+                Ok(a) => a,
+                Err(e) => return e,
+            };
+            match raw.decode() {
+                Ok(a) => Some(a),
+                Err(e) => return e,
+            }
+        } else {
+            None
+        };
+        if len > (1 << 20) {
+            return errno::EMSGSIZE;
+        }
+        let src = match unsafe { user_bytes(buf, len) } {
+            Some(b) => b,
+            None => return errno::EFAULT,
+        };
+        return match crate::netlink::send(&node, dest.as_ref(), src) {
+            Ok(n) => n as i64,
+            Err(e) => e.into(),
+        };
+    }
     let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
         Ok(c) => c,
         Err(e) => return e.into(),
@@ -4210,8 +4235,24 @@ fn sys_recvfrom(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, addrlen: u64
         Err(e) => return e.into(),
     };
     if crate::netlink::is_netlink(&node) {
-        // No uevent has been multicast to this socket.
-        return errno::EAGAIN;
+        let dst = match unsafe { user_bytes(buf, len) } {
+            Some(b) => b,
+            None => return errno::EFAULT,
+        };
+        let (n, meta) = match crate::netlink::recv(&node, dst, flags as u32 & MSG_PEEK != 0) {
+            Ok(v) => v,
+            Err(e) => return e.into(),
+        };
+        if addr != 0 {
+            let from = crate::socket::SockAddr::Netlink {
+                pid: meta.from_pid,
+                groups: meta.from_groups,
+            };
+            if let Err(e) = write_addr(addr, addrlen, &from) {
+                return e;
+            }
+        }
+        return n as i64;
     }
     if let Some(id) = crate::inet::id_of(&node) {
         let dst = match unsafe { user_bytes(buf, len) } {
@@ -4443,6 +4484,53 @@ fn sys_sendmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
             Err(e) => e,
         };
     }
+    if crate::netlink::is_netlink(&node) {
+        let hdr = match unsafe { read_msghdr(msg) } {
+            Ok(h) => h,
+            Err(e) => return e,
+        };
+        if hdr.msg_iovlen < 0 {
+            return errno::EINVAL;
+        }
+        let dest = if hdr.msg_name != 0 {
+            let raw = match AbiSockAddr::read(hdr.msg_name, hdr.msg_namelen as u64) {
+                Ok(a) => a,
+                Err(e) => return e,
+            };
+            match raw.decode() {
+                Ok(a) => Some(a),
+                Err(e) => return e,
+            }
+        } else {
+            None
+        };
+        let mut payload: Vec<u8> = Vec::new();
+        for i in 0..hdr.msg_iovlen as u64 {
+            let ent = hdr.msg_iov + i * 16;
+            let (Some(base), Some(len)) = (user_read_ptr(ent), user_read_u64(ent + 8)) else {
+                return errno::EFAULT;
+            };
+            if payload.len().saturating_add(len as usize) > (1 << 20) {
+                return errno::EMSGSIZE;
+            }
+            let mut at = base;
+            let mut left = len;
+            while left > 0 {
+                let chunk = left.min(1 << 20);
+                let bytes = match unsafe { user_bytes(at, chunk) } {
+                    Some(b) => b,
+                    None => return errno::EFAULT,
+                };
+                payload.extend_from_slice(bytes);
+                at += chunk;
+                left -= chunk;
+            }
+        }
+        return match crate::netlink::send(&node, dest.as_ref(), &payload) {
+            Ok(n) => n as i64,
+            Err(e) => e.into(),
+        };
+    }
     let core = match crate::vfs::fdtab::socket_of(task, fd as usize) {
         Ok(c) => c,
         Err(e) => return e.into(),
@@ -4564,8 +4652,91 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
         Err(e) => return e.into(),
     };
     if crate::netlink::is_netlink(&node) {
-        let _ = (msg, flags);
-        return errno::EAGAIN;
+        let hdr = match unsafe { read_msghdr(msg) } {
+            Ok(h) => h,
+            Err(e) => return e,
+        };
+        if hdr.msg_iovlen < 0 {
+            return errno::EINVAL;
+        }
+        let iov = match read_msghdr_iov(&hdr) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let mut got = 0usize;
+        let mut meta = None;
+        for &(base, len) in &iov {
+            if len == 0 {
+                continue;
+            }
+            let dst = match unsafe { user_bytes(base, len.min(1 << 20)) } {
+                Some(b) => b,
+                None => return errno::EFAULT,
+            };
+            let (n, m) = match crate::netlink::recv(
+                &node,
+                dst,
+                flags as u32 & MSG_PEEK != 0,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    if got > 0 {
+                        break;
+                    }
+                    return e.into();
+                }
+            };
+            got = n;
+            meta = Some(m);
+            break;
+        }
+        let meta = match meta {
+            Some(m) => m,
+            None => {
+                // zero-length receive still reports readiness/errors
+                let mut empty = [0u8; 0];
+                match crate::netlink::recv(&node, &mut empty, flags as u32 & MSG_PEEK != 0) {
+                    Ok((_, m)) => m,
+                    Err(e) => return e.into(),
+                }
+            }
+        };
+        if hdr.msg_name != 0 {
+            let from = crate::socket::SockAddr::Netlink {
+                pid: meta.from_pid,
+                groups: meta.from_groups,
+            };
+            if let Err(e) = write_addr_to_msg(msg, hdr.msg_name, hdr.msg_namelen, &from) {
+                return e;
+            }
+        }
+        let mut msg_flags = hdr.msg_flags;
+        if meta.truncated {
+            msg_flags |= 0x20; // MSG_TRUNC
+        }
+        let mut control_written = 0u64;
+        if crate::netlink::passcred(&node) {
+            const SCM_CREDENTIALS: i32 = 2;
+            let need = cmsghdr::HEADER + 12;
+            if hdr.msg_control != 0 && hdr.msg_controllen >= need {
+                if let Some(bytes) = unsafe { user_bytes(hdr.msg_control, need) } {
+                    bytes[0..8].copy_from_slice(&(need as u64).to_le_bytes());
+                    bytes[8..12].copy_from_slice(&SOL_SOCKET.to_le_bytes());
+                    bytes[12..16].copy_from_slice(&SCM_CREDENTIALS.to_le_bytes());
+                    bytes[16..20].copy_from_slice(&meta.cred_pid.to_le_bytes());
+                    bytes[20..24].copy_from_slice(&meta.cred_uid.to_le_bytes());
+                    bytes[24..28].copy_from_slice(&meta.cred_gid.to_le_bytes());
+                    control_written = (need + 7 & !7) as u64;
+                }
+            } else {
+                msg_flags |= MSG_CTRUNC;
+            }
+        }
+        set_msg_controllen(msg, control_written);
+        if let Some(bytes) = unsafe { user_bytes(msg + msghdr::MSG_FLAGS, 4) } {
+            bytes.copy_from_slice(&msg_flags.to_le_bytes());
+        }
+        return got as i64;
     }
     if let Some(id) = crate::inet::id_of(&node) {
         let hdr = match unsafe { read_msghdr(msg) } {
