@@ -4037,7 +4037,10 @@ fn sys_accept(fd: u64, addr: u64, addrlen: u64, flags: u64, _a5: u64, _a6: u64) 
     if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
         return errno::EINVAL;
     }
-    let (node, handle) = match with_restart(|| crate::socket::accept(&core)) {
+    let nonblock = crate::vfs::fdtab::fd_nonblock(task, fd as usize)
+        .unwrap_or(false)
+        || flags & SOCK_NONBLOCK != 0;
+    let (node, handle) = match with_restart(|| crate::socket::accept(&core, nonblock)) {
         Ok(p) => p,
         Err(e) => return e,
     };

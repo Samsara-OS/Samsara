@@ -898,7 +898,12 @@ fn link(
 }
 
 /// `accept(2)`: the oldest connection the peer has neither taken nor handed over.
-pub fn accept(listener: &SocketHandle) -> Result<(VnodeRef, SocketHandle), FsError> {
+///
+/// A nonblocking listener returns `EAGAIN` instead of parking when the queue is empty.
+pub fn accept(
+    listener: &SocketHandle,
+    nonblock: bool,
+) -> Result<(VnodeRef, SocketHandle), FsError> {
     loop {
         let (accepted, woke) = {
             let mut g = listener.inner.lock();
@@ -910,6 +915,7 @@ pub fn accept(listener: &SocketHandle) -> Result<(VnodeRef, SocketHandle), FsErr
                 match &g.phase {
                     // a listener that has closed has no more connections coming.
                     Phase::Closed => return Err(FsError::BadDescriptor),
+                    _ if nonblock => return Err(FsError::WouldBlock),
                     // anything else means there is nothing queued.
                     _ => {
                         if let Some(cur) = crate::task::sched::current_task_id() {
