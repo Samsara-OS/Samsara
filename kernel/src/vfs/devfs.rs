@@ -3,13 +3,17 @@
 
 //! devfs: device nodes exposed under `/dev`.
 
-use super::{FsError, NodeKind, Vnode, VnodeRef};
+use super::{FsError, Vnode, VnodeRef};
 use crate::sync::Spinlock;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use driver_common::{BlockDevice, CharDevice, DriverResult, NetDevice};
+use core::sync::atomic::{AtomicU32, Ordering};
+use driver_common::{BlockDevice, CharDevice, DriverResult, NetDevice, NodeKind};
+
+/// `DEVTMPFS_MAGIC` reported by `statfs("/dev")`.
+pub const DEVTMPFS_MAGIC: u64 = 0x1373;
 
 struct DevDir {
     devices: Spinlock<BTreeMap<String, VnodeRef>>,
@@ -23,11 +27,30 @@ pub struct CharDeviceNode {
     dev: Arc<dyn CharDevice>,
     /// linux `dev_t` reported in `fstat().st_rdev`; 0 for anonymous nodes.
     rdev: u32,
+    mode: AtomicU32,
+    uid: AtomicU32,
+    gid: AtomicU32,
+}
+
+impl CharDeviceNode {
+    fn new(dev: Arc<dyn CharDevice>, rdev: u32) -> Self {
+        CharDeviceNode {
+            dev,
+            rdev,
+            mode: AtomicU32::new(0o666),
+            uid: AtomicU32::new(0),
+            gid: AtomicU32::new(0),
+        }
+    }
 }
 
 impl Vnode for CharDeviceNode {
     fn kind(&self) -> NodeKind {
         NodeKind::CharDevice
+    }
+
+    fn fs_type(&self) -> u64 {
+        DEVTMPFS_MAGIC
     }
 
     fn device(&self) -> u32 {
@@ -71,7 +94,30 @@ impl Vnode for CharDeviceNode {
     }
 
     fn mode(&self) -> u32 {
-        0o666
+        self.mode.load(Ordering::Relaxed)
+    }
+
+    fn uid(&self) -> u32 {
+        self.uid.load(Ordering::Relaxed)
+    }
+
+    fn gid(&self) -> u32 {
+        self.gid.load(Ordering::Relaxed)
+    }
+
+    fn set_mode(&self, mode: u32) -> Result<(), FsError> {
+        self.mode.store(mode & driver_common::S_PERM_MASK, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn set_owner(&self, uid: u32, gid: u32) -> Result<(), FsError> {
+        if uid != u32::MAX {
+            self.uid.store(uid, Ordering::Relaxed);
+        }
+        if gid != u32::MAX {
+            self.gid.store(gid, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     fn list(&self) -> Result<Vec<(String, NodeKind)>, FsError> {
@@ -113,11 +159,129 @@ impl Vnode for CharDeviceNode {
     }
 }
 
+/// A device node created by `mknod(2)` under devtmpfs without a live driver.
+pub struct DevDeviceNode {
+    is_block: bool,
+    rdev: u32,
+    mode: AtomicU32,
+    uid: AtomicU32,
+    gid: AtomicU32,
+}
+
+impl Vnode for DevDeviceNode {
+    fn kind(&self) -> NodeKind {
+        if self.is_block {
+            NodeKind::File
+        } else {
+            NodeKind::CharDevice
+        }
+    }
+
+    fn fs_type(&self) -> u64 {
+        DEVTMPFS_MAGIC
+    }
+
+    fn is_block(&self) -> bool {
+        self.is_block
+    }
+
+    fn rdev(&self) -> u32 {
+        self.rdev
+    }
+
+    fn fs_dev(&self) -> u32 {
+        0
+    }
+
+    fn mode(&self) -> u32 {
+        self.mode.load(Ordering::Relaxed)
+    }
+
+    fn uid(&self) -> u32 {
+        self.uid.load(Ordering::Relaxed)
+    }
+
+    fn gid(&self) -> u32 {
+        self.gid.load(Ordering::Relaxed)
+    }
+
+    fn set_mode(&self, mode: u32) -> Result<(), FsError> {
+        self.mode.store(mode & driver_common::S_PERM_MASK, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn set_owner(&self, uid: u32, gid: u32) -> Result<(), FsError> {
+        if uid != u32::MAX {
+            self.uid.store(uid, Ordering::Relaxed);
+        }
+        if gid != u32::MAX {
+            self.gid.store(gid, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
+/// A symbolic link inside a writable devtmpfs directory.
+pub struct DevSymlink {
+    target: Spinlock<String>,
+    mode: AtomicU32,
+    uid: AtomicU32,
+    gid: AtomicU32,
+}
+
+impl Vnode for DevSymlink {
+    fn kind(&self) -> NodeKind {
+        NodeKind::Symlink
+    }
+
+    fn fs_type(&self) -> u64 {
+        DEVTMPFS_MAGIC
+    }
+
+    fn mode(&self) -> u32 {
+        self.mode.load(Ordering::Relaxed)
+    }
+
+    fn uid(&self) -> u32 {
+        self.uid.load(Ordering::Relaxed)
+    }
+
+    fn gid(&self) -> u32 {
+        self.gid.load(Ordering::Relaxed)
+    }
+
+    fn set_mode(&self, mode: u32) -> Result<(), FsError> {
+        self.mode.store(mode & driver_common::S_PERM_MASK, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn set_owner(&self, uid: u32, gid: u32) -> Result<(), FsError> {
+        if uid != u32::MAX {
+            self.uid.store(uid, Ordering::Relaxed);
+        }
+        if gid != u32::MAX {
+            self.gid.store(gid, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn symlink_target(&self) -> Option<String> {
+        Some(self.target.lock().clone())
+    }
+
+    fn size_hint(&self) -> u64 {
+        self.target.lock().len() as u64
+    }
+}
+
 /// a directory node inside devfs, so paths can nest.
 pub struct DevSubdir {
     /// the name this directory is published under, owned.
     name: String,
     children: Spinlock<BTreeMap<String, VnodeRef>>,
+    mode: AtomicU32,
+    uid: AtomicU32,
+    gid: AtomicU32,
 }
 
 impl DevSubdir {
@@ -126,6 +290,9 @@ impl DevSubdir {
         DevSubdir {
             name: String::from(name),
             children: Spinlock::new(BTreeMap::new()),
+            mode: AtomicU32::new(0o755),
+            uid: AtomicU32::new(0),
+            gid: AtomicU32::new(0),
         }
     }
 
@@ -144,8 +311,35 @@ impl Vnode for DevSubdir {
         NodeKind::Dir
     }
 
+    fn fs_type(&self) -> u64 {
+        DEVTMPFS_MAGIC
+    }
+
     fn mode(&self) -> u32 {
-        0o555
+        self.mode.load(Ordering::Relaxed)
+    }
+
+    fn uid(&self) -> u32 {
+        self.uid.load(Ordering::Relaxed)
+    }
+
+    fn gid(&self) -> u32 {
+        self.gid.load(Ordering::Relaxed)
+    }
+
+    fn set_mode(&self, mode: u32) -> Result<(), FsError> {
+        self.mode.store(mode & driver_common::S_PERM_MASK, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn set_owner(&self, uid: u32, gid: u32) -> Result<(), FsError> {
+        if uid != u32::MAX {
+            self.uid.store(uid, Ordering::Relaxed);
+        }
+        if gid != u32::MAX {
+            self.gid.store(gid, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     fn lookup(&self, name: &str) -> Result<VnodeRef, FsError> {
@@ -165,6 +359,95 @@ impl Vnode for DevSubdir {
             .collect();
         out.sort();
         Ok(out)
+    }
+
+    fn create_child(
+        &self,
+        name: &str,
+        kind: NodeKind,
+        uid: u32,
+        gid: u32,
+        mode: u32,
+    ) -> Result<VnodeRef, FsError> {
+        if kind != NodeKind::Dir {
+            return Err(FsError::NotSupported);
+        }
+        let mut kids = self.children.lock();
+        if kids.contains_key(name) {
+            return Err(FsError::Exists);
+        }
+        let node: VnodeRef = Arc::new(DevSubdir {
+            name: String::from(name),
+            children: Spinlock::new(BTreeMap::new()),
+            mode: AtomicU32::new(mode),
+            uid: AtomicU32::new(uid),
+            gid: AtomicU32::new(gid),
+        });
+        kids.insert(String::from(name), node.clone());
+        Ok(node)
+    }
+
+    fn create_device_child(
+        &self,
+        name: &str,
+        is_block: bool,
+        rdev: u32,
+        uid: u32,
+        gid: u32,
+        mode: u32,
+    ) -> Result<VnodeRef, FsError> {
+        let mut kids = self.children.lock();
+        if kids.contains_key(name) {
+            return Err(FsError::Exists);
+        }
+        let node: VnodeRef = Arc::new(DevDeviceNode {
+            is_block,
+            rdev,
+            mode: AtomicU32::new(mode),
+            uid: AtomicU32::new(uid),
+            gid: AtomicU32::new(gid),
+        });
+        kids.insert(String::from(name), node.clone());
+        Ok(node)
+    }
+
+    fn create_symlink(
+        &self,
+        name: &str,
+        target: &str,
+        uid: u32,
+        gid: u32,
+        mode: u32,
+    ) -> Result<VnodeRef, FsError> {
+        let mut kids = self.children.lock();
+        if kids.contains_key(name) {
+            return Err(FsError::Exists);
+        }
+        let node: VnodeRef = Arc::new(DevSymlink {
+            target: Spinlock::new(String::from(target)),
+            mode: AtomicU32::new(mode),
+            uid: AtomicU32::new(uid),
+            gid: AtomicU32::new(gid),
+        });
+        kids.insert(String::from(name), node.clone());
+        Ok(node)
+    }
+
+    fn remove_child(&self, name: &str) -> Result<(), FsError> {
+        self.children
+            .lock()
+            .remove(name)
+            .map(|_| ())
+            .ok_or(FsError::NotFound)
+    }
+
+    fn attach_child(&self, name: &str, node: VnodeRef) -> Result<(), FsError> {
+        let mut kids = self.children.lock();
+        if kids.contains_key(name) {
+            return Err(FsError::Exists);
+        }
+        kids.insert(String::from(name), node);
+        Ok(())
     }
 }
 
@@ -562,8 +845,16 @@ impl Vnode for DevDir {
         NodeKind::Dir
     }
 
+    fn fs_type(&self) -> u64 {
+        DEVTMPFS_MAGIC
+    }
+
     fn mode(&self) -> u32 {
-        0o555
+        0o755
+    }
+
+    fn set_owner(&self, _uid: u32, _gid: u32) -> Result<(), FsError> {
+        Ok(())
     }
 
     fn lookup(&self, name: &str) -> Result<VnodeRef, FsError> {
@@ -576,13 +867,91 @@ impl Vnode for DevDir {
 
     fn create_child(
         &self,
-        _name: &str,
-        _kind: NodeKind,
-        _uid: u32,
-        _gid: u32,
-        _mode: u32,
+        name: &str,
+        kind: NodeKind,
+        uid: u32,
+        gid: u32,
+        mode: u32,
     ) -> Result<VnodeRef, FsError> {
-        Err(FsError::Permission)
+        if kind != NodeKind::Dir {
+            return Err(FsError::NotSupported);
+        }
+        let mut devs = self.devices.lock();
+        if devs.contains_key(name) {
+            return Err(FsError::Exists);
+        }
+        let node: VnodeRef = Arc::new(DevSubdir {
+            name: String::from(name),
+            children: Spinlock::new(BTreeMap::new()),
+            mode: AtomicU32::new(mode),
+            uid: AtomicU32::new(uid),
+            gid: AtomicU32::new(gid),
+        });
+        devs.insert(String::from(name), node.clone());
+        Ok(node)
+    }
+
+    fn create_device_child(
+        &self,
+        name: &str,
+        is_block: bool,
+        rdev: u32,
+        uid: u32,
+        gid: u32,
+        mode: u32,
+    ) -> Result<VnodeRef, FsError> {
+        let mut devs = self.devices.lock();
+        if devs.contains_key(name) {
+            return Err(FsError::Exists);
+        }
+        let node: VnodeRef = Arc::new(DevDeviceNode {
+            is_block,
+            rdev,
+            mode: AtomicU32::new(mode),
+            uid: AtomicU32::new(uid),
+            gid: AtomicU32::new(gid),
+        });
+        devs.insert(String::from(name), node.clone());
+        Ok(node)
+    }
+
+    fn create_symlink(
+        &self,
+        name: &str,
+        target: &str,
+        uid: u32,
+        gid: u32,
+        mode: u32,
+    ) -> Result<VnodeRef, FsError> {
+        let mut devs = self.devices.lock();
+        if devs.contains_key(name) {
+            return Err(FsError::Exists);
+        }
+        let node: VnodeRef = Arc::new(DevSymlink {
+            target: Spinlock::new(String::from(target)),
+            mode: AtomicU32::new(mode),
+            uid: AtomicU32::new(uid),
+            gid: AtomicU32::new(gid),
+        });
+        devs.insert(String::from(name), node.clone());
+        Ok(node)
+    }
+
+    fn remove_child(&self, name: &str) -> Result<(), FsError> {
+        self.devices
+            .lock()
+            .remove(name)
+            .map(|_| ())
+            .ok_or(FsError::NotFound)
+    }
+
+    fn attach_child(&self, name: &str, node: VnodeRef) -> Result<(), FsError> {
+        let mut devs = self.devices.lock();
+        if devs.contains_key(name) {
+            return Err(FsError::Exists);
+        }
+        devs.insert(String::from(name), node);
+        Ok(())
     }
 
     fn list(&self) -> Result<Vec<(String, NodeKind)>, FsError> {
@@ -868,14 +1237,14 @@ pub fn register_subdir(name: &str, dir: Arc<DevSubdir>) -> Result<(), FsError> {
 
 /// wrap dev in an unpublished vnode.
 pub fn anonymous(dev: Arc<dyn CharDevice>) -> VnodeRef {
-    Arc::new(CharDeviceNode { dev, rdev: 0 })
+    Arc::new(CharDeviceNode::new(dev, 0))
 }
 
 /// wrap dev in a vnode that reports a real linux `dev_t` in `st_rdev`.
 pub fn char_node_numbered(dev: Arc<dyn CharDevice>, major: u32, minor: u32) -> VnodeRef {
     // linux's `new_encode_dev`: 12 major bits, 20 minor bits.
     let rdev = (minor & 0xff) | ((major & 0xfff) << 8) | ((minor & !0xff) << 12);
-    Arc::new(CharDeviceNode { dev, rdev })
+    Arc::new(CharDeviceNode::new(dev, rdev))
 }
 
 /// copy value into an ioctl argument buffer.
@@ -899,7 +1268,7 @@ pub fn register(name: &str, dev: Arc<dyn CharDevice>) -> Result<(), FsError> {
         return Err(FsError::Exists);
     }
     crate::log::kdebug!("devfs: registered /dev/{} ({})", name, dev.name());
-    let node: VnodeRef = Arc::new(CharDeviceNode { dev, rdev: 0 });
+    let node: VnodeRef = Arc::new(CharDeviceNode::new(dev, 0));
     devs.insert(String::from(name), node.clone());
     // record only after the insert succeeded
     drop(devs);

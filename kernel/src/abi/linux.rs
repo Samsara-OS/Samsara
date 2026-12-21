@@ -1463,9 +1463,11 @@ fn linux_mkdirat(dirfd: u64, path: u64, mode: u64) -> i64 {
     super::sys_mkdir_abs(task, &abs, mode)
 }
 
-fn linux_mknodat(dirfd: u64, path: u64, mode: u64, _device: u64, _flags: u64) -> i64 {
+fn linux_mknodat(dirfd: u64, path: u64, mode: u64, device: u64, _flags: u64) -> i64 {
     const S_IFMT: u32 = 0o170000;
     const S_IFIFO: u32 = 0o010000;
+    const S_IFCHR: u32 = 0o020000;
+    const S_IFBLK: u32 = 0o060000;
     let path_text = match read_cstring(path) {
         Ok(path) => path,
         Err(error) => return error,
@@ -1479,21 +1481,37 @@ fn linux_mknodat(dirfd: u64, path: u64, mode: u64, _device: u64, _flags: u64) ->
         Err(error) => return error,
     };
     let mode = mode as u32;
-    if mode & S_IFMT != S_IFIFO {
-        return errno::ENOSYS;
-    }
     let cred = crate::cred::get(task);
     let perms = (mode & driver_common::S_PERM_MASK) & !crate::cred::umask_of(task);
-    match crate::vfs::create_checked(
-        &abs,
-        crate::vfs::NodeKind::Pipe,
-        cred.fsuid,
-        cred.fsgid,
-        perms,
-        &cred,
-    ) {
-        Ok(_) => 0,
-        Err(error) => error.into(),
+    match mode & S_IFMT {
+        S_IFIFO => match crate::vfs::create_checked(
+            &abs,
+            crate::vfs::NodeKind::Pipe,
+            cred.fsuid,
+            cred.fsgid,
+            perms,
+            &cred,
+        ) {
+            Ok(_) => 0,
+            Err(error) => error.into(),
+        },
+        S_IFCHR | S_IFBLK => {
+            // Linux's encoded dev_t is already the 32-bit form devfs stores.
+            let rdev = device as u32;
+            match crate::vfs::mknod_checked(
+                &abs,
+                mode & S_IFMT == S_IFBLK,
+                rdev,
+                cred.fsuid,
+                cred.fsgid,
+                perms,
+                &cred,
+            ) {
+                Ok(_) => 0,
+                Err(error) => error.into(),
+            }
+        }
+        _ => errno::EINVAL,
     }
 }
 

@@ -114,7 +114,7 @@ fn mounts_text() -> Vec<u8> {
     if !out.starts_with("rootfs / ") && !out.starts_with("/") {
         out.push_str("rootfs / rootfs rw 0 0\n");
     }
-    out.push_str("devfs /dev devfs rw,nosuid 0 0\n");
+    out.push_str("devtmpfs /dev devtmpfs rw,nosuid 0 0\n");
     out.push_str("proc /proc proc rw,nosuid,nodev 0 0\n");
     out.push_str("sysfs /sys sysfs rw,nosuid,nodev 0 0\n");
     if RUN_MOUNTED.load(Ordering::Relaxed) {
@@ -138,7 +138,7 @@ fn mountinfo_text() -> Vec<u8> {
         }
         None => out.push_str("1 0 0:1 / / rw - ramfs rootfs rw\n"),
     }
-    out.push_str("2 1 0:2 / /dev rw,nosuid - devfs devfs rw\n");
+    out.push_str("2 1 0:2 / /dev rw,nosuid - devtmpfs devtmpfs rw\n");
     out.push_str("3 1 0:3 / /proc rw,nosuid,nodev - proc proc rw\n");
     out.push_str("4 1 0:4 / /sys rw,nosuid,nodev - sysfs sysfs rw\n");
     let mut id = 5;
@@ -278,7 +278,7 @@ pub fn register_defaults() {
     add_file(
         "filesystems",
         Box::new(|| {
-            b"nodev ramfs\nnodev devfs\nnodev proc\nnodev sysfs\nnodev cgroup2\next2\n".to_vec()
+            b"nodev sysfs\nnodev ramfs\nnodev devtmpfs\nnodev proc\nnodev cgroup2\next2\n".to_vec()
         }),
     );
 

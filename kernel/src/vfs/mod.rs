@@ -670,6 +670,44 @@ pub fn create_checked(
     dir.create_child(name, kind, uid, gid, mode)
 }
 
+/// Create a character or block device node, as `mknod(2)` does on devtmpfs.
+pub fn mknod_checked(
+    path: &str,
+    is_block: bool,
+    rdev: u32,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    cred: &crate::cred::Credentials,
+) -> Result<VnodeRef, FsError> {
+    let norm = normalize(path);
+    let (parent, name) = match norm.rfind('/') {
+        Some(0) => ("/", &norm[1..]),
+        Some(pos) => (&norm[..pos], &norm[pos + 1..]),
+        None => return Err(FsError::NotFound),
+    };
+    if name.is_empty() {
+        return Err(FsError::NotFound);
+    }
+    let dir = resolve_checked(parent, cred)?;
+    if dir.kind() != NodeKind::Dir {
+        return Err(FsError::NotADirectory);
+    }
+    if !crate::cred::may_access(
+        cred,
+        dir.uid(),
+        dir.gid(),
+        dir.mode(),
+        crate::cred::Access::Write,
+    ) {
+        return Err(FsError::AccessDenied);
+    }
+    if dir.lookup(name).is_ok() {
+        return Err(FsError::Exists);
+    }
+    dir.create_device_child(name, is_block, rdev, uid, gid, mode)
+}
+
 /// Publish `node` at `path` as a socket, after permission checks.
 pub fn bind_checked(
     path: &str,

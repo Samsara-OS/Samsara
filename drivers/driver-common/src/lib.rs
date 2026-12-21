@@ -483,6 +483,18 @@ pub trait Vnode: Send + Sync {
     ) -> Result<VnodeRef, FsError> {
         Err(FsError::NotSupported)
     }
+    /// Create a character or block device node under this directory, as `mknod(2)` does.
+    fn create_device_child(
+        &self,
+        _name: &str,
+        _is_block: bool,
+        _rdev: u32,
+        _uid: u32,
+        _gid: u32,
+        _mode: u32,
+    ) -> Result<VnodeRef, FsError> {
+        Err(FsError::NotSupported)
+    }
     fn remove_child(&self, _name: &str) -> Result<(), FsError> {
         Err(FsError::NotSupported)
     }

@@ -7,6 +7,7 @@ use crate::abi::drm as uapi;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use crate::sync::Spinlock;
+use core::sync::atomic::{AtomicU32, Ordering};
 use driver_common::{FsError, NodeKind, Vnode, VnodeRef};
 
 const PAGE: u64 = 4096;
@@ -431,7 +432,7 @@ pub fn init() {
         boot_bytes,
     ));
 
-    let node: VnodeRef = alloc::sync::Arc::new(CardNode);
+    let node: VnodeRef = alloc::sync::Arc::new(CardNode::new());
     let dir = alloc::sync::Arc::new(crate::vfs::devfs::DevSubdir::new("dri"));
     dir.insert("card0", node);
     if let Err(e) = crate::vfs::devfs::register_subdir("dri", dir) {
@@ -1475,7 +1476,35 @@ impl Vnode for CardNode {
     }
 
     fn mode(&self) -> u32 {
-        0o666
+        self.mode.load(Ordering::Relaxed)
+    }
+
+    fn uid(&self) -> u32 {
+        self.uid.load(Ordering::Relaxed)
+    }
+
+    fn gid(&self) -> u32 {
+        self.gid.load(Ordering::Relaxed)
+    }
+
+    fn set_mode(&self, mode: u32) -> Result<(), FsError> {
+        self.mode.store(mode & driver_common::S_PERM_MASK, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn set_owner(&self, uid: u32, gid: u32) -> Result<(), FsError> {
+        if uid != u32::MAX {
+            self.uid.store(uid, Ordering::Relaxed);
+        }
+        if gid != u32::MAX {
+            self.gid.store(gid, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn rdev(&self) -> u32 {
+        // 226:0, the DRM card minor.
+        226 << 8
     }
 
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
@@ -1680,5 +1709,19 @@ impl Vnode for CardNode {
     }
 }
 
-/// the `/dev/dri/card0` node; stateless, everything happens in `ioctl_as`
-struct CardNode;
+/// the `/dev/dri/card0` node.
+struct CardNode {
+    mode: AtomicU32,
+    uid: AtomicU32,
+    gid: AtomicU32,
+}
+
+impl CardNode {
+    fn new() -> Self {
+        CardNode {
+            mode: AtomicU32::new(0o666),
+            uid: AtomicU32::new(0),
+            gid: AtomicU32::new(0),
+        }
+    }
+}
