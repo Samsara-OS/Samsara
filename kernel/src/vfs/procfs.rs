@@ -28,6 +28,34 @@ struct ProcTaskDir {
     task: usize,
 }
 
+/// `/proc/net`: the per-network-namespace socket tables.
+struct ProcNetDir;
+
+impl Vnode for ProcNetDir {
+    fn kind(&self) -> NodeKind {
+        NodeKind::Dir
+    }
+
+    fn mode(&self) -> u32 {
+        0o555
+    }
+
+    fn lookup(&self, name: &str) -> Result<VnodeRef, FsError> {
+        if name != "unix" {
+            return Err(FsError::NotFound);
+        }
+        Ok(Arc::new(ProcFile {
+            generate: Box::new(|| {
+                b"Num       RefCount Protocol Flags    Type St Inode Path\n".to_vec()
+            }),
+        }))
+    }
+
+    fn list(&self) -> Result<Vec<(String, NodeKind)>, FsError> {
+        Ok(alloc::vec![(String::from("unix"), NodeKind::File)])
+    }
+}
+
 static RUN_MOUNTED: AtomicBool = AtomicBool::new(false);
 
 impl Vnode for ProcFile {
@@ -76,6 +104,9 @@ impl Vnode for ProcDir {
             }
             return Err(FsError::NotFound);
         }
+        if name == "net" {
+            return Ok(Arc::new(ProcNetDir));
+        }
         if let Some(f) = self.files.lock().get(name) {
             return Ok(f.clone());
         }
@@ -93,6 +124,7 @@ impl Vnode for ProcDir {
         for k in self.dirs.keys() {
             out.push((k.clone(), NodeKind::Dir));
         }
+        out.push((String::from("net"), NodeKind::Dir));
         for pid in crate::task::sched::proc_task_pids() {
             out.push((alloc::format!("{}", pid), NodeKind::Dir));
         }
