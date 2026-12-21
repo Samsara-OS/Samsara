@@ -580,11 +580,13 @@ impl FdTable {
 
     /// Close `fd`, returning its vnode.
     pub fn close(&mut self, fd: usize) -> Result<VnodeRef, FsError> {
+        self.take(fd).map(|h| h.node)
+    }
+
+    /// Take the open file description behind `fd` out of the table.
+    pub fn take(&mut self, fd: usize) -> Result<FileHandle, FsError> {
         match self.fds.get_mut(fd) {
-            Some(slot) if slot.is_some() => {
-                let h = slot.take().unwrap();
-                Ok(h.node)
-            }
+            Some(slot) if slot.is_some() => Ok(slot.take().unwrap()),
             _ => Err(FsError::BadDescriptor),
         }
     }

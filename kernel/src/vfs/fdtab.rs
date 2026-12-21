@@ -3,7 +3,7 @@
 
 //! Per-task file descriptor registry.
 
-use super::{FdTable, FsError, Vnode, VnodeRef};
+use super::{FdTable, FileHandle, FsError, Vnode, VnodeRef};
 use core::sync::atomic::Ordering;
 use crate::sync::Spinlock;
 use alloc::collections::BTreeMap;
@@ -17,6 +17,30 @@ fn key(task: usize) -> usize {
 }
 
 static TABLES: Spinlock<BTreeMap<usize, Box<FdTable>>> = Spinlock::new(BTreeMap::new());
+
+/// split a normalized absolute path into its parent directory and final component.
+fn split_entry_path(path: &str) -> Option<(&str, &str)> {
+    let pos = path.rfind('/')?;
+    let name = &path[pos + 1..];
+    if name.is_empty() {
+        return None;
+    }
+    let parent = if pos == 0 { "/" } else { &path[..pos] };
+    Some((parent, name))
+}
+
+/// Emit `IN_CLOSE_WRITE` for a descriptor that was open for writing and is now closed.
+fn notify_close_write(handle: &FileHandle) {
+    if handle.access == super::O_RDONLY {
+        return;
+    }
+    let Some(path) = handle.path.as_deref() else {
+        return;
+    };
+    if let Some((parent, name)) = split_entry_path(path) {
+        crate::inotify::notify(parent, name, false, crate::inotify::IN_CLOSE_WRITE);
+    }
+}
 
 /// install node for task; returns the new fd number.
 pub fn install(task: usize, node: VnodeRef) -> usize {
@@ -113,24 +137,24 @@ pub fn close_cloexec(task: usize) {
     let Some(table) = tables.get_mut(&key(task)) else {
         return;
     };
-    let mut closed: Vec<VnodeRef> = Vec::new();
+    let mut closed: Vec<FileHandle> = Vec::new();
     for slot in table.fds.iter_mut() {
         if let Some(h) = slot {
             if h.cloexec {
-                closed.push(h.node.clone());
-                *slot = None;
+                closed.push(slot.take().expect("checked above"));
             }
         }
     }
     drop(tables);
-    for node in closed {
-        node.on_close();
+    for handle in closed {
+        notify_close_write(&handle);
+        handle.node.on_close();
     }
 }
 
 /// close every fd in the inclusive range, for close_range(2).
 pub fn close_range(task: usize, first: usize, last: usize) -> Result<(), FsError> {
-    let mut closed: Vec<VnodeRef> = Vec::new();
+    let mut closed: Vec<FileHandle> = Vec::new();
     {
         let mut tables = TABLES.lock();
         let table = tables.get_mut(&key(task)).ok_or(FsError::BadDescriptor)?;
@@ -140,12 +164,13 @@ pub fn close_range(task: usize, first: usize, last: usize) -> Result<(), FsError
         let end = last.min(table.fds.len() - 1);
         for slot in &mut table.fds[first..=end] {
             if let Some(h) = slot.take() {
-                closed.push(h.node);
+                closed.push(h);
             }
         }
     }
-    for node in closed {
-        node.on_close();
+    for handle in closed {
+        notify_close_write(&handle);
+        handle.node.on_close();
     }
     Ok(())
 }
@@ -316,6 +341,7 @@ pub fn dup2(task: usize, oldfd: usize, newfd: usize) -> Result<usize, FsError> {
     // displaces whatever was in the slot and closes it.
     let displaced = table.replace_at(newfd, handle);
     if let Some(old) = displaced {
+        notify_close_write(&old);
         old.node.on_close();
     }
     // The target slot now holds a second reference to the same vnode.
@@ -374,10 +400,12 @@ pub fn get_with_access(task: usize, fd: usize) -> Result<(VnodeRef, u32), FsErro
 
 /// close task's fd; on_close feeds the vnode pipe eof/epipe wakeups.
 pub fn close(task: usize, fd: usize) -> Result<VnodeRef, FsError> {
-    let node = match TABLES.lock().get_mut(&key(task)) {
-        Some(t) => t.close(fd),
+    let handle = match TABLES.lock().get_mut(&key(task)) {
+        Some(t) => t.take(fd),
         None => Err(FsError::BadDescriptor),
     }?;
+    notify_close_write(&handle);
+    let node = handle.node;
     node.on_close();
     Ok(node)
 }
@@ -547,9 +575,9 @@ pub fn copy_table(src: usize, dst: usize) {
             None => return,
         };
         // A destination that somehow already has a table must not lose its descriptors without
-        let replaced: Vec<VnodeRef> = tables
+        let replaced: Vec<FileHandle> = tables
             .remove(&dst)
-            .map(|t| t.fds.iter().flatten().map(|h| h.node.clone()).collect())
+            .map(|t| t.fds.into_iter().flatten().collect())
             .unwrap_or_default();
         let opened: Vec<VnodeRef> = snapshot
             .fds
@@ -560,8 +588,9 @@ pub fn copy_table(src: usize, dst: usize) {
         tables.insert(dst, Box::new(snapshot));
         (replaced, opened)
     };
-    for node in replaced {
-        node.on_close();
+    for handle in replaced {
+        notify_close_write(&handle);
+        handle.node.on_close();
     }
     // Every duplicated open file description is one more reference to its vnode.
     for node in opened {
@@ -580,7 +609,8 @@ pub fn close_all(task: usize) {
         table
     };
     if let Some(t) = table {
-        for h in t.fds.iter().flatten() {
+        for h in t.fds.into_iter().flatten() {
+            notify_close_write(&h);
             h.node.on_close();
         }
     }
