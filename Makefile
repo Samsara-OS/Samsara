@@ -45,7 +45,7 @@ endif
 # Prefer the rustup-managed toolchain over any distro rustc.
 export PATH := $(HOME)/.cargo/bin:$(PATH)
 
-.PHONY: all kernel iso test run debug clean alpine-rootfs enki enki-check
+.PHONY: all kernel iso test run debug clean alpine-rootfs enki enki-check user-bins
 
 # Alpine's APK installs the upstream x86_64 packages into a disposable root.
 APK_IMAGE ?= alpine:edge
@@ -74,7 +74,7 @@ $(ROOTFS)/.configured: $(ROOTFS)/.installed tools/bootstrap-alpine-rootfs.py \
 
 alpine-rootfs: $(ROOTFS)/.configured
 
-target/rootfs.tar: $(ROOTFS)/.configured $(KERNEL_ELF) tools/gen-rootfs.py
+target/rootfs.tar: user-bins $(ROOTFS)/.configured $(KERNEL_ELF) tools/gen-rootfs.py
 	@python3 tools/gen-rootfs.py --alpine-root $(ROOTFS) \
 	    --output target/rootfs.tar \
 	    --manifest target/rootfs-manifest.txt \
@@ -95,7 +95,12 @@ $(TEST_ROOTFS)/.configured: $(TEST_ROOTFS)/.installed tools/bootstrap-alpine-roo
 	    $(ENKI_BOOTSTRAP_IMAGE)
 	@touch $@
 
-$(TEST_ROOTFS_TAR): $(TEST_ROOTFS)/.configured $(KERNEL_ELF) tools/gen-rootfs.py
+user-bins:
+	cd NBD && CARGO_TARGET_DIR="$(CURDIR)/target/user" cargo build --release --target x86_64-unknown-none --bin consoled --bin inputd
+	@cp target/user/x86_64-unknown-none/release/consoled target/user-consoled.elf
+	@cp target/user/x86_64-unknown-none/release/inputd target/user-inputd.elf
+
+$(TEST_ROOTFS_TAR): user-bins $(TEST_ROOTFS)/.configured $(KERNEL_ELF) tools/gen-rootfs.py
 	@python3 tools/gen-rootfs.py --alpine-root $(TEST_ROOTFS) \
 	    --output $(TEST_ROOTFS_TAR) \
 	    --manifest target/rootfs-test-manifest.txt \

@@ -16,8 +16,8 @@ ALPINE_ROOT = TARGET / "alpine-rootfs"
 OUT = TARGET / "rootfs.tar"
 MANIFEST = TARGET / "rootfs-manifest.txt"
 
-# The live installer medium does not run the bare-metal NBD helpers.
-PROGRAMS = ()
+# Boot programs spawned by the kernel for input and console service.
+PROGRAMS = ("consoled", "inputd")
 
 # Directories every boot must have, even when no package happened to ship them.
 BASE_DIRS = (
