@@ -481,8 +481,9 @@ impl Vnode for PipeEnd {
                 r |= driver_common::POLLIN;
             }
             if g.writers == 0 {
-                // eof: a read returns 0 immediately, so pollin plus a hangup notification.
-                r |= driver_common::POLLIN | driver_common::POLLHUP;
+                // EOF is a hangup, not readable data: Linux reports only POLLHUP
+                // when an empty pipe has no writers left (read() still returns 0).
+                r |= driver_common::POLLHUP;
             }
         }
         if self.role.can_write() {
