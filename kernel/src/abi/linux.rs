@@ -113,8 +113,13 @@ pub(super) fn dispatch(
         109 => super::sys_setpgid(a1, a2, 0, 0, 0, 0),
         110 => linux_getppid(),
         112 => super::sys_setsid(0, 0, 0, 0, 0, 0),
+        113 => super::sys_setreuid(a1, a2, 0, 0, 0, 0),
+        114 => super::sys_setregid(a1, a2, 0, 0, 0, 0),
+        115 => super::sys_getgroups(a1, a2, 0, 0, 0, 0),
         116 => super::sys_setgroups(a1, a2, 0, 0, 0, 0),
-        117 => super::sys_getgroups(a1, a2, 0, 0, 0, 0),
+        117 => super::sys_setresuid(a1, a2, a3, 0, 0, 0),
+        118 => super::sys_getresuid(a1, a2, a3, 0, 0, 0),
+        119 => super::sys_setresgid(a1, a2, a3, 0, 0, 0),
         124 => super::sys_getsid(a1, 0, 0, 0, 0, 0),
         158 => linux_arch_prctl(a1, a2),
         165 => linux_mount(a1, a2, a3, a4, a5),
@@ -2598,7 +2603,7 @@ fn linux_signalfd4(fd: u64, mask: u64, size: u64, flags: u64) -> i64 {
     };
 
     if fd as i64 == -1 {
-        let node = crate::signalfd::create(task, value);
+        let node = crate::signalfd::create(value);
         let status = if flags & crate::vfs::O_NONBLOCK as u64 != 0 {
             crate::vfs::O_NONBLOCK
         } else {

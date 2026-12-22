@@ -19,7 +19,6 @@ pub const SIGINFO_SIZE: usize = 128;
 const UNBLOCKABLE: u64 = (1 << 8) | (1 << 18); // SIGKILL, SIGSTOP
 
 struct State {
-    task: usize,
     mask: Spinlock<u64>,
     pollers: Spinlock<VecDeque<TaskId>>,
 }
@@ -31,11 +30,14 @@ struct SignalfdNode {
 static NEXT_ID: AtomicU64 = AtomicU64::new(1 << 48);
 static STATES: Spinlock<BTreeMap<u64, Arc<State>>> = Spinlock::new(BTreeMap::new());
 
-/// create a signalfd accepting `mask` for the current process.
-pub fn create(task: usize, mask: u64) -> VnodeRef {
+/// create a signalfd accepting `mask`.
+///
+/// Like Linux, the descriptor carries only the mask: reads and polls inspect
+/// the signal state of the calling task, so a signalfd inherited across fork
+/// observes the child's signals.
+pub fn create(mask: u64) -> VnodeRef {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let state = Arc::new(State {
-        task,
         mask: Spinlock::new(sanitize_mask(mask)),
         pollers: Spinlock::new(VecDeque::new()),
     });
@@ -70,18 +72,24 @@ pub fn notify(task: usize, sig: u32) {
         return;
     }
     let bit = 1u64 << (sig - 1);
+    let target = TaskId(task);
     let mut woken = Vec::new();
     {
         let states = STATES.lock();
         for state in states.values() {
-            if state.task != task {
-                continue;
-            }
             if *state.mask.lock() & bit == 0 {
                 continue;
             }
             let mut pollers = state.pollers.lock();
-            woken.extend(pollers.drain(..));
+            let mut keep = VecDeque::new();
+            while let Some(poller) = pollers.pop_front() {
+                if poller == target {
+                    woken.push(poller);
+                } else {
+                    keep.push_back(poller);
+                }
+            }
+            *pollers = keep;
         }
     }
     for task in woken {
@@ -112,13 +120,14 @@ impl Vnode for SignalfdNode {
             return Err(FsError::Invalid);
         }
         let state = state(self.id).ok_or(FsError::BadDescriptor)?;
+        let task = crate::task::sched::current_task_id().ok_or(FsError::WouldBlock)?;
         let mask = *state.mask.lock();
-        let pending = crate::sig::pending(state.task) & mask;
+        let pending = crate::sig::pending(task.0) & mask;
         if pending == 0 {
             return Err(FsError::WouldBlock);
         }
         let signo = pending.trailing_zeros() + 1;
-        let sender = crate::sig::take_signal(state.task, signo).ok_or(FsError::WouldBlock)?;
+        let sender = crate::sig::take_signal(task.0, signo).ok_or(FsError::WouldBlock)?;
 
         let mut info = [0u8; SIGINFO_SIZE];
         info[0..4].copy_from_slice(&signo.to_le_bytes());
@@ -129,10 +138,13 @@ impl Vnode for SignalfdNode {
     }
 
     fn readable_now(&self) -> bool {
+        let Some(task) = crate::task::sched::current_task_id() else {
+            return false;
+        };
         match state(self.id) {
             Some(state) => {
                 let mask = *state.mask.lock();
-                crate::sig::pending(state.task) & mask != 0
+                crate::sig::pending(task.0) & mask != 0
             }
             None => false,
         }
@@ -150,12 +162,12 @@ impl Vnode for SignalfdNode {
         if interest & POLLIN == 0 {
             return true;
         }
-        if self.readable_now() {
-            return true;
-        }
         let Some(state) = state(self.id) else {
             return true;
         };
+        if crate::sig::pending(task) & *state.mask.lock() != 0 {
+            return true;
+        }
         let cur = TaskId(task);
         let mut pollers = state.pollers.lock();
         if !pollers.contains(&cur) {
