@@ -11,6 +11,9 @@ openrc-init
 util-linux
 kmscon
 libdrm
+eudev
+eudev-openrc
+udev-init-scripts-openrc
 font-terminus
 font-dejavu
 xkeyboard-config

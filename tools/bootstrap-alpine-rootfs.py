@@ -349,6 +349,11 @@ def configure_openrc():
             if link.exists() or link.is_symlink():
                 link.unlink()
             link.symlink_to(f"../../init.d/{name}")
+    if (initd / "udev-postmount").is_file():
+        link = default / "udev-postmount"
+        if link.exists() or link.is_symlink():
+            link.unlink()
+        link.symlink_to("../../init.d/udev-postmount")
 
 
 def configure_test_profile():
