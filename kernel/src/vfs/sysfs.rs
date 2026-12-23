@@ -583,15 +583,83 @@ pub fn new_root() -> VnodeRef {
                 ),
             ]),
         ),
+        (
+            "tty",
+            dir(alloc::vec![
+                (
+                    "tty0",
+                    dir(alloc::vec![("active", file(b"tty1\n"))]),
+                ),
+            ]),
+        ),
     ]);
-    // /sys/bus and /sys/devices
+    // /sys/bus and /sys/devices. udev enumerates coldplug devices through
+    // /sys/bus/<subsystem>/devices, so every device needs its bus link too.
+    let dev_link = |path: &str| -> VnodeRef {
+        link(&alloc::format!("../../../devices/{}", path))
+    };
+    let pci_dev = alloc::format!("{}/{}", root_bus_name, device_name);
     let bus = dir(alloc::vec![
-        ("pci", dir(Vec::new())),
-        ("platform", dir(Vec::new())),
-        ("serio", dir(Vec::new())),
-        ("input", dir(Vec::new())),
-        ("drm", dir(Vec::new())),
-        ("graphics", dir(Vec::new())),
+        (
+            "pci",
+            dir(alloc::vec![(
+                "devices",
+                dir(alloc::vec![(device_name.as_str(), dev_link(&pci_dev))]),
+            )]),
+        ),
+        (
+            "platform",
+            dir(alloc::vec![(
+                "devices",
+                dir(alloc::vec![("i8042", dev_link("platform/i8042"))]),
+            )]),
+        ),
+        (
+            "serio",
+            dir(alloc::vec![(
+                "devices",
+                dir(alloc::vec![
+                    ("serio0", dev_link("platform/i8042/serio0")),
+                    ("serio1", dev_link("platform/i8042/serio1")),
+                ]),
+            )]),
+        ),
+        (
+            "input",
+            dir(alloc::vec![(
+                "devices",
+                dir(alloc::vec![
+                    (
+                        "event0",
+                        dev_link("platform/i8042/serio1/input/input1/event0"),
+                    ),
+                    (
+                        "event1",
+                        dev_link("platform/i8042/serio0/input/input0/event1"),
+                    ),
+                ]),
+            )]),
+        ),
+        (
+            "drm",
+            dir(alloc::vec![(
+                "devices",
+                dir(alloc::vec![(
+                    "card0",
+                    dev_link(&alloc::format!("{}/drm/card0", pci_dev)),
+                )]),
+            )]),
+        ),
+        (
+            "graphics",
+            dir(alloc::vec![(
+                "devices",
+                dir(alloc::vec![(
+                    "fb0",
+                    dev_link(&alloc::format!("{}/graphics/fb0", pci_dev)),
+                )]),
+            )]),
+        ),
     ]);
     let devices = dir(alloc::vec![
         (root_bus_name.as_str(), root_bus),
