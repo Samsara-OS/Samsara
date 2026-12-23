@@ -333,6 +333,10 @@ if [ "$want_user" -eq 1 ]; then
         || fatal "Could not create the user $username."
     set_password "$username" "$user_password" \
         || fatal "Could not set the password for $username."
+    if ! grep -qx /bin/bash "$STAGE/etc/shells" 2>/dev/null; then
+        mkdir -p "$STAGE/etc"
+        printf '/bin/bash\n' >> "$STAGE/etc/shells"
+    fi
 fi
 
 # Optional packages from Alpine
