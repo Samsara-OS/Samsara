@@ -441,6 +441,8 @@ def configure_test_profile():
         "\n"
         "[Wayland]\n"
         "SessionDir=/usr/share/wayland-sessions\n"
+        "SessionLogFile=/dev/console\n"
+        "CompositorCommand=/usr/bin/weston --backend=drm-backend.so --use-pixman --shell=kiosk --log=/dev/console\n"
         "\n"
         "[Autologin]\n"
         "User=samsara\n"
@@ -483,14 +485,14 @@ def configure_test_profile():
     weston_session = STAGE / "usr" / "bin" / "samsara-test-weston"
     weston_session.write_text(
         "#!/bin/sh\n"
-        "pipewire >/tmp/samsara-pipewire.log 2>&1 &\n"
+        "pipewire >/dev/console 2>&1 &\n"
         "i=0\n"
         "while [ ! -S \"$XDG_RUNTIME_DIR/pipewire-0\" ] && [ \"$i\" -lt 50 ]; do\n"
         "    i=$((i + 1)); sleep 0.1\n"
         "done\n"
-        "wireplumber >/tmp/samsara-wireplumber.log 2>&1 &\n"
-        "pipewire-pulse >/tmp/samsara-pipewire-pulse.log 2>&1 &\n"
-        "exec /usr/bin/weston --backend=drm-backend.so --idle-time=0\n",
+        "wireplumber >/dev/console 2>&1 &\n"
+        "pipewire-pulse >/dev/console 2>&1 &\n"
+        "exec /usr/bin/weston --backend=drm-backend.so --use-pixman --idle-time=0 --log=/dev/console \"$@\" >/dev/console 2>&1\n",
         encoding="utf-8",
     )
     weston_session.chmod(0o755)
