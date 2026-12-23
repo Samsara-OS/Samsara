@@ -373,12 +373,20 @@ if has_tag sddm; then
     service_enable sddm default
     # SDDM takes DRM master; kmscon must not race it for the console.
     rm -f "$STAGE/etc/runlevels/default/samsara-console"
-    mkdir -p "$STAGE/usr/share/wayland-sessions"
+    mkdir -p "$STAGE/etc/sddm.conf.d" "$STAGE/usr/share/wayland-sessions"
+    cat > "$STAGE/etc/sddm.conf.d/10-samsara-wayland.conf" <<'EOF'
+[General]
+DisplayServer=wayland
+
+[Wayland]
+SessionDir=/usr/share/wayland-sessions
+CompositorCommand=/usr/bin/weston --backend=drm-backend.so --use-pixman --shell=kiosk
+EOF
     cat > "$STAGE/usr/share/wayland-sessions/weston.desktop" <<'EOF'
 [Desktop Entry]
 Name=Weston
 Comment=Weston Wayland compositor
-Exec=/usr/bin/weston
+Exec=/usr/bin/weston --backend=drm-backend.so --use-pixman
 Type=Application
 EOF
 elif has_tag weston; then
@@ -387,7 +395,7 @@ elif has_tag weston; then
 #!/sbin/openrc-run
 description="Samsara Weston desktop"
 command=/usr/bin/weston
-command_args="--backend=drm-backend.so --tty=1 --idle-time=0"
+command_args="--backend=drm-backend.so --use-pixman --idle-time=0"
 command_background=true
 pidfile=/run/weston.pid
 output_log=/dev/console
