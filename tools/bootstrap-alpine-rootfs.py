@@ -30,13 +30,15 @@ def die(message):
     raise SystemExit(1)
 
 
-def read_packages(path):
+def read_packages(path, allow_empty=False):
     packages = [
         line.strip()
         for line in path.read_text(encoding="utf-8").splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     ]
-    if not packages or any(not re.fullmatch(r"[A-Za-z0-9+_.=-]+", p) for p in packages):
+    if (not packages and not allow_empty) or any(
+        not re.fullmatch(r"[A-Za-z0-9+_.=-]+", p) for p in packages
+    ):
         die(f"{path} contains no packages or an invalid package name")
     return packages
 
@@ -896,7 +898,7 @@ def main():
 
     packages = read_packages(Path(args.packages))
     for package_file in args.extra_packages:
-        packages.extend(read_packages(Path(package_file)))
+        packages.extend(read_packages(Path(package_file), allow_empty=True))
     extra_repositories = []
     if not args.no_testing_repository:
         extra_repositories.append(TESTING_REPOSITORY)
