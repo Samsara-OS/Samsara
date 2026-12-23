@@ -46,6 +46,14 @@ impl Vnode for UeventFile {
         true
     }
 
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn file_size(&self) -> u64 {
+        self.properties.len() as u64
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         let content = self.properties.as_bytes();
         let start = (offset as usize).min(content.len());
@@ -135,6 +143,14 @@ impl Vnode for SysFile {
         true
     }
 
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn file_size(&self) -> u64 {
+        self.content.len() as u64
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         let start = (offset as usize).min(self.content.len());
         let end = (start + buf.len()).min(self.content.len());
@@ -168,6 +184,14 @@ impl Vnode for SysAttr {
 
     fn pollable(&self) -> bool {
         true
+    }
+
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn file_size(&self) -> u64 {
+        (self.generate)().len() as u64
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
