@@ -104,6 +104,8 @@ pub(super) fn dispatch(
         95 => super::sys_umask(a1, 0, 0, 0, 0, 0),
         96 => linux_gettimeofday(a1, a2),
         97 => super::sys_getrlimit(a1, a2, 0, 0, 0, 0),
+        140 => linux_getpriority(a1, a2),
+        141 => linux_setpriority(a1, a2, a3),
         102 => super::sys_getuid(0, 0, 0, 0, 0, 0),
         104 => super::sys_getgid(0, 0, 0, 0, 0, 0),
         105 => super::sys_setuid(a1, 0, 0, 0, 0, 0),
@@ -2940,6 +2942,124 @@ fn linux_epoll_pwait2(epfd: u64, events: u64, maxevents: u64, timeout: u64) -> i
             .saturating_add((ns as u64).saturating_add(999_999) / 1_000_000)
     };
     linux_epoll_wait(epfd, events, maxevents, timeout_ms)
+}
+
+const PRIO_PROCESS: i32 = 0;
+const PRIO_PGRP: i32 = 1;
+const PRIO_USER: i32 = 2;
+const MIN_NICE: i32 = -20;
+const MAX_NICE: i32 = 19;
+
+/// The raw kernel getpriority value: 20 - nice, so it stays positive.
+fn nice_to_rlimit(nice: i32) -> i64 {
+    (20 - nice) as i64
+}
+
+fn priority_targets(which: i32, who: i32, caller: usize) -> Result<alloc::vec::Vec<usize>, i64> {
+    match which {
+        PRIO_PROCESS => {
+            if who < 0 {
+                return Err(errno::ESRCH);
+            }
+            if who == 0 {
+                Ok(alloc::vec![caller])
+            } else {
+                Ok(alloc::vec![who as usize])
+            }
+        }
+        PRIO_PGRP => {
+            if who < 0 {
+                return Err(errno::ESRCH);
+            }
+            let pgid = if who == 0 {
+                crate::task::sched::current_pgid()
+            } else {
+                who as u32
+            };
+            Ok(crate::task::sched::tasks_in_group(pgid))
+        }
+        PRIO_USER => {
+            if who < 0 {
+                return Err(errno::ESRCH);
+            }
+            let uid = if who == 0 {
+                crate::cred::get(caller).uid
+            } else {
+                who as u32
+            };
+            Ok(crate::task::sched::proc_task_pids()
+                .into_iter()
+                .filter(|&id| crate::cred::get(id).uid == uid)
+                .collect())
+        }
+        _ => Err(errno::EINVAL),
+    }
+}
+
+fn linux_getpriority(which: u64, who: u64) -> i64 {
+    let which = which as i32;
+    let who = who as i32;
+    if !(PRIO_PROCESS..=PRIO_USER).contains(&which) {
+        return errno::EINVAL;
+    }
+    let caller = match super::current_task() {
+        Ok(task) => task,
+        Err(error) => return error,
+    };
+    let targets = match priority_targets(which, who, caller) {
+        Ok(targets) => targets,
+        Err(error) => return error,
+    };
+    let mut best: Option<i64> = None;
+    for id in targets {
+        if let Some(nice) = crate::task::sched::task_nice(id) {
+            let value = nice_to_rlimit(nice);
+            best = Some(best.map_or(value, |current| current.max(value)));
+        }
+    }
+    best.unwrap_or(errno::ESRCH)
+}
+
+fn linux_setpriority(which: u64, who: u64, niceval: u64) -> i64 {
+    let which = which as i32;
+    let who = who as i32;
+    let niceval = (niceval as i32).clamp(MIN_NICE, MAX_NICE);
+    if !(PRIO_PROCESS..=PRIO_USER).contains(&which) {
+        return errno::EINVAL;
+    }
+    let caller = match super::current_task() {
+        Ok(task) => task,
+        Err(error) => return error,
+    };
+    let caller_cred = crate::cred::get(caller);
+    let targets = match priority_targets(which, who, caller) {
+        Ok(targets) => targets,
+        Err(error) => return error,
+    };
+    let mut error = errno::ESRCH;
+    for id in targets {
+        let Some(old_nice) = crate::task::sched::task_nice(id) else {
+            continue;
+        };
+        let target = crate::cred::get(id);
+        // CAP_SYS_NICE is modelled as euid 0; otherwise only the same user
+        // may change a task's nice value, and may only lower its priority.
+        if !(caller_cred.is_privileged()
+            || caller_cred.euid == target.uid
+            || caller_cred.euid == target.euid)
+        {
+            error = errno::EPERM;
+            continue;
+        }
+        if niceval < old_nice && !caller_cred.is_privileged() {
+            error = errno::EACCES;
+            continue;
+        }
+        if crate::task::sched::set_task_nice(id, niceval) && error == errno::ESRCH {
+            error = 0;
+        }
+    }
+    error
 }
 
 fn linux_prlimit64(pid: u64, resource: u64, new_limit: u64, old_limit: u64) -> i64 {

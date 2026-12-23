@@ -1492,7 +1492,7 @@ pub fn clone_current(
         return Err(crate::abi::errno::EPERM);
     }
 
-    let (name, as_root, io, args, env, cwd, root, pgid, sid, fs_base, linux_abi, brk_start, brk_end, tgid) = {
+    let (name, as_root, io, args, env, cwd, root, pgid, sid, fs_base, linux_abi, brk_start, brk_end, tgid, nice) = {
         let g = SCHED.lock();
         let t = g.tasks.get(&TaskId(cur)).expect("unknown running task");
         (
@@ -1510,6 +1510,7 @@ pub fn clone_current(
             t.brk_start,
             t.brk_end,
             t.tgid,
+            t.nice,
         )
     };
 
@@ -1557,6 +1558,7 @@ pub fn clone_current(
 
     task.io_allow = io;
     task.linux_abi = linux_abi;
+    task.nice = nice;
     task.brk_start = brk_start;
     task.brk_end = brk_end;
     task.args = args;
@@ -1976,7 +1978,7 @@ pub fn fork_current_with_stack(child_stack: Option<usize>) -> Result<TaskId, i64
         return Err(crate::abi::errno::EPERM);
     }
 
-    let (name, as_root, io, args, env, cwd, root, pgid, sid, fs_base, linux_abi, brk_start, brk_end) = {
+    let (name, as_root, io, args, env, cwd, root, pgid, sid, fs_base, linux_abi, brk_start, brk_end, nice) = {
         let g = SCHED.lock();
         let t = g.tasks.get(&TaskId(cur)).expect("unknown running task");
         (
@@ -1993,6 +1995,7 @@ pub fn fork_current_with_stack(child_stack: Option<usize>) -> Result<TaskId, i64
             t.linux_abi,
             t.brk_start,
             t.brk_end,
+            t.nice,
         )
     };
     let cr3 = match as_root {
@@ -2012,6 +2015,7 @@ pub fn fork_current_with_stack(child_stack: Option<usize>) -> Result<TaskId, i64
     let mut task = Task::new_forked(id, &name, cr3);
     task.io_allow = io;
     task.linux_abi = linux_abi;
+    task.nice = nice;
     task.brk_start = brk_start;
     task.brk_end = brk_end;
     task.args = args;
@@ -2700,6 +2704,22 @@ pub fn setsid() -> Result<u32, i64> {
         t.session_leader = true;
     }
     Ok(pid)
+}
+
+/// nice value of live task `id`.
+pub fn task_nice(id: usize) -> Option<i32> {
+    SCHED.lock().tasks.get(&TaskId(id)).map(|t| t.nice)
+}
+
+/// update nice value of live task `id`; false if it has exited.
+pub fn set_task_nice(id: usize, nice: i32) -> bool {
+    match SCHED.lock().tasks.get_mut(&TaskId(id)) {
+        Some(t) => {
+            t.nice = nice;
+            true
+        }
+        None => false,
+    }
 }
 
 /// task ids belonging to process group pgid.

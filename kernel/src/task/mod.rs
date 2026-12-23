@@ -48,6 +48,8 @@ pub struct Task {
     pub parked: bool,
     /// mlfq priority level this thread queues at (0 = highest).
     pub level: usize,
+    /// Linux nice value, one per thread (-20..=19).
+    pub nice: i32,
     /// ticks used of the current time slice.
     pub slice_used: usize,
     /// tick the thread was last enqueued, for aging.
@@ -127,6 +129,7 @@ impl Task {
             wake_pending: false,
             parked: false,
             level: 0,
+            nice: 0,
             slice_used: 0,
             enqueued_at: 0,
             kstack,
@@ -180,6 +183,7 @@ impl Task {
             wake_pending: false,
             parked: false,
             level: 0,
+            nice: 0,
             slice_used: 0,
             enqueued_at: 0,
             kstack,
@@ -227,6 +231,7 @@ impl Task {
             wake_pending: false,
             parked: false,
             level: 0,
+            nice: 0,
             slice_used: 0,
             enqueued_at: 0,
             kstack,
