@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import textwrap
+import time
 import uuid
 from pathlib import Path, PurePosixPath
 
@@ -413,9 +414,21 @@ def configure_test_profile():
                     group_lines[index] = ":".join(fields)
                 break
     group.write_text("\n".join(group_lines) + "\n", encoding="utf-8")
-    if shadow.is_file() and not any(line.startswith("samsara:") for line in shadow.read_text(encoding="utf-8").splitlines()):
-        with shadow.open("a", encoding="utf-8") as output:
-            output.write("samsara:!:0:0:99999:7:::\n")
+    shells = etc / "shells"
+    shell_lines = shells.read_text(encoding="utf-8").splitlines() if shells.is_file() else []
+    if "/bin/bash" not in shell_lines:
+        shell_lines.append("/bin/bash")
+        shells.write_text("\n".join(shell_lines) + "\n", encoding="utf-8")
+    shadow_lines = shadow.read_text(encoding="utf-8").splitlines() if shadow.is_file() else []
+    lastchg = str(int(time.time() // 86400))
+    samsara_shadow = f"samsara::{lastchg}:0:99999:7:::"
+    for index, line in enumerate(shadow_lines):
+        if line.startswith("samsara:"):
+            shadow_lines[index] = samsara_shadow
+            break
+    else:
+        shadow_lines.append(samsara_shadow)
+    shadow.write_text("\n".join(shadow_lines) + "\n", encoding="utf-8")
     home = STAGE / "home" / "samsara"
     home.mkdir(parents=True, exist_ok=True)
     home.chmod(0o755)
