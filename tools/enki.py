@@ -101,6 +101,10 @@ OPTIONS: list[Option] = [
         ),
         packages=[
             "weston",
+            "weston-backend-drm",
+            "weston-shell-desktop",
+            "weston-shell-kiosk",
+            "weston-terminal",
             "xorg-server",
             "xf86-video-modesetting",
             "xf86-input-libinput",
