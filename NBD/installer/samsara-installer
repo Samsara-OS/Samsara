@@ -308,16 +308,17 @@ EOF
 # Passwords and accounts
 
 set_password() {
-    local user="$1" password="$2" hash shadow kept
+    local user="$1" password="$2" hash shadow kept lastchg
     shadow="$STAGE/etc/shadow"
     [ -f "$shadow" ] || : > "$shadow"
     hash="$(cryptpw -m sha512 "$password")" || return 1
+    lastchg="$(( $(date +%s) / 86400 ))"
     kept="$shadow.nbd"
-    awk -v u="$user" -v h="$hash" '
+    awk -v u="$user" -v h="$hash" -v d="$lastchg" '
         BEGIN { FS = OFS = ":"; found = 0 }
-        $1 == u { $2 = h; found = 1 }
+        $1 == u { $2 = h; $3 = d; found = 1 }
         { print }
-        END { if (!found) print u ":" h ":0:0:99999:7:::" }
+        END { if (!found) print u ":" h ":" d ":0:99999:7:::" }
     ' "$shadow" > "$kept" || return 1
     mv "$kept" "$shadow"
     chmod 640 "$shadow" 2>/dev/null || true
