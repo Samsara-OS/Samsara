@@ -42,6 +42,10 @@ impl Vnode for UeventFile {
         SYSFS_MAGIC
     }
 
+    fn pollable(&self) -> bool {
+        true
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         let content = self.properties.as_bytes();
         let start = (offset as usize).min(content.len());
@@ -127,6 +131,10 @@ impl Vnode for SysFile {
         SYSFS_MAGIC
     }
 
+    fn pollable(&self) -> bool {
+        true
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         let start = (offset as usize).min(self.content.len());
         let end = (start + buf.len()).min(self.content.len());
@@ -156,6 +164,10 @@ impl Vnode for SysAttr {
 
     fn fs_type(&self) -> u64 {
         SYSFS_MAGIC
+    }
+
+    fn pollable(&self) -> bool {
+        true
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
