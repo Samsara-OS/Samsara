@@ -232,6 +232,20 @@ if printf '%s\n' "${selected[@]}" | grep -qx pipewire; then
     printf '%s\n' "${selected[@]}" | grep -qx wireplumber || selected+=(wireplumber)
 fi
 
+# SDDM's Wayland greeter needs the Weston kiosk shell and DRM backend.
+if printf '%s\n' "${selected[@]}" | grep -qx sddm; then
+    for pkg in weston sddm-weston; do
+        printf '%s\n' "${selected[@]}" | grep -qx "$pkg" || selected+=("$pkg")
+    done
+fi
+
+# Alpine's weston package does not include the DRM backend or shell packages.
+if printf '%s\n' "${selected[@]}" | grep -qx weston; then
+    for pkg in weston-backend-drm weston-shell-desktop weston-shell-kiosk weston-terminal; do
+        printf '%s\n' "${selected[@]}" | grep -qx "$pkg" || selected+=("$pkg")
+    done
+fi
+
 # Final confirmation
 
 package_summary="base system only"
