@@ -1611,10 +1611,19 @@ pub fn on_timer_tick() {
                     return;
                 }
             };
-            // only a thread that is running may be preempted.
+            // A task halted directly in a blocking wait may have woken another
+            // task that was released on this tick.  It is not running, so do not
+            // account a slice; simply switch to the newly runnable task.
             if t.state != State::Running {
-                return;
-            }
+                match s.dequeue_best() {
+                    Some(i) => {
+                        s.tasks.get_mut(&i).expect("dequeued unknown").state =
+                            State::Running;
+                        switch_to = Some(i);
+                    }
+                    None => return,
+                }
+            } else {
             t.slice_used += 1;
             if t.slice_used >= SLICES[t.level.min(LEVELS - 1)] {
                 if t.level < LEVELS - 1 {
@@ -1641,6 +1650,7 @@ pub fn on_timer_tick() {
                         switch_to = None;
                     }
                 }
+            }
             }
         } else {
             // the scheduling loop owns the cpu, nothing running to account.
