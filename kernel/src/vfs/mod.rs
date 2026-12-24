@@ -169,8 +169,8 @@ fn resolve_inner(
 
     // `queue` holds the components still to be examined, in order.
     let mut queue: Vec<String> = Vec::new();
-    let mut dir = String::from("/");
-    let (mut cur, rest) = resolve_mount_root(&start)?;
+    let (mut cur, rest, mount_prefix) = resolve_mount_root(&start)?;
+    let mut dir = String::from(mount_prefix);
     for comp in pending_components(rest) {
         queue.push(comp);
     }
@@ -225,18 +225,9 @@ fn resolve_inner(
                 joined.push_str(&target);
                 normalize(&joined)
             };
-            let (root, rest) = resolve_mount_root(&resolved)?;
+            let (root, rest, mount_prefix) = resolve_mount_root(&resolved)?;
             cur = root;
-            // The directory the target's own first component lives in: everything
-            let consumed = resolved.len() - rest.len();
-            dir = if consumed == 0 {
-                String::from("/")
-            } else {
-                String::from(&resolved[..consumed])
-            };
-            if dir.is_empty() {
-                dir = String::from("/");
-            }
+            dir = String::from(mount_prefix);
             // The target's components go in *front* of what is left of the old
             splice_front(&mut queue, pending_components(rest));
             continue;
@@ -287,8 +278,9 @@ fn pending_components(rest: &str) -> Vec<String> {
         .collect()
 }
 
-/// Cross the mount table for `norm`
-fn resolve_mount_root(norm: &str) -> Result<(VnodeRef, &str), FsError> {
+/// Cross the mount table for `norm`, returning the mount root, the path
+/// components inside it, and the mount point's visible prefix.
+fn resolve_mount_root(norm: &str) -> Result<(VnodeRef, &str, &str), FsError> {
     let m = MOUNTS.lock();
     let root = m.root.clone().ok_or(FsError::NotFound)?;
 
@@ -306,6 +298,7 @@ fn resolve_mount_root(norm: &str) -> Result<(VnodeRef, &str), FsError> {
             node = mvnode.clone();
         }
     }
+    let prefix = if best_len > 0 { &norm[..best_len] } else { "/" };
     let rest = if best_len > 0 {
         // The part of the path inside the winning mount.
         match norm[best_len..].strip_prefix('/') {
@@ -315,7 +308,7 @@ fn resolve_mount_root(norm: &str) -> Result<(VnodeRef, &str), FsError> {
     } else {
         norm.strip_prefix('/').unwrap_or("")
     };
-    Ok((node, rest))
+    Ok((node, rest, prefix))
 }
 
 /// Resolve an absolute path to a vnode, like [`resolve`], checking search
