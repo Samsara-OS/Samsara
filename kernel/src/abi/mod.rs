@@ -286,16 +286,20 @@ pub fn register(number: u64, handler: SyscallFn) {
 
 #[no_mangle]
 unsafe extern "C" fn samsara_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> i64 {
-    if crate::task::sched::current_uses_linux_abi() {
-        return linux::dispatch(nr, a1, a2, a3, a4, a5, a6);
-    }
-    if nr >= NR_MAX as u64 {
-        return errno::ENOSYS;
-    }
-    match unsafe { SYSCALL_TABLE[nr as usize] } {
-        Some(f) => f(a1, a2, a3, a4, a5, a6),
-        None => errno::ENOSYS,
-    }
+    let linux = crate::task::sched::current_uses_linux_abi();
+    crate::task::sched::diag_syscall_enter(nr, linux, a1, a2, a3);
+    let ret = if linux {
+        linux::dispatch(nr, a1, a2, a3, a4, a5, a6)
+    } else if nr >= NR_MAX as u64 {
+        errno::ENOSYS
+    } else {
+        match unsafe { SYSCALL_TABLE[nr as usize] } {
+            Some(f) => f(a1, a2, a3, a4, a5, a6),
+            None => errno::ENOSYS,
+        }
+    };
+    crate::task::sched::diag_syscall_exit(ret);
+    ret
 }
 
 pub const KERNEL_VERSION_STRING: &[u8] =
@@ -1565,6 +1569,7 @@ fn sys_poll(fds: u64, nfds: u64, timeout_ms: u64, _a4: u64, _a5: u64, _a6: u64) 
 
 pub(crate) fn wait_on_polls(task: usize, polls: &mut alloc::vec::Vec<PollFd>, tmo: i64) -> i64 {
     let n = polls.len();
+    crate::task::sched::diag_note_poll(task, n, tmo);
 
     let deadline: Option<u64> = if tmo > 0 {
         Some(crate::time::ticks() + ms_to_ticks(tmo as u64))

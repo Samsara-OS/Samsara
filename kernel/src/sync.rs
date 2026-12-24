@@ -69,8 +69,10 @@ impl<T> Spinlock<T> {
                 if let Some(now) = crate::time::monotonic_millis() {
                     let start = *wait_start.get_or_insert(now);
                     if now.saturating_sub(start) >= 5_000 {
+                        crate::task::sched::diag_dump_try("spinlock-5s");
                         crate::panic_screen::nonfatal(format_args!(
-                            "deadlock: spinlock unavailable for 5 seconds"
+                            "deadlock: spinlock {:p} unavailable for 5 seconds",
+                            self as *const _
                         ));
                     }
                 }

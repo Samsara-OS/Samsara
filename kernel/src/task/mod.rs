@@ -8,7 +8,7 @@ pub mod sched;
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -108,6 +108,21 @@ pub struct Task {
     pub sid: u32,
     /// session leader: sid equals its own pid.
     pub session_leader: bool,
+    /// last syscall number entered by this task (diagnostics only).
+    pub diag_syscall: AtomicU64,
+    /// last syscall result recorded on return (diagnostics only).
+    pub diag_result: AtomicI64,
+    /// whether the last syscall used the Linux ABI (diagnostics only).
+    pub diag_linux_abi: AtomicBool,
+    /// true while this task is executing inside a syscall (diagnostics only).
+    pub diag_in_syscall: AtomicBool,
+    /// number of poll/epoll waits entered (diagnostics only).
+    pub diag_poll_count: AtomicU64,
+    /// descriptor count and timeout of the most recent poll-style wait.
+    pub diag_poll_nfds: AtomicU64,
+    pub diag_poll_tmo: AtomicI64,
+    /// consecutive timer-tick returns from hlt without a wake (lost-wakeup detector).
+    pub diag_spurious_halt: AtomicU64,
 }
 
 #[derive(Clone, Copy)]
@@ -158,6 +173,14 @@ impl Task {
             session_leader: false,
             cwd: String::from("/"),
             root: String::from("/"),
+            diag_syscall: AtomicU64::new(0),
+            diag_result: AtomicI64::new(0),
+            diag_linux_abi: AtomicBool::new(false),
+            diag_in_syscall: AtomicBool::new(false),
+            diag_poll_count: AtomicU64::new(0),
+            diag_poll_nfds: AtomicU64::new(0),
+            diag_poll_tmo: AtomicI64::new(0),
+            diag_spurious_halt: AtomicU64::new(0),
         }
     }
 
@@ -215,6 +238,14 @@ impl Task {
             session_leader: false,
             cwd: String::from("/"),
             root: String::from("/"),
+            diag_syscall: AtomicU64::new(0),
+            diag_result: AtomicI64::new(0),
+            diag_linux_abi: AtomicBool::new(false),
+            diag_in_syscall: AtomicBool::new(false),
+            diag_poll_count: AtomicU64::new(0),
+            diag_poll_nfds: AtomicU64::new(0),
+            diag_poll_tmo: AtomicI64::new(0),
+            diag_spurious_halt: AtomicU64::new(0),
         }
     }
 
@@ -261,6 +292,14 @@ impl Task {
             session_leader: false,
             cwd: String::from("/"),
             root: String::from("/"),
+            diag_syscall: AtomicU64::new(0),
+            diag_result: AtomicI64::new(0),
+            diag_linux_abi: AtomicBool::new(false),
+            diag_in_syscall: AtomicBool::new(false),
+            diag_poll_count: AtomicU64::new(0),
+            diag_poll_nfds: AtomicU64::new(0),
+            diag_poll_tmo: AtomicI64::new(0),
+            diag_spurious_halt: AtomicU64::new(0),
         }
     }
 

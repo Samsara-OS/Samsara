@@ -11,7 +11,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// feedback levels, 0 = highest priority.
 pub const LEVELS: usize = 4;
@@ -119,6 +119,19 @@ static SCHED: Spinlock<Scheduler> = Spinlock::new(Scheduler::new());
 static SCHED_ONLINE: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
+/// diagnostic watchdog: tick of the last real context switch.
+static LAST_SWITCH_TICK: AtomicU64 = AtomicU64::new(0);
+static WATCHDOG_BUSY: AtomicBool = AtomicBool::new(false);
+static WATCHDOG_LAST_DUMP: AtomicU64 = AtomicU64::new(0);
+static WATCHDOG_DUMPS: AtomicU32 = AtomicU32::new(0);
+static HEARTBEAT_DUMPS: AtomicU32 = AtomicU32::new(0);
+static HEARTBEAT_BUCKET: AtomicU64 = AtomicU64::new(0);
+const WATCHDOG_QUIET_TICKS: u64 = 200;
+const WATCHDOG_INTERVAL_TICKS: u64 = 300;
+const WATCHDOG_MAX_DUMPS: u32 = 4;
+const HEARTBEAT_PERIOD_TICKS: u64 = 1000;
+const HEARTBEAT_MAX_DUMPS: u32 = 6;
+
 /// threads staged until their owner cpu finishes saving context.
 static PARKED: Spinlock<Vec<(u8, TaskId, u64)>> = Spinlock::new(Vec::new());
 
@@ -221,6 +234,10 @@ struct CpuSched {
     active_cr3: AtomicUsize,
     /// saved rsp of this cpu's scheduling-loop context.
     sched_rsp: RawWord,
+    /// true while this cpu is executing an interruptible hlt wait.
+    halted: AtomicBool,
+    /// last timer tick observed on this cpu; stale value exposes an irq-off hang.
+    last_tick: AtomicU64,
 }
 
 /// fresh per-cpu state for the const CPUS table.
@@ -229,6 +246,8 @@ const fn cpu_sched_new() -> CpuSched {
         current: AtomicUsize::new(SCHEDULER_ID),
         active_cr3: AtomicUsize::new(0),
         sched_rsp: RawWord(UnsafeCell::new(0)),
+        halted: AtomicBool::new(false),
+        last_tick: AtomicU64::new(0),
     }
 }
 
@@ -290,14 +309,47 @@ pub fn current_kstack_top() -> usize {
     PCPU[this_cpu()].kstack.load(Ordering::Relaxed)
 }
 
-/// kick cpus parked in the scheduler loop.
+/// mark this cpu as halted for diagnostics and wake knowing where to send IPIs.
+fn mark_halted(cpu: usize, value: bool) {
+    CPUS[cpu.min(crate::smp::MAX_CPUS - 1)]
+        .halted
+        .store(value, Ordering::Release);
+}
+
+/// one interruptible hlt with interrupts left disabled afterwards.
+fn halt_once() {
+    let cpu = this_cpu();
+    mark_halted(cpu, true);
+    unsafe {
+        core::arch::asm!("sti; hlt; cli", options(nomem, nostack));
+    }
+    mark_halted(cpu, false);
+}
+
+/// restore Running when a task returns directly from its own halted context.
+fn restore_after_direct_halt(cur: usize, count_spurious: bool, timed_out: bool) {
+    let mut g = SCHED.lock();
+    if let Some(t) = g.tasks.get_mut(&TaskId(cur)) {
+        if t.state == State::Blocked && !t.parked {
+            if count_spurious && !timed_out && !t.wake_pending {
+                t.diag_spurious_halt.fetch_add(1, Ordering::Relaxed);
+            }
+            t.state = State::Running;
+        }
+        t.wake_pending = false;
+    }
+}
+
+/// kick cpus parked in the scheduler loop or halted inside a blocking wait.
 fn kick_idle() {
     let me = this_cpu();
     for idx in 0..crate::smp::cpu_count().min(crate::smp::MAX_CPUS) {
         if idx == me || !crate::smp::online(idx) {
             continue;
         }
-        if CPUS[idx].current.load(Ordering::Acquire) == SCHEDULER_ID {
+        if CPUS[idx].current.load(Ordering::Acquire) == SCHEDULER_ID
+            || CPUS[idx].halted.load(Ordering::Acquire)
+        {
             crate::smp::kick(idx);
         }
     }
@@ -306,6 +358,382 @@ fn kick_idle() {
 /// ask parked cpus to reschedule.
 pub fn request_resched() {
     kick_idle();
+}
+
+/// recent syscalls per cpu, kept for diagnostics.
+#[derive(Clone, Copy)]
+struct SyscallRec {
+    tick: u64,
+    task: u64,
+    nr: u64,
+    linux: bool,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+}
+
+static SYSCALL_HISTORY: [Spinlock<([Option<SyscallRec>; 16], usize)>; crate::smp::MAX_CPUS] =
+    [const { Spinlock::new(([None; 16], 0)) }; crate::smp::MAX_CPUS];
+
+/// record syscall entry and stamp the calling task for the watchdog dump.
+pub fn diag_syscall_enter(nr: u64, linux: bool, a1: u64, a2: u64, a3: u64) {
+    let cur = current_raw();
+    if cur == SCHEDULER_ID {
+        return;
+    }
+    let tick = crate::time::ticks();
+    let cpu = this_cpu().min(crate::smp::MAX_CPUS - 1);
+    if let Some(mut h) = SYSCALL_HISTORY[cpu].try_lock() {
+        let idx = (h.1 % 16) as usize;
+        h.1 = h.1.wrapping_add(1);
+        h.0[idx] = Some(SyscallRec {
+            tick,
+            task: cur as u64,
+            nr,
+            linux,
+            a1,
+            a2,
+            a3,
+        });
+    }
+    if let Some(mut s) = SCHED.try_lock() {
+        if let Some(t) = s.tasks.get_mut(&TaskId(cur)) {
+            t.diag_syscall.store(nr, Ordering::Relaxed);
+            t.diag_linux_abi.store(linux, Ordering::Relaxed);
+            t.diag_in_syscall.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// stamp the syscall result when the handler returns.
+pub fn diag_syscall_exit(ret: i64) {
+    let cur = current_raw();
+    if cur == SCHEDULER_ID {
+        return;
+    }
+    if let Some(mut s) = SCHED.try_lock() {
+        if let Some(t) = s.tasks.get_mut(&TaskId(cur)) {
+            t.diag_result.store(ret, Ordering::Relaxed);
+            t.diag_in_syscall.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+/// record a poll-style wait entry for the watchdog dump.
+pub fn diag_note_poll(task: usize, nfds: usize, tmo: i64) {
+    if let Some(mut s) = SCHED.try_lock() {
+        if let Some(t) = s.tasks.get_mut(&TaskId(task)) {
+            t.diag_poll_count.fetch_add(1, Ordering::Relaxed);
+            t.diag_poll_nfds.store(nfds as u64, Ordering::Relaxed);
+            t.diag_poll_tmo.store(tmo, Ordering::Relaxed);
+        }
+    }
+}
+
+fn state_word(state: State) -> &'static str {
+    match state {
+        State::Running => "RUN",
+        State::Ready => "READY",
+        State::Blocked => "BLOCK",
+    }
+}
+
+fn linux_syscall_name(nr: u64) -> &'static str {
+    match nr {
+        0 => "read",
+        1 => "write",
+        2 => "open",
+        3 => "close",
+        4 => "stat",
+        7 => "poll",
+        8 => "lseek",
+        9 => "mmap",
+        11 => "munmap",
+        12 => "brk",
+        16 => "ioctl",
+        17 => "pread64",
+        20 => "writev",
+        23 => "select",
+        35 => "nanosleep",
+        42 => "connect",
+        43 => "accept",
+        44 => "sendto",
+        45 => "recvfrom",
+        46 => "sendmsg",
+        47 => "recvmsg",
+        59 => "execve",
+        72 => "fcntl",
+        73 => "flock",
+        77 => "ftruncate",
+        202 => "futex",
+        218 => "set_tid_address",
+        230 => "clock_nanosleep",
+        232 => "epoll_wait",
+        233 => "epoll_ctl",
+        270 => "pselect6",
+        271 => "ppoll",
+        281 => "epoll_pwait",
+        290 => "eventfd2",
+        291 => "epoll_create1",
+        318 => "getrandom",
+        332 => "statx",
+        441 => "epoll_pwait2",
+        452 => "fchmodat2",
+        _ => "",
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CpuSnap {
+    cur: usize,
+    halted: bool,
+    last_tick: u64,
+    active_cr3: usize,
+}
+
+struct TaskSnap {
+    id: usize,
+    tgid: usize,
+    name: String,
+    state: State,
+    level: usize,
+    slice: usize,
+    parked: bool,
+    wake_pending: bool,
+    on_cpu: Option<usize>,
+    last_cpu: usize,
+    syscall: u64,
+    result: i64,
+    linux: bool,
+    in_syscall: bool,
+    poll_count: u64,
+    poll_nfds: u64,
+    poll_tmo: i64,
+    spurious: u64,
+}
+
+fn diag_dump(reason: &str, now: u64, since_switch: u64, dump_no: u32, dump_cpu: usize) {
+    let count = crate::smp::cpu_count().min(crate::smp::MAX_CPUS);
+    let zero_cpu = CpuSnap {
+        cur: 0,
+        halted: false,
+        last_tick: 0,
+        active_cr3: 0,
+    };
+    let mut cpus = [zero_cpu; crate::smp::MAX_CPUS];
+    for (i, slot) in cpus.iter_mut().enumerate().take(count) {
+        *slot = CpuSnap {
+            cur: CPUS[i].current.load(Ordering::Acquire),
+            halted: CPUS[i].halted.load(Ordering::Acquire),
+            last_tick: CPUS[i].last_tick.load(Ordering::Relaxed),
+            active_cr3: CPUS[i].active_cr3.load(Ordering::Relaxed),
+        };
+    }
+
+    let mut queues = [0usize; LEVELS];
+    let mut sleepers = 0usize;
+    let mut waiters = 0usize;
+    let mut zombies = 0usize;
+    let mut parked_len = 0usize;
+    let mut parked_locked = false;
+    let mut tasks: Vec<TaskSnap> = Vec::new();
+    let sched_ok = if let Some(g) = SCHED.try_lock() {
+        for (i, q) in g.queues.iter().enumerate() {
+            queues[i] = q.len();
+        }
+        sleepers = g.sleepers.len();
+        waiters = g.waiters.len();
+        zombies = g.zombies.len();
+        tasks = g
+            .tasks
+            .values()
+            .map(|t| TaskSnap {
+                id: t.id.0,
+                tgid: t.tgid,
+                name: t.name.clone(),
+                state: t.state,
+                level: t.level,
+                slice: t.slice_used,
+                parked: t.parked,
+                wake_pending: t.wake_pending,
+                on_cpu: t.on_cpu,
+                last_cpu: t.last_cpu,
+                syscall: t.diag_syscall.load(Ordering::Relaxed),
+                result: t.diag_result.load(Ordering::Relaxed),
+                linux: t.diag_linux_abi.load(Ordering::Relaxed),
+                in_syscall: t.diag_in_syscall.load(Ordering::Relaxed),
+                poll_count: t.diag_poll_count.load(Ordering::Relaxed),
+                poll_nfds: t.diag_poll_nfds.load(Ordering::Relaxed),
+                poll_tmo: t.diag_poll_tmo.load(Ordering::Relaxed),
+                spurious: t.diag_spurious_halt.load(Ordering::Relaxed),
+            })
+            .collect();
+        if let Some(p) = PARKED.try_lock() {
+            parked_len = p.len();
+            parked_locked = true;
+        }
+        true
+    } else {
+        false
+    };
+
+    let mut hist: Vec<(usize, SyscallRec)> = Vec::new();
+    for c in 0..count {
+        if let Some(h) = SYSCALL_HISTORY[c].try_lock() {
+            let ring = h.0;
+            let cnt = h.1;
+            let start = cnt.saturating_sub(16);
+            for k in start..cnt {
+                if let Some(rec) = ring[(k % 16) as usize] {
+                    hist.push((c, rec));
+                }
+            }
+        }
+    }
+
+    crate::log::kwarn!(
+        "DIAG watchdog[{}]: reason={} cpu={} tick={} since_switch={} sched={} cpus={}",
+        dump_no,
+        reason,
+        dump_cpu,
+        now,
+        since_switch,
+        if sched_ok { "ok" } else { "BUSY" },
+        count
+    );
+    crate::log::kwarn!(
+        "DIAG sched: q=[{}, {}, {}, {}] sleepers={} waiters={} zombies={} parked={}{} tasks={}",
+        queues[0],
+        queues[1],
+        queues[2],
+        queues[3],
+        sleepers,
+        waiters,
+        zombies,
+        parked_len,
+        if parked_locked { "" } else { "?" },
+        tasks.len()
+    );
+    for (i, c) in cpus.iter().enumerate().take(count) {
+        let age = now.saturating_sub(c.last_tick);
+        let cur_task = tasks.iter().find(|t| t.id == c.cur);
+        match cur_task {
+            Some(t) => crate::log::kwarn!(
+                "DIAG cpu{}: cur={}(\"{}\") state={} halted={} tick_age={} cr3={:#x} parked={} wake={} on_cpu={:?}",
+                i,
+                c.cur,
+                t.name,
+                state_word(t.state),
+                c.halted,
+                age,
+                c.active_cr3,
+                t.parked,
+                t.wake_pending,
+                t.on_cpu
+            ),
+            None => crate::log::kwarn!(
+                "DIAG cpu{}: cur={} halted={} tick_age={} cr3={:#x}",
+                i,
+                c.cur,
+                c.halted,
+                age,
+                c.active_cr3
+            ),
+        }
+    }
+    for t in &tasks {
+        let nr_name = if t.linux { linux_syscall_name(t.syscall) } else { "" };
+        crate::log::kwarn!(
+            "DIAG task id={} tgid={} name=\"{}\" state={} lvl={} slice={} parked={} wake={} on_cpu={:?} last_cpu={} sys={}({}) linux={} in_sys={} res={} polls={} nfds={} tmo={} spur={}",
+            t.id,
+            t.tgid,
+            t.name,
+            state_word(t.state),
+            t.level,
+            t.slice,
+            t.parked,
+            t.wake_pending,
+            t.on_cpu,
+            t.last_cpu,
+            t.syscall,
+            nr_name,
+            t.linux,
+            t.in_syscall,
+            t.result,
+            t.poll_count,
+            t.poll_nfds,
+            t.poll_tmo,
+            t.spurious
+        );
+    }
+    for (cpu, rec) in &hist {
+        let nr_name = if rec.linux { linux_syscall_name(rec.nr) } else { "" };
+        crate::log::kwarn!(
+            "DIAG hist cpu={} tick={} task={} nr={}({}) linux={} a1={:#x} a2={:#x} a3={:#x}",
+            cpu,
+            rec.tick,
+            rec.task,
+            rec.nr,
+            nr_name,
+            rec.linux,
+            rec.a1,
+            rec.a2,
+            rec.a3
+        );
+    }
+    dump_switch_ring(16);
+    dump_park_ring(24);
+}
+
+/// watchdog invoked from every timer tick; no SCHED blocking lock is used.
+fn diag_watchdog(cpu: usize, now: u64) {
+    let bucket = now / HEARTBEAT_PERIOD_TICKS;
+    let quiet_due = || {
+        let since = now.saturating_sub(LAST_SWITCH_TICK.load(Ordering::Relaxed));
+        let last = WATCHDOG_LAST_DUMP.load(Ordering::Relaxed);
+        let dumps = WATCHDOG_DUMPS.load(Ordering::Relaxed);
+        since >= WATCHDOG_QUIET_TICKS
+            && dumps < WATCHDOG_MAX_DUMPS
+            && (last == 0 || now.saturating_sub(last) >= WATCHDOG_INTERVAL_TICKS)
+    };
+    let hb_due = bucket > 0
+        && bucket != HEARTBEAT_BUCKET.load(Ordering::Relaxed)
+        && HEARTBEAT_DUMPS.load(Ordering::Relaxed) < HEARTBEAT_MAX_DUMPS;
+    if !quiet_due() && !hb_due {
+        return;
+    }
+    if WATCHDOG_BUSY
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let quiet_now = quiet_due();
+    let hb_now = bucket > 0
+        && bucket != HEARTBEAT_BUCKET.load(Ordering::Relaxed)
+        && HEARTBEAT_DUMPS.load(Ordering::Relaxed) < HEARTBEAT_MAX_DUMPS;
+    if quiet_now || hb_now {
+        let since = now.saturating_sub(LAST_SWITCH_TICK.load(Ordering::Relaxed));
+        let (reason, n) = if quiet_now {
+            ("quiet", WATCHDOG_DUMPS.fetch_add(1, Ordering::AcqRel) + 1)
+        } else {
+            HEARTBEAT_BUCKET.store(bucket, Ordering::Relaxed);
+            (
+                "heartbeat",
+                HEARTBEAT_DUMPS.fetch_add(1, Ordering::AcqRel) + 1,
+            )
+        };
+        WATCHDOG_LAST_DUMP.store(now, Ordering::Relaxed);
+        diag_dump(reason, now, since, n, cpu);
+    }
+    WATCHDOG_BUSY.store(false, Ordering::Release);
+}
+
+/// dump scheduler state immediately, using only try-locks.
+pub fn diag_dump_try(reason: &str) {
+    let now = crate::time::ticks();
+    let since = now.saturating_sub(LAST_SWITCH_TICK.load(Ordering::Relaxed));
+    diag_dump(reason, now, since, 0, this_cpu());
 }
 
 /// recent context switches, kept for diagnostics.
@@ -354,6 +782,7 @@ struct ParkRec {
     cpu: u8,
     id: u64,
     before: u8, // 1 running, 2 ready, 3 blocked
+    tick: u64,
 }
 static PARK_RING: Spinlock<([Option<ParkRec>; 64], usize)> =
     Spinlock::new(([None; 64], 0));
@@ -367,7 +796,13 @@ fn state_num(state: State) -> u8 {
 }
 
 fn record_park(kind: u8, cpu: usize, id: TaskId, before: State) {
-    let rec = ParkRec { kind: kind, cpu: cpu as u8, id: id.0 as u64, before: state_num(before) };
+    let rec = ParkRec {
+        kind,
+        cpu: cpu as u8,
+        id: id.0 as u64,
+        before: state_num(before),
+        tick: crate::time::ticks(),
+    };
     let mut r = PARK_RING.lock();
     let idx = (r.1 % 64) as usize;
     r.1 += 1;
@@ -376,7 +811,13 @@ fn record_park(kind: u8, cpu: usize, id: TaskId, before: State) {
 
 /// record a direct run-queue push for diagnostics.
 fn record_push(kind: u8, cpu: usize, id: TaskId, state: State) {
-    let rec = ParkRec { kind: kind, cpu: cpu as u8, id: id.0 as u64, before: state_num(state) };
+    let rec = ParkRec {
+        kind,
+        cpu: cpu as u8,
+        id: id.0 as u64,
+        before: state_num(state),
+        tick: crate::time::ticks(),
+    };
     let mut r = PARK_RING.lock();
     let idx = (r.1 % 64) as usize;
     r.1 += 1;
@@ -389,8 +830,8 @@ fn dump_park_ring(n: usize) {
     for k in start..cnt {
         if let Some(rec) = ring[(k % 64) as usize] {
             crate::log::kerror!(
-                "park[{}] cpu={} kind={} id={} state-before={}",
-                k, rec.cpu, rec.kind as char, rec.id, rec.before
+                "park[{}] cpu={} kind={} id={} state-before={} tick={}",
+                k, rec.cpu, rec.kind as char, rec.id, rec.before, rec.tick
             );
         }
     }
@@ -507,6 +948,9 @@ fn do_switch(next: TaskId) {
         crate::interrupts::gdt::set_io_bitmap(&next_io);
         PCPU[cpu].kstack.store(next_kstack_top, Ordering::Release);
         CPUS[cpu].current.store(next.0, Ordering::Release);
+        LAST_SWITCH_TICK.store(crate::time::ticks(), Ordering::Relaxed);
+        WATCHDOG_DUMPS.store(0, Ordering::Relaxed);
+        WATCHDOG_LAST_DUMP.store(0, Ordering::Relaxed);
 
         // the saved context must lie inside the target task's stack.
         if next_rsp >= next_kstack_top
@@ -757,9 +1201,11 @@ fn sched_loop(cpu: usize) -> ! {
             do_switch(id);
         } else {
             // nothing runnable anywhere. a kick_idle (from wake) or this cpu's own tick wakes us
+            mark_halted(cpu, true);
             unsafe {
                 core::arch::asm!("sti; hlt", options(nomem, nostack));
             }
+            mark_halted(cpu, false);
         }
     }
 }
@@ -770,6 +1216,13 @@ pub fn enter_scheduler() -> ! {
     CPUS[0].active_cr3.store(crate::memory::vmm::kernel_root(), Ordering::Release);
     // from here the tick's idle branch may pick for this cpu: before it
     SCHED_ONLINE.store(true, Ordering::Release);
+    LAST_SWITCH_TICK.store(crate::time::ticks(), Ordering::Relaxed);
+    crate::log::kinfo!(
+        "DIAG: scheduler watchdog armed (quiet={} ticks heartbeat={} ticks max_hb={})",
+        WATCHDOG_QUIET_TICKS,
+        HEARTBEAT_PERIOD_TICKS,
+        HEARTBEAT_MAX_DUMPS
+    );
     sched_loop(0)
 }
 
@@ -841,19 +1294,10 @@ pub fn block_current() {
         do_switch(n);
     } else {
         // all threads blocked and no idle: wait for a wakeup.
-        unsafe {
-            core::arch::asm!("sti", options(nomem, nostack));
-            core::arch::asm!("hlt", options(nomem, nostack));
-            core::arch::asm!("cli", options(nomem, nostack));
-        }
+        halt_once();
     }
-    // resumed by a wake: drop the flag it set so a later park can block.
-    SCHED
-        .lock()
-        .tasks
-        .get_mut(&TaskId(cur))
-        .expect("unknown task")
-        .wake_pending = false;
+    // resumed by a wake: drop the flag and restore Running when still on this cpu.
+    restore_after_direct_halt(cur, true, false);
 }
 
 /// legacy cooperative probe, kept only for api compatibility.
@@ -883,15 +1327,18 @@ pub fn block_until(deadline: Option<u64>) {
     if let Some(n) = pick_next() {
         do_switch(n);
     } else {
-        unsafe {
-            core::arch::asm!("sti", options(nomem, nostack));
-            core::arch::asm!("hlt", options(nomem, nostack));
-            core::arch::asm!("cli", options(nomem, nostack));
-        }
+        halt_once();
     }
     // Resumed by a wake or the deadline: drop the flag and drop the sleeper entry.
+    let timed_out = deadline.is_some_and(|at| crate::time::ticks() >= at);
     let mut g = SCHED.lock();
     if let Some(t) = g.tasks.get_mut(&TaskId(cur)) {
+        if t.state == State::Blocked && !t.parked {
+            if !timed_out && !t.wake_pending {
+                t.diag_spurious_halt.fetch_add(1, Ordering::Relaxed);
+            }
+            t.state = State::Running;
+        }
         t.wake_pending = false;
     }
     g.sleepers.retain(|(t, _)| *t != TaskId(cur));
@@ -931,11 +1378,7 @@ pub fn sleep_ticks(ticks: u64) {
         do_switch(n);
     } else {
         // nothing else is runnable. syscalls execute with interrupts disabled
-        unsafe {
-            core::arch::asm!("sti", options(nomem, nostack));
-            core::arch::asm!("hlt", options(nomem, nostack));
-            core::arch::asm!("cli", options(nomem, nostack));
-        }
+        halt_once();
     }
     // resumed by a wake or the deadline: clear the flag it left
     let mut g = SCHED.lock();
@@ -971,11 +1414,7 @@ pub fn sleep_ticks_interruptible(ticks: u64) -> bool {
             do_switch(n);
         } else {
             // nothing else runnable: park until the timer wakes us.
-            unsafe {
-                core::arch::asm!("sti", options(nomem, nostack));
-                core::arch::asm!("hlt", options(nomem, nostack));
-                core::arch::asm!("cli", options(nomem, nostack));
-            }
+            halt_once();
         }
         // Have to clear the flag before the next iteration re-parks
         let mut g = SCHED.lock();
@@ -997,6 +1436,7 @@ pub fn parked_wait(id: TaskId) -> bool {
 /// wake a blocked thread into its level's queue and request a reschedule.
 pub fn wake(id: TaskId) {
     let mut owner = None;
+    let mut kick_cpu = None;
     {
         let mut s = SCHED.lock();
         if let Some(t) = s.tasks.get_mut(&id) {
@@ -1010,14 +1450,22 @@ pub fn wake(id: TaskId) {
                     // not a shared-queue push: the target may still be mid-save on its cpu.
                     owner = Some(t.last_cpu);
                     park_for_release(&mut s, id);
+                } else if let Some(cpu) = t.on_cpu {
+                    // The target is still on its cpu in an interruptible hlt:
+                    // poke that cpu so it returns from hlt and observes wake_pending.
+                    kick_cpu = Some(cpu);
                 }
-                // parked == false: the target is still mid-block; wake_pending covers the race.
             }
         }
     }
     // holding the lock across the send is fine (the handler never takes sched)
     kick_idle();
     if let Some(cpu) = owner {
+        if cpu != this_cpu() && cpu < crate::smp::cpu_count() {
+            crate::smp::kick(cpu);
+        }
+    }
+    if let Some(cpu) = kick_cpu {
         if cpu != this_cpu() && cpu < crate::smp::cpu_count() {
             crate::smp::kick(cpu);
         }
@@ -1030,7 +1478,7 @@ pub fn try_wake(id: TaskId) -> bool {
         Some(g) => g,
         None => return false,
     };
-    let mut staged = false;
+    let mut kick_cpu = None;
     if let Some(t) = s.tasks.get_mut(&id) {
         t.wake_pending = true;
         if t.state == State::Blocked {
@@ -1040,13 +1488,18 @@ pub fn try_wake(id: TaskId) -> bool {
                 t.enqueued_at = crate::time::ticks();
                 // same reasoning as wake: no direct shared-queue push.
                 park_for_release(&mut s, id);
-                staged = true;
+            } else if let Some(cpu) = t.on_cpu {
+                kick_cpu = Some(cpu);
             }
         }
     }
     drop(s);
-    let _ = staged;
     kick_idle();
+    if let Some(cpu) = kick_cpu {
+        if cpu != this_cpu() && cpu < crate::smp::cpu_count() {
+            crate::smp::kick(cpu);
+        }
+    }
     true
 }
 
@@ -1054,6 +1507,10 @@ pub fn try_wake(id: TaskId) -> bool {
 pub fn on_timer_tick() {
     let cpu = this_cpu();
     let now = crate::time::ticks();
+    CPUS[cpu.min(crate::smp::MAX_CPUS - 1)]
+        .last_tick
+        .store(now, Ordering::Relaxed);
+    diag_watchdog(cpu, now);
 
     // drain the legacy input controllers, cpu 0 only, and only when their irqs are not routed
     if cpu == 0 {
@@ -2195,19 +2652,10 @@ pub fn waitpid(cpid: usize, no_hang: bool) -> WaitResult {
         do_switch(n);
     } else {
         // no runnable task yet; wait for an interrupt before retrying.
-        unsafe {
-            core::arch::asm!("sti", options(nomem, nostack));
-            core::arch::asm!("hlt", options(nomem, nostack));
-            core::arch::asm!("cli", options(nomem, nostack));
-        }
+        halt_once();
     }
     // consume a wake that arrived before the task could park.
-    SCHED
-        .lock()
-        .tasks
-        .get_mut(&self_id)
-        .expect("unknown task")
-        .wake_pending = false;
+    restore_after_direct_halt(self_id.0, true, false);
     WaitResult::Wait
 }
 
@@ -2307,18 +2755,9 @@ pub fn waitid(which: u64, id: usize, options: u64) -> WaitIdResult {
     if let Some(n) = pick_next() {
         do_switch(n);
     } else {
-        unsafe {
-            core::arch::asm!("sti", options(nomem, nostack));
-            core::arch::asm!("hlt", options(nomem, nostack));
-            core::arch::asm!("cli", options(nomem, nostack));
-        }
+        halt_once();
     }
-    SCHED
-        .lock()
-        .tasks
-        .get_mut(&self_id)
-        .expect("unknown task")
-        .wake_pending = false;
+    restore_after_direct_halt(self_id.0, true, false);
     WaitIdResult::Wait
 }
 
