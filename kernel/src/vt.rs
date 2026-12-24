@@ -221,7 +221,15 @@ impl CharDevice for VtDevice {
                 if !(1..=MAX_VT).contains(&n) {
                     return Err(FsError::Invalid);
                 }
-                STATE.lock().active = n;
+                let changed = {
+                    let mut state = STATE.lock();
+                    let changed = state.active != n;
+                    state.active = n;
+                    changed
+                };
+                if changed {
+                    crate::vfs::sysfs::notify_active_vt();
+                }
                 Ok(())
             }
             VT_WAITACTIVE => {

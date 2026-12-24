@@ -81,6 +81,7 @@ struct EpollNode {
 
 /// The `EPOLL*` bits an epoll instance cares about.
 const EPOLLIN: u32 = 0x001;
+const EPOLLPRI: u32 = 0x002;
 const EPOLLOUT: u32 = 0x004;
 
 /// Translate one registration's interest into poll bits.
@@ -88,6 +89,9 @@ fn entry_interest(entry: &Entry) -> u16 {
     let mut poll = 0u16;
     if entry.events & EPOLLIN != 0 {
         poll |= driver_common::POLLIN;
+    }
+    if entry.events & EPOLLPRI != 0 {
+        poll |= driver_common::POLLPRI;
     }
     if entry.events & EPOLLOUT != 0 {
         poll |= driver_common::POLLOUT;

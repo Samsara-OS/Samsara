@@ -2533,6 +2533,7 @@ const EPOLL_CTL_DEL: u64 = 2;
 const EPOLL_CTL_MOD: u64 = 3;
 
 const EPOLLIN: u32 = 0x001;
+const EPOLLPRI: u32 = 0x002;
 const EPOLLOUT: u32 = 0x004;
 const EPOLLERR: u32 = 0x008;
 const EPOLLHUP: u32 = 0x010;
@@ -2558,6 +2559,9 @@ fn epoll_poll_interest(events: u32) -> u16 {
     if events & EPOLLIN != 0 {
         poll |= driver_common::POLLIN;
     }
+    if events & EPOLLPRI != 0 {
+        poll |= driver_common::POLLPRI;
+    }
     if events & EPOLLOUT != 0 {
         poll |= driver_common::POLLOUT;
     }
@@ -2569,6 +2573,9 @@ fn epoll_from_poll(revents: u16) -> u32 {
     let mut events = 0u32;
     if revents & driver_common::POLLIN != 0 {
         events |= EPOLLIN;
+    }
+    if revents & driver_common::POLLPRI != 0 {
+        events |= EPOLLPRI;
     }
     if revents & driver_common::POLLOUT != 0 {
         events |= EPOLLOUT;

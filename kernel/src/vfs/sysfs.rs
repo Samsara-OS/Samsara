@@ -8,12 +8,13 @@ use super::{FsError, NodeKind, Vnode, VnodeRef};
 /// `SYSFS_MAGIC`: the filesystem magic `fstatfs` reports for `/sys`.
 pub const SYSFS_MAGIC: u64 = 0x6265_6572;
 use crate::sync::Spinlock;
+use crate::task::TaskId;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// `SEQNUM` for kernel uevents. Linux increments it for every emitted event.
 static UEVENT_SEQNUM: AtomicU64 = AtomicU64::new(1);
@@ -427,6 +428,106 @@ fn attr(generate: impl Fn() -> Vec<u8> + Send + Sync + 'static) -> VnodeRef {
     })
 }
 
+/// `/sys/class/tty/tty0/active`, the VT elogind watches for console switches.
+///
+/// Like Linux sysfs, normal read/write readiness is always true, while
+/// `POLLPRI`/`EPOLLPRI` fires only after the active VT changes. The pending
+/// notification is acknowledged when the file is read.
+static ACTIVE_VT_PENDING: AtomicBool = AtomicBool::new(false);
+static ACTIVE_VT_WAITERS: Spinlock<Vec<TaskId>> = Spinlock::new(Vec::new());
+
+/// Wake pollers of `/sys/class/tty/tty0/active` after a VT switch.
+pub fn notify_active_vt() {
+    ACTIVE_VT_PENDING.store(true, Ordering::Release);
+    let wake = core::mem::take(&mut *ACTIVE_VT_WAITERS.lock());
+    for task in wake {
+        crate::task::sched::wake(task);
+    }
+}
+
+struct ActiveVtFile;
+
+impl ActiveVtFile {
+    fn content() -> String {
+        alloc::format!("tty{}\n", crate::vt::active())
+    }
+}
+
+impl Vnode for ActiveVtFile {
+    fn kind(&self) -> NodeKind {
+        NodeKind::File
+    }
+
+    fn mode(&self) -> u32 {
+        0o444
+    }
+
+    fn fs_type(&self) -> u64 {
+        SYSFS_MAGIC
+    }
+
+    fn pollable(&self) -> bool {
+        true
+    }
+
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn file_size(&self) -> u64 {
+        Self::content().len() as u64
+    }
+
+    fn size_hint(&self) -> u64 {
+        self.file_size()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let content = Self::content();
+        let bytes = content.as_bytes();
+        let start = (offset as usize).min(bytes.len());
+        let end = (start + buf.len()).min(bytes.len());
+        let n = end - start;
+        buf[..n].copy_from_slice(&bytes[start..end]);
+        if offset == 0 {
+            ACTIVE_VT_PENDING.store(false, Ordering::Release);
+        }
+        Ok(n)
+    }
+
+    fn poll_events(&self, _interest: u16) -> u16 {
+        let mut ready = driver_common::POLLIN | driver_common::POLLOUT;
+        if ACTIVE_VT_PENDING.load(Ordering::Acquire) {
+            ready |= driver_common::POLLPRI;
+        }
+        ready
+    }
+
+    fn poll_park(&self, task: usize, interest: u16) -> bool {
+        if interest & driver_common::POLLPRI == 0 {
+            return true;
+        }
+        let cur = TaskId(task);
+        let mut waiters = ACTIVE_VT_WAITERS.lock();
+        if ACTIVE_VT_PENDING.load(Ordering::Acquire) {
+            return true;
+        }
+        if !waiters.contains(&cur) {
+            waiters.push(cur);
+        }
+        false
+    }
+
+    fn poll_cancel(&self, task: usize) {
+        let cur = TaskId(task);
+        ACTIVE_VT_WAITERS.lock().retain(|t| *t != cur);
+    }
+}
+
+fn active_vt_file() -> VnodeRef {
+    Arc::new(ActiveVtFile)
+}
+
 fn link(target: &str) -> VnodeRef {
     Arc::new(SysLink {
         target: String::from(target),
@@ -624,7 +725,7 @@ pub fn new_root() -> VnodeRef {
             dir(alloc::vec![
                 (
                     "tty0",
-                    dir(alloc::vec![("active", file(b"tty1\n"))]),
+                    dir(alloc::vec![("active", active_vt_file())]),
                 ),
             ]),
         ),

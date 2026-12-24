@@ -431,6 +431,8 @@ pub const S_PERM_MASK: u32 = 0o7777;
 pub const S_ACC_MASK: u32 = 0o777;
 
 pub const POLLIN: u16 = 0x001;
+/// `poll` event: exceptional condition (e.g. a sysfs notification).
+pub const POLLPRI: u16 = 0x002;
 pub const POLLOUT: u16 = 0x004;
 /// `poll` event: exceptional condition (e.g. a pipe write with no reader).
 pub const POLLERR: u16 = 0x008;
