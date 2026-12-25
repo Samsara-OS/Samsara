@@ -32,6 +32,10 @@ pub const O_WRONLY: u32 = 1;
 pub const O_RDWR: u32 = 2;
 /// Mask over the low two access-mode bits.
 pub const O_ACCMODE: u32 = 3;
+/// Do not follow a symbolic link in the final path component.
+pub const O_NOFOLLOW: u32 = 0o400000;
+/// Open a path descriptor for the node itself without granting I/O access.
+pub const O_PATH: u32 = 0o10000000;
 /// Create the file if it does not exist.
 pub const O_CREAT: u32 = 0o100;
 /// Fail with `EEXIST` if the file already exists (implies create).
@@ -386,12 +390,14 @@ pub struct FileHandle {
     pub cloexec: bool,
     /// Absolute path this node was opened through, when known.
     pub path: Option<String>,
+    /// `O_PATH`: a path-only descriptor that must not be used for I/O.
+    pub path_only: bool,
 }
 
 impl FileHandle {
     /// Read at the current cursor and advance it on success.
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, FsError> {
-        if self.access == O_WRONLY {
+        if self.path_only || self.access == O_WRONLY {
             return Err(FsError::BadDescriptor);
         }
         let at = self.offset.load(Ordering::Relaxed);
@@ -403,7 +409,7 @@ impl FileHandle {
 
     /// Write at the current cursor and advance it on success.
     pub fn write(&mut self, buf: &[u8]) -> Result<usize, FsError> {
-        if self.access == O_RDONLY {
+        if self.path_only || self.access == O_RDONLY {
             return Err(FsError::BadDescriptor);
         }
         let at = self.offset.load(Ordering::Relaxed);
@@ -451,6 +457,7 @@ impl FdTable {
             socket,
             cloexec: false,
             path: None,
+            path_only: false,
         };
         self.insert(handle)
     }
@@ -468,6 +475,19 @@ impl FdTable {
         if let Some(handle) = self.get_mut(fd) {
             handle.path = Some(String::from(path));
         }
+        fd
+    }
+
+    /// Install an `O_PATH` descriptor bound to the path it was resolved through.
+    pub fn install_path_only(
+        &mut self,
+        node: VnodeRef,
+        status: u32,
+        cloexec: bool,
+        path: &str,
+    ) -> usize {
+        let fd = self.install_full_path(node, O_RDONLY, status, cloexec, path);
+        self.get_mut(fd).expect("just installed").path_only = true;
         fd
     }
 

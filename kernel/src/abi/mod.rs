@@ -786,12 +786,14 @@ fn sys_open(path: u64, path_len: u64, flags: u64, mode: u64, _a5: u64, _a6: u64)
 pub(super) fn sys_open_abs(task: usize, abs: &str, flags: u64, mode: u64) -> i64 {
     let flags = flags as u32;
     let accmode = flags & crate::vfs::O_ACCMODE;
+    let path_only = flags & crate::vfs::O_PATH != 0;
+    let nofollow = flags & crate::vfs::O_NOFOLLOW != 0;
     let cred = crate::cred::get(task);
 
     // resolve (the final component is *not* access-checked by the resolver).
 
     // the pty multiplexer allocates on open
-    if abs == "/dev/ptmx" {
+    if !path_only && abs == "/dev/ptmx" {
         return match open_ptmx(task, accmode, flags & crate::vfs::F_SETFL_MASK, flags & crate::vfs::O_CLOEXEC != 0) {
             Some(fd) => fd,
             None => errno::ENOMEM,
@@ -799,16 +801,24 @@ pub(super) fn sys_open_abs(task: usize, abs: &str, flags: u64, mode: u64) -> i64
     }
 
     // `/dev/tty` names the calling session's controlling terminal, resolved per caller.
-    if abs == "/dev/tty" {
+    if !path_only && abs == "/dev/tty" {
         return open_ctty(task, accmode, flags & crate::vfs::F_SETFL_MASK, flags & crate::vfs::O_CLOEXEC != 0);
     }
 
     // whether `O_CREAT` made this file, which decides what `O_EXCL` means.
     let mut just_created = false;
 
-    let node = match crate::vfs::resolve_checked(abs, &cred) {
+    let resolved = if nofollow {
+        crate::vfs::resolve_checked_nofollow(abs, &cred)
+    } else {
+        crate::vfs::resolve_checked(abs, &cred)
+    };
+    let node = match resolved {
         Ok(n) => n,
-        Err(crate::vfs::FsError::NotFound) if flags & crate::vfs::O_CREAT != 0 => {
+        // O_PATH ignores O_CREAT: it only ever opens an existing path.
+        Err(crate::vfs::FsError::NotFound)
+            if !path_only && flags & crate::vfs::O_CREAT != 0 =>
+        {
             let want = ((mode as u32) & driver_common::S_PERM_MASK) & !crate::cred::umask_of(task);
             match crate::vfs::create_checked(
                 abs,
@@ -828,32 +838,52 @@ pub(super) fn sys_open_abs(task: usize, abs: &str, flags: u64, mode: u64) -> i64
         Err(e) => return e.into(),
     };
 
+    // Without O_PATH, O_NOFOLLOW makes a final symbolic link fail with ELOOP.
+    // With O_PATH, the descriptor refers to the link itself and fstat sees S_IFLNK.
+    if node.kind() == crate::vfs::NodeKind::Symlink && !path_only {
+        return crate::abi::errno::ELOOP;
+    }
+
     // O_CREAT|O_EXCL: the file must not already exist.
     if !just_created
+        && !path_only
         && flags & (crate::vfs::O_CREAT | crate::vfs::O_EXCL)
             == crate::vfs::O_CREAT | crate::vfs::O_EXCL
     {
         return crate::abi::errno::EEXIST;
     }
 
-    // check the requested access modes against the resolved file.
-    let can_r = accmode != crate::vfs::O_WRONLY
-        && crate::cred::may_access(&cred, node.uid(), node.gid(), node.mode(), crate::cred::Access::Read);
-    let can_w = accmode != crate::vfs::O_RDONLY
-        && crate::cred::may_access(&cred, node.uid(), node.gid(), node.mode(), crate::cred::Access::Write);
-    if (accmode == crate::vfs::O_RDONLY && !can_r)
-        || (accmode == crate::vfs::O_WRONLY && !can_w)
-        || (accmode == crate::vfs::O_RDWR && !(can_r && can_w))
-    {
-        return crate::abi::errno::EACCES;
+    // O_PATH does not grant file I/O, so it skips the read/write access check.
+    if !path_only {
+        // check the requested access modes against the resolved file.
+        let can_r = accmode != crate::vfs::O_WRONLY
+            && crate::cred::may_access(&cred, node.uid(), node.gid(), node.mode(), crate::cred::Access::Read);
+        let can_w = accmode != crate::vfs::O_RDONLY
+            && crate::cred::may_access(&cred, node.uid(), node.gid(), node.mode(), crate::cred::Access::Write);
+        if (accmode == crate::vfs::O_RDONLY && !can_r)
+            || (accmode == crate::vfs::O_WRONLY && !can_w)
+            || (accmode == crate::vfs::O_RDWR && !(can_r && can_w))
+        {
+            return crate::abi::errno::EACCES;
+        }
     }
 
-    if flags & crate::vfs::O_TRUNC != 0 {
+    if !path_only && flags & crate::vfs::O_TRUNC != 0 {
         if node.kind() == crate::vfs::NodeKind::File {
             if let Err(e) = node.truncate() {
                 return e.into();
             }
         }
+    }
+
+    if path_only {
+        return crate::vfs::fdtab::install_path_only(
+            task,
+            node,
+            flags & crate::vfs::F_SETFL_MASK,
+            flags & crate::vfs::O_CLOEXEC != 0,
+            abs,
+        ) as i64;
     }
 
     // A named FIFO node is the inode; descriptors talk to a stream endpoint

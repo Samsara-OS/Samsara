@@ -98,6 +98,23 @@ pub fn install_full_path(
     fd
 }
 
+/// install an `O_PATH` descriptor for task, keeping its absolute path.
+pub fn install_path_only(
+    task: usize,
+    node: VnodeRef,
+    status: u32,
+    cloexec: bool,
+    path: &str,
+) -> usize {
+    let mut tables = TABLES.lock();
+    let fd = tables
+        .entry(key(task))
+        .or_default()
+        .install_path_only(node.clone(), status, cloexec, path);
+    node.on_open();
+    fd
+}
+
 /// the absolute path task's fd was opened through, if one was recorded.
 pub fn path_of(task: usize, fd: usize) -> Result<String, FsError> {
     let tables = TABLES.lock();
@@ -256,6 +273,9 @@ pub fn seek(task: usize, fd: usize, offset: i64, whence: u32) -> Result<u64, FsE
         .get_mut(&key(task))
         .and_then(|t| t.get_mut(fd))
         .ok_or(FsError::BadDescriptor)?;
+    if h.path_only {
+        return Err(FsError::BadDescriptor);
+    }
 
     // Directories carry a listing cookie in the same offset field and Linux permits lseek
     if !h.node.is_seekable() && h.node.kind() != super::NodeKind::Dir {
@@ -377,7 +397,14 @@ pub fn fd_flags(task: usize, fd: usize) -> Result<(u32, u32), FsError> {
         .get_mut(&key(task))
         .and_then(|t| t.get_mut(fd))
         .ok_or(FsError::BadDescriptor)?;
-    Ok((h.access, h.status))
+    Ok((
+        if h.path_only {
+            h.access | super::O_PATH
+        } else {
+            h.access
+        },
+        h.status,
+    ))
 }
 
 /// the vnode behind task's fd.
@@ -412,15 +439,21 @@ pub fn close(task: usize, fd: usize) -> Result<VnodeRef, FsError> {
 
 /// offset-aware read through task's fd.
 pub fn read(task: usize, fd: usize, buf: &mut [u8]) -> Result<usize, FsError> {
-    let (node, offset, access, status) = {
+    let (node, offset, access, status, path_only) = {
         let mut tables = TABLES.lock();
         let h = tables
             .get_mut(&key(task))
             .and_then(|t| t.get_mut(fd))
             .ok_or(FsError::BadDescriptor)?;
-        (h.node.clone(), h.offset.load(Ordering::Relaxed), h.access, h.status)
+        (
+            h.node.clone(),
+            h.offset.load(Ordering::Relaxed),
+            h.access,
+            h.status,
+            h.path_only,
+        )
     };
-    if access == super::O_WRONLY {
+    if access == super::O_WRONLY || path_only {
         return Err(FsError::BadDescriptor);
     }
     if buf.is_empty() {
@@ -504,7 +537,7 @@ fn wait_writable(task: usize, node: &VnodeRef, status: u32, buf: &[u8]) -> Resul
 }
 /// offset-aware write through task's fd.
 pub fn write(task: usize, fd: usize, buf: &[u8]) -> Result<usize, FsError> {
-    let (node, offset, access, status) = {
+    let (node, offset, access, status, path_only) = {
         let mut tables = TABLES.lock();
         let h = tables
             .get_mut(&key(task))
@@ -515,9 +548,10 @@ pub fn write(task: usize, fd: usize, buf: &[u8]) -> Result<usize, FsError> {
             h.offset.load(Ordering::Relaxed),
             h.access,
             h.status,
+            h.path_only,
         )
     };
-    if access == super::O_RDONLY {
+    if access == super::O_RDONLY || path_only {
         return Err(FsError::BadDescriptor);
     }
     let n = if !node.waits_in_io() {
@@ -548,7 +582,7 @@ pub fn write_offset(task: usize, fd: usize, buf: &[u8], offset: i64) -> Result<u
         return Err(FsError::Invalid);
     }
     let (node, access) = get_with_access(task, fd)?;
-    if access == super::O_RDONLY {
+    if access == super::O_RDONLY || fd_path_only(task, fd)? {
         return Err(FsError::BadDescriptor);
     }
     node.write_at(offset as u64, buf)
@@ -560,10 +594,20 @@ pub fn read_offset(task: usize, fd: usize, buf: &mut [u8], offset: i64) -> Resul
         return Err(FsError::Invalid);
     }
     let (node, access) = get_with_access(task, fd)?;
-    if access == super::O_WRONLY {
+    if access == super::O_WRONLY || fd_path_only(task, fd)? {
         return Err(FsError::BadDescriptor);
     }
     node.read_at(offset as u64, buf)
+}
+
+fn fd_path_only(task: usize, fd: usize) -> Result<bool, FsError> {
+    let tables = TABLES.lock();
+    tables
+        .get(&key(task))
+        .and_then(|t| t.fds.get(fd))
+        .and_then(|s| s.as_ref())
+        .map(|h| h.path_only)
+        .ok_or(FsError::BadDescriptor)
 }
 
 /// Copy the descriptor table (with open file offsets) from `src` to
