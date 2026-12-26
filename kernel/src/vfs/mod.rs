@@ -112,6 +112,26 @@ pub fn umount(path: &str) -> Result<(), FsError> {
     Ok(())
 }
 
+/// Mount id for an absolute path, matching the longest prefix in the mount table.
+pub fn mount_id(path: &str) -> u64 {
+    let norm = normalize(path);
+    let m = MOUNTS.lock();
+    let mut best_len = 0usize;
+    let mut id = 1u64;
+    for (index, (mp, _)) in m.mounts.iter().enumerate() {
+        let matches = if mp == "/" {
+            true
+        } else {
+            norm == mp.as_str() || norm.starts_with(&alloc::format!("{}/", mp))
+        };
+        if matches && mp.len() >= best_len {
+            best_len = mp.len();
+            id = index as u64 + 2;
+        }
+    }
+    id
+}
+
 /// Whether a filesystem is already mounted at the absolute path `path`.
 pub fn is_mounted(path: &str) -> bool {
     let norm = normalize(path);

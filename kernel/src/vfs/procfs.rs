@@ -28,6 +28,98 @@ struct ProcTaskDir {
     task: usize,
 }
 
+/// `/proc/<pid>/fd`: one symlink per open descriptor.
+struct ProcFdDir {
+    task: usize,
+}
+
+struct ProcFdDirLink {
+    task: usize,
+    fd: usize,
+}
+
+/// `/proc/<pid>/fdinfo`: one generated file per open descriptor.
+struct ProcFdInfoDir {
+    task: usize,
+}
+
+impl Vnode for ProcFdDir {
+    fn kind(&self) -> NodeKind {
+        NodeKind::Dir
+    }
+
+    fn mode(&self) -> u32 {
+        0o555
+    }
+
+    fn lookup(&self, name: &str) -> Result<VnodeRef, FsError> {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(FsError::NotFound);
+        }
+        let fd: usize = name.parse().map_err(|_| FsError::NotFound)?;
+        if !crate::vfs::fdtab::open_fds(self.task).contains(&fd) {
+            return Err(FsError::NotFound);
+        }
+        Ok(Arc::new(ProcFdDirLink { task: self.task, fd }))
+    }
+
+    fn list(&self) -> Result<Vec<(String, NodeKind)>, FsError> {
+        Ok(crate::vfs::fdtab::open_fds(self.task)
+            .into_iter()
+            .map(|fd| (alloc::format!("{}", fd), NodeKind::Symlink))
+            .collect())
+    }
+}
+
+impl Vnode for ProcFdDirLink {
+    fn kind(&self) -> NodeKind {
+        NodeKind::Symlink
+    }
+
+    fn mode(&self) -> u32 {
+        0o777
+    }
+
+    fn symlink_target(&self) -> Option<String> {
+        crate::vfs::fdtab::path_of(self.task, self.fd).ok()
+    }
+}
+
+impl Vnode for ProcFdInfoDir {
+    fn kind(&self) -> NodeKind {
+        NodeKind::Dir
+    }
+
+    fn mode(&self) -> u32 {
+        0o555
+    }
+
+    fn lookup(&self, name: &str) -> Result<VnodeRef, FsError> {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(FsError::NotFound);
+        }
+        let fd: usize = name.parse().map_err(|_| FsError::NotFound)?;
+        let task = self.task;
+        if crate::vfs::fdtab::fdinfo_text(task, fd).is_err() {
+            return Err(FsError::NotFound);
+        }
+        Ok(Arc::new(ProcFile {
+            generate: Box::new(move || {
+                crate::vfs::fdtab::fdinfo_text(task, fd)
+                    .unwrap_or_default()
+                    .into_bytes()
+            }),
+        }))
+    }
+
+    fn list(&self) -> Result<Vec<(String, NodeKind)>, FsError> {
+        Ok(crate::vfs::fdtab::open_fds(self.task)
+            .into_iter()
+            .map(|fd| (alloc::format!("{}", fd), NodeKind::File))
+            .collect())
+    }
+}
+
 /// `/proc/net`: the per-network-namespace socket tables.
 struct ProcNetDir;
 
@@ -201,6 +293,12 @@ impl Vnode for ProcTaskDir {
 
     fn lookup(&self, name: &str) -> Result<VnodeRef, FsError> {
         let task = self.task;
+        if name == "fd" {
+            return Ok(Arc::new(ProcFdDir { task }));
+        }
+        if name == "fdinfo" {
+            return Ok(Arc::new(ProcFdInfoDir { task }));
+        }
         let generate: Generator = match name {
             "cgroup" => Box::new(move || {
                 let cg = if task == 1 {
@@ -245,7 +343,6 @@ impl Vnode for ProcTaskDir {
                     .unwrap_or_else(|| String::from("init"));
                 alloc::format!("{}\n", name).into_bytes()
             }),
-            "fdinfo" => Box::new(|| Vec::new()),
             "environ" => Box::new(move || {
                 let mut out = Vec::new();
                 for entry in crate::task::sched::task_env(task) {
@@ -266,7 +363,8 @@ impl Vnode for ProcTaskDir {
             (String::from("cgroup"), NodeKind::File),
             (String::from("comm"), NodeKind::File),
             (String::from("environ"), NodeKind::File),
-            (String::from("fdinfo"), NodeKind::File),
+            (String::from("fd"), NodeKind::Dir),
+            (String::from("fdinfo"), NodeKind::Dir),
             (String::from("mountinfo"), NodeKind::File),
             (String::from("mounts"), NodeKind::File),
             (String::from("stat"), NodeKind::File),

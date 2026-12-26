@@ -126,6 +126,41 @@ pub fn path_of(task: usize, fd: usize) -> Result<String, FsError> {
         .ok_or(FsError::NotFound)
 }
 
+/// open file descriptors belonging to task, in ascending order.
+pub fn open_fds(task: usize) -> Vec<usize> {
+    let tables = TABLES.lock();
+    let Some(t) = tables.get(&key(task)) else {
+        return Vec::new();
+    };
+    t.fds
+        .iter()
+        .enumerate()
+        .filter_map(|(fd, slot)| slot.as_ref().map(|_| fd))
+        .collect()
+}
+
+/// Text for `/proc/<pid>/fdinfo/<fd>`.
+pub fn fdinfo_text(task: usize, fd: usize) -> Result<String, FsError> {
+    let tables = TABLES.lock();
+    let h = tables
+        .get(&key(task))
+        .and_then(|t| t.fds.get(fd))
+        .and_then(|s| s.as_ref())
+        .ok_or(FsError::BadDescriptor)?;
+    let mnt_id = h
+        .path
+        .as_deref()
+        .map(crate::vfs::mount_id)
+        .unwrap_or(1);
+    let flags = h.access | h.status;
+    Ok(alloc::format!(
+        "pos:\t{}\nflags:\t{:o}\nmnt_id:\t{}\n",
+        h.offset.load(Ordering::Relaxed),
+        flags,
+        mnt_id
+    ))
+}
+
 /// whether task's fd has fd_cloexec set.
 pub fn fd_cloexec(task: usize, fd: usize) -> Result<bool, FsError> {
     let tables = TABLES.lock();

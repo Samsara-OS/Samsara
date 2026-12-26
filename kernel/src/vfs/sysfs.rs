@@ -7,6 +7,8 @@ use super::{FsError, NodeKind, Vnode, VnodeRef};
 
 /// `SYSFS_MAGIC`: the filesystem magic `fstatfs` reports for `/sys`.
 pub const SYSFS_MAGIC: u64 = 0x6265_6572;
+/// Filesystem device number reported in `st_dev` for sysfs nodes.
+const SYSFS_DEV: u32 = 0x5359;
 use crate::sync::Spinlock;
 use crate::task::TaskId;
 use alloc::boxed::Box;
@@ -19,12 +21,19 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// `SEQNUM` for kernel uevents. Linux increments it for every emitted event.
 static UEVENT_SEQNUM: AtomicU64 = AtomicU64::new(1);
 
+/// Unique, nonzero inode numbers for sysfs nodes.
+static NEXT_INO: AtomicU64 = AtomicU64::new(0x1000);
+fn next_ino() -> u64 {
+    NEXT_INO.fetch_add(1, Ordering::Relaxed)
+}
+
 /// A writable sysfs `uevent` attribute.
 ///
 /// Reading returns the device properties. Writing an action such as `add` or
 /// `change` emits a kobject uevent to the kernel netlink group, exactly as the
 /// sysfs attribute does on Linux.
 struct UeventFile {
+    ino: u64,
     devpath: String,
     subsystem: String,
     properties: String,
@@ -42,6 +51,14 @@ impl Vnode for UeventFile {
     fn fs_type(&self) -> u64 {
         SYSFS_MAGIC
     }
+    fn inode(&self) -> u64 {
+        self.ino
+    }
+
+    fn device(&self) -> u32 {
+        SYSFS_DEV
+    }
+
 
     fn pollable(&self) -> bool {
         true
@@ -116,6 +133,7 @@ impl Vnode for UeventFile {
 
 fn uevent_file(devpath: &str, subsystem: &str, properties: &str) -> VnodeRef {
     Arc::new(UeventFile {
+        ino: next_ino(),
         devpath: String::from(devpath),
         subsystem: String::from(subsystem),
         properties: String::from(properties),
@@ -124,6 +142,7 @@ fn uevent_file(devpath: &str, subsystem: &str, properties: &str) -> VnodeRef {
 
 /// A static sysfs file. `size_hint` is its exact length, and reads after eof return zero
 struct SysFile {
+    ino: u64,
     content: &'static [u8],
 }
 
@@ -139,6 +158,14 @@ impl Vnode for SysFile {
     fn fs_type(&self) -> u64 {
         SYSFS_MAGIC
     }
+    fn inode(&self) -> u64 {
+        self.ino
+    }
+
+    fn device(&self) -> u32 {
+        SYSFS_DEV
+    }
+
 
     fn pollable(&self) -> bool {
         true
@@ -167,6 +194,7 @@ impl Vnode for SysFile {
 
 /// A generated sysfs file, for values that change while the system runs.
 struct SysAttr {
+    ino: u64,
     generate: Box<dyn Fn() -> Vec<u8> + Send + Sync>,
 }
 
@@ -182,6 +210,14 @@ impl Vnode for SysAttr {
     fn fs_type(&self) -> u64 {
         SYSFS_MAGIC
     }
+    fn inode(&self) -> u64 {
+        self.ino
+    }
+
+    fn device(&self) -> u32 {
+        SYSFS_DEV
+    }
+
 
     fn pollable(&self) -> bool {
         true
@@ -211,6 +247,7 @@ impl Vnode for SysAttr {
 
 /// A sysfs symlink. The target is stored verbatim and returned by `symlink_target`
 struct SysLink {
+    ino: u64,
     target: String,
 }
 
@@ -226,6 +263,14 @@ impl Vnode for SysLink {
     fn fs_type(&self) -> u64 {
         SYSFS_MAGIC
     }
+    fn inode(&self) -> u64 {
+        self.ino
+    }
+
+    fn device(&self) -> u32 {
+        SYSFS_DEV
+    }
+
 
     fn symlink_target(&self) -> Option<String> {
         Some(self.target.clone())
@@ -234,6 +279,7 @@ impl Vnode for SysLink {
 
 /// A sysfs directory.
 struct SysDir {
+    ino: u64,
     entries: BTreeMap<String, VnodeRef>,
 }
 
@@ -249,6 +295,14 @@ impl Vnode for SysDir {
     fn fs_type(&self) -> u64 {
         SYSFS_MAGIC
     }
+    fn inode(&self) -> u64 {
+        self.ino
+    }
+
+    fn device(&self) -> u32 {
+        SYSFS_DEV
+    }
+
 
     fn lookup(&self, name: &str) -> Result<VnodeRef, FsError> {
         self.entries.get(name).cloned().ok_or(FsError::NotFound)
@@ -267,12 +321,14 @@ impl Vnode for SysDir {
 pub const CGROUP2_MAGIC: u64 = 0x6367_7270;
 
 struct CgroupFile {
+    ino: u64,
     data: Spinlock<String>,
 }
 
 impl CgroupFile {
     fn new(initial: &str) -> VnodeRef {
         Arc::new(CgroupFile {
+            ino: next_ino(),
             data: Spinlock::new(String::from(initial)),
         })
     }
@@ -290,6 +346,14 @@ impl Vnode for CgroupFile {
     fn fs_type(&self) -> u64 {
         CGROUP2_MAGIC
     }
+    fn inode(&self) -> u64 {
+        self.ino
+    }
+
+    fn device(&self) -> u32 {
+        SYSFS_DEV
+    }
+
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         let data = self.data.lock();
@@ -325,6 +389,7 @@ impl Vnode for CgroupFile {
 }
 
 struct CgroupDir {
+    ino: u64,
     files: BTreeMap<String, VnodeRef>,
     children: Spinlock<BTreeMap<String, VnodeRef>>,
 }
@@ -342,6 +407,7 @@ fn cgroup_dir() -> Arc<CgroupDir> {
         files.insert(String::from(name), CgroupFile::new(value));
     }
     Arc::new(CgroupDir {
+        ino: next_ino(),
         files,
         children: Spinlock::new(BTreeMap::new()),
     })
@@ -359,6 +425,14 @@ impl Vnode for CgroupDir {
     fn fs_type(&self) -> u64 {
         CGROUP2_MAGIC
     }
+    fn inode(&self) -> u64 {
+        self.ino
+    }
+
+    fn device(&self) -> u32 {
+        SYSFS_DEV
+    }
+
 
     fn lookup(&self, name: &str) -> Result<VnodeRef, FsError> {
         if let Some(node) = self.children.lock().get(name) {
@@ -414,16 +488,17 @@ fn dir(entries: Vec<(&str, VnodeRef)>) -> VnodeRef {
     for (name, node) in entries {
         map.insert(String::from(name), node);
     }
-    Arc::new(SysDir { entries: map })
+    Arc::new(SysDir { ino: next_ino(), entries: map })
 }
 
 fn file(content: &'static [u8]) -> VnodeRef {
-    Arc::new(SysFile { content })
+    Arc::new(SysFile { ino: next_ino(), content })
 }
 
 #[allow(dead_code)]
 fn attr(generate: impl Fn() -> Vec<u8> + Send + Sync + 'static) -> VnodeRef {
     Arc::new(SysAttr {
+        ino: next_ino(),
         generate: Box::new(generate),
     })
 }
@@ -445,7 +520,9 @@ pub fn notify_active_vt() {
     }
 }
 
-struct ActiveVtFile;
+struct ActiveVtFile {
+    ino: u64,
+}
 
 impl ActiveVtFile {
     fn content() -> String {
@@ -465,6 +542,14 @@ impl Vnode for ActiveVtFile {
     fn fs_type(&self) -> u64 {
         SYSFS_MAGIC
     }
+    fn inode(&self) -> u64 {
+        self.ino
+    }
+
+    fn device(&self) -> u32 {
+        SYSFS_DEV
+    }
+
 
     fn pollable(&self) -> bool {
         true
@@ -525,11 +610,12 @@ impl Vnode for ActiveVtFile {
 }
 
 fn active_vt_file() -> VnodeRef {
-    Arc::new(ActiveVtFile)
+    Arc::new(ActiveVtFile { ino: next_ino() })
 }
 
 fn link(target: &str) -> VnodeRef {
     Arc::new(SysLink {
+        ino: next_ino(),
         target: String::from(target),
     })
 }
