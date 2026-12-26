@@ -2824,12 +2824,15 @@ fn sys_exit_thread(code: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) 
 
 /// Linux `exit_group(2)`: terminate every thread of the calling process.
 fn sys_exit_group(code: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    crate::log::kinfo!(
-        "proc: {} pid {} exit_group (status {})",
-        crate::task::sched::current_name(),
-        crate::task::sched::current_task_id().map(|t| t.0).unwrap_or(0),
-        code as i32
-    );
+    // only failures are worth a line in the normal log.
+    if code as i32 != 0 {
+        crate::log::kinfo!(
+            "proc: {} pid {} exit_group (status {})",
+            crate::task::sched::current_name(),
+            crate::task::sched::current_task_id().map(|t| t.0).unwrap_or(0),
+            code as i32
+        );
+    }
     crate::task::sched::exit_group(((code as i32) & 0xff) << 8)
 }
 

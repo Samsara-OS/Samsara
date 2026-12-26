@@ -437,7 +437,12 @@ impl Vnode for TmpNode {
     }
 }
 
-/// Create a fresh tmpfs root directory
+/// Create a fresh tmpfs root directory with the given ownership and mode.
+pub fn new_root_with(uid: u32, gid: u32, mode: u32) -> VnodeRef {
+    TmpNode::new_dir(uid, gid, mode)
+}
+
+/// Create a fresh tmpfs root directory with Linux's default tmpfs attributes.
 pub fn new_root() -> VnodeRef {
-    TmpNode::new_dir(0, 0, 0o1777)
+    new_root_with(0, 0, 0o1777)
 }

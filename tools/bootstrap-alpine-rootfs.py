@@ -441,7 +441,6 @@ def configure_test_profile():
         "\n"
         "[Wayland]\n"
         "SessionDir=/usr/share/wayland-sessions\n"
-        "SessionLogFile=/dev/console\n"
         "CompositorCommand=/usr/bin/weston --backend=drm-backend.so --use-pixman --shell=kiosk --log=/dev/console\n"
         "\n"
         "[Autologin]\n"
@@ -469,6 +468,7 @@ def configure_test_profile():
     test_session = STAGE / "usr" / "bin" / "samsara-test-session"
     test_session.write_text(
         "#!/bin/sh\n"
+        "exec >/dev/console 2>&1\n"
         "session_uid=$(id -u)\n"
         "export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$session_uid}\n"
         "mkdir -p \"$XDG_RUNTIME_DIR\"\n"

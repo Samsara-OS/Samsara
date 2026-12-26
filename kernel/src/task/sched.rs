@@ -767,7 +767,7 @@ fn dump_switch_ring(n: usize) {
     let start = cnt.saturating_sub(n);
     for k in start..cnt {
         if let Some(rec) = ring[(k % 32) as usize] {
-            crate::log::kerror!(
+            crate::log::kdebug!(
                 "switch[{}] cpu={} next={} rsp={:#x} ktop={:#x} ret={:#x}",
                 k, rec.cpu, TaskId(rec.next as usize).0, rec.rsp, rec.ktop, rec.ret
             );
@@ -829,7 +829,7 @@ fn dump_park_ring(n: usize) {
     let start = cnt.saturating_sub(n);
     for k in start..cnt {
         if let Some(rec) = ring[(k % 64) as usize] {
-            crate::log::kerror!(
+            crate::log::kdebug!(
                 "park[{}] cpu={} kind={} id={} state-before={} tick={}",
                 k, rec.cpu, rec.kind as char, rec.id, rec.before, rec.tick
             );
@@ -2529,7 +2529,7 @@ pub fn fork_current_with_stack(child_stack: Option<usize>) -> Result<TaskId, i64
     g.tasks.insert(id, Box::new(task));
     g.queues[0].push(id);
     record_push(b'f', this_cpu(), id, State::Blocked);
-    crate::log::kinfo!(
+    crate::log::kdebug!(
         "sched: fork \"{}\" {:?} -> child {:?} (cr3={:#x})",
         name,
         TaskId(cur),

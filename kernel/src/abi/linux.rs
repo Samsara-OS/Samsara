@@ -744,7 +744,7 @@ fn linux_utime(path: u64, times: u64) -> i64 {
     apply_times(task, &node, pair.0, pair.1)
 }
 
-fn linux_mount(source: u64, target: u64, filesystem: u64, flags: u64, _data: u64) -> i64 {
+fn linux_mount(source: u64, target: u64, filesystem: u64, flags: u64, data: u64) -> i64 {
     let target_path = match read_cstring(target) {
         Ok(path) => path,
         Err(error) => return error,
@@ -787,9 +787,36 @@ fn linux_mount(source: u64, target: u64, filesystem: u64, flags: u64, _data: u64
     if flags & MS_REMOUNT != 0 && crate::vfs::is_mounted(&target_path) {
         return 0;
     }
+    let mut tmpfs_uid = 0u32;
+    let mut tmpfs_gid = 0u32;
+    let mut tmpfs_mode = 0o1777u32;
+    if filesystem == "tmpfs" && data != 0 {
+        let options = match read_cstring(data) {
+            Ok(options) => options,
+            Err(error) => return error,
+        };
+        for option in options.split(',').filter(|s| !s.is_empty()) {
+            if let Some(value) = option.strip_prefix("uid=") {
+                match value.parse::<u32>() {
+                    Ok(value) => tmpfs_uid = value,
+                    Err(_) => return errno::EINVAL,
+                }
+            } else if let Some(value) = option.strip_prefix("gid=") {
+                match value.parse::<u32>() {
+                    Ok(value) => tmpfs_gid = value,
+                    Err(_) => return errno::EINVAL,
+                }
+            } else if let Some(value) = option.strip_prefix("mode=") {
+                match u32::from_str_radix(value, 8) {
+                    Ok(value) => tmpfs_mode = value & 0o7777,
+                    Err(_) => return errno::EINVAL,
+                }
+            }
+        }
+    }
     let root = match filesystem.as_str() {
         "proc" => crate::vfs::procfs::new_root(),
-        "tmpfs" => crate::vfs::tmpfs::new_root(),
+        "tmpfs" => crate::vfs::tmpfs::new_root_with(tmpfs_uid, tmpfs_gid, tmpfs_mode),
         "ramfs" => crate::vfs::ramfs::new_root(),
         "ext2" => {
             // Mounting the target disk read-write lets the installer place GRUB's modules and boot

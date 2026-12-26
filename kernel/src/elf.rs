@@ -896,7 +896,7 @@ pub fn load(
                 interp_path.as_deref().unwrap_or("?"),
             );
         }
-        crate::log::kinfo!(
+        crate::log::kdebug!(
             "elf: interpreter {} loaded at {:#x}, entry {:#x}",
             interp_path.as_deref().unwrap_or("?"),
             interp_base,
@@ -1027,7 +1027,7 @@ pub fn load(
         0
     };
 
-    crate::log::kinfo!(
+    crate::log::kdebug!(
         "elf: loaded {} bytes, {} load segments, {} relocations applied, entry {:#x}, cr3={:#x}",
         img.len(),
         segs.len(),
