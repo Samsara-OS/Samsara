@@ -801,6 +801,12 @@ pub(super) fn sys_open_abs(task: usize, abs: &str, flags: u64, mode: u64) -> i64
     let nofollow = flags & crate::vfs::O_NOFOLLOW != 0;
     let cred = crate::cred::get(task);
 
+    // O_TMPFILE is not supported; report it before the flags can masquerade
+    // as a normal open of an existing directory.
+    if flags & crate::vfs::O_TMPFILE != 0 {
+        return errno::EOPNOTSUPP;
+    }
+
     // resolve (the final component is *not* access-checked by the resolver).
 
     // the pty multiplexer allocates on open
@@ -853,6 +859,15 @@ pub(super) fn sys_open_abs(task: usize, abs: &str, flags: u64, mode: u64) -> i64
     // With O_PATH, the descriptor refers to the link itself and fstat sees S_IFLNK.
     if node.kind() == crate::vfs::NodeKind::Symlink && !path_only {
         return crate::abi::errno::ELOOP;
+    }
+
+    // O_DIRECTORY requires the resolved node to actually be a directory.
+    if flags & crate::vfs::O_DIRECTORY != 0 && node.kind() != crate::vfs::NodeKind::Dir {
+        return crate::abi::errno::ENOTDIR;
+    }
+    // Linux rejects opening a directory for writing (O_PATH is exempt).
+    if !path_only && node.kind() == crate::vfs::NodeKind::Dir && accmode != crate::vfs::O_RDONLY {
+        return crate::abi::errno::EISDIR;
     }
 
     // O_CREAT|O_EXCL: the file must not already exist.

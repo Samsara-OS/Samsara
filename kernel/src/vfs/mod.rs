@@ -46,6 +46,10 @@ pub const O_TRUNC: u32 = 0o1000;
 pub const O_NONBLOCK: u32 = 0o4000;
 /// `O_CLOEXEC`: close this descriptor at the next `execve`.
 pub const O_CLOEXEC: u32 = 0o2000000;
+/// Require the opened path to be a directory.
+pub const O_DIRECTORY: u32 = 0o200000;
+/// The private `O_TMPFILE` bit (Linux's public flag also includes `O_DIRECTORY`).
+pub const O_TMPFILE: u32 = 0o20000000;
 /// Mask over the status flags `fcntl(F_SETFL)` is allowed to change.
 pub const F_SETFL_MASK: u32 = O_NONBLOCK;
 
