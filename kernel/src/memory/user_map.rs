@@ -532,19 +532,47 @@ fn map_anon_at_mode(frames: usize, va: usize, lazy: bool, prot: u32) -> Result<u
 
     let mut aspace = vmm::AddressSpace::from_root(as_root);
     let flags = pte_flags(prot);
-    let Some(phys_base) = pmm::alloc_contiguous(frames) else {
-        return Err(crate::abi::errno::ENOMEM);
-    };
+    // Anonymous frames have no requirement to be physically contiguous. Allocating
+    // one frame at a time keeps large mappings (notably file-backed library images)
+    // working even when physical memory has become fragmented.
     for i in 0..frames {
-        let phys = phys_base + i * FRAME_SIZE;
+        let Some(phys) = pmm::alloc_frame() else {
+            for j in 0..i {
+                let addr = va + j * FRAME_SIZE;
+                // SAFETY: these pages were installed by this call
+                unsafe {
+                    if let Some(frame) = aspace.unmap_page(addr) {
+                        pmm::free_frame(frame);
+                    }
+                    vmm::invlpg(addr);
+                }
+            }
+            return Err(crate::abi::errno::ENOMEM);
+        };
+        let addr = va + i * FRAME_SIZE;
         // zero the fresh frame before it becomes reachable
         unsafe {
             core::ptr::write_bytes(phys_to_virt(phys) as *mut u8, 0, FRAME_SIZE);
-            aspace.map_page(va + i * FRAME_SIZE, phys, flags);
-            vmm::invlpg(va + i * FRAME_SIZE);
         }
+        // SAFETY: the range was discarded above and this VA is not mapped
+        let mapped = unsafe { aspace.try_map_page(addr, phys, flags) };
+        if !mapped {
+            pmm::free_frame(phys);
+            for j in 0..i {
+                let addr = va + j * FRAME_SIZE;
+                // SAFETY: these pages were installed by this call
+                unsafe {
+                    if let Some(frame) = aspace.unmap_page(addr) {
+                        pmm::free_frame(frame);
+                    }
+                    vmm::invlpg(addr);
+                }
+            }
+            return Err(crate::abi::errno::ENOMEM);
+        }
+        vmm::invlpg(addr);
     }
-    record_full(va, phys_base, frames, GrantKind::Anon, owner, 0, prot, false);
+    record_full(va, 0, frames, GrantKind::Anon, owner, 0, prot, false);
     crate::log::kdebug!("umem: anon {} frames fixed at {:#x}", frames, va);
     Ok(va)
 }
