@@ -64,7 +64,13 @@ Kmscon supplies the virtual-terminal and login console. Weston and Wayland
 shared-memory support are also present. Desktop software can be installed from
 Alpine repositories rather than being baked into the live ISO.
 
-<img src="screenshots/screenshot4.png" width="600" height="500" alt="Samsara Weston">
+### Screenshots
+
+<img src="screenshots/Weston.png" width="600" height="500" alt="Samsara Weston">
+Weston running in Samsara
+
+<img src="screenshots/SDDM.png" width="600" height="500" alt="Samsara Weston">
+SDDM greeter running graphically in Samsara
 
 ### Audio and input
 
