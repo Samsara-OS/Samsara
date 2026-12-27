@@ -222,8 +222,9 @@ fn handle_scancode(code: u8) {
 }
 
 pub(crate) fn irq_handler() {
-    // only bytes from the first port, and only ours
-    if let Some(code) = ps2::take_data(false) {
+    // Drain every queued scancode: a single edge can cover make/break pairs
+    // when the CPU is busy, and the i8042 holds the next byte until read.
+    while let Some(code) = ps2::take_data(false) {
         handle_scancode(code);
         // wakes readers parked on the input device
         crate::devices::input::notify_driver_input();
