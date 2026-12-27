@@ -21,6 +21,8 @@ ROOT = Path(__file__).resolve().parent.parent
 STAGE = ROOT / "target" / "alpine-rootfs"
 INSTALLER_MEDIUM = True
 PACKAGES = ROOT / "tools" / "alpine-packages.txt"
+# Required in every image, regardless of package list or build profile.
+REQUIRED_PACKAGES = ("sudo",)
 TESTING_REPOSITORY = "https://dl-cdn.alpinelinux.org/alpine/edge/testing"
 # Alpine 3.22 still ships gdk-pixbuf 2.42
 LEGACY_REPOSITORY = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main"
@@ -564,6 +566,21 @@ def configure_test_profile():
     firefox_env.chmod(0o644)
 
 
+def configure_sudo():
+    """Give wheel passwordless administrative access in every image."""
+    etc = STAGE / "etc"
+    sudoers = etc / "sudoers"
+    sudoers.write_text(
+        "root ALL=(ALL:ALL) ALL\n"
+        "%wheel ALL=(ALL:ALL) NOPASSWD: ALL\n",
+        encoding="utf-8",
+    )
+    sudoers.chmod(0o440)
+    sudoers_dir = etc / "sudoers.d"
+    sudoers_dir.mkdir(parents=True, exist_ok=True)
+    sudoers_dir.chmod(0o750)
+
+
 def install_plymouth():
     """Copy the Samsara theme and make it Plymouth's default."""
     source = ROOT / "NBD" / "plymouth" / "samsara"
@@ -904,6 +921,7 @@ def main():
         if not (STAGE / ".installed").is_file():
             die(f"{STAGE} has no .installed marker; run the package bootstrap first")
         configure_openrc()
+        configure_sudo()
         install_plymouth()
         install_version(args.version)
         if INSTALLER_MEDIUM:
@@ -926,6 +944,9 @@ def main():
     packages = read_packages(Path(args.packages))
     for package_file in args.extra_packages:
         packages.extend(read_packages(Path(package_file), allow_empty=True))
+    for package in REQUIRED_PACKAGES:
+        if package not in packages:
+            packages.append(package)
     extra_repositories = []
     if not args.no_testing_repository:
         extra_repositories.append(TESTING_REPOSITORY)
@@ -980,6 +1001,7 @@ def main():
         with archive_path.open("rb") as archive:
             extract_rootfs(archive)
         configure_openrc()
+        configure_sudo()
         install_plymouth()
         install_version(args.version)
         if INSTALLER_MEDIUM:

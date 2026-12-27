@@ -17,3 +17,4 @@ pipewire-alsa
 wireplumber
 alsa-utils
 firefox
+sudo

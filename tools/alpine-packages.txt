@@ -20,6 +20,7 @@ weston-backend-drm
 weston-shell-desktop
 coreutils
 bash
+sudo
 nano
 weston-terminal
 fastfetch

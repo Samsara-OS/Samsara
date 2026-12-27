@@ -14,4 +14,5 @@ font-dejavu
 xkeyboard-config
 coreutils
 bash
+sudo
 nano

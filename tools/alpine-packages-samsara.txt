@@ -19,6 +19,7 @@ font-dejavu
 xkeyboard-config
 coreutils
 bash
+sudo
 plymouth
 dialog
 ncurses
