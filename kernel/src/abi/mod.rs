@@ -43,6 +43,7 @@ pub mod errno {
     pub const ENOSYS: i64 = -38;
     pub const EIO: i64 = -5;
     pub const EAGAIN: i64 = -11;
+    pub const EDEADLK: i64 = -35;
     pub const ETIMEDOUT: i64 = -110;
     pub const EBADF: i64 = -9;
     pub const EFAULT: i64 = -14;
@@ -2965,6 +2966,86 @@ fn futex_deadline(timeout: u64, absolute: bool, realtime: bool) -> Result<Option
     Ok(Some(ticks as u64))
 }
 
+// A PI futex word holds the owner's tid, plus these flag bits.
+const FUTEX_WAITERS: u32 = 0x8000_0000;
+const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
+const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
+
+/// The futex word at `phys`, shared with user code on other cpus.
+fn futex_atomic(phys: u64) -> &'static core::sync::atomic::AtomicU32 {
+    // SAFETY: the caller checked alignment and that the page is mapped and writable.
+    unsafe {
+        &*(crate::memory::phys_to_virt(phys as usize) as *const core::sync::atomic::AtomicU32)
+    }
+}
+
+fn futex_tid() -> u32 {
+    crate::task::sched::current_task_id().map(|t| t.0 as u32).unwrap_or(0) & FUTEX_TID_MASK
+}
+
+/// Acquire a PI futex, sleeping while another thread owns it. No priority boosting yet.
+fn futex_lock_pi(phys: u64, deadline: Option<u64>) -> i64 {
+    use core::sync::atomic::Ordering::SeqCst;
+    let word = futex_atomic(phys);
+    let tid = futex_tid();
+    // Once we have slept, others may be asleep too: keep WAITERS set so that our
+    // unlock comes back to the kernel and wakes them.
+    let mut contended = 0u32;
+    loop {
+        let value = word.load(SeqCst);
+        if value & FUTEX_TID_MASK == tid {
+            return errno::EDEADLK;
+        }
+        if value & FUTEX_TID_MASK == 0 {
+            let owned = tid | contended | (value & (FUTEX_WAITERS | FUTEX_OWNER_DIED));
+            if word.compare_exchange(value, owned, SeqCst, SeqCst).is_ok() {
+                return 0;
+            }
+            continue;
+        }
+        if deadline.is_some_and(|at| at == 0 || crate::time::ticks() >= at) {
+            return errno::ETIMEDOUT;
+        }
+        if crate::sig::deliverable_now() {
+            return errno::EINTR;
+        }
+        let waiting = value | FUTEX_WAITERS;
+        if value != waiting && word.compare_exchange(value, waiting, SeqCst, SeqCst).is_err() {
+            continue;
+        }
+        contended = FUTEX_WAITERS;
+        // the loop re-reads the word whatever the reason for waking.
+        let _ = crate::task::sched::futex_wait(phys, waiting, deadline, !0);
+    }
+}
+
+fn futex_trylock_pi(phys: u64) -> i64 {
+    use core::sync::atomic::Ordering::SeqCst;
+    let word = futex_atomic(phys);
+    let tid = futex_tid();
+    let value = word.load(SeqCst);
+    if value & FUTEX_TID_MASK == tid {
+        return errno::EDEADLK;
+    }
+    if value & FUTEX_TID_MASK != 0
+        || word.compare_exchange(value, value | tid, SeqCst, SeqCst).is_err()
+    {
+        return errno::EAGAIN;
+    }
+    0
+}
+
+fn futex_unlock_pi(phys: u64) -> i64 {
+    use core::sync::atomic::Ordering::SeqCst;
+    let word = futex_atomic(phys);
+    if word.load(SeqCst) & FUTEX_TID_MASK != futex_tid() {
+        return errno::EPERM;
+    }
+    word.store(0, SeqCst);
+    crate::task::sched::futex_wake(phys, 1, !0);
+    0
+}
+
 fn sys_futex(
     uaddr: u64,
     op: u64,
@@ -2978,6 +3059,10 @@ fn sys_futex(
     const FUTEX_REQUEUE: u64 = 3;
     const FUTEX_CMP_REQUEUE: u64 = 4;
     const FUTEX_WAKE_OP: u64 = 5;
+    const FUTEX_LOCK_PI: u64 = 6;
+    const FUTEX_UNLOCK_PI: u64 = 7;
+    const FUTEX_TRYLOCK_PI: u64 = 8;
+    const FUTEX_LOCK_PI2: u64 = 13;
     const FUTEX_WAIT_BITSET: u64 = 9;
     const FUTEX_WAKE_BITSET: u64 = 10;
     const FUTEX_PRIVATE_FLAG: u64 = 128;
@@ -2991,8 +3076,18 @@ fn sys_futex(
         return errno::EINVAL;
     }
 
-    // both directions need the futex word mapped.
-    if unsafe { user_bytes(uaddr, 4) }.is_none() {
+    // both directions need the futex word mapped. PI operations also store to it, so
+    // break copy-on-write before the physical address is taken.
+    let writes_word = matches!(
+        base_op,
+        FUTEX_LOCK_PI | FUTEX_UNLOCK_PI | FUTEX_TRYLOCK_PI | FUTEX_LOCK_PI2
+    );
+    let word = if writes_word {
+        unsafe { user_bytes_mut(uaddr, 4) }
+    } else {
+        unsafe { user_bytes(uaddr, 4) }
+    };
+    if word.is_none() {
         return errno::EFAULT;
     }
     let Some(phys) = crate::memory::vmm::AddressSpace::current_user_aspace_phys(uaddr as usize)
@@ -3112,6 +3207,17 @@ fn sys_futex(
             let second = crate::task::sched::futex_wake(dst as u64, timeout as i64, !0);
             (first + second) as i64
         }
+        FUTEX_LOCK_PI | FUTEX_LOCK_PI2 => {
+            // LOCK_PI always takes an absolute CLOCK_REALTIME deadline; LOCK_PI2 picks
+            // the clock from the flag.
+            let realtime = base_op == FUTEX_LOCK_PI || op & FUTEX_CLOCK_REALTIME != 0;
+            match futex_deadline(timeout, true, realtime) {
+                Ok(deadline) => futex_lock_pi(phys as u64, deadline),
+                Err(error) => error,
+            }
+        }
+        FUTEX_TRYLOCK_PI => futex_trylock_pi(phys as u64),
+        FUTEX_UNLOCK_PI => futex_unlock_pi(phys as u64),
         _ => {
             crate::log::kwarn!("futex: operation {base_op:#x} is not implemented");
             errno::ENOSYS
