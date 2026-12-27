@@ -790,7 +790,10 @@ pub fn bind_checked(
         }
         dir.remove_child(&name)?;
     }
-    dir.attach_child(&name, node)
+    dir.attach_child(&name, node)?;
+    // SDDM waits on this event to learn that the compositor's socket exists.
+    crate::inotify::notify(parent, name, false, crate::inotify::IN_CREATE);
+    Ok(())
 }
 
 /// Remove the entry `path` from its parent directory, after permission checks.
