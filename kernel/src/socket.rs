@@ -95,18 +95,22 @@ pub mod shut {
 
 // stream
 
+/// a descriptor in flight: the node, plus the status flags of the sender's open
+/// file. The receiver must get them too, or an `O_NONBLOCK` device turns blocking.
+pub type PassedFd = (VnodeRef, u32);
+
 /// a set of descriptors the sender attached to one point in the stream, as `SCM_RIGHTS` does.
 struct Ancillary {
     /// stream offset of the byte the descriptors ride on.
     at: u64,
     /// the descriptors, held until the reader takes them.
-    fds: Vec<VnodeRef>,
+    fds: Vec<PassedFd>,
 }
 
 impl Drop for Ancillary {
     fn drop(&mut self) {
         // a set that never reaches a reader
-        for node in &self.fds {
+        for (node, _) in &self.fds {
             node.on_close();
         }
     }
@@ -115,13 +119,13 @@ impl Drop for Ancillary {
 /// one queued `SOCK_SEQPACKET` message, with the descriptor set attached to it.
 struct Packet {
     len: usize,
-    fds: Vec<VnodeRef>,
+    fds: Vec<PassedFd>,
     cred: Option<PeerCred>,
 }
 
 impl Drop for Packet {
     fn drop(&mut self) {
-        for node in &self.fds {
+        for (node, _) in &self.fds {
             node.on_close();
         }
     }
@@ -156,7 +160,7 @@ struct Direction {
     /// queued messages in the ring (front is next to read).
     packets: VecDeque<Packet>,
     /// descriptors attached before the next `push_packet`.
-    pending_fds: Vec<VnodeRef>,
+    pending_fds: Vec<PassedFd>,
 }
 
 impl Direction {
@@ -213,7 +217,7 @@ impl Direction {
         peek: bool,
         want_control: bool,
         max_fds: usize,
-    ) -> (usize, Vec<VnodeRef>, Option<PeerCred>) {
+    ) -> (usize, Vec<PassedFd>, Option<PeerCred>) {
         if self.seqpacket {
             let Some((total, peek_cred)) = self
                 .packets
@@ -259,9 +263,9 @@ impl Direction {
     }
 
     /// attach `fds` to the next byte this direction sends.
-    fn attach(&mut self, fds: Vec<VnodeRef>) {
+    fn attach(&mut self, fds: Vec<PassedFd>) {
         // A descriptor queued on a socket is still open
-        for node in &fds {
+        for (node, _) in &fds {
             node.on_open();
         }
         if self.seqpacket {
@@ -282,7 +286,7 @@ impl Direction {
     }
 
     /// take every descriptor set the consumed bytes covered, up to `max_fds`.
-    fn take_control(&mut self, want_control: bool, max_fds: usize) -> Vec<VnodeRef> {
+    fn take_control(&mut self, want_control: bool, max_fds: usize) -> Vec<PassedFd> {
         let mut out = Vec::new();
         while let Some(front) = self.ancillary.front() {
             // a set rides with the byte at `at`, so it is ready once that byte has been consumed.
@@ -383,7 +387,7 @@ enum Step {
     /// finished; carries the byte count.
     Done(usize),
     /// a `recvmsg` finished; carries the byte count, descriptors and sender credentials.
-    DoneFds(usize, Vec<VnodeRef>, Option<PeerCred>),
+    DoneFds(usize, Vec<PassedFd>, Option<PeerCred>),
     /// registered as a waiter. the caller checks for a signal and then parks.
     Parked,
 }
@@ -966,7 +970,7 @@ pub fn recv_with_fds_cred(
     flags: u32,
     nonblock: bool,
     max_fds: usize,
-) -> Result<(usize, Vec<VnodeRef>, Option<PeerCred>), FsError> {
+) -> Result<(usize, Vec<PassedFd>, Option<PeerCred>), FsError> {
     recv_inner(core, buf, flags, nonblock, Some(max_fds))
 }
 
@@ -977,7 +981,7 @@ pub fn recv_with_fds(
     flags: u32,
     nonblock: bool,
     max_fds: usize,
-) -> Result<(usize, Vec<VnodeRef>), FsError> {
+) -> Result<(usize, Vec<PassedFd>), FsError> {
     recv_inner(core, buf, flags, nonblock, Some(max_fds)).map(|(n, fds, _)| (n, fds))
 }
 
@@ -987,7 +991,7 @@ fn recv_inner(
     flags: u32,
     nonblock: bool,
     control: Option<usize>,
-) -> Result<(usize, Vec<VnodeRef>, Option<PeerCred>), FsError> {
+) -> Result<(usize, Vec<PassedFd>, Option<PeerCred>), FsError> {
     let peek = flags & msg::PEEK != 0;
     let wait = !nonblock && flags & msg::DONTWAIT == 0;
 
@@ -1056,7 +1060,7 @@ pub fn send_with_fds(
     buf: &[u8],
     flags: u32,
     nonblock: bool,
-    fds: Vec<VnodeRef>,
+    fds: Vec<PassedFd>,
 ) -> Result<usize, FsError> {
     send_inner(core, buf, flags, nonblock, fds)
 }
@@ -1066,7 +1070,7 @@ fn send_inner(
     buf: &[u8],
     flags: u32,
     nonblock: bool,
-    fds: Vec<VnodeRef>,
+    fds: Vec<PassedFd>,
 ) -> Result<usize, FsError> {
     let wait = !nonblock && flags & msg::DONTWAIT == 0;
     let sender_cred = PeerCred::current();

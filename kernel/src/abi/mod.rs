@@ -4588,7 +4588,7 @@ fn read_scm_rights(
     task: usize,
     control: u64,
     controllen: u64,
-) -> Result<Vec<crate::vfs::VnodeRef>, i64> {
+) -> Result<Vec<crate::socket::PassedFd>, i64> {
     if control == 0 || controllen < cmsghdr::HEADER {
         return Ok(Vec::new());
     }
@@ -4610,8 +4610,12 @@ fn read_scm_rights(
             while off + 4 <= len {
                 let fd = i32::from_le_bytes(bytes[at + off..at + off + 4].try_into().unwrap());
                 if fd >= 0 {
-                    match crate::vfs::fdtab::node_of(task, fd as usize) {
-                        Ok(node) => out.push(node),
+                    let passed = crate::vfs::fdtab::node_of(task, fd as usize).and_then(|node| {
+                        let (_, status) = crate::vfs::fdtab::fd_flags(task, fd as usize)?;
+                        Ok((node, status))
+                    });
+                    match passed {
+                        Ok(passed) => out.push(passed),
                         // a descriptor the caller does not hold fails the call.
                         Err(e) => return Err(e.into()),
                     }
@@ -5013,7 +5017,7 @@ fn sys_recvmsg(fd: u64, msg: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i
     // One `recvmsg` can span several iovecs -- libwayland's read ring wraps mid-transfer
     let (ret, scm, cred) = 'done: {
         let mut got = 0usize;
-        let mut scm: Vec<crate::vfs::VnodeRef> = Vec::new();
+        let mut scm: Vec<crate::socket::PassedFd> = Vec::new();
         let mut cred: Option<crate::socket::PeerCred> = None;
         // A zero-length iovec still receives one message on a datagram socket:
         // eudev's workers signal completion with an empty SOCK_DGRAM packet and
@@ -5128,16 +5132,16 @@ fn deliver_scm_rights(
     task: usize,
     msg: u64,
     hdr: &MsgHdrIn,
-    fds: Vec<crate::vfs::VnodeRef>,
+    fds: Vec<crate::socket::PassedFd>,
     cloexec: bool,
 ) {
     let mut numbers: Vec<i32> = Vec::new();
-    for node in fds {
+    for (node, status) in fds {
         let fd = crate::vfs::fdtab::install_full_cloexec(
             task,
             node.clone(),
             crate::vfs::O_RDWR,
-            0,
+            status,
             cloexec,
         );
         // The installed descriptor holds its own reference
