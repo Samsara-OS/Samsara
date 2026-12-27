@@ -911,6 +911,9 @@ pub(super) fn sys_open_abs(task: usize, abs: &str, flags: u64, mode: u64) -> i64
         node
     };
 
+    // DRM master and buffers belong to the open file, so each open gets its own.
+    let node = crate::drm::open_file(node);
+
     acquire_controlling_tty(task, &node);
 
     crate::vfs::fdtab::install_full_path(

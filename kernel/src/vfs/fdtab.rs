@@ -695,6 +695,4 @@ pub fn close_all(task: usize) {
     }
     // Returning the display to the system if this task was drawing on it.
     crate::framebuffer::fb_taker_release(task);
-    // DRM client state (handles, master) dies here too
-    crate::drm::task_exit(task);
 }

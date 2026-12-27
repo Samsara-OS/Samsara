@@ -7,7 +7,7 @@ use crate::abi::drm as uapi;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use crate::sync::Spinlock;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use driver_common::{FsError, NodeKind, Vnode, VnodeRef};
 
 const PAGE: u64 = 4096;
@@ -173,6 +173,8 @@ struct Client {
     next_handle: u32,
     magic: u32,
     handles: BTreeMap<u32, usize>, // handle -> object slot
+    /// another open file took master from this one; it may not steal it back implicitly.
+    revoked: bool,
 }
 
 /// dumb buffer bound to a geometry and pixel format.
@@ -212,7 +214,7 @@ struct Device {
     crtc_fb: Option<u32>,
     crtc_owner: usize,
     /// completed KMS events, read back as `struct drm_event*`.
-    events: VecDeque<uapi::DrmEventVblank>,
+    events: VecDeque<(usize, uapi::DrmEventVblank)>,
     /// tasks parked in poll() on the card fd.
     waiters: Vec<usize>,
     /// last sequence number reported in a vblank event.
@@ -265,6 +267,7 @@ impl Device {
             next_handle: 1,
             magic: 0,
             handles: BTreeMap::new(),
+            revoked: false,
         })
     }
 
@@ -272,26 +275,29 @@ impl Device {
         self.master == Some(task)
     }
 
-    /// claim master for the first task that asks to modeset.
-    fn acquire_master(&mut self, task: usize) -> Result<(), FsError> {
-        match self.master {
-            Some(t) if t == task => Ok(()),
-            // The seat daemon opens the card and hands the fd over
-            Some(t)
-                if self
-                    .clients
-                    .get(&t)
-                    .map_or(true, |c| c.handles.is_empty()) =>
-            {
-                self.master = Some(task);
-                Ok(())
-            }
-            Some(_) => Err(FsError::AccessDenied),
-            None => {
-                self.master = Some(task);
-                Ok(())
-            }
+    /// implicit master for the open file that modesets. A newly starting compositor
+    /// must be able to take over from a stale one (SDDM keeps the greeter alive while
+    /// the user session's Weston starts, and logind may not drop the old master first).
+    fn acquire_master(&mut self, file: usize) -> Result<(), FsError> {
+        if self.master == Some(file) {
+            return Ok(());
         }
+        if self.clients.get(&file).is_some_and(|c| c.revoked) {
+            return Err(FsError::AccessDenied);
+        }
+        if let Some(old) = self.master {
+            if let Some(c) = self.clients.get_mut(&old) {
+                c.revoked = true;
+            }
+            crate::log::kinfo!(
+                "drm: master handed from file {:#x} to file {:#x} (\"{}\")",
+                old,
+                file,
+                crate::task::sched::current_name()
+            );
+        }
+        self.master = Some(file);
+        Ok(())
     }
 
     fn object_of(&self, task: usize, handle: u32) -> Option<usize> {
@@ -432,7 +438,7 @@ pub fn init() {
         boot_bytes,
     ));
 
-    let node: VnodeRef = alloc::sync::Arc::new(CardNode::new());
+    let node: VnodeRef = alloc::sync::Arc::new(CardNode { file: 0 });
     let dir = alloc::sync::Arc::new(crate::vfs::devfs::DevSubdir::new("dri"));
     dir.insert("card0", node);
     if let Err(e) = crate::vfs::devfs::register_subdir("dri", dir) {
@@ -448,14 +454,15 @@ pub fn init() {
     );
 }
 
-/// task going away: drop its handle namespace and free the master slot if it held one.
-pub fn task_exit(task: usize) {
+/// The last descriptor of an open file is gone: drop its handles, framebuffers and master.
+fn release_file(file: usize) {
     let _ = with_device(|d| {
-        d.clients.remove(&task);
+        d.clients.remove(&file);
+        d.events.retain(|(owner, _)| *owner != file);
         for fb_id in d
             .framebuffers
             .iter()
-            .filter(|(_, f)| f.owner == task)
+            .filter(|(_, f)| f.owner == file)
             .map(|(id, _)| *id)
             .collect::<Vec<_>>()
         {
@@ -465,10 +472,9 @@ pub fn task_exit(task: usize) {
             }
             d.release_object(fb.object);
         }
-        if d.master == Some(task) {
+        if d.master == Some(file) {
             d.master = None;
         }
-        d.waiters.retain(|t| *t != task);
         Ok(())
     });
 }
@@ -728,11 +734,11 @@ fn page_flip(
     if v.flags & uapi::PAGE_FLIP_EVENT == 0 {
         return Ok(Vec::new());
     }
-    queue_flip_event(d, v.user_data);
+    queue_flip_event(d, task, v.user_data);
     Ok(d.waiters.drain(..).collect())
 }
 
-fn queue_flip_event(d: &mut Device, user_data: u64) {
+fn queue_flip_event(d: &mut Device, file: usize, user_data: u64) {
     // A compositor that stops draining KMS events must not grow this queue without bound
     const MAX_EVENTS: usize = 256;
     if d.events.len() >= MAX_EVENTS {
@@ -740,7 +746,7 @@ fn queue_flip_event(d: &mut Device, user_data: u64) {
     }
     d.sequence = d.sequence.wrapping_add(1);
     let millis = crate::time::millis() as u64;
-    d.events.push_back(uapi::DrmEventVblank {
+    d.events.push_back((file, uapi::DrmEventVblank {
         base: uapi::DrmEvent {
             event_type: uapi::EVENT_FLIP_COMPLETE,
             length: core::mem::size_of::<uapi::DrmEventVblank>() as u32,
@@ -750,7 +756,7 @@ fn queue_flip_event(d: &mut Device, user_data: u64) {
         tv_usec: ((millis % 1000) * 1000) as u32,
         sequence: d.sequence,
         crtc_id: CRTC_ID,
-    });
+    }));
 }
 
 fn set_crtc(d: &mut Device, task: usize, v: &mut uapi::DrmModeCrtc) -> Result<(), FsError> {
@@ -1460,7 +1466,7 @@ fn atomic_commit(
     }
 
     if !test_only && (v.flags & uapi::PAGE_FLIP_EVENT) != 0 {
-        queue_flip_event(d, v.user_data);
+        queue_flip_event(d, task, v.user_data);
         return Ok(d.waiters.drain(..).collect());
     }
     Ok(Vec::new())
@@ -1476,28 +1482,28 @@ impl Vnode for CardNode {
     }
 
     fn mode(&self) -> u32 {
-        self.mode.load(Ordering::Relaxed)
+        CARD_MODE.load(Ordering::Relaxed)
     }
 
     fn uid(&self) -> u32 {
-        self.uid.load(Ordering::Relaxed)
+        CARD_UID.load(Ordering::Relaxed)
     }
 
     fn gid(&self) -> u32 {
-        self.gid.load(Ordering::Relaxed)
+        CARD_GID.load(Ordering::Relaxed)
     }
 
     fn set_mode(&self, mode: u32) -> Result<(), FsError> {
-        self.mode.store(mode & driver_common::S_PERM_MASK, Ordering::Relaxed);
+        CARD_MODE.store(mode & driver_common::S_PERM_MASK, Ordering::Relaxed);
         Ok(())
     }
 
     fn set_owner(&self, uid: u32, gid: u32) -> Result<(), FsError> {
         if uid != u32::MAX {
-            self.uid.store(uid, Ordering::Relaxed);
+            CARD_UID.store(uid, Ordering::Relaxed);
         }
         if gid != u32::MAX {
-            self.gid.store(gid, Ordering::Relaxed);
+            CARD_GID.store(gid, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -1512,8 +1518,13 @@ impl Vnode for CardNode {
         if buf.len() < core::mem::size_of::<uapi::DrmEventVblank>() {
             return Err(FsError::Invalid);
         }
-        with_device(|d| match d.events.pop_front() {
-            Some(event) => {
+        with_device(|d| match d
+            .events
+            .iter()
+            .position(|(owner, _)| *owner == self.file)
+            .and_then(|at| d.events.remove(at))
+        {
+            Some((_, event)) => {
                 let n = core::mem::size_of::<uapi::DrmEventVblank>();
                 let bytes =
                     unsafe { core::slice::from_raw_parts(&event as *const _ as *const u8, n) };
@@ -1525,7 +1536,8 @@ impl Vnode for CardNode {
     }
 
     fn readable_now(&self) -> bool {
-        with_device(|d| Ok(!d.events.is_empty())).unwrap_or(false)
+        with_device(|d| Ok(d.events.iter().any(|(owner, _)| *owner == self.file)))
+            .unwrap_or(false)
     }
 
     /// writable for ioctls, and readable while a completed KMS event is waiting for `drmHandleEvent`.
@@ -1542,14 +1554,14 @@ impl Vnode for CardNode {
             return true;
         }
         with_device(|d| {
-            if !d.events.is_empty() {
+            if d.events.iter().any(|(owner, _)| *owner == self.file) {
                 return Ok(true);
             }
             if !d.waiters.contains(&task) {
                 d.waiters.push(task);
             }
             // Recheck under the same lock
-            Ok(!d.events.is_empty())
+            Ok(d.events.iter().any(|(owner, _)| *owner == self.file))
         })
         .unwrap_or(true)
     }
@@ -1561,7 +1573,9 @@ impl Vnode for CardNode {
         });
     }
 
-    fn ioctl_as(&self, task: usize, cmd: u32, data: &mut [u8]) -> Result<(), FsError> {
+    fn ioctl_as(&self, _task: usize, cmd: u32, data: &mut [u8]) -> Result<(), FsError> {
+        // everything below belongs to the open file, which fork and fd passing share.
+        let task = self.file;
         match cmd {
             uapi::IOCTL_VERSION => version_arg(data),
             uapi::IOCTL_GET_UNIQUE => {
@@ -1590,15 +1604,28 @@ impl Vnode for CardNode {
                     Ok(())
                 })
             }
-            uapi::IOCTL_SET_MASTER => with_device(|d| match d.master {
-                Some(t) if t == task => Ok(()),
-                Some(_) => Err(FsError::AccessDenied),
-                None => {
-                    d.master = Some(task);
-                    Ok(())
+            uapi::IOCTL_SET_MASTER => with_device(|d| {
+                crate::log::kinfo!(
+                    "drm: SET_MASTER file {:#x} by \"{}\", master was {:x?}",
+                    task,
+                    crate::task::sched::current_name(),
+                    d.master
+                );
+                match d.master {
+                    Some(t) if t != task => Err(FsError::AccessDenied),
+                    _ => {
+                        d.master = Some(task);
+                        Ok(())
+                    }
                 }
             }),
             uapi::IOCTL_DROP_MASTER => with_device(|d| {
+                crate::log::kinfo!(
+                    "drm: DROP_MASTER file {:#x} by \"{}\", master was {:x?}",
+                    task,
+                    crate::task::sched::current_name(),
+                    d.master
+                );
                 if !d.is_master(task) {
                     return Err(FsError::AccessDenied);
                 }
@@ -1690,10 +1717,10 @@ impl Vnode for CardNode {
     }
 
     /// gem map: `offset` is what MAP_DUMB reported, the object's offset in the pool.
-    fn mmap_phys_for(&self, task: usize, offset: u64) -> Option<(u64, u64)> {
+    fn mmap_phys_for(&self, _task: usize, offset: u64) -> Option<(u64, u64)> {
         with_device(|d| {
             let mut found = None;
-            if let Some(c) = d.clients.get(&task) {
+            if let Some(c) = d.clients.get(&self.file) {
                 for object in c.handles.values() {
                     if d.objects[object].offset == offset {
                         found = Some(*object);
@@ -1709,19 +1736,32 @@ impl Vnode for CardNode {
     }
 }
 
-/// the `/dev/dri/card0` node.
+/// Ownership and mode of `/dev/dri/card0`, shared by every open of it.
+static CARD_MODE: AtomicU32 = AtomicU32::new(0o666);
+static CARD_UID: AtomicU32 = AtomicU32::new(0);
+static CARD_GID: AtomicU32 = AtomicU32::new(0);
+/// Open-file ids start far above any task id.
+static NEXT_FILE: AtomicUsize = AtomicUsize::new(1 << 30);
+
+/// the `/dev/dri/card0` node (`file` 0), or one open instance of it.
 struct CardNode {
-    mode: AtomicU32,
-    uid: AtomicU32,
-    gid: AtomicU32,
+    file: usize,
 }
 
-impl CardNode {
-    fn new() -> Self {
-        CardNode {
-            mode: AtomicU32::new(0o666),
-            uid: AtomicU32::new(0),
-            gid: AtomicU32::new(0),
+impl Drop for CardNode {
+    fn drop(&mut self) {
+        if self.file != 0 {
+            release_file(self.file);
         }
     }
+}
+
+/// Give each `open` of the card its own file state; other nodes pass through.
+pub fn open_file(node: VnodeRef) -> VnodeRef {
+    if node.kind() != NodeKind::CharDevice || node.rdev() != 226 << 8 {
+        return node;
+    }
+    alloc::sync::Arc::new(CardNode {
+        file: NEXT_FILE.fetch_add(1, Ordering::Relaxed),
+    })
 }
