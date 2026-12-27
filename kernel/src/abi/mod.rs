@@ -1584,12 +1584,8 @@ fn sys_poll(fds: u64, nfds: u64, timeout_ms: u64, _a4: u64, _a5: u64, _a6: u64) 
             loop {
                 crate::task::sched::block_until(None);
                 if crate::sig::deliverable_now() {
-                    return if crate::sig::should_restart() {
-                        crate::sig::defer_pending();
-                        0
-                    } else {
-                        crate::abi::errno::EINTR
-                    };
+                    // poll is never restarted after a signal handler, even with SA_RESTART.
+                    return crate::abi::errno::EINTR;
                 }
             }
         }
@@ -1647,13 +1643,9 @@ pub(crate) fn wait_on_polls(task: usize, polls: &mut alloc::vec::Vec<PollFd>, tm
     let mut spins = 0u32;
 
     loop {
-        // deliverable signal: EINTR, or transparent restart under SA_RESTART.
+        // poll/select are never restarted after a signal handler, even with SA_RESTART.
         if crate::sig::deliverable_now() {
-            if crate::sig::should_restart() {
-                crate::sig::defer_pending();
-            } else {
-                return crate::abi::errno::EINTR;
-            }
+            return crate::abi::errno::EINTR;
         }
 
         // snapshot the vnodes so a fd closed mid-poll is stable per iteration.
