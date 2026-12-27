@@ -290,7 +290,14 @@ impl Vnode for Inotify {
         g.waiters.retain(|t| *t != cur);
     }
 
-    fn ioctl(&self, _cmd: u32, _data: &mut [u8]) -> Result<(), FsError> {
-        Err(FsError::NotSupported)
+    fn ioctl(&self, cmd: u32, data: &mut [u8]) -> Result<(), FsError> {
+        // FIONREAD: bytes of queued events. Qt sizes its read buffer with this.
+        if cmd != crate::abi::uapi_ioctl::FIONREAD {
+            return Err(FsError::NotSupported);
+        }
+        let queued: usize = self.inner.lock().queue.iter().map(|e| e.len()).sum();
+        let out = data.get_mut(..4).ok_or(FsError::Invalid)?;
+        out.copy_from_slice(&(queued as u32).to_le_bytes());
+        Ok(())
     }
 }
