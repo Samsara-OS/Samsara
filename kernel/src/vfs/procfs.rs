@@ -38,6 +38,11 @@ struct ProcFdDirLink {
     fd: usize,
 }
 
+/// `/proc/<pid>/exe`: the path the task's current image was executed from.
+struct ProcExeLink {
+    task: usize,
+}
+
 /// `/proc/<pid>/fdinfo`: one generated file per open descriptor.
 struct ProcFdInfoDir {
     task: usize,
@@ -91,6 +96,22 @@ impl Vnode for ProcFdDirLink {
             return None;
         }
         crate::vfs::fdtab::node_of(self.task, self.fd).ok()
+    }
+}
+
+impl Vnode for ProcExeLink {
+    fn kind(&self) -> NodeKind {
+        NodeKind::Symlink
+    }
+
+    fn mode(&self) -> u32 {
+        0o777
+    }
+
+    fn symlink_target(&self) -> Option<String> {
+        let exe = crate::task::sched::task_exe(self.task)?;
+        let root = crate::task::sched::task_root(self.task);
+        Some(crate::abi::visible_path(&root, &exe))
     }
 }
 
@@ -308,6 +329,9 @@ impl Vnode for ProcTaskDir {
         if name == "fdinfo" {
             return Ok(Arc::new(ProcFdInfoDir { task }));
         }
+        if name == "exe" {
+            return Ok(Arc::new(ProcExeLink { task }));
+        }
         let generate: Generator = match name {
             "cgroup" => Box::new(move || {
                 let cg = if task == 1 {
@@ -372,6 +396,7 @@ impl Vnode for ProcTaskDir {
             (String::from("cgroup"), NodeKind::File),
             (String::from("comm"), NodeKind::File),
             (String::from("environ"), NodeKind::File),
+            (String::from("exe"), NodeKind::Symlink),
             (String::from("fd"), NodeKind::Dir),
             (String::from("fdinfo"), NodeKind::Dir),
             (String::from("mountinfo"), NodeKind::File),

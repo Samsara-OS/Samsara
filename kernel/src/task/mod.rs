@@ -100,6 +100,8 @@ pub struct Task {
     pub env: Vec<String>,
     /// cwd, normalized absolute; resolves relative open/stat/chdir paths.
     pub cwd: String,
+    /// executable path, absolute in the global namespace; reported by `/proc/<pid>/exe`.
+    pub exe: String,
     /// filesystem root, normalized absolute; "/" unless chroot(2) changed it.
     pub root: String,
     /// Process group id.
@@ -172,6 +174,7 @@ impl Task {
             sid: 0,
             session_leader: false,
             cwd: String::from("/"),
+            exe: String::new(),
             root: String::from("/"),
             diag_syscall: AtomicU64::new(0),
             diag_result: AtomicI64::new(0),
@@ -237,6 +240,7 @@ impl Task {
             sid: 0,
             session_leader: false,
             cwd: String::from("/"),
+            exe: String::new(),
             root: String::from("/"),
             diag_syscall: AtomicU64::new(0),
             diag_result: AtomicI64::new(0),
@@ -291,6 +295,7 @@ impl Task {
             sid: 0,
             session_leader: false,
             cwd: String::from("/"),
+            exe: String::new(),
             root: String::from("/"),
             diag_syscall: AtomicU64::new(0),
             diag_result: AtomicI64::new(0),

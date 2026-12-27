@@ -203,6 +203,7 @@ pub fn spawn_program_args(
         args,
         env,
         cwd,
+        String::from(p.path),
     );
     match parent {
         // a user-space spawn inherits the caller's descriptor table.

@@ -3303,7 +3303,7 @@ fn sys_execve(path: u64, path_len: u64, argv: u64, envp: u64, _a5: u64, _a6: u64
     };
 
     let cred = crate::cred::get(task);
-    let node = match crate::vfs::resolve_checked(&task_abs_path(&path_str), &cred) {
+    let (node, mut exe_path) = match crate::vfs::resolve_checked_path(&task_abs_path(&path_str), &cred) {
         Ok(n) => n,
         Err(e) => {
             crate::log::kdebug!("EXECD bg: {}: resolve {:?}", path_str, e);
@@ -3360,8 +3360,8 @@ fn sys_execve(path: u64, path_len: u64, argv: u64, envp: u64, _a5: u64, _a6: u64
         }
         let optional_arg = line[separator..].trim();
 
-        let interpreter_node =
-            match crate::vfs::resolve_checked(&task_abs_path(interpreter), &cred) {
+        let (interpreter_node, interpreter_path) =
+            match crate::vfs::resolve_checked_path(&task_abs_path(interpreter), &cred) {
                 Ok(node) => node,
                 Err(error) => return error.into(),
             };
@@ -3397,12 +3397,13 @@ fn sys_execve(path: u64, path_len: u64, argv: u64, envp: u64, _a5: u64, _a6: u64
         interpreter_args.extend(exec_args.into_iter().skip(1));
         exec_args = interpreter_args;
         exec_name = String::from(interpreter);
+        exe_path = interpreter_path;
         image = interpreter_image;
     }
 
     crate::log::kdebug!("execve: {} -> {} bytes", path_str, image.len());
 
-    match crate::task::sched::exec_path_with_env(image, exec_args, &exec_name, env, setid) {
+    match crate::task::sched::exec_path_with_env(image, exec_args, &exec_name, &exe_path, env, setid) {
         // exec_path only returns on failure.
         Err(e) => e,
         Ok(()) => errno::ENOENT,

@@ -193,6 +193,16 @@ fn resolve_inner(
     follow_final: bool,
     cred: Option<&crate::cred::Credentials>,
 ) -> Result<VnodeRef, FsError> {
+    resolve_inner_path(path, follow_final, cred).map(|(node, _)| node)
+}
+
+/// Resolve a path and return both the vnode and the canonical path it was
+/// reached through, with symbolic links expanded.
+fn resolve_inner_path(
+    path: &str,
+    follow_final: bool,
+    cred: Option<&crate::cred::Credentials>,
+) -> Result<(VnodeRef, String), FsError> {
     let start = normalize(path);
 
     // `queue` holds the components still to be examined, in order.
@@ -272,7 +282,7 @@ fn resolve_inner(
         };
         cur = next;
     }
-    Ok(cur)
+    Ok((cur, dir))
 }
 
 /// Push `items` onto the front of `queue`, preserving their order.
@@ -346,6 +356,14 @@ fn resolve_mount_root(norm: &str) -> Result<(VnodeRef, &str, &str), FsError> {
 /// Resolve an absolute path to a vnode, like [`resolve`], checking search
 pub fn resolve_checked(path: &str, cred: &crate::cred::Credentials) -> Result<VnodeRef, FsError> {
     resolve_with(path, true, Some(cred))
+}
+
+/// As [`resolve_checked`], returning the canonical path alongside the node.
+pub fn resolve_checked_path(
+    path: &str,
+    cred: &crate::cred::Credentials,
+) -> Result<(VnodeRef, String), FsError> {
+    resolve_inner_path(path, true, Some(cred))
 }
 
 /// As [`resolve_checked`], but a final symbolic link is not followed.

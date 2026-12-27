@@ -1042,6 +1042,7 @@ pub fn spawn_user(name: &str, as_root: usize, entry: usize, stack_top: usize) ->
         alloc::vec::Vec::new(),
         alloc::vec::Vec::new(),
         alloc::string::String::from("/"),
+        alloc::string::String::from(name),
     )
 }
 
@@ -1058,6 +1059,7 @@ pub fn spawn_user_ep(
     args: Vec<String>,
     env: Vec<String>,
     cwd: String,
+    exe: String,
 ) -> TaskId {
     let mut s = SCHED.lock();
     let id = s.alloc_id();
@@ -1068,6 +1070,7 @@ pub fn spawn_user_ep(
     task.args = args;
     task.env = env;
     task.cwd = cwd;
+    task.exe = exe;
     // a newborn inherits its creator's process group and session, so terminal control follows.
     let (pgid, sid) = match current_raw() {
         SCHEDULER_ID => (id.0 as u32, id.0 as u32),
@@ -1949,7 +1952,7 @@ pub fn clone_current(
         return Err(crate::abi::errno::EPERM);
     }
 
-    let (name, as_root, io, args, env, cwd, root, pgid, sid, fs_base, linux_abi, brk_start, brk_end, tgid, nice) = {
+    let (name, as_root, io, args, env, cwd, exe, root, pgid, sid, fs_base, linux_abi, brk_start, brk_end, tgid, nice) = {
         let g = SCHED.lock();
         let t = g.tasks.get(&TaskId(cur)).expect("unknown running task");
         (
@@ -1959,6 +1962,7 @@ pub fn clone_current(
             t.args.clone(),
             t.env.clone(),
             t.cwd.clone(),
+            t.exe.clone(),
             t.root.clone(),
             t.pgid,
             t.sid,
@@ -2021,6 +2025,7 @@ pub fn clone_current(
     task.args = args;
     task.env = env;
     task.cwd = cwd;
+    task.exe = exe;
     task.root = root;
     // A thread is the same process as its creator
     crate::cred::fork_creds(cur, id.0);
@@ -2435,7 +2440,7 @@ pub fn fork_current_with_stack(child_stack: Option<usize>) -> Result<TaskId, i64
         return Err(crate::abi::errno::EPERM);
     }
 
-    let (name, as_root, io, args, env, cwd, root, pgid, sid, fs_base, linux_abi, brk_start, brk_end, nice) = {
+    let (name, as_root, io, args, env, cwd, exe, root, pgid, sid, fs_base, linux_abi, brk_start, brk_end, nice) = {
         let g = SCHED.lock();
         let t = g.tasks.get(&TaskId(cur)).expect("unknown running task");
         (
@@ -2445,6 +2450,7 @@ pub fn fork_current_with_stack(child_stack: Option<usize>) -> Result<TaskId, i64
             t.args.clone(),
             t.env.clone(),
             t.cwd.clone(),
+            t.exe.clone(),
             t.root.clone(),
             t.pgid,
             t.sid,
@@ -2478,6 +2484,7 @@ pub fn fork_current_with_stack(child_stack: Option<usize>) -> Result<TaskId, i64
     task.args = args;
     task.env = env;
     task.cwd = cwd;
+    task.exe = exe;
     task.root = root;
     // the cloned address space keeps the same tls address valid.
     task.fs_base = fs_base;
@@ -2784,7 +2791,7 @@ pub fn exec_path(image: Vec<u8>, args: Vec<String>, name: &str) -> Result<(), i6
         env
     };
     let loaded = crate::user::build_image_bytes(&image, name, &args, &env)?;
-    exec_finish(cur, loaded, args, env, name, None)
+    exec_finish(cur, loaded, args, env, name, name, None)
 }
 
 /// replace the calling process with image and the supplied environment.
@@ -2792,6 +2799,7 @@ pub fn exec_path_with_env(
     image: Vec<u8>,
     args: Vec<String>,
     name: &str,
+    exe: &str,
     env: Vec<String>,
     setid: Option<(u32, u32, u32)>,
 ) -> Result<(), i64> {
@@ -2807,7 +2815,7 @@ pub fn exec_path_with_env(
         env
     };
     let loaded = crate::user::build_image_bytes(&image, name, &args, &env)?;
-    exec_finish(cur, loaded, args, env, name, setid)
+    exec_finish(cur, loaded, args, env, name, exe, setid)
 }
 
 /// install a loaded image and enter it in ring 3.
@@ -2817,6 +2825,7 @@ fn exec_finish(
     args: Vec<String>,
     env: Vec<String>,
     name: &str,
+    exe: &str,
     setid: Option<(u32, u32, u32)>,
 ) -> Result<(), i64> {
     let (cr3, entry, rsp) = (loaded.cr3, loaded.entry, loaded.rsp);
@@ -2862,6 +2871,7 @@ fn exec_finish(
         t.args = args;
         // the task now runs the new image: log lines and well-known names answer with it
         t.name = String::from(name);
+        t.exe = String::from(exe);
         if !env.is_empty() {
             t.env = env;
         }
@@ -2933,6 +2943,16 @@ pub fn current_visible_cwd() -> String {
         Some(rest) if rest.starts_with('/') => alloc::string::String::from(rest),
         _ => alloc::string::String::from("/"),
     }
+}
+
+/// executable path of task `task`, as an absolute path in the global namespace.
+pub fn task_exe(task: usize) -> Option<String> {
+    SCHED
+        .lock()
+        .tasks
+        .get(&TaskId(task))
+        .map(|t| t.exe.clone())
+        .filter(|exe| !exe.is_empty())
 }
 
 /// filesystem root of task `task`.
