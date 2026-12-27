@@ -445,11 +445,6 @@ def configure_test_profile():
         "SessionDir=/usr/share/wayland-sessions\n"
         "CompositorCommand=/usr/bin/weston --backend=drm-backend.so --use-pixman --shell=kiosk --log=/dev/console\n"
         "\n"
-        "[Autologin]\n"
-        "User=samsara\n"
-        "Session=samsara-weston.desktop\n"
-        "Relogin=true\n"
-        "\n"
         "[Users]\n"
         "MinimumUid=1000\n"
         "MaximumUid=60000\n",
