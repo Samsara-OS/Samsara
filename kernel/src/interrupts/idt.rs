@@ -240,6 +240,9 @@ extern "x86-interrupt" fn page_fault(frame: InterruptFrame, error: u64) {
     if error & (1 << 2) != 0 && crate::memory::user_map::handle_page_fault(cr2, error) {
         return;
     }
+    if error & (1 << 2) == 0 && crate::memory::user_map::handle_kernel_write_fault(cr2, error) {
+        return;
+    }
     raw_diag(b"PF", cr2, error as usize, frame.rip);
     // Full register dump, one slot per cpu
     let cpu = crate::smp::this_cpu().min(crate::smp::MAX_CPUS - 1);
@@ -518,6 +521,10 @@ pub unsafe extern "C" fn samsara_fault_dispatch(frame: *mut FaultFrame) {
         }
     }
 
+    if vector == 14 && !user && crate::memory::user_map::handle_kernel_write_fault(cr2, error) {
+        return;
+    }
+
     if !user {
         crate::log::kerror!(
             "kernel exception vector={} err={:#x} rip={:#x} cr2={:#x} rsp={:#x}",
@@ -527,6 +534,9 @@ pub unsafe extern "C" fn samsara_fault_dispatch(frame: *mut FaultFrame) {
             cr2,
             f.rsp
         );
+        if vector == 14 {
+            crate::memory::user_map::describe_fault(cr2);
+        }
         panic!("unhandled kernel exception vector={}", vector);
     }
 

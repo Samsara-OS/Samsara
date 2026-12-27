@@ -883,6 +883,60 @@ fn populate_page(owner: u64, page: usize, write: bool, execute: bool) -> bool {
     true
 }
 
+/// First address past the user half of the address space.
+const USER_END: usize = 0x0000_8000_0000_0000;
+
+/// Like `ensure_user_range`, for buffers the kernel is about to write: every page must
+/// also end up writable by user code once copy-on-write has been broken.
+pub fn ensure_user_write(ptr: usize, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if !ensure_user_range(ptr, len) {
+        return false;
+    }
+    let Some(root) = crate::task::sched::current_as_root() else {
+        return false;
+    };
+    let aspace = vmm::AddressSpace::from_root(root);
+    let required = vmm::WRITABLE | vmm::USER_ACCESSIBLE;
+    let mut page = ptr & !(FRAME_SIZE - 1);
+    let last = (ptr + len - 1) & !(FRAME_SIZE - 1);
+    while page <= last {
+        match aspace.translate(page) {
+            Some((_, entry)) if entry & required == required => {}
+            _ => return false,
+        }
+        page += FRAME_SIZE;
+    }
+    true
+}
+
+/// The kernel itself faulted writing a user page (copy-on-write or not yet populated).
+/// Resolve it as if user code had made the access.
+pub fn handle_kernel_write_fault(addr: usize, error: u64) -> bool {
+    addr < USER_END && error & PF_WRITE != 0 && handle_page_fault(addr, error | PF_USER)
+}
+
+/// Log what is known about a user page the kernel could not write, ahead of a panic.
+pub fn describe_fault(addr: usize) {
+    let Some(root) = crate::task::sched::current_as_root() else {
+        crate::log::kerror!("fault: no user address space");
+        return;
+    };
+    let page = addr & !(FRAME_SIZE - 1);
+    let entry = vmm::AddressSpace::from_root(root).translate(page).map(|(_, e)| e);
+    let grant = lookup_containing_locked(&MAPPINGS.lock(), root as u64, page)
+        .map(|(start, m)| (start, m.frames, m.prot, m.lazy));
+    crate::log::kerror!(
+        "fault: task \"{}\" pid {} pte={:#x?} grant(start, frames, prot, lazy)={:x?}",
+        crate::task::sched::current_name(),
+        crate::task::sched::current_task_id().map(|t| t.0).unwrap_or(0),
+        entry,
+        grant
+    );
+}
+
 /// Make every page of a user range present, populating lazy anonymous grants as needed.
 pub fn ensure_user_range(ptr: usize, len: usize) -> bool {
     if len == 0 {
@@ -891,6 +945,10 @@ pub fn ensure_user_range(ptr: usize, len: usize) -> bool {
     let Some(end) = ptr.checked_add(len) else {
         return false;
     };
+    // a user pointer must never reach into the kernel half.
+    if end > USER_END {
+        return false;
+    }
     let Some(root) = crate::task::sched::current_as_root() else {
         return false;
     };

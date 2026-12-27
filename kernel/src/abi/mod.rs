@@ -350,7 +350,7 @@ fn sys_clock_uptime_ms(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u6
 fn sys_kernel_version(buf: u64, len: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     let want = (len as usize).min(KERNEL_VERSION_STRING.len());
     let safe = validate_range(buf as usize, want);
-    if safe == 0 {
+    if safe == 0 || !crate::memory::user_map::ensure_user_write(buf as usize, safe) {
         return 0;
     }
     unsafe {
@@ -368,7 +368,7 @@ fn sys_gethostname(buf: u64, len: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -
         (len as usize).min(NAME.len() + 1)
     };
     let safe = validate_range(buf as usize, want);
-    if safe == 0 {
+    if safe == 0 || !crate::memory::user_map::ensure_user_write(buf as usize, safe) {
         return 0;
     }
     let n = safe.min(NAME.len() + 1);
@@ -569,6 +569,16 @@ pub(crate) unsafe fn user_bytes(buf: u64, len: u64) -> Option<&'static mut [u8]>
         return None;
     }
     Some(core::slice::from_raw_parts_mut(buf as *mut u8, len))
+}
+
+/// `user_bytes` for output buffers: a read-only mapping is refused instead of faulting
+/// the kernel.
+pub(crate) unsafe fn user_bytes_mut(buf: u64, len: u64) -> Option<&'static mut [u8]> {
+    let checked = len.min(1 << 20) as usize;
+    if !crate::memory::user_map::ensure_user_write(buf as usize, checked) {
+        return None;
+    }
+    user_bytes(buf, len)
 }
 
 pub(crate) unsafe fn user_ptr_bytes(buf: u64, len: u64) -> Option<&'static mut [u8]> {
@@ -1002,7 +1012,7 @@ fn sys_readv(fd: u64, iov: u64, iovcnt: u64, _a4: u64, _a5: u64, _a6: u64) -> i6
         let mut done = 0u64;
         while done < len {
             let chunk = (len - done).min(1 << 20);
-            let dst = match unsafe { user_bytes(base + done, chunk) } {
+            let dst = match unsafe { user_bytes_mut(base + done, chunk) } {
                 Some(b) => b,
                 None => break,
             };
@@ -1104,7 +1114,7 @@ fn sys_read(fd: u64, buf: u64, len: u64, _a3: u64, _a4: u64, _a5: u64) -> i64 {
         Ok(t) => t,
         Err(e) => return e,
     };
-    let mem = match unsafe { user_bytes(buf, len) } {
+    let mem = match unsafe { user_bytes_mut(buf, len) } {
         Some(m) => m,
         None => {
             return crate::abi::errno::EINVAL;
@@ -1457,7 +1467,14 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64, _a4: u64, _a5: u64, _a6: u64) -> i
     };
     match node.ioctl_as(task as usize, cmd, &mut data) {
         Ok(()) => {
-            user.copy_from_slice(&data);
+            // copy back only what the driver changed. Input-only requests often pass a
+            // `static const` struct in read-only memory (elogind's VT_SETMODE does).
+            if data[..] != user[..] {
+                match unsafe { user_bytes_mut(arg, len as u64) } {
+                    Some(out) => out.copy_from_slice(&data),
+                    None => return errno::EFAULT,
+                }
+            }
             0
         }
         Err(crate::vfs::FsError::NotSupported) => errno::ENOTTY,
@@ -1877,7 +1894,7 @@ fn sys_getrandom(buf: u64, len: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> 
     if len > MAX_RANDOM {
         return errno::EINVAL;
     }
-    let mem = match unsafe { user_bytes(buf, len) } {
+    let mem = match unsafe { user_bytes_mut(buf, len) } {
         Some(m) => m,
         None => return errno::EFAULT,
     };
@@ -1909,7 +1926,7 @@ fn sys_fstat(fd: u64, out: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
         Err(e) => return e.into(),
     };
     let st = AbiStatEx::of(node.as_ref());
-    let mem = match unsafe { user_bytes(out, core::mem::size_of::<AbiStatEx>() as u64) } {
+    let mem = match unsafe { user_bytes_mut(out, core::mem::size_of::<AbiStatEx>() as u64) } {
         Some(m) => m,
         None => return errno::EINVAL,
     };
@@ -1957,7 +1974,7 @@ fn stat_impl(path: u64, path_len: u64, out: u64, follow_final: bool) -> i64 {
         size: node.size_hint(),
     };
     let sz = core::mem::size_of::<AbiStat>();
-    if unsafe { user_bytes(out, sz as u64) }.is_none() {
+    if unsafe { user_bytes_mut(out, sz as u64) }.is_none() {
         return errno::EINVAL;
     }
     // safety: [out, out+sz) validated by user_bytes above.
@@ -2041,7 +2058,7 @@ pub(super) fn sys_readlink_abs(task: usize, abs: &str, buf: u64, buflen: u64) ->
     if (target.len() as u64) > buflen {
         return errno::ERANGE;
     }
-    let dst = match unsafe { user_bytes(buf, target.len() as u64) } {
+    let dst = match unsafe { user_bytes_mut(buf, target.len() as u64) } {
         Some(b) => b,
         None => return errno::EFAULT,
     };
@@ -2431,7 +2448,7 @@ unsafe fn read_sigaction(ptr: u64, out: &mut crate::sig::SigAction) -> bool {
 /// Safety: ptr must be a user buffer; validated inside, written unaligned.
 unsafe fn write_sigaction(ptr: u64, a: &crate::sig::SigAction) -> bool {
     let sz = core::mem::size_of::<crate::sig::SigAction>() as u64;
-    match unsafe { user_bytes(ptr, sz) } {
+    match unsafe { user_bytes_mut(ptr, sz) } {
         Some(buf) => {
             // safety: buffer validated; a is kernel-owned.
             unsafe {
@@ -2614,7 +2631,7 @@ fn sys_sigaltstack(ss: u64, old_ss: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64)
         return r;
     }
     if old_ss != 0 {
-        match unsafe { user_bytes(old_ss, sz) } {
+        match unsafe { user_bytes_mut(old_ss, sz) } {
             Some(buf) => {
                 unsafe {
                     (buf.as_mut_ptr() as *mut crate::sig::AltStack).write_unaligned(old);
@@ -2647,7 +2664,7 @@ fn read_msg_frame(ptr: u64) -> Result<Box<MsgFrame>, i64> {
 
 fn write_msg_frame(ptr: u64, f: &MsgFrame) -> Result<(), i64> {
     let sz = core::mem::size_of::<MsgFrame>();
-    if validate_range(ptr as usize, sz) < sz {
+    if !crate::memory::user_map::ensure_user_write(ptr as usize, sz) {
         return Err(errno::EINVAL);
     }
     // safety: the range is validated above.
@@ -3051,7 +3068,7 @@ fn sys_futex(
             }
         }
         FUTEX_WAKE_OP => {
-            if uaddr2 & 3 != 0 || unsafe { user_bytes(uaddr2, 4) }.is_none() {
+            if uaddr2 & 3 != 0 || unsafe { user_bytes_mut(uaddr2, 4) }.is_none() {
                 return errno::EINVAL;
             }
             let Some(dst) =
@@ -3443,7 +3460,7 @@ fn sys_getcwd(buf: u64, cap: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64
         return cwd.len() as i64;
     }
     let cap = (cap as usize).min(cwd.len());
-    let bytes = match unsafe { user_bytes(buf, cap as u64) } {
+    let bytes = match unsafe { user_bytes_mut(buf, cap as u64) } {
         Some(b) => b,
         None => return errno::EINVAL,
     };
@@ -3480,7 +3497,7 @@ fn sys_readdir(path: u64, path_len: u64, buf: u64, cap: u64, _a5: u64, _a6: u64)
         return need as i64;
     }
     let cap = cap.min(need as u64) as usize;
-    let bytes = match unsafe { user_bytes(buf, cap as u64) } {
+    let bytes = match unsafe { user_bytes_mut(buf, cap as u64) } {
         Some(b) => b,
         None => return errno::EINVAL,
     };
@@ -4277,7 +4294,7 @@ fn sys_recvfrom(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, addrlen: u64
         Err(e) => return e.into(),
     };
     if crate::netlink::is_netlink(&node) {
-        let dst = match unsafe { user_bytes(buf, len) } {
+        let dst = match unsafe { user_bytes_mut(buf, len) } {
             Some(b) => b,
             None => return errno::EFAULT,
         };
@@ -4297,7 +4314,7 @@ fn sys_recvfrom(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, addrlen: u64
         return n as i64;
     }
     if let Some(id) = crate::inet::id_of(&node) {
-        let dst = match unsafe { user_bytes(buf, len) } {
+        let dst = match unsafe { user_bytes_mut(buf, len) } {
             Some(b) => b,
             None => return errno::EFAULT,
         };
@@ -4323,7 +4340,7 @@ fn sys_recvfrom(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, addrlen: u64
         Ok(b) => b,
         Err(e) => return e.into(),
     };
-    let dst = match unsafe { user_bytes(buf, len) } {
+    let dst = match unsafe { user_bytes_mut(buf, len) } {
         Some(b) => b,
         None => return errno::EFAULT,
     };
@@ -5835,7 +5852,7 @@ fn sys_ttyname(fd: u64, buf: u64, len: u64, _a4: u64, _a5: u64, _a6: u64) -> i64
     if needed > len {
         return errno::ERANGE;
     }
-    if validate_range(buf as usize, needed as usize) < needed as usize {
+    if !crate::memory::user_map::ensure_user_write(buf as usize, needed as usize) {
         return errno::EFAULT;
     }
     let dst = buf as *mut u8;
@@ -5849,7 +5866,7 @@ fn sys_ttyname(fd: u64, buf: u64, len: u64, _a4: u64, _a5: u64, _a6: u64) -> i64
 
 fn sys_fb_info(buf: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     let sz = core::mem::size_of::<FbInfo>();
-    if validate_range(buf as usize, sz) < sz {
+    if !crate::memory::user_map::ensure_user_write(buf as usize, sz) {
         return errno::EINVAL;
     }
     let Some(fb) = crate::framebuffer::get() else {

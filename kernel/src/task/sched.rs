@@ -2257,7 +2257,7 @@ pub fn exit_current(status: i32) -> ! {
         .and_then(|task| task.clear_child_tid);
     if let Some(address) = clear_child_tid {
         // Touch the word first
-        if let Some(bytes) = unsafe { crate::abi::user_ptr_bytes(address as u64, 4) } {
+        if let Some(bytes) = unsafe { crate::abi::user_bytes_mut(address as u64, 4) } {
             bytes.fill(0);
         }
         let phys = crate::memory::vmm::AddressSpace::current_user_aspace_phys(address);

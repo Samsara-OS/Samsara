@@ -757,7 +757,7 @@ pub fn sigreturn() -> i64 {
 
 fn region_mapped(addr: usize, len: usize) -> bool {
     // Also brings in lazily reserved stack pages: signal delivery writes the frame directly
-    crate::memory::user_map::ensure_user_range(addr, len)
+    crate::memory::user_map::ensure_user_write(addr, len)
 }
 
 fn stack_slot(st: &SigState, frame: &TrapFrame, want_alt: bool) -> Option<(usize, bool)> {

@@ -968,7 +968,7 @@ fn to_linux_stat(node: &dyn crate::vfs::Vnode) -> LinuxStat {
 
 fn write_linux_stat(out: u64, node: &dyn crate::vfs::Vnode) -> i64 {
     let Some(bytes) = (unsafe {
-        super::user_ptr_bytes(out, core::mem::size_of::<LinuxStat>() as u64)
+        super::user_bytes_mut(out, core::mem::size_of::<LinuxStat>() as u64)
     }) else {
         return errno::EFAULT;
     };
@@ -1183,7 +1183,7 @@ fn to_linux_statx(node: &dyn crate::vfs::Vnode) -> LinuxStatx {
 
 fn write_linux_statx(out: u64, node: &dyn crate::vfs::Vnode) -> i64 {
     let Some(bytes) = (unsafe {
-        super::user_ptr_bytes(out, core::mem::size_of::<LinuxStatx>() as u64)
+        super::user_bytes_mut(out, core::mem::size_of::<LinuxStatx>() as u64)
     }) else {
         return errno::EFAULT;
     };
@@ -2364,7 +2364,7 @@ fn linux_prctl(option: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i64 {
 }
 
 fn write_user_u32(ptr: u64, value: u32) -> i64 {
-    let Some(bytes) = (unsafe { super::user_ptr_bytes(ptr, 4) }) else {
+    let Some(bytes) = (unsafe { super::user_bytes_mut(ptr, 4) }) else {
         return errno::EFAULT;
     };
     bytes[..4].copy_from_slice(&value.to_le_bytes());
@@ -2372,7 +2372,7 @@ fn write_user_u32(ptr: u64, value: u32) -> i64 {
 }
 
 fn write_user_u64(ptr: u64, value: u64) -> i64 {
-    let Some(bytes) = (unsafe { super::user_ptr_bytes(ptr, 8) }) else {
+    let Some(bytes) = (unsafe { super::user_bytes_mut(ptr, 8) }) else {
         return errno::EFAULT;
     };
     bytes[..8].copy_from_slice(&value.to_le_bytes());
@@ -3270,7 +3270,7 @@ fn linux_getdents64(fd: u64, out: u64, count: u64) -> i64 {
         Err(error) => return error.into(),
     };
     let count = (count as usize).min(1 << 20);
-    let Some(out) = (unsafe { super::user_ptr_bytes(out, count as u64) }) else {
+    let Some(out) = (unsafe { super::user_bytes_mut(out, count as u64) }) else {
         return errno::EFAULT;
     };
     let mut written = 0usize;
