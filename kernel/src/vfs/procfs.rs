@@ -83,6 +83,15 @@ impl Vnode for ProcFdDirLink {
     fn symlink_target(&self) -> Option<String> {
         crate::vfs::fdtab::path_of(self.task, self.fd).ok()
     }
+
+    fn symlink_target_node(&self) -> Option<VnodeRef> {
+        // An `O_TMPFILE` descriptor has no path yet; following its magic link
+        // must resolve to the anonymous inode so linkat can publish it.
+        if crate::vfs::fdtab::path_of(self.task, self.fd).is_ok() {
+            return None;
+        }
+        crate::vfs::fdtab::node_of(self.task, self.fd).ok()
+    }
 }
 
 impl Vnode for ProcFdInfoDir {

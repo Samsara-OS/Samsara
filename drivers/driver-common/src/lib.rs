@@ -485,6 +485,15 @@ pub trait Vnode: Send + Sync {
     ) -> Result<VnodeRef, FsError> {
         Err(FsError::NotSupported)
     }
+    /// Create an unnamed regular file in this directory, for `O_TMPFILE`.
+    fn create_anonymous_file(
+        &self,
+        _uid: u32,
+        _gid: u32,
+        _mode: u32,
+    ) -> Result<VnodeRef, FsError> {
+        Err(FsError::OperationNotSupported)
+    }
     /// Create a character or block device node under this directory, as `mknod(2)` does.
     fn create_device_child(
         &self,
@@ -552,6 +561,11 @@ pub trait Vnode: Send + Sync {
         Err(FsError::NotSupported)
     }
     fn symlink_target(&self) -> Option<String> {
+        None
+    }
+    /// For magic links such as `/proc/<pid>/fd/<n>`, the inode the link resolves
+    /// to when it has no path representation (for example an `O_TMPFILE` file).
+    fn symlink_target_node(&self) -> Option<VnodeRef> {
         None
     }
     fn create_symlink(

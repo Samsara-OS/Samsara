@@ -337,6 +337,13 @@ impl Vnode for TmpNode {
         Ok(node)
     }
 
+    fn create_anonymous_file(&self, uid: u32, gid: u32, mode: u32) -> Result<VnodeRef, FsError> {
+        if self.inner.dir.is_none() {
+            return Err(FsError::NotADirectory);
+        }
+        TmpNode::new_file(uid, gid, mode)
+    }
+
     fn create_child(
         &self,
         name: &str,

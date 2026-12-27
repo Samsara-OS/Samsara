@@ -241,6 +241,10 @@ fn resolve_inner(
             if links > SYMLOOP_MAX {
                 return Err(FsError::TooManyLinks);
             }
+            if let Some(node) = next.symlink_target_node() {
+                cur = node;
+                continue;
+            }
             let target = next.symlink_target().ok_or(FsError::Invalid)?;
             // An absolute target replaces the path outright.
             let resolved = if target.starts_with('/') {

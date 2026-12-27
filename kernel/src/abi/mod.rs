@@ -801,10 +801,42 @@ pub(super) fn sys_open_abs(task: usize, abs: &str, flags: u64, mode: u64) -> i64
     let nofollow = flags & crate::vfs::O_NOFOLLOW != 0;
     let cred = crate::cred::get(task);
 
-    // O_TMPFILE is not supported; report it before the flags can masquerade
-    // as a normal open of an existing directory.
-    if flags & crate::vfs::O_TMPFILE != 0 {
-        return errno::EOPNOTSUPP;
+    // O_TMPFILE creates an unnamed regular file in the resolved directory.
+    // O_PATH ignores it, so the descriptor simply opens the directory itself.
+    if !path_only && flags & crate::vfs::O_TMPFILE != 0 {
+        if accmode == crate::vfs::O_RDONLY || flags & crate::vfs::O_CREAT != 0 {
+            return errno::EINVAL;
+        }
+        let dir = match if nofollow {
+            crate::vfs::resolve_checked_nofollow(abs, &cred)
+        } else {
+            crate::vfs::resolve_checked(abs, &cred)
+        } {
+            Ok(n) => n,
+            Err(e) => return e.into(),
+        };
+        if dir.kind() != crate::vfs::NodeKind::Dir {
+            return errno::ENOTDIR;
+        }
+        // Creating an entry needs write and search permission on the directory,
+        // the same requirement as O_CREAT.
+        for access in [crate::cred::Access::Write, crate::cred::Access::Exec] {
+            if !crate::cred::may_access(&cred, dir.uid(), dir.gid(), dir.mode(), access) {
+                return errno::EACCES;
+            }
+        }
+        let want = ((mode as u32) & driver_common::S_PERM_MASK) & !crate::cred::umask_of(task);
+        let node = match dir.create_anonymous_file(cred.fsuid, cred.fsgid, want) {
+            Ok(n) => n,
+            Err(e) => return e.into(),
+        };
+        return crate::vfs::fdtab::install_full_cloexec(
+            task,
+            node,
+            accmode,
+            flags & crate::vfs::F_SETFL_MASK,
+            flags & crate::vfs::O_CLOEXEC != 0,
+        ) as i64;
     }
 
     // resolve (the final component is *not* access-checked by the resolver).

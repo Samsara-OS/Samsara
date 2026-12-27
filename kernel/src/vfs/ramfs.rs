@@ -261,6 +261,22 @@ impl Vnode for RamNode {
         }
     }
 
+    fn create_anonymous_file(&self, uid: u32, gid: u32, mode: u32) -> Result<VnodeRef, FsError> {
+        match &self.inner {
+            Inner::Dir(_) => Ok(RamNode::new(
+                Inner::File(RamFile {
+                    data: Spinlock::new(Vec::new()),
+                }),
+                uid,
+                gid,
+                mode,
+            )),
+            Inner::File(_) | Inner::Symlink(_) | Inner::Fifo(_) => {
+                Err(FsError::NotADirectory)
+            }
+        }
+    }
+
     fn create_child(&self, name: &str, kind: NodeKind, uid: u32, gid: u32, mode: u32) -> Result<VnodeRef, FsError> {
         match &self.inner {
             Inner::Dir(d) => {
