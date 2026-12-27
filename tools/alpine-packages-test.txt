@@ -4,6 +4,7 @@
 sddm-weston
 weston
 weston-backend-drm
+weston-terminal
 weston-shell-desktop
 weston-shell-kiosk
 dbus
