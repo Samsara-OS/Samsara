@@ -240,6 +240,21 @@ impl Credentials {
         old
     }
 
+    /// Apply set-user-ID/set-group-ID bits from an executed file and reset
+    /// saved IDs to the effective IDs, as execve(2) requires.
+    pub fn exec_setid(&mut self, file_uid: u32, file_gid: u32, setuid: bool, setgid: bool) {
+        if setuid {
+            self.euid = file_uid;
+        }
+        if setgid {
+            self.egid = file_gid;
+        }
+        self.follow_fsuid();
+        self.follow_fsgid();
+        self.suid = self.euid;
+        self.sgid = self.egid;
+    }
+
     pub fn setgroups(&mut self, groups: Vec<u32>) -> Result<(), i64> {
         if !self.is_privileged() {
             return Err(crate::abi::errno::EPERM);

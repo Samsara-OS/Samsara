@@ -2784,7 +2784,7 @@ pub fn exec_path(image: Vec<u8>, args: Vec<String>, name: &str) -> Result<(), i6
         env
     };
     let loaded = crate::user::build_image_bytes(&image, name, &args, &env)?;
-    exec_finish(cur, loaded, args, env, name)
+    exec_finish(cur, loaded, args, env, name, None)
 }
 
 /// replace the calling process with image and the supplied environment.
@@ -2793,6 +2793,7 @@ pub fn exec_path_with_env(
     args: Vec<String>,
     name: &str,
     env: Vec<String>,
+    setid: Option<(u32, u32, u32)>,
 ) -> Result<(), i64> {
     let cur = current_raw();
     if cur == SCHEDULER_ID {
@@ -2806,7 +2807,7 @@ pub fn exec_path_with_env(
         env
     };
     let loaded = crate::user::build_image_bytes(&image, name, &args, &env)?;
-    exec_finish(cur, loaded, args, env, name)
+    exec_finish(cur, loaded, args, env, name, setid)
 }
 
 /// install a loaded image and enter it in ring 3.
@@ -2816,6 +2817,7 @@ fn exec_finish(
     args: Vec<String>,
     env: Vec<String>,
     name: &str,
+    setid: Option<(u32, u32, u32)>,
 ) -> Result<(), i64> {
     let (cr3, entry, rsp) = (loaded.cr3, loaded.entry, loaded.rsp);
     // the new image starts with a clean signal state.
@@ -2823,6 +2825,20 @@ fn exec_finish(
     // exec disarms interval timers (see setitimer(2)), unlike fork
     crate::itimer::clear(cur);
     crate::vfs::fdtab::close_cloexec(cur);
+    // execve(2): honour setuid/setgid bits on binaries, and reset saved ids.
+    let _ = crate::cred::update(cur, |c| {
+        if let Some((uid, gid, mode)) = setid {
+            c.exec_setid(
+                uid,
+                gid,
+                mode & driver_common::S_ISUID != 0,
+                mode & driver_common::S_ISGID != 0,
+            );
+        } else {
+            c.exec_setid(c.euid, c.egid, false, false);
+        }
+        Ok(())
+    });
 
     // swap the task's image state; capture the old address space for teardown.
     let (old_root, new_saved) = {

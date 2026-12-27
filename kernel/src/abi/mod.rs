@@ -3297,10 +3297,13 @@ fn sys_execve(path: u64, path_len: u64, argv: u64, envp: u64, _a5: u64, _a6: u64
 
     let mut exec_name = path_str.clone();
     let mut exec_args = args;
+    let mut setid = Some((node.uid(), node.gid(), node.mode()));
     for _ in 0..4 {
         if !image.starts_with(b"#!") {
             break;
         }
+        // setuid/setgid scripts are ignored, as on Linux.
+        setid = None;
         let line_end = image.iter().position(|byte| *byte == b'\n').unwrap_or(image.len());
         if line_end > 127 {
             return errno::ENOEXEC;
@@ -3358,7 +3361,7 @@ fn sys_execve(path: u64, path_len: u64, argv: u64, envp: u64, _a5: u64, _a6: u64
 
     crate::log::kdebug!("execve: {} -> {} bytes", path_str, image.len());
 
-    match crate::task::sched::exec_path_with_env(image, exec_args, &exec_name, env) {
+    match crate::task::sched::exec_path_with_env(image, exec_args, &exec_name, env, setid) {
         // exec_path only returns on failure.
         Err(e) => e,
         Ok(()) => errno::ENOENT,
