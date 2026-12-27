@@ -610,7 +610,7 @@ fn evdev_ioctl(cmd: u32, data: &mut [u8], source: Source) -> Result<(), crate::v
     }
 }
 
-fn ev_bits(ev: u16, source: Source) -> Vec<u8> {
+pub(crate) fn ev_bits(ev: u16, source: Source) -> Vec<u8> {
     const EV_MAX_CODE: u16 = 0x0f;
     const KEY_MAX_CODE: u16 = 0x2ff;
     const REL_MAX_CODE: u16 = 0x0f;
@@ -668,7 +668,7 @@ fn ev_bits(ev: u16, source: Source) -> Vec<u8> {
                     for code in 43..=53 {
                         set(&mut out, code);
                     }
-                    for &code in KEY_CODES {
+                    for &code in KEY_CODES.iter().filter(|&&code| code < key::BTN_LEFT) {
                         set(&mut out, code);
                     }
                 }

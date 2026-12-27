@@ -710,6 +710,7 @@ pub fn new_root() -> VnodeRef {
 
     // i8042 PS/2 controller, serio ports, input devices, evdev
     let keyboard = input_node(
+        crate::devices::input::Source::Keyboard,
         "event1",
         "AT Translated Set 2 keyboard",
         b"11/1/1/ab41",
@@ -720,13 +721,14 @@ pub fn new_root() -> VnodeRef {
         "/devices/platform/i8042/serio0/input/input0/event1",
     );
     let mouse = input_node(
+        crate::devices::input::Source::Mouse,
         "event0",
         "PS/2 Generic Mouse",
         b"11/2/2/ab41",
         INPUT_MAJOR,
         64,
         b"17",
-        "/devices/platform/i8042/serio1/input/input1/input0",
+        "/devices/platform/i8042/serio1/input/input1",
         "/devices/platform/i8042/serio1/input/input1/event0",
     );
     let serio0 = dir(alloc::vec![
@@ -797,6 +799,14 @@ pub fn new_root() -> VnodeRef {
             "input",
             dir(alloc::vec![
                 (
+                    "input0",
+                    link("../../devices/platform/i8042/serio0/input/input0"),
+                ),
+                (
+                    "input1",
+                    link("../../devices/platform/i8042/serio1/input/input1"),
+                ),
+                (
                     "event0",
                     link("../../devices/platform/i8042/serio1/input/input1/event0"),
                 ),
@@ -852,6 +862,8 @@ pub fn new_root() -> VnodeRef {
             dir(alloc::vec![(
                 "devices",
                 dir(alloc::vec![
+                    ("input0", dev_link("platform/i8042/serio0/input/input0")),
+                    ("input1", dev_link("platform/i8042/serio1/input/input1")),
                     (
                         "event0",
                         dev_link("platform/i8042/serio1/input/input1/event0"),
@@ -932,8 +944,32 @@ pub fn new_root() -> VnodeRef {
     ])
 }
 
+/// An evdev capability bitmap in sysfs form: 64-bit hex words, most significant first.
+fn capability_file(source: crate::devices::input::Source, ev: u16) -> VnodeRef {
+    let bits = crate::devices::input::ev_bits(ev, source);
+    let mut words: Vec<u64> = bits
+        .chunks_exact(8)
+        .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+        .collect();
+    while words.len() > 1 && words.last() == Some(&0) {
+        words.pop();
+    }
+    let mut text = words
+        .iter()
+        .rev()
+        .map(|w| alloc::format!("{:x}", w))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.is_empty() {
+        text.push('0');
+    }
+    text.push('\n');
+    file(Box::leak(text.into_bytes().into_boxed_slice()))
+}
+
 /// One input parent plus its evdev child.
 fn input_node(
+    source: crate::devices::input::Source,
     event_name: &str,
     name: &str,
     product: &[u8],
@@ -974,6 +1010,18 @@ fn input_node(
             file(text)
         }),
     ];
+    // udev's input_id builtin classifies the device from these; libinput ignores
+    // anything it has not classified.
+    entries.push((
+        "capabilities",
+        dir(alloc::vec![
+            ("ev", capability_file(source, 0x00)),
+            ("key", capability_file(source, 0x01)),
+            ("rel", capability_file(source, 0x02)),
+            ("abs", capability_file(source, 0x03)),
+        ]),
+    ));
+    entries.push(("properties", file(b"0\n")));
     entries.push((event_name, event));
     dir(entries)
 }
