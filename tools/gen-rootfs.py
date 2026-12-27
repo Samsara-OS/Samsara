@@ -43,7 +43,15 @@ BASE_DIRS = (
     "var",
     "var/log",
     "var/run",
+    "var/tmp",
 )
+
+# World-writable temporary directories need the sticky bit so one user cannot
+# remove another user's sockets or files.
+BASE_DIR_MODES = {
+    "tmp": 0o1777,
+    "var/tmp": 0o1777,
+}
 
 FSTAB = """\
 # <device> <mountpoint> <type> <options> <dump> <pass>
@@ -161,6 +169,11 @@ def main():
 
     for directory in BASE_DIRS:
         ensure_dirs(entries, directory)
+
+    for directory, mode in BASE_DIR_MODES.items():
+        entry = entries.get(directory)
+        if entry is not None and entry[0] == "dir":
+            entries[directory] = (entry[0], entry[1], mode, entry[3])
 
     entries[Path("etc/fstab").as_posix()] = (
         "inline",
