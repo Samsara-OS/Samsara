@@ -565,6 +565,8 @@ def configure_sudo():
     """Give wheel passwordless administrative access in every image."""
     etc = STAGE / "etc"
     sudoers = etc / "sudoers"
+    # The package may ship a read-only default sudoers file.
+    sudoers.unlink(missing_ok=True)
     sudoers.write_text(
         "root ALL=(ALL:ALL) ALL\n"
         "%wheel ALL=(ALL:ALL) NOPASSWD: ALL\n",
