@@ -16,6 +16,10 @@
 /SHA256SUMS
 /SHA256SUMS.asc
 /samsara-release-key.asc
+/enki.config
+/*.patch
+/ext2.img
+/nvme.img
 
 # Python bytecode from the build helpers.
 __pycache__/
