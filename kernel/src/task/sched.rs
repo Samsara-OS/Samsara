@@ -2849,6 +2849,8 @@ fn exec_finish(
         let new_saved =
             context::initial_user_saved_rsp(t.kstack_top(), entry, rsp, loaded.fs_base);
         t.as_root = Some(cr3);
+        // like linux: the old image's CLEARTID address means nothing in the new one.
+        t.clear_child_tid = None;
         // the thread pointer belongs to the new image's thread block.
         t.fs_base = loaded.fs_base;
         t.linux_abi = loaded.linux_abi;
