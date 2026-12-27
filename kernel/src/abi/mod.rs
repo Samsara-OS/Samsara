@@ -961,6 +961,8 @@ pub(super) fn sys_open_abs(task: usize, abs: &str, flags: u64, mode: u64) -> i64
 
     // DRM master and buffers belong to the open file, so each open gets its own.
     let node = crate::drm::open_file(node);
+    // and each open of an input device gets its own event queue.
+    let node = crate::devices::input::open_file(node);
 
     acquire_controlling_tty(task, &node);
 

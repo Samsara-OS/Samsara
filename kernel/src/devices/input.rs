@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! `/dev/input/event0`: one evdev-style stream for keyboard and mouse.
+//! `/dev/input/event0` (mouse) and `event1` (keyboard): evdev streams.
+//!
+//! As on Linux, every open file has its own event queue, so one reader never
+//! takes events away from another.
 
 use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use alloc::vec::Vec;
-use driver_common::CharDevice;
+use driver_common::{CharDevice, NodeKind, VnodeRef, Vnode};
 use crate::sync::Spinlock;
 use crate::vfs::FsError;
 
@@ -26,103 +30,63 @@ const REL_Y: u16 = 0x01;
 const REL_WHEEL: u16 = 0x08;
 const REL_WHEEL_HI_RES: u16 = 0x0b;
 
-mod key {
-    pub const ESC: u16 = 1;
-    pub const BACKSPACE: u16 = 14;
-    pub const TAB: u16 = 15;
-    pub const ENTER: u16 = 28;
-    pub const LEFTCTRL: u16 = 29;
-    pub const LEFTSHIFT: u16 = 42;
-    pub const LEFTALT: u16 = 56;
-    pub const CAPSLOCK: u16 = 58;
-    pub const SPACE: u16 = 57;
-    pub const F1: u16 = 59;
-    pub const RIGHTSHIFT: u16 = 54;
-    pub const RIGHTCTRL: u16 = 97;
-    pub const RIGHTALT: u16 = 100;
-    pub const HOME: u16 = 102;
-    pub const UP: u16 = 103;
-    pub const PAGEUP: u16 = 104;
-    pub const LEFT: u16 = 105;
-    pub const RIGHT: u16 = 106;
-    pub const DOWN: u16 = 108;
-    pub const END: u16 = 107;
-    pub const PAGEDOWN: u16 = 109;
-    pub const INSERT: u16 = 110;
-    pub const DELETE: u16 = 111;
-    pub const KPENTER: u16 = 96;
-    pub const BTN_LEFT: u16 = 0x110;
-    pub const BTN_RIGHT: u16 = 0x111;
-    pub const BTN_MIDDLE: u16 = 0x112;
-    pub const BTN_SIDE: u16 = 0x113;
-    pub const BTN_EXTRA: u16 = 0x114;
-}
+const SYN_DROPPED: u16 = 3;
 
-const KEY_1: u16 = 2;
-
-const QWERTY_ROWS: [&str; 3] = ["qwertyuiop", "asdfghjkl", "zxcvbnm"];
-const QWERTY_ROWS_AT: [u16; 3] = [16, 30, 44];
-const KEY_MINUS: u16 = 12;
-const KEY_EQUAL: u16 = 13;
-const KEY_SEMICOLON: u16 = 39;
-const KEY_APOSTROPHE: u16 = 40;
-const KEY_GRAVE: u16 = 41;
-const KEY_COMMA: u16 = 51;
-const KEY_DOT: u16 = 52;
-const KEY_SLASH: u16 = 53;
-const KEY_LEFTBRACE: u16 = 26;
-const KEY_RIGHTBRACE: u16 = 27;
-const KEY_BACKSLASH: u16 = 43;
-
-// keep in step with devices::keyboard::mods
-const MOD_SHIFT: u8 = 1 << 0;
-const MOD_CAPS: u8 = 1 << 1;
-const MOD_CTRL: u8 = 1 << 2;
-const MOD_ALT: u8 = 1 << 3;
+const KEY_CAPSLOCK: u16 = 58;
+const BTN_LEFT: u16 = 0x110;
+const BTN_EXTRA: u16 = 0x114;
+/// bytes in a bitmap of every key code up to KEY_MAX (0x2ff).
+const KEY_BYTES: usize = 96;
 
 /// An unread event stream must not be able to exhaust the kernel heap.
-const MAX_OUTBOX: usize = 1024;
+const MAX_QUEUE: usize = 1024;
 
-struct Channel {
-    outbox: VecDeque<[u8; INPUT_EVENT_SIZE]>,
-    waiters: Vec<crate::task::TaskId>,
-}
+type Event = [u8; INPUT_EVENT_SIZE];
 
-impl Channel {
-    const fn new() -> Self {
-        Channel {
-            outbox: VecDeque::new(),
-            waiters: Vec::new(),
-        }
-    }
+/// The state of one open file of an event node.
+struct Client {
+    id: usize,
+    source: Source,
+    queue: VecDeque<Event>,
+    waiters: Vec<usize>,
 }
 
 struct State {
-    mouse: Channel,
-    keyboard: Channel,
-    mods: u8,
-    /// current caps-lock latch, mirrored from the keyboard driver.
-    caps: bool,
+    clients: Vec<Client>,
+    /// the client holding EVIOCGRAB per source, 0 for none.
+    grabs: [usize; 2],
+    /// keys and buttons currently down, per source.
+    keys: [[u8; KEY_BYTES]; 2],
 }
 
 static STATE: Spinlock<State> = Spinlock::new(State {
-    mouse: Channel::new(),
-    keyboard: Channel::new(),
-    mods: 0,
-    caps: false,
+    clients: Vec::new(),
+    grabs: [0; 2],
+    keys: [[0; KEY_BYTES]; 2],
 });
 
+static NEXT_CLIENT: AtomicUsize = AtomicUsize::new(1);
+
 impl State {
-    fn channel(&mut self, source: Source) -> &mut Channel {
-        match source {
-            Source::Mouse => &mut self.mouse,
-            Source::Keyboard => &mut self.keyboard,
+    fn client(&mut self, id: usize) -> Option<&mut Client> {
+        self.clients.iter_mut().find(|c| c.id == id)
+    }
+
+    fn is_down(&self, source: Source, code: u16) -> bool {
+        self.keys[source as usize][usize::from(code / 8)] & (1 << (code % 8)) != 0
+    }
+
+    fn set_down(&mut self, source: Source, code: u16, down: bool) {
+        let byte = &mut self.keys[source as usize][usize::from(code / 8)];
+        if down {
+            *byte |= 1 << (code % 8);
+        } else {
+            *byte &= !(1 << (code % 8));
         }
     }
 }
 
-fn emit(source: Source, kind: u16, code: u16, value: i32) {
-    let mut s = STATE.lock();
+fn event(kind: u16, code: u16, value: i32) -> Event {
     let mut ev = [0u8; INPUT_EVENT_SIZE];
     // evdev stamps events from CLOCK_MONOTONIC
     let now = crate::time::millis();
@@ -131,279 +95,80 @@ fn emit(source: Source, kind: u16, code: u16, value: i32) {
     ev[16..18].copy_from_slice(&kind.to_ne_bytes());
     ev[18..20].copy_from_slice(&code.to_ne_bytes());
     ev[20..24].copy_from_slice(&value.to_ne_bytes());
-    let woken = {
-        let ch = s.channel(source);
-        if ch.outbox.len() >= MAX_OUTBOX {
-            // Drop the oldest event: a stuck client should lose history
-            ch.outbox.pop_front();
-        }
-        ch.outbox.push_back(ev);
-        // wake every waiter: a task not registered here when its event arrives never gets woken
-        core::mem::take(&mut ch.waiters)
-    };
-    if !woken.is_empty() {
-        drop(s);
-        for t in woken {
-            crate::task::sched::wake(t);
-        }
-    }
+    ev
 }
 
-pub fn notify_driver_input() {
-    // convert before waking, not wake
-    pump_keyboard();
-    pump_mouse();
-
-    // waiters drained from both channels
-    let woken = {
-        let mut s = STATE.lock();
-        let mut v = core::mem::take(&mut s.mouse.waiters);
-        v.append(&mut s.keyboard.waiters);
-        v
-    };
-    if !woken.is_empty() {
-        for t in woken {
-            crate::task::sched::wake(t);
-        }
-    }
-}
-
-fn sync(source: Source) {
-    emit(source, EV_SYN, SYN_REPORT, 0);
-}
-
-fn keycode_for(ch: u8, mods: u8) -> Option<u16> {
-    let shift = mods & MOD_SHIFT != 0;
-    Some(match ch {
-        0x1b => key::ESC,
-        0x08 => key::BACKSPACE,
-        0x09 => key::TAB,
-        b'\r' | b'\n' => key::ENTER,
-        b' ' => key::SPACE,
-        // KEY_1..KEY_9 consecutive, KEY_0 right after
-        b'1'..=b'9' => KEY_1 + (ch - b'1') as u16,
-        b'0' => KEY_1 + 9,
-        b'a'..=b'z' => letter(ch),
-        b'A'..=b'Z' => letter(ch + (b'a' - b'A')),
-        _ => punctuation(ch, shift)?,
-    })
-}
-
-fn letter(ch: u8) -> u16 {
-    for (row, at) in QWERTY_ROWS_AT.iter().enumerate() {
-        if let Some(i) = QWERTY_ROWS[row].find(ch as char) {
-            return at + i as u16;
-        }
-    }
-    0
-}
-
-fn punctuation(ch: u8, shift: bool) -> Option<u16> {
-    Some(match (ch, shift) {
-        // `-` and `_` are the same physical key, so shift is ignored here
-        (b'-', _) | (b'_', _) => KEY_MINUS,
-        (b'=', _) | (b'+', _) => KEY_EQUAL,
-        (b'[', _) | (b'{', _) => KEY_LEFTBRACE,
-        (b']', _) | (b'}', _) => KEY_RIGHTBRACE,
-        (b'\\', _) | (b'|', _) => KEY_BACKSLASH,
-        (b';', false) | (b':', true) => KEY_SEMICOLON,
-        (b'\'', false) | (b'"', true) => KEY_APOSTROPHE,
-        (b'`', false) | (b'~', true) => KEY_GRAVE,
-        (b',', false) | (b'<', true) => KEY_COMMA,
-        (b'.', false) | (b'>', true) => KEY_DOT,
-        (b'/', false) | (b'?', true) => KEY_SLASH,
-        // shifted punctuation maps to the digit key: `!` is Shift+1
-        (b'!', _) => KEY_1,
-        (b'@', _) => KEY_1 + 1,
-        (b'#', _) => KEY_1 + 2,
-        (b'$', _) => KEY_1 + 3,
-        (b'%', _) => KEY_1 + 4,
-        (b'^', _) => KEY_1 + 5,
-        (b'&', _) => KEY_1 + 6,
-        (b'*', _) => KEY_1 + 7,
-        (b'(', _) => KEY_1 + 8,
-        (b')', _) => KEY_1 + 9,
-        _ => return None,
-    })
-}
-
-/// Forward a caps-lock latch transition as a real key event
-fn set_caps(on: bool) {
-    let changed = {
-        let mut s = STATE.lock();
-        let changed = s.caps != on;
-        if changed {
-            s.caps = on;
-        }
-        changed
-    };
-    if changed {
-        emit(Source::Keyboard, EV_KEY, key::CAPSLOCK, 1);
-        emit(Source::Keyboard, EV_KEY, key::CAPSLOCK, 0);
-    }
-}
-
-fn set_modifier(code: u16, on: bool) {
-    let bit = match code {
-        key::LEFTSHIFT | key::RIGHTSHIFT => MOD_SHIFT,
-        key::LEFTCTRL | key::RIGHTCTRL => MOD_CTRL,
-        key::LEFTALT | key::RIGHTALT => MOD_ALT,
-        _ => return,
-    };
-    let mut s = STATE.lock();
-    if (s.mods & bit != 0) == on {
+/// Queue one frame (the events plus SYN_REPORT) for every client of `source`
+/// and wake their readers. Releases the lock before waking.
+fn publish(
+    mut s: crate::sync::SpinlockGuard<'_, State>,
+    source: Source,
+    mut frame: Vec<Event>,
+) {
+    if frame.is_empty() {
         return;
     }
-    if on {
-        s.mods |= bit;
-    } else {
-        s.mods &= !bit;
-    }
-    drop(s);
-    emit(Source::Keyboard, EV_KEY, code, if on { 1 } else { 0 });
-}
-
-fn pump_keyboard() {
-    // room for a few keystrokes; the queue never splits one
-    let mut chunk = [0u8; 32];
-    loop {
-        let n = crate::devices::keyboard::take_events(&mut chunk);
-        if n == 0 {
-            break;
-        }
-        translate_keyboard(&chunk[..n]);
-    }
-}
-
-/// Arrow and navigation keys reach the driver as their terminal escape sequence, not as printable text.
-fn sequence_key(payload: &[u8]) -> Option<u16> {
-    Some(match payload {
-        b"\x1b[A" => key::UP,
-        b"\x1b[B" => key::DOWN,
-        b"\x1b[C" => key::RIGHT,
-        b"\x1b[D" => key::LEFT,
-        b"\x1b[3~" => key::DELETE,
-        b"\x1b[H" => key::HOME,
-        b"\x1b[F" => key::END,
-        b"\x1b[5~" => key::PAGEUP,
-        b"\x1b[6~" => key::PAGEDOWN,
-        _ => return None,
-    })
-}
-
-fn translate_keyboard(bytes: &[u8]) {
-    // The queue hands out whole keystrokes: [modifiers, length, payload...].
-    let mut off = 0;
-    while off + 2 <= bytes.len() {
-        let mods = bytes[off];
-        let len = bytes[off + 1] as usize;
-        let end = off + 2 + len;
-        if end > bytes.len() {
-            break;
-        }
-        let payload = &bytes[off + 2..end];
-        off = end;
-
-        // evdev wants modifiers as key events of their own, not inferred
-        set_caps(mods & MOD_CAPS != 0);
-        set_modifier(key::LEFTSHIFT, mods & MOD_SHIFT != 0);
-        set_modifier(key::LEFTCTRL, mods & MOD_CTRL != 0);
-        set_modifier(key::LEFTALT, mods & MOD_ALT != 0);
-
-        if let Some(code) = sequence_key(payload) {
-            emit(Source::Keyboard, EV_KEY, code, 1);
-            emit(Source::Keyboard, EV_KEY, code, 0);
+    frame.push(event(EV_SYN, SYN_REPORT, 0));
+    let grab = s.grabs[source as usize];
+    let mut woken = Vec::new();
+    for c in s.clients.iter_mut() {
+        if c.source != source || (grab != 0 && c.id != grab) {
             continue;
         }
-        for &ch in payload {
-            if let Some(code) = keycode_for(ch, mods) {
-                // press and release together
-                emit(Source::Keyboard, EV_KEY, code, 1);
-                emit(Source::Keyboard, EV_KEY, code, 0);
-            }
+        if c.queue.len() + frame.len() > MAX_QUEUE {
+            // tell the reader it lost events so it can resynchronise
+            c.queue.clear();
+            c.queue.push_back(event(EV_SYN, SYN_DROPPED, 0));
+            c.queue.push_back(event(EV_SYN, SYN_REPORT, 0));
         }
+        c.queue.extend(frame.iter().copied());
+        woken.append(&mut c.waiters);
     }
-    sync(Source::Keyboard);
-}
-
-fn pump_mouse() {
-    // whole records; the queue enforces that anyway
-    let mut chunk = [0u8; 30];
-    loop {
-        let n = crate::devices::mouse::take_events(&mut chunk);
-        if n == 0 {
-            break;
-        }
-        translate_mouse(&chunk[..n]);
+    drop(s);
+    for task in woken {
+        crate::task::sched::wake(crate::task::TaskId(task));
     }
 }
 
-fn translate_mouse(bytes: &[u8]) {
-    let mut off = 0;
-    while off + crate::devices::mouse::RECORD_LEN <= bytes.len() {
-        let rec = &bytes[off..off + crate::devices::mouse::RECORD_LEN];
-        off += crate::devices::mouse::RECORD_LEN;
-
-        let buttons = rec[0];
-        let wheel = rec[1] as i8;
-        let dx = i16::from_le_bytes([rec[2], rec[3]]);
-        let dy = i16::from_le_bytes([rec[4], rec[5]]);
-
-        // evdev order: motion axes first, then button state
-        if dx != 0 {
-            emit(Source::Mouse, EV_REL, REL_X, dx as i32);
-        }
-        if dy != 0 {
-            emit(Source::Mouse, EV_REL, REL_Y, dy as i32);
-        }
-        if wheel != 0 {
-            // Linux wheel devices advertise both the discrete and the high-resolution axis
-            emit(Source::Mouse, EV_REL, REL_WHEEL, i32::from(wheel));
-            emit(
-                Source::Mouse,
-                EV_REL,
-                REL_WHEEL_HI_RES,
-                i32::from(wheel) * 120,
-            );
-        }
-        // full button state every time, not the buttons that changed
-        emit(Source::Mouse, EV_KEY, key::BTN_LEFT, i32::from(buttons & 1 != 0));
-        emit(Source::Mouse, EV_KEY, key::BTN_RIGHT, i32::from(buttons & 2 != 0));
-        emit(Source::Mouse, EV_KEY, key::BTN_MIDDLE, i32::from(buttons & 4 != 0));
-        emit(Source::Mouse, EV_KEY, key::BTN_SIDE, i32::from(buttons & 8 != 0));
-        emit(Source::Mouse, EV_KEY, key::BTN_EXTRA, i32::from(buttons & 16 != 0));
-        sync(Source::Mouse);
-    }
+/// A key went down or up. A repeated make code is autorepeat (value 2).
+pub(super) fn keyboard_key(code: u16, down: bool) {
+    let source = Source::Keyboard;
+    let mut s = STATE.lock();
+    let value = match (down, s.is_down(source, code)) {
+        (true, false) => 1,
+        (true, true) if code != KEY_CAPSLOCK => 2,
+        (false, true) => 0,
+        _ => return,
+    };
+    s.set_down(source, code, down);
+    let frame = vec![event(EV_KEY, code, value)];
+    publish(s, source, frame);
 }
 
-
-fn device_has_data(source: Source) -> bool {
-    // source queues checked before this device's lock
-    if source.driver_pending() {
-        return true;
+/// One mouse packet; only axes that moved and buttons that changed are reported.
+pub(super) fn mouse_report(buttons: u8, wheel: i8, dx: i16, dy: i16) {
+    let source = Source::Mouse;
+    let mut s = STATE.lock();
+    let mut frame = Vec::new();
+    if dx != 0 {
+        frame.push(event(EV_REL, REL_X, dx.into()));
     }
-    // also the outbox, so nonblocking polls see already-converted events
-    !STATE.lock().channel(source).outbox.is_empty()
-}
-
-fn device_park(source: Source, task: usize, interest: u16) -> bool {
-    // same ordering as has_data: source queues before the lock
-    if source.driver_pending() {
-        return true;
+    if dy != 0 {
+        frame.push(event(EV_REL, REL_Y, dy.into()));
     }
-    {
-        let mut s = STATE.lock();
-        let ch = s.channel(source);
-        if !ch.outbox.is_empty() {
-            return true;
-        }
-        let id = crate::task::TaskId(task);
-        if !ch.waiters.contains(&id) {
-            ch.waiters.push(id);
+    if wheel != 0 {
+        // Linux wheel devices advertise both the discrete and the high-resolution axis
+        frame.push(event(EV_REL, REL_WHEEL, wheel.into()));
+        frame.push(event(EV_REL, REL_WHEEL_HI_RES, i32::from(wheel) * 120));
+    }
+    for (bit, code) in MOUSE_BUTTON_CODES.iter().enumerate() {
+        let down = buttons & (1 << bit) != 0;
+        if down != s.is_down(source, *code) {
+            s.set_down(source, *code, down);
+            frame.push(event(EV_KEY, *code, down.into()));
         }
     }
-    // recheck after registering to close the lost-wakeup window
-    !source.driver_pending() && STATE.lock().channel(source).outbox.is_empty()
+    publish(s, source, frame);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -412,74 +177,19 @@ pub enum Source {
     Mouse,
 }
 
-impl Source {
-    fn driver_pending(self) -> bool {
-        match self {
-            Source::Keyboard => crate::devices::keyboard::has_inbox(),
-            Source::Mouse => crate::devices::mouse::has_inbox(),
-        }
-    }
-
-    fn pump(self) {
-        match self {
-            Source::Keyboard => pump_keyboard(),
-            Source::Mouse => pump_mouse(),
-        }
-    }
-}
-
+/// The device node itself, before anyone opens it: it can be queried but
+/// holds no events. [`open_file`] turns each open into an [`InputFile`].
 pub struct InputDevice {
     source: Source,
 }
 
 impl CharDevice for InputDevice {
-    fn read(&self, buf: &mut [u8]) -> usize {
-        // pump first so a read doesn't come back empty while the driver has input
-        self.source.pump();
-
-        let mut s = STATE.lock();
-        let mut n = 0;
-        // whole events only; a truncated input_event parses as a garbage keycode
-        while n + INPUT_EVENT_SIZE <= buf.len() {
-            match s.channel(self.source).outbox.pop_front() {
-                Some(ev) => {
-                    buf[n..n + INPUT_EVENT_SIZE].copy_from_slice(&ev);
-                    n += INPUT_EVENT_SIZE;
-                }
-                None => break,
-            }
-        }
-        n
+    fn read(&self, _buf: &mut [u8]) -> usize {
+        0
     }
 
     fn write(&self, _buf: &[u8]) -> usize {
         0
-    }
-
-    fn has_data(&self) -> bool {
-        // drain the controller before answering
-        if !crate::interrupts::idt::irq_routed(12) {
-            crate::devices::mouse::poll();
-        }
-        if !crate::interrupts::idt::irq_routed(1) {
-            crate::devices::keyboard::poll();
-        }
-        device_has_data(self.source)
-    }
-
-    fn park(&self, task: usize, interest: u16) -> bool {
-        if !crate::interrupts::idt::irq_routed(12) {
-            crate::devices::mouse::poll();
-        }
-        if !crate::interrupts::idt::irq_routed(1) {
-            crate::devices::keyboard::poll();
-        }
-        device_park(self.source, task, interest)
-    }
-
-    fn unpark(&self, task: usize) {
-        // only this task's cancellation; others may still be parked here
-        STATE.lock().channel(self.source).waiters.retain(|t| t.0 != task);
     }
 
     fn ioctl(&self, cmd: u32, data: &mut [u8]) -> Result<(), crate::vfs::FsError> {
@@ -488,6 +198,199 @@ impl CharDevice for InputDevice {
 
     fn name(&self) -> &'static str {
         "samsara-input-event"
+    }
+}
+
+/// One open instance of an event node.
+struct InputFile {
+    node: VnodeRef,
+    client: usize,
+    source: Source,
+}
+
+impl Drop for InputFile {
+    fn drop(&mut self) {
+        let mut s = STATE.lock();
+        s.clients.retain(|c| c.id != self.client);
+        if s.grabs[self.source as usize] == self.client {
+            s.grabs[self.source as usize] = 0;
+        }
+    }
+}
+
+/// Give each `open` of an event node its own queue; other nodes pass through.
+pub fn open_file(node: VnodeRef) -> VnodeRef {
+    const EVENT0: u32 = (13 << 8) | 64;
+    const EVENT1: u32 = (13 << 8) | 65;
+    let source = match (node.kind(), node.rdev()) {
+        (NodeKind::CharDevice, EVENT0) => Source::Mouse,
+        (NodeKind::CharDevice, EVENT1) => Source::Keyboard,
+        _ => return node,
+    };
+    let client = NEXT_CLIENT.fetch_add(1, Ordering::Relaxed);
+    STATE.lock().clients.push(Client {
+        id: client,
+        source,
+        queue: VecDeque::new(),
+        waiters: Vec::new(),
+    });
+    Arc::new(InputFile {
+        node,
+        client,
+        source,
+    })
+}
+
+/// controllers without a routed IRQ are drained whenever someone asks for input.
+fn poll_unrouted() {
+    if !crate::interrupts::idt::irq_routed(1) || !crate::interrupts::idt::irq_routed(12) {
+        crate::devices::ps2::service();
+    }
+}
+
+impl Vnode for InputFile {
+    fn kind(&self) -> NodeKind {
+        NodeKind::CharDevice
+    }
+    fn rdev(&self) -> u32 {
+        self.node.rdev()
+    }
+    fn inode(&self) -> u64 {
+        self.node.inode()
+    }
+    fn device(&self) -> u32 {
+        self.node.device()
+    }
+    fn fs_dev(&self) -> u32 {
+        self.node.fs_dev()
+    }
+    fn fs_type(&self) -> u64 {
+        self.node.fs_type()
+    }
+    fn mode(&self) -> u32 {
+        self.node.mode()
+    }
+    fn uid(&self) -> u32 {
+        self.node.uid()
+    }
+    fn gid(&self) -> u32 {
+        self.node.gid()
+    }
+    fn set_mode(&self, mode: u32) -> Result<(), FsError> {
+        self.node.set_mode(mode)
+    }
+    fn set_owner(&self, uid: u32, gid: u32) -> Result<(), FsError> {
+        self.node.set_owner(uid, gid)
+    }
+    fn pollable(&self) -> bool {
+        true
+    }
+
+    /// reads go through the generic wait, so an empty queue is EAGAIN or blocks.
+    fn waits_in_io(&self) -> bool {
+        false
+    }
+
+    fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        // whole events only; a truncated input_event parses as a garbage keycode
+        if buf.len() < INPUT_EVENT_SIZE {
+            return Err(FsError::Invalid);
+        }
+        let mut s = STATE.lock();
+        let Some(c) = s.client(self.client) else {
+            return Err(FsError::NoDevice);
+        };
+        let mut n = 0;
+        while n + INPUT_EVENT_SIZE <= buf.len() {
+            let Some(ev) = c.queue.pop_front() else { break };
+            buf[n..n + INPUT_EVENT_SIZE].copy_from_slice(&ev);
+            n += INPUT_EVENT_SIZE;
+        }
+        if n == 0 {
+            return Err(FsError::WouldBlock);
+        }
+        Ok(n)
+    }
+
+    fn readable_now(&self) -> bool {
+        poll_unrouted();
+        STATE
+            .lock()
+            .client(self.client)
+            .is_none_or(|c| !c.queue.is_empty())
+    }
+
+    fn poll_events(&self, interest: u16) -> u16 {
+        poll_unrouted();
+        let mut s = STATE.lock();
+        match s.client(self.client) {
+            Some(c) => {
+                let mut ready = interest & driver_common::POLLOUT;
+                if !c.queue.is_empty() {
+                    ready |= interest & driver_common::POLLIN;
+                }
+                ready
+            }
+            _ => driver_common::POLLHUP | driver_common::POLLERR,
+        }
+    }
+
+    fn poll_park(&self, task: usize, _interest: u16) -> bool {
+        let mut s = STATE.lock();
+        match s.client(self.client) {
+            Some(c) if c.queue.is_empty() => {
+                if !c.waiters.contains(&task) {
+                    c.waiters.push(task);
+                }
+                false
+            }
+            _ => true,
+        }
+    }
+
+    fn poll_cancel(&self, task: usize) {
+        if let Some(c) = STATE.lock().client(self.client) {
+            c.waiters.retain(|t| *t != task);
+        }
+    }
+
+    fn ioctl(&self, cmd: u32, data: &mut [u8]) -> Result<(), FsError> {
+        let mut s = STATE.lock();
+        let source = self.source as usize;
+        if s.client(self.client).is_none() {
+            return Err(FsError::NoDevice);
+        }
+        match cmd {
+            EVIOCGRAB => {
+                let grab = s.grabs[source];
+                if data.first().is_some_and(|&v| v != 0) {
+                    if grab != 0 {
+                        return Err(FsError::Busy);
+                    }
+                    s.grabs[source] = self.client;
+                } else {
+                    if grab != self.client {
+                        return Err(FsError::Invalid);
+                    }
+                    s.grabs[source] = 0;
+                }
+                Ok(())
+            }
+            // Accepted but not enforced. elogind revokes the devices of any session it
+            // believes is inactive, and it does not yet track the active VT correctly here.
+            EVIOCREVOKE => Ok(()),
+            // EVIOCGKEY: which keys are down right now
+            _ if (cmd >> 8) & 0xff == u32::from(b'E') && cmd & 0xff == 0x18 => {
+                let n = data.len().min(KEY_BYTES);
+                data.fill(0);
+                data[..n].copy_from_slice(&s.keys[source][..n]);
+                Ok(())
+            }
+            _ => {
+                drop(s);
+                evdev_ioctl(cmd, data, self.source)
+            }
+        }
     }
 }
 
@@ -557,10 +460,6 @@ fn copy_name(data: &mut [u8], name: &[u8]) -> Result<(), FsError> {
 }
 
 fn evdev_ioctl(cmd: u32, data: &mut [u8], source: Source) -> Result<(), crate::vfs::FsError> {
-    if cmd == EVIOCGRAB || cmd == EVIOCREVOKE {
-        // Exclusive access is a property of this node
-        return Ok(());
-    }
     let Some((dir, _size, typ, nr)) = ioc_parts(cmd) else {
         return Err(FsError::Invalid);
     };
@@ -652,23 +551,7 @@ pub(crate) fn ev_bits(ev: u16, source: Source) -> Vec<u8> {
                     }
                 }
                 Source::Keyboard => {
-                    // advertise every key translate_keyboard can emit, not the special keys
-                    for code in 2..=13 {
-                        set(&mut out, code);
-                    }
-                    // qwertyuiop[]
-                    for code in 16..=27 {
-                        set(&mut out, code);
-                    }
-                    // asdfghjkl;'`
-                    for code in 30..=41 {
-                        set(&mut out, code);
-                    }
-                    // backslash zxcvbnm,./
-                    for code in 43..=53 {
-                        set(&mut out, code);
-                    }
-                    for &code in KEY_CODES.iter().filter(|&&code| code < key::BTN_LEFT) {
+                    for code in (1..=0x58).chain(EXTENDED_CODES) {
                         set(&mut out, code);
                     }
                 }
@@ -686,16 +569,12 @@ pub(crate) fn ev_bits(ev: u16, source: Source) -> Vec<u8> {
     out
 }
 
-const MOUSE_BUTTON_CODES: &[u16] = &[
-    key::BTN_LEFT, key::BTN_RIGHT, key::BTN_MIDDLE, key::BTN_SIDE, key::BTN_EXTRA,
-];
+/// in packet bit order.
+const MOUSE_BUTTON_CODES: &[u16] = &[BTN_LEFT, 0x111, 0x112, 0x113, BTN_EXTRA];
 
-const KEY_CODES: &[u16] = &[
-    key::ESC, key::BACKSPACE, key::TAB, key::ENTER, key::LEFTCTRL, key::LEFTSHIFT,
-    key::LEFTALT, key::SPACE, key::CAPSLOCK, key::RIGHTCTRL, key::RIGHTSHIFT,
-    key::RIGHTALT, key::UP, key::DOWN, key::LEFT, key::RIGHT, key::HOME, key::END,
-    key::PAGEUP, key::PAGEDOWN, key::INSERT, key::DELETE, key::KPENTER,
-    key::BTN_LEFT, key::BTN_RIGHT, key::BTN_MIDDLE, key::BTN_SIDE, key::BTN_EXTRA,
+/// the codes the PS/2 keyboard can produce through E0 prefixes.
+const EXTENDED_CODES: [u16; 18] = [
+    96, 97, 98, 99, 100, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 125, 126, 127,
 ];
 
 pub fn register() -> Arc<crate::vfs::devfs::DevSubdir> {

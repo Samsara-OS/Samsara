@@ -3,10 +3,9 @@
 
 //! ps2 keyboard driver: scancode set 1 decoding.
 
-use super::ps2::{self, DATA_PORT};
+use super::ps2;
 use super::queue::ByteQueue;
 use alloc::vec::Vec;
-use crate::io::outb;
 use crate::sync::Spinlock;
 
 pub mod mods {
@@ -18,9 +17,12 @@ pub mod mods {
 
 struct KbdState {
     queue: ByteQueue,
-    inbox: ByteQueue,
     modifiers: u8,
     extended_pending: bool,
+    /// bytes left to swallow from a Pause sequence (`E1 1D 45`).
+    skip: u8,
+    /// LED bits waiting for the keyboard to acknowledge the LED command.
+    led_pending: Option<u8>,
     caps_led_on: bool,
     /// true between the make and break of the caps-lock key
     caps_pressed: bool,
@@ -28,9 +30,10 @@ struct KbdState {
 
 static STATE: Spinlock<KbdState> = Spinlock::new(KbdState {
     queue: ByteQueue::new(),
-    inbox: ByteQueue::new(),
     modifiers: 0,
     extended_pending: false,
+    skip: 0,
+    led_pending: None,
     caps_led_on: false,
     caps_pressed: false,
 });
@@ -99,27 +102,65 @@ fn map_key(make: u8) -> Option<(u8, u8)> {
     }
 }
 
-fn sync_caps_led(on: bool) {
-    // led command: ED <bits>; caps is bit 2
-    if ps2::device_command_first(0xED) {
-        let mut guard = 50_000u32;
-        while crate::io::inb(0x64) & 0x02 != 0 && guard > 0 {
-            guard -= 1;
-            core::hint::spin_loop();
-        }
-        outb(DATA_PORT, if on { 0x04 } else { 0x00 });
+/// Linux key code for a set 1 make code.
+fn evdev_code(make: u8, extended: bool) -> Option<u16> {
+    if !extended {
+        // Linux numbered these after set 1, so they map one to one.
+        return (0x01..=0x58).contains(&make).then_some(u16::from(make));
     }
+    Some(match make {
+        0x1C => 96,  // keypad enter
+        0x1D => 97,  // right ctrl
+        0x35 => 98,  // keypad slash
+        0x37 => 99,  // print screen
+        0x38 => 100, // right alt
+        0x47 => 102, // home
+        0x48 => 103, // up
+        0x49 => 104, // page up
+        0x4B => 105, // left
+        0x4D => 106, // right
+        0x4F => 107, // end
+        0x50 => 108, // down
+        0x51 => 109, // page down
+        0x52 => 110, // insert
+        0x53 => 111, // delete
+        0x5B => 125, // left meta
+        0x5C => 126, // right meta
+        0x5D => 127, // menu
+        // includes the fake shifts (E0 2A / E0 36) sent around navigation keys
+        _ => return None,
+    })
 }
 
 /// Queue a modifier-only change. Without this a released Ctrl/Shift/Alt stayed logically down until
 fn push_modifiers(s: &mut KbdState) {
     let event = [s.modifiers, 0];
     s.queue.push(&event);
-    s.inbox.push(&event);
 }
 
-fn handle_scancode(code: u8) {
+pub(super) fn handle_scancode(code: u8) {
     let mut s = STATE.lock();
+
+    // Acknowledgments arrive in the data stream; never wait for them here, as that
+    // would swallow mouse bytes.
+    if code == ps2::RESP_ACK {
+        if let Some(bits) = s.led_pending.take() {
+            ps2::write_data(bits);
+        }
+        return;
+    }
+    if code == ps2::RESP_RESEND {
+        s.led_pending = None;
+        return;
+    }
+    if s.skip > 0 {
+        s.skip -= 1;
+        return;
+    }
+    if code == 0xE1 {
+        s.skip = 2;
+        return;
+    }
 
     if code == 0xE0 {
         s.extended_pending = true;
@@ -129,6 +170,11 @@ fn handle_scancode(code: u8) {
 
     let is_break = code & 0x80 != 0;
     let make = code & 0x7F;
+
+    // Real press and release go to evdev; everything below only cooks text for /dev/kbd0.
+    if let Some(key) = evdev_code(make, extended) {
+        crate::devices::input::keyboard_key(key, !is_break);
+    }
 
     // modifier transitions
     if make == 0x3A && !extended {
@@ -149,8 +195,9 @@ fn handle_scancode(code: u8) {
             s.modifiers &= !mods::CAPS;
         }
         push_modifiers(&mut s);
-        drop(s);
-        sync_caps_led(led_on);
+        // set the LED; caps lock is bit 2
+        s.led_pending = Some(if led_on { 0x04 } else { 0x00 });
+        ps2::write_data(0xED);
         return;
     }
     let bit = match make {
@@ -218,24 +265,14 @@ fn handle_scancode(code: u8) {
     event.push(payload.len() as u8);
     event.extend_from_slice(&payload);
     s.queue.push(&event);
-    s.inbox.push(&event);
 }
 
 pub(crate) fn irq_handler() {
-    // Drain every queued scancode: a single edge can cover make/break pairs
-    // when the CPU is busy, and the i8042 holds the next byte until read.
-    while let Some(code) = ps2::take_data(false) {
-        handle_scancode(code);
-        // wakes readers parked on the input device
-        crate::devices::input::notify_driver_input();
-    }
+    ps2::service();
 }
 
 pub fn poll() {
-    while let Some(code) = ps2::take_data(false) {
-        handle_scancode(code);
-        crate::devices::input::notify_driver_input();
-    }
+    ps2::service();
 }
 
 pub fn init(available: bool) {
@@ -244,22 +281,6 @@ pub fn init(available: bool) {
         return;
     }
     crate::interrupts::idt::route_irq(1, irq_handler);
-}
-
-pub fn take_events(buf: &mut [u8]) -> usize {
-    // whole keystrokes only
-    STATE.lock().inbox.try_read_variable(buf, 2)
-}
-
-pub fn has_pending() -> bool {
-    let s = STATE.lock();
-    // either copy
-    s.queue.has_data() || s.inbox.has_data()
-}
-
-/// evdev consumes `inbox`, not the char-device `queue`
-pub fn has_inbox() -> bool {
-    STATE.lock().inbox.has_data()
 }
 
 pub struct KbdDevice;

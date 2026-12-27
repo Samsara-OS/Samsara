@@ -14,7 +14,7 @@ use alloc::sync::Arc;
 pub fn init_input() {
     let detected = ps2::init();
 
-    // the keyboard gets no legacy driver hook
+    keyboard::init(detected.keyboard);
     let mouse_kind = mouse::init();
 
     // expose via devfs
@@ -29,6 +29,8 @@ pub fn init_input() {
 
     // everything routed; let the controller raise irqs
     ps2::enable_interrupts();
+    // anything already buffered raised its edge while masked and would never be read
+    ps2::service();
 
     crate::log::kinfo!(
         "input: keyboard {}{}",

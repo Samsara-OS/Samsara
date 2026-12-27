@@ -102,6 +102,12 @@ pub fn device_command_second(cmd: u8) -> bool {
     matches!(wait_read_timeout(), Some(RESP_ACK))
 }
 
+/// Write a data byte to the first port without waiting for the reply.
+pub fn write_data(byte: u8) {
+    wait_write();
+    outb(DATA_PORT, byte);
+}
+
 pub fn send_to_second_port(byte: u8) {
     send_command(0xD4);
     wait_write();
@@ -123,17 +129,27 @@ pub fn status_is_aux() -> bool {
 /// One thread of control per controller byte.
 static PORT_LOCK: Spinlock<()> = Spinlock::new(());
 
-/// Read one byte only if it belongs to the requested port.
-pub fn take_data(aux: bool) -> Option<u8> {
+/// Read whatever byte the controller holds, with the port it came from.
+fn take_byte() -> Option<(bool, u8)> {
     let _guard = PORT_LOCK.lock();
     let status = inb(STATUS);
     if status & STATUS_OUTPUT_FULL == 0 {
         return None;
     }
-    if (status & STATUS_AUX_DATA != 0) != aux {
-        return None;
+    Some((status & STATUS_AUX_DATA != 0, inb(DATA_PORT)))
+}
+
+/// Drain the controller and hand each byte to its driver. Both IRQ lines and the
+/// polling fallback use this: the output buffer is shared, so a byte left there
+/// for "the other" handler blocks every byte queued behind it.
+pub fn service() {
+    while let Some((aux, byte)) = take_byte() {
+        if aux {
+            super::mouse::feed(byte);
+        } else {
+            super::keyboard::handle_scancode(byte);
+        }
     }
-    Some(inb(DATA_PORT))
 }
 
 pub fn status_has_output() -> bool {

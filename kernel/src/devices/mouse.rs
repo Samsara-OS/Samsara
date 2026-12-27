@@ -39,7 +39,6 @@ pub const RECORD_LEN: usize = 6;
 
 struct MouseState {
     queue: ByteQueue,
-    inbox: ByteQueue,
     pkt: [u8; 4],
     pkt_len: usize,
     pkt_size: usize,
@@ -52,7 +51,6 @@ struct MouseState {
 
 static STATE: Spinlock<MouseState> = Spinlock::new(MouseState {
     queue: ByteQueue::new(),
-    inbox: ByteQueue::new(),
     pkt: [0; 4],
     pkt_len: 0,
     pkt_size: 3,
@@ -262,27 +260,25 @@ fn push_event(buttons: u8, wheel: u8, dx: i16, dy: i16) {
     ev[1] = wheel;
     ev[2..4].copy_from_slice(&dx.to_le_bytes());
     ev[4..6].copy_from_slice(&dy.to_le_bytes());
-    let mut s = STATE.lock();
-    s.queue.push(&ev);
-    s.inbox.push(&ev);
-    s.packets += 1;
+    {
+        let mut s = STATE.lock();
+        s.queue.push(&ev);
+        s.packets += 1;
+    }
+    crate::devices::input::mouse_report(buttons, wheel as i8, dx, dy);
 }
 
 pub fn poll() {
-    while let Some(b) = ps2::take_data(true) {
-        feed(b);
-        crate::devices::input::notify_driver_input();
-    }
+    ps2::service();
 }
 
 pub fn report() {
     let s = STATE.lock();
     crate::log::kdebug!(
-        "mouse: ticks={} packets={} irqs={} inbox={} queue={} pktlen={} kind={:?}",
+        "mouse: ticks={} packets={} irqs={} queue={} pktlen={} kind={:?}",
         crate::time::ticks(),
         s.packets,
         s.irqs,
-        s.inbox.has_data(),
         s.queue.has_data(),
         s.pkt_len,
         *KIND.lock()
@@ -290,15 +286,11 @@ pub fn report() {
 }
 
 pub(crate) fn irq_handler() {
-    while let Some(b) = ps2::take_data(true) {
-        feed(b);
-        STATE.lock().irqs += 1;
-        // wakes readers parked on the input device
-        crate::devices::input::notify_driver_input();
-    }
+    STATE.lock().irqs += 1;
+    ps2::service();
 }
 
-fn feed(b: u8) {
+pub(super) fn feed(b: u8) {
     let (pkt, overflow, buttons, wheel) = {
         let mut s = STATE.lock();
 
@@ -346,18 +338,6 @@ fn sign_extend(value: u8, negative: bool) -> i16 {
     } else {
         value as i16
     }
-}
-
-pub fn take_events(buf: &mut [u8]) -> usize {
-    STATE.lock().inbox.try_read_records(buf, RECORD_LEN)
-}
-
-pub fn has_inbox() -> bool {
-    STATE.lock().inbox.has_data()
-}
-
-pub fn has_pending() -> bool {
-    STATE.lock().inbox.has_data()
 }
 
 pub fn packets_seen() -> u64 {
