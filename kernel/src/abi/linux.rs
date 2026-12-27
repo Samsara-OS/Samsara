@@ -744,6 +744,17 @@ fn linux_utime(path: u64, times: u64) -> i64 {
     apply_times(task, &node, pair.0, pair.1)
 }
 
+/// Turn a `/proc/self/fd/N` mount target into the path descriptor N was opened on.
+fn mount_target(task: usize, path: String) -> Result<String, i64> {
+    let Some(fd) = path
+        .strip_prefix("/proc/self/fd/")
+        .and_then(|number| number.parse::<usize>().ok())
+    else {
+        return Ok(path);
+    };
+    crate::vfs::fdtab::path_of(task, fd).map_err(Into::into)
+}
+
 fn linux_mount(source: u64, target: u64, filesystem: u64, flags: u64, data: u64) -> i64 {
     let target_path = match read_cstring(target) {
         Ok(path) => path,
@@ -774,6 +785,13 @@ fn linux_mount(source: u64, target: u64, filesystem: u64, flags: u64, data: u64)
         Ok(_) => return errno::ENOTDIR,
         Err(error) => return error.into(),
     }
+
+    // elogind (and systemd) open the mountpoint and mount on "/proc/self/fd/N". The mount
+    // table is keyed by path, so record the directory the descriptor names, not the link.
+    let target_path = match mount_target(task, target_path) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
 
     const MS_REMOUNT: u64 = 0x20;
     // The kernel mounts /proc before init starts.
@@ -897,6 +915,10 @@ fn linux_reboot(magic1: u64, magic2: u64, cmd: u64) -> i64 {
 
 fn linux_umount2(target: u64, _flags: u64) -> i64 {
     let path = match read_cstring(target) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let path = match super::current_task().and_then(|task| mount_target(task, path)) {
         Ok(path) => path,
         Err(error) => return error,
     };
