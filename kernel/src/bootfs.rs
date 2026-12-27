@@ -39,7 +39,11 @@ pub fn unpack(info: &BootInfo) -> usize {
         }
     };
     match unpack_module(module) {
-        Ok(n) => n,
+        Ok(n) => {
+            // The archive contents now live in ramfs; reclaim the module's RAM.
+            crate::memory::pmm::release_range(module.start as usize, module.length as usize);
+            n
+        }
         Err(e) => {
             log::kerror!("bootfs: unpack failed: {}", e);
             0

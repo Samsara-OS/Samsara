@@ -281,6 +281,24 @@ pub fn free_frame(phys: usize) {
     lock().free(phys);
 }
 
+/// Return a boot module's physical pages to the allocator once its contents
+/// have been consumed. Only whole pages strictly inside the module are freed,
+/// leaving any shared edge page reserved.
+pub fn release_range(start: usize, size: usize) {
+    if size == 0 {
+        return;
+    }
+    let Some(end) = start.checked_add(size) else {
+        return;
+    };
+    let first = start.div_ceil(FRAME_SIZE);
+    let last = end / FRAME_SIZE;
+    if last <= first {
+        return;
+    }
+    lock().free_range(first * FRAME_SIZE, (last - first) * FRAME_SIZE);
+}
+
 pub fn stats() -> (usize, usize) {
     let g = lock();
     (g.total_frames, g.used_frames)
