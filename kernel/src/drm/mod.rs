@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Harsh Nikarsa
 
-//! DRM device, `/dev/dri/card0`.
+//! DRM devices: the Bochs KMS `/dev/dri/card0` and the virtio-gpu VirGL
+//! `/dev/dri/renderD128`.
+
+pub mod virtio;
 
 use crate::abi::drm as uapi;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -401,57 +404,65 @@ fn with_device<T>(f: impl FnOnce(&mut Device) -> Result<T, FsError>) -> Result<T
     }
 }
 
-/// boot init: carve the pool from the stdvga aperture above the boot scanout
+/// boot init: carve the stdvga pool and probe virtio-gpu, publishing `/dev/dri`.
 pub fn init() {
-    if !crate::framebuffer::active() {
+    let render = virtio::init();
+    let mut card: Option<VnodeRef> = None;
+    if crate::framebuffer::active() {
+        if let Some(dev) = crate::io::pci::find_device(0x1234, 0x1111) {
+            let lfb = dev.bar[0] & !0xF;
+            let bar_size = dev.bar_size[0];
+            if lfb != 0 && bar_size != 0 {
+                let g = crate::framebuffer::get().expect("framebuffer").geometry();
+                let boot_bytes = align_up(g.pitch as u64 * g.height as u64, PAGE);
+                let pool_start = align_up(lfb + boot_bytes, PAGE);
+                let aperture_end = lfb + align_up(bar_size, PAGE);
+                if pool_start < aperture_end {
+                    let pool_len = (aperture_end - pool_start).min(POOL_DESIRED);
+                    crate::memory::user_map::register_device_region(pool_start, pool_len);
+                    let a = dev.addr;
+                    let unique = alloc::format!(
+                        "pci:{:04x}:{:02x}:{:02x}.{}", a.bus, a.device, a.function, 0
+                    );
+                    let mode = mode_from_geometry(g.width as u32, g.height as u32);
+                    DEVICE.lock().replace(Device::new(
+                        pool_start,
+                        lfb,
+                        pool_len,
+                        unique.into_bytes(),
+                        mode,
+                        g.bpp as u32,
+                        boot_bytes,
+                    ));
+                    card = Some(alloc::sync::Arc::new(CardNode { file: 0 }));
+                    crate::log::kinfo!(
+                        "drm: card0 online, {} KiB GEM pool at {:#x} (aperture {:#x}..{:#x})",
+                        pool_len / 1024,
+                        pool_start,
+                        lfb,
+                        aperture_end
+                    );
+                } else {
+                    crate::log::kwarn!(
+                        "drm: no aperture left above the boot framebuffer for a GEM pool"
+                    );
+                }
+            }
+        }
+    }
+    if card.is_none() && render.is_none() {
         return;
     }
-    let Some(dev) = crate::io::pci::find_device(0x1234, 0x1111) else {
-        return;
-    };
-    let lfb = dev.bar[0] & !0xF;
-    let bar_size = dev.bar_size[0];
-    if lfb == 0 || bar_size == 0 {
-        return;
-    }
-    let g = crate::framebuffer::get().expect("framebuffer").geometry();
-    let boot_bytes = align_up(g.pitch as u64 * g.height as u64, PAGE);
-    let pool_start = align_up(lfb + boot_bytes, PAGE);
-    let aperture_end = lfb + align_up(bar_size, PAGE);
-    if pool_start >= aperture_end {
-        crate::log::kwarn!("drm: no aperture left above the boot framebuffer for a GEM pool");
-        return;
-    }
-    let pool_len = (aperture_end - pool_start).min(POOL_DESIRED);
-    // registers GEM pool coordinates for mmap
-    crate::memory::user_map::register_device_region(pool_start, pool_len);
-    let a = dev.addr;
-    let unique = alloc::format!("pci:{:04x}:{:02x}:{:02x}.{}", a.bus, a.device, a.function, 0);
-    let mode = mode_from_geometry(g.width as u32, g.height as u32);
-    DEVICE.lock().replace(Device::new(
-        pool_start,
-        lfb,
-        pool_len,
-        unique.into_bytes(),
-        mode,
-        g.bpp as u32,
-        boot_bytes,
-    ));
-
-    let node: VnodeRef = alloc::sync::Arc::new(CardNode { file: 0 });
     let dir = alloc::sync::Arc::new(crate::vfs::devfs::DevSubdir::new("dri"));
-    dir.insert("card0", node);
+    if let Some(node) = card {
+        dir.insert("card0", node);
+    }
+    if let Some(node) = render {
+        dir.insert("renderD128", node);
+    }
     if let Err(e) = crate::vfs::devfs::register_subdir("dri", dir) {
         crate::log::kwarn!("drm: registering /dev/dri failed: {:?}", e);
-        return;
     }
-    crate::log::kinfo!(
-        "drm: card0 online, {} KiB GEM pool at {:#x} (aperture {:#x}..{:#x})",
-        pool_len / 1024,
-        pool_start,
-        lfb,
-        aperture_end
-    );
 }
 
 /// The last descriptor of an open file is gone: drop its handles, framebuffers and master.
@@ -1758,6 +1769,7 @@ impl Drop for CardNode {
 
 /// Give each `open` of the card its own file state; other nodes pass through.
 pub fn open_file(node: VnodeRef) -> VnodeRef {
+    let node = virtio::open_file(node);
     if node.kind() != NodeKind::CharDevice || node.rdev() != 226 << 8 {
         return node;
     }

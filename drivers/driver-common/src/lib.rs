@@ -545,6 +545,15 @@ pub trait Vnode: Send + Sync {
     fn mmap_phys(&self) -> Option<(u64, u64)> {
         None
     }
+    /// Optional mmap hook for devices whose offsets are not linear windows:
+    /// returns `(physical_start, max_len)` for a whole mapping starting at `offset`.
+    fn mmap_phys_at(&self, _task: usize, _offset: u64, _len: u64) -> Option<(u64, u64)> {
+        None
+    }
+    /// If this node is a DRM PRIME buffer, the backing resource id in the GPU driver.
+    fn prime_resource(&self) -> Option<u32> {
+        None
+    }
     /// If this node is a kernel shared-memory object, the handle that owns its physical pages
     fn shared_handle(&self) -> Option<u64> {
         None

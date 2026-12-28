@@ -566,3 +566,232 @@ pub const IOCTL_MODE_CREATEPROPBLOB: u32 =
     ioc(DIR_READ_WRITE, 0xBD, size_of::<DrmModeCreateBlob>() as u32);
 pub const IOCTL_MODE_DESTROYPROPBLOB: u32 =
     ioc(DIR_READ_WRITE, 0xBE, size_of::<DrmModeDestroyBlob>() as u32);
+
+// virtgpu / virgl uapi (linux `virtgpu_drm.h`).
+
+pub const IOCTL_PRIME_HANDLE_TO_FD: u32 = ioc(DIR_READ_WRITE, 0x2d, 12);
+pub const IOCTL_PRIME_FD_TO_HANDLE: u32 = ioc(DIR_READ_WRITE, 0x2e, 12);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrmGemFlink {
+    pub handle: u32,
+    pub name: u32,
+}
+const _: () = assert!(size_of::<DrmGemFlink>() == 8);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrmGemOpen {
+    pub name: u32,
+    pub handle: u32,
+    pub size: u64,
+}
+const _: () = assert!(size_of::<DrmGemOpen>() == 16);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrmPrimeHandle {
+    pub handle: u32,
+    pub flags: u32,
+    pub fd: i32,
+}
+const _: () = assert!(size_of::<DrmPrimeHandle>() == 12);
+
+pub const DRM_CLOEXEC: u32 = 0o2000000;
+pub const DRM_RDWR: u32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrmVirtgpuMap {
+    pub offset: u64,
+    pub handle: u32,
+    pub pad: u32,
+}
+const _: () = assert!(size_of::<DrmVirtgpuMap>() == 16);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrmVirtgpuExecbuffer {
+    pub flags: u32,
+    pub size: u32,
+    pub command: u64,
+    pub bo_handles: u64,
+    pub num_bo_handles: u32,
+    pub fence_fd: i32,
+    pub ring_idx: u32,
+    pub syncobj_stride: u32,
+    pub num_in_syncobjs: u32,
+    pub num_out_syncobjs: u32,
+    pub in_syncobjs: u64,
+    pub out_syncobjs: u64,
+}
+const _: () = assert!(size_of::<DrmVirtgpuExecbuffer>() == 64);
+
+pub const VIRTGPU_EXECBUF_FENCE_FD_IN: u32 = 0x01;
+pub const VIRTGPU_EXECBUF_FENCE_FD_OUT: u32 = 0x02;
+pub const VIRTGPU_EXECBUF_RING_IDX: u32 = 0x04;
+
+pub const VIRTGPU_PARAM_3D_FEATURES: u64 = 1;
+pub const VIRTGPU_PARAM_CAPSET_QUERY_FIX: u64 = 2;
+pub const VIRTGPU_PARAM_RESOURCE_BLOB: u64 = 3;
+pub const VIRTGPU_PARAM_HOST_VISIBLE: u64 = 4;
+pub const VIRTGPU_PARAM_CROSS_DEVICE: u64 = 5;
+pub const VIRTGPU_PARAM_CONTEXT_INIT: u64 = 6;
+pub const VIRTGPU_PARAM_SUPPORTED_CAPSET_IDS: u64 = 7;
+pub const VIRTGPU_PARAM_EXPLICIT_DEBUG_NAME: u64 = 8;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrmVirtgpuGetparam {
+    pub param: u64,
+    pub value: u64,
+}
+const _: () = assert!(size_of::<DrmVirtgpuGetparam>() == 16);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrmVirtgpuResourceCreate {
+    pub target: u32,
+    pub format: u32,
+    pub bind: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub array_size: u32,
+    pub last_level: u32,
+    pub nr_samples: u32,
+    pub flags: u32,
+    pub bo_handle: u32,
+    pub res_handle: u32,
+    pub size: u32,
+    pub stride: u32,
+}
+const _: () = assert!(size_of::<DrmVirtgpuResourceCreate>() == 56);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrmVirtgpuResourceInfo {
+    pub bo_handle: u32,
+    pub res_handle: u32,
+    pub size: u32,
+    pub blob_mem: u32,
+}
+const _: () = assert!(size_of::<DrmVirtgpuResourceInfo>() == 16);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DrmVirtgpu3dBox {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+    pub w: u32,
+    pub h: u32,
+    pub d: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrmVirtgpu3dTransferToHost {
+    pub bo_handle: u32,
+    pub box_: DrmVirtgpu3dBox,
+    pub level: u32,
+    pub offset: u32,
+    pub stride: u32,
+    pub layer_stride: u32,
+}
+const _: () = assert!(size_of::<DrmVirtgpu3dTransferToHost>() == 44);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrmVirtgpu3dTransferFromHost {
+    pub bo_handle: u32,
+    pub box_: DrmVirtgpu3dBox,
+    pub level: u32,
+    pub offset: u32,
+    pub stride: u32,
+    pub layer_stride: u32,
+}
+const _: () = assert!(size_of::<DrmVirtgpu3dTransferFromHost>() == 44);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrmVirtgpu3dWait {
+    pub handle: u32,
+    pub flags: u32,
+}
+const _: () = assert!(size_of::<DrmVirtgpu3dWait>() == 8);
+pub const VIRTGPU_WAIT_NOWAIT: u32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrmVirtgpuGetCaps {
+    pub cap_set_id: u32,
+    pub cap_set_ver: u32,
+    pub addr: u64,
+    pub size: u32,
+    pub pad: u32,
+}
+const _: () = assert!(size_of::<DrmVirtgpuGetCaps>() == 24);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrmVirtgpuResourceCreateBlob {
+    pub blob_mem: u32,
+    pub blob_flags: u32,
+    pub bo_handle: u32,
+    pub res_handle: u32,
+    pub size: u64,
+    pub pad: u32,
+    pub cmd_size: u32,
+    pub cmd: u64,
+    pub blob_id: u64,
+}
+const _: () = assert!(size_of::<DrmVirtgpuResourceCreateBlob>() == 48);
+
+pub const VIRTGPU_BLOB_MEM_GUEST: u32 = 0x0001;
+pub const VIRTGPU_BLOB_MEM_HOST3D: u32 = 0x0002;
+pub const VIRTGPU_BLOB_MEM_HOST3D_GUEST: u32 = 0x0003;
+pub const VIRTGPU_BLOB_FLAG_USE_MAPPABLE: u32 = 0x0001;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrmVirtgpuContextSetParam {
+    pub param: u64,
+    pub value: u64,
+}
+const _: () = assert!(size_of::<DrmVirtgpuContextSetParam>() == 16);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrmVirtgpuContextInit {
+    pub num_params: u32,
+    pub pad: u32,
+    pub ctx_set_params: u64,
+}
+const _: () = assert!(size_of::<DrmVirtgpuContextInit>() == 16);
+
+pub const VIRTGPU_CONTEXT_PARAM_CAPSET_ID: u64 = 0x0001;
+pub const VIRTGPU_CONTEXT_PARAM_NUM_RINGS: u64 = 0x0002;
+pub const VIRTGPU_CONTEXT_PARAM_POLL_RINGS_MASK: u64 = 0x0003;
+pub const VIRTGPU_CONTEXT_PARAM_DEBUG_NAME: u64 = 0x0004;
+
+pub const VIRTGPU_DRM_CAPSET_VIRGL: u32 = 1;
+pub const VIRTGPU_DRM_CAPSET_VIRGL2: u32 = 2;
+
+pub const IOCTL_VIRTGPU_MAP: u32 = ioc(DIR_READ_WRITE, 0x41, 16);
+pub const IOCTL_VIRTGPU_EXECBUFFER: u32 = ioc(DIR_READ_WRITE, 0x42, 64);
+pub const IOCTL_VIRTGPU_GETPARAM: u32 = ioc(DIR_READ_WRITE, 0x43, 16);
+pub const IOCTL_VIRTGPU_RESOURCE_CREATE: u32 = ioc(DIR_READ_WRITE, 0x44, 56);
+pub const IOCTL_VIRTGPU_RESOURCE_INFO: u32 = ioc(DIR_READ_WRITE, 0x45, 16);
+pub const IOCTL_VIRTGPU_TRANSFER_FROM_HOST: u32 = ioc(DIR_READ_WRITE, 0x46, 44);
+pub const IOCTL_VIRTGPU_TRANSFER_TO_HOST: u32 = ioc(DIR_READ_WRITE, 0x47, 44);
+pub const IOCTL_VIRTGPU_WAIT: u32 = ioc(DIR_READ_WRITE, 0x48, 8);
+pub const IOCTL_VIRTGPU_GET_CAPS: u32 = ioc(DIR_READ_WRITE, 0x49, 24);
+pub const IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB: u32 = ioc(DIR_READ_WRITE, 0x4a, 48);
+pub const IOCTL_VIRTGPU_CONTEXT_INIT: u32 = ioc(DIR_READ_WRITE, 0x4b, 16);
+
+/// `SYNC_IOC_MERGE` (`_IOWR('>', 3, struct sync_merge_data)`), size 48.
+pub const SYNC_IOC_MERGE: u32 = (3 << 30) | (48 << 16) | ((b'>' as u32) << 8) | 3;
+/// `SYNC_IOC_FILE_INFO` (`_IOWR('>', 4, struct sync_file_info)`), size 56.
+pub const SYNC_IOC_FILE_INFO: u32 = (3 << 30) | (56 << 16) | ((b'>' as u32) << 8) | 4;

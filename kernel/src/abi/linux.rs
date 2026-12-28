@@ -1719,7 +1719,9 @@ fn linux_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) 
     let node = if flags & MAP_ANONYMOUS == 0 {
         match crate::vfs::fdtab::node_of(task, fd as usize) {
             Ok(node) => {
-                if node.mmap_phys_for(task, offset).is_some() {
+                if node.mmap_phys_for(task, offset).is_some()
+                    || node.mmap_phys_at(task, offset, len as u64).is_some()
+                {
                     if fixed {
                         return errno::EOPNOTSUPP;
                     }

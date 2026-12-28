@@ -698,15 +698,59 @@ pub fn new_root() -> VnodeRef {
     pci_entries.push(("graphics", dir(alloc::vec![("fb0", fb)])));
     let pci = dir(pci_entries);
 
+    // virtio-gpu exposes a VirGL render node on the same DRM class.
+    let vgpu = crate::io::pci::find_device(0x1af4, 0x1050).map(|d| {
+        let a = d.addr;
+        let vbus = alloc::format!("pci0000:{:02x}", a.bus);
+        let vslot = alloc::format!("{:04x}:{:02x}:{:02x}.{}", 0u16, a.bus, a.device, a.function);
+        (vbus, vslot)
+    });
+    let vgpu_pci = vgpu.as_ref().map(|(vbus, vslot)| {
+        let devpath = alloc::format!("/devices/{}/{}", vbus, vslot);
+        let renderpath = alloc::format!("{}/drm/renderD128", devpath);
+        let render = dir(alloc::vec![
+            (
+                "uevent",
+                uevent_file(
+                    &renderpath,
+                    "drm",
+                    "MAJOR=226\nMINOR=128\nDEVNAME=dri/renderD128\nDEVTYPE=drm_minor\n",
+                ),
+            ),
+            ("dev", file(b"226:128\n")),
+            ("subsystem", link("../../../../../class/drm")),
+            ("device", link("../..")),
+        ]);
+        dir(alloc::vec![
+            (
+                "uevent",
+                uevent_file(
+                    &devpath,
+                    "pci",
+                    &alloc::format!(
+                        "DRIVER=virtio_gpu\nPCI_CLASS=38000\nPCI_ID=1AF4:1050\nPCI_SLOT_NAME={}\n",
+                        vslot
+                    ),
+                ),
+            ),
+            ("subsystem", link("../../../bus/pci")),
+            ("drm", dir(alloc::vec![("renderD128", render)])),
+        ])
+    });
+
     let root_bus_devpath = alloc::format!("/devices/{}", root_bus_name);
-    let root_bus = dir(alloc::vec![
+    let mut root_bus_entries: Vec<(&str, VnodeRef)> = alloc::vec![
         (
             "uevent",
             uevent_file(&root_bus_devpath, "pci", "SUBSYSTEM=pci\n"),
         ),
         ("subsystem", link("../../bus/pci")),
         (device_name.as_str(), pci),
-    ]);
+    ];
+    if let (Some((_, vslot)), Some(node)) = (vgpu.as_ref(), vgpu_pci) {
+        root_bus_entries.push((vslot.as_str(), node));
+    }
+    let root_bus = dir(root_bus_entries);
 
     // i8042 PS/2 controller, serio ports, input devices, evdev
     let keyboard = input_node(
@@ -770,19 +814,26 @@ pub fn new_root() -> VnodeRef {
     ]);
 
     // /sys/class, the symlinks the enumerator scans
-    let class = dir(alloc::vec![
+    let mut class_drm: Vec<(&str, VnodeRef)> = alloc::vec![
         (
-            "drm",
-            dir(alloc::vec![
-                (
-                    "card0",
-                    link(&alloc::format!(
-                        "../../devices/{}/{}/drm/card0",
-                        root_bus_name, device_name
-                    )),
-                ),
-            ]),
+            "card0",
+            link(&alloc::format!(
+                "../../devices/{}/{}/drm/card0",
+                root_bus_name, device_name
+            )),
         ),
+    ];
+    if let Some((vbus, vslot)) = vgpu.as_ref() {
+        class_drm.push((
+            "renderD128",
+            link(&alloc::format!(
+                "../../devices/{}/{}/drm/renderD128",
+                vbus, vslot
+            )),
+        ));
+    }
+    let class = dir(alloc::vec![
+        ("drm", dir(class_drm)),
         (
             "graphics",
             dir(alloc::vec![
@@ -832,13 +883,25 @@ pub fn new_root() -> VnodeRef {
         link(&alloc::format!("../../../devices/{}", path))
     };
     let pci_dev = alloc::format!("{}/{}", root_bus_name, device_name);
+    let mut bus_pci_devices: Vec<(&str, VnodeRef)> =
+        alloc::vec![(device_name.as_str(), dev_link(&pci_dev))];
+    if let Some((vbus, vslot)) = vgpu.as_ref() {
+        bus_pci_devices.push((vslot.as_str(), dev_link(&alloc::format!("{}/{}", vbus, vslot))));
+    }
+    let mut bus_drm_devices: Vec<(&str, VnodeRef)> = alloc::vec![(
+        "card0",
+        dev_link(&alloc::format!("{}/drm/card0", pci_dev)),
+    )];
+    if let Some((vbus, vslot)) = vgpu.as_ref() {
+        bus_drm_devices.push((
+            "renderD128",
+            dev_link(&alloc::format!("{}/{}/drm/renderD128", vbus, vslot)),
+        ));
+    }
     let bus = dir(alloc::vec![
         (
             "pci",
-            dir(alloc::vec![(
-                "devices",
-                dir(alloc::vec![(device_name.as_str(), dev_link(&pci_dev))]),
-            )]),
+            dir(alloc::vec![("devices", dir(bus_pci_devices))]),
         ),
         (
             "platform",
@@ -877,13 +940,7 @@ pub fn new_root() -> VnodeRef {
         ),
         (
             "drm",
-            dir(alloc::vec![(
-                "devices",
-                dir(alloc::vec![(
-                    "card0",
-                    dev_link(&alloc::format!("{}/drm/card0", pci_dev)),
-                )]),
-            )]),
+            dir(alloc::vec![("devices", dir(bus_drm_devices))]),
         ),
         (
             "graphics",
@@ -902,36 +959,40 @@ pub fn new_root() -> VnodeRef {
     ]);
 
     // `/sys/dev/{char,block}` index the same devices by dev_t.
-    let dev = dir(alloc::vec![
+    let mut dev_char: Vec<(&str, VnodeRef)> = alloc::vec![
         (
-            "char",
-            dir(alloc::vec![
-                (
-                    "13:64",
-                    link("../../devices/platform/i8042/serio1/input/input1/event0"),
-                ),
-                (
-                    "13:65",
-                    link("../../devices/platform/i8042/serio0/input/input0/event1"),
-                ),
-                (
-                    "226:0",
-                    link(&alloc::format!(
-                        "../../devices/{}/{}/drm/card0",
-                        root_bus_name, device_name
-                    )),
-                ),
-                (
-                    "29:0",
-                    link(&alloc::format!(
-                        "../../devices/{}/{}/graphics/fb0",
-                        root_bus_name, device_name
-                    )),
-                ),
-            ]),
+            "13:64",
+            link("../../devices/platform/i8042/serio1/input/input1/event0"),
         ),
-        ("block", dir(Vec::new())),
-    ]);
+        (
+            "13:65",
+            link("../../devices/platform/i8042/serio0/input/input0/event1"),
+        ),
+        (
+            "226:0",
+            link(&alloc::format!(
+                "../../devices/{}/{}/drm/card0",
+                root_bus_name, device_name
+            )),
+        ),
+        (
+            "29:0",
+            link(&alloc::format!(
+                "../../devices/{}/{}/graphics/fb0",
+                root_bus_name, device_name
+            )),
+        ),
+    ];
+    if let Some((vbus, vslot)) = vgpu.as_ref() {
+        dev_char.push((
+            "226:128",
+            link(&alloc::format!(
+                "../../devices/{}/{}/drm/renderD128",
+                vbus, vslot
+            )),
+        ));
+    }
+    let dev = dir(alloc::vec![("char", dir(dev_char)), ("block", dir(Vec::new()))]);
 
     dir(alloc::vec![
         ("class", class),

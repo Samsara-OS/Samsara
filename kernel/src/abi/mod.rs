@@ -1426,6 +1426,9 @@ fn ioctl_arg_len(cmd: u32) -> Option<usize> {
         0x8008_1272 | 0x1260 => Some(8), // BLKGETSIZE64 / BLKGETSIZE
         0x1268 | 0x8008_1270 => Some(4), // BLKSSZGET / BLKBSZGET
         0x1261 | 0x125f => Some(0),      // BLKFLSBUF / BLKRRPART
+        // sync_file merge/info.
+        crate::abi::drm::SYNC_IOC_MERGE => Some(48),
+        crate::abi::drm::SYNC_IOC_FILE_INFO => Some(56),
         // drm, type 'd': the command carries its own size (see abi::drm)
         _ if cmd >> IOC_TYPE_SHIFT & IOC_TYPE_MASK == DRM_IOCTL_TYPE => Some(
             ((cmd >> IOC_SIZE_SHIFT) & IOC_SIZE_MASK).min(4096) as usize,
@@ -1881,15 +1884,25 @@ fn sys_device_mmap(fd: u64, offset: u64, len: u64, prot: u64, _a5: u64, _a6: u64
         Err(e) => return e.into(),
     };
     // only a node that declares a physical range can be mapped this way
-    let (base_phys, base_len) = match node.mmap_phys_for(task as usize, offset) {
-        Some(r) => r,
-        None => return errno::ENODEV,
+    let (phys, max_len) = if let Some((base_phys, base_len)) = node.mmap_phys_for(task as usize, offset) {
+        let end = match offset.checked_add(len) {
+            Some(e) if e <= base_len => e,
+            _ => return errno::EINVAL,
+        };
+        let _ = end;
+        let base = match base_phys.checked_add(offset) {
+            Some(b) => b,
+            None => return errno::EINVAL,
+        };
+        (base, base_len - offset)
+    } else if let Some((p, l)) = node.mmap_phys_at(task as usize, offset, len) {
+        (p, l)
+    } else {
+        return errno::ENODEV;
     };
-    // reject a request that runs off the end of the device rather than wrapping.
-    let end = match offset.checked_add(len) {
-        Some(e) if e <= base_len => e,
-        _ => return errno::EINVAL,
-    };
+    if len > max_len {
+        return errno::EINVAL;
+    }
     // map a device range as uncached and write-through.
     let mut flags = crate::memory::vmm::USER_ACCESSIBLE
         | crate::memory::vmm::NO_EXECUTE
@@ -1910,7 +1923,7 @@ fn sys_device_mmap(fd: u64, offset: u64, len: u64, prot: u64, _a5: u64, _a6: u64
         }
     }
 
-    match crate::memory::user_map::map_phys(base_phys + offset, frames, flags) {
+    match crate::memory::user_map::map_phys(phys, frames, flags) {
         Some(va) => va as i64,
         None => errno::EPERM,
     }
