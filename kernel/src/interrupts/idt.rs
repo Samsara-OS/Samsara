@@ -637,7 +637,7 @@ fn read_cr3() -> usize {
 static mut REG_DUMP: [[usize; 15]; crate::smp::MAX_CPUS] =
     [[0; 15]; crate::smp::MAX_CPUS];
 
-extern "x86-interrupt" fn timer(_frame: InterruptFrame) {
+extern "x86-interrupt" fn timer(frame: InterruptFrame) {
     if crate::panic_screen::halt_if_background() {
         crate::panic_screen::park_this_cpu();
     }
@@ -647,6 +647,12 @@ extern "x86-interrupt" fn timer(_frame: InterruptFrame) {
     }
     super::eoi(0);
     super::on_timer_irq();
+    // a killed thread spinning in user code makes no syscall, so it leaves from here.
+    if user_ring(&frame) {
+        if let Some(status) = crate::task::sched::doomed_status() {
+            crate::task::sched::exit_current(status);
+        }
+    }
 }
 
 extern "x86-interrupt" fn spurious(_: InterruptFrame) {

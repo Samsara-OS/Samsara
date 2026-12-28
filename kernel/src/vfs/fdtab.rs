@@ -647,6 +647,8 @@ fn fd_path_only(task: usize, fd: usize) -> Result<bool, FsError> {
 
 /// Copy the descriptor table (with open file offsets) from `src` to
 pub fn copy_table(src: usize, dst: usize) {
+    // a forking thread's descriptors live under its process's key, not its own id.
+    let src = key(src);
     let (replaced, opened) = {
         let mut tables = TABLES.lock();
         let snapshot = match tables.get(&src) {

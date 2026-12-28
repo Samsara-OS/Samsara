@@ -209,6 +209,8 @@ choice="$(dialog --backtitle "$BACKTITLE" --title "Software" --separate-output \
     24 78 14 \
     weston        "Weston Wayland compositor"        off \
     sddm          "SDDM graphical login manager"     off \
+    xfce4         "Xfce desktop environment"         off \
+    webkit2gtk-4.1 "WebKitGTK web engine"            off \
     alsa-utils    "ALSA audio tools and mixer"       off \
     pipewire      "PipeWire sound server"            off \
     wireplumber   "PipeWire session manager"         off \
@@ -242,6 +244,15 @@ fi
 # Alpine's weston package does not include the DRM backend or shell packages.
 if printf '%s\n' "${selected[@]}" | grep -qx weston; then
     for pkg in weston-backend-drm weston-shell-desktop weston-shell-kiosk weston-terminal; do
+        printf '%s\n' "${selected[@]}" | grep -qx "$pkg" || selected+=("$pkg")
+    done
+fi
+
+# Xfce is an X11 desktop: install the server, drivers and session components.
+if printf '%s\n' "${selected[@]}" | grep -qx xfce4; then
+    for pkg in xorg-server xf86-video-modesetting xf86-input-libinput \
+               dbus dbus-x11 elogind xfce4-session xfwm4 xfce4-panel \
+               xfce4-settings xfce4-appfinder xfce4-terminal thunar xfdesktop; do
         printf '%s\n' "${selected[@]}" | grep -qx "$pkg" || selected+=("$pkg")
     done
 fi
@@ -378,7 +389,7 @@ if has_tag sddm; then
     service_enable sddm default
     # SDDM takes DRM master; kmscon must not race it for the console.
     rm -f "$STAGE/etc/runlevels/default/samsara-console"
-    mkdir -p "$STAGE/etc/sddm.conf.d" "$STAGE/usr/share/wayland-sessions"
+    mkdir -p "$STAGE/etc/sddm.conf.d" "$STAGE/usr/share/wayland-sessions" "$STAGE/usr/share/xsessions"
     cat > "$STAGE/etc/sddm.conf.d/10-samsara-wayland.conf" <<'EOF'
 [General]
 DisplayServer=wayland
@@ -386,7 +397,22 @@ DisplayServer=wayland
 [Wayland]
 SessionDir=/usr/share/wayland-sessions
 CompositorCommand=/usr/bin/weston --backend=drm-backend.so --use-pixman --shell=kiosk
+
+[X11]
+SessionDir=/usr/share/xsessions
 EOF
+    if has_tag xfce4; then
+        cat > "$STAGE/usr/share/xsessions/xfce.desktop" <<'EOF'
+[Desktop Entry]
+Name=Xfce Session
+Comment=Use this session to run Xfce as your desktop environment
+Exec=/usr/bin/startxfce4
+TryExec=/usr/bin/startxfce4
+Icon=org.xfce.session
+Type=Application
+DesktopNames=XFCE
+EOF
+    fi
     cat > "$STAGE/usr/share/wayland-sessions/weston.desktop" <<'EOF'
 [Desktop Entry]
 Name=Weston

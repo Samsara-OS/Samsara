@@ -74,9 +74,11 @@ impl Scheduler {
         for q in self.queues.iter_mut() {
             while !q.is_empty() {
                 let id = q.remove(0);
-                if let Some(t) = self.tasks.get(&id) {
+                if let Some(t) = self.tasks.get_mut(&id) {
                     // Ready and not live on a cpu. The second half is the invariant that stops two cpus
                     if matches!(t.state, State::Ready) && t.on_cpu.is_none() {
+                        // live from here, under the same lock, so a kill defers to it.
+                        t.state = State::Running;
                         return Some(id);
                     }
                 }
@@ -130,7 +132,7 @@ const WATCHDOG_QUIET_TICKS: u64 = 200;
 const WATCHDOG_INTERVAL_TICKS: u64 = 300;
 const WATCHDOG_MAX_DUMPS: u32 = 4;
 const HEARTBEAT_PERIOD_TICKS: u64 = 1000;
-const HEARTBEAT_MAX_DUMPS: u32 = 6;
+const HEARTBEAT_MAX_DUMPS: u32 = 60;
 
 /// threads staged until their owner cpu finishes saving context.
 static PARKED: Spinlock<Vec<(u8, TaskId, u64)>> = Spinlock::new(Vec::new());
@@ -1322,6 +1324,10 @@ pub fn block_until(deadline: Option<u64>) {
             t.wake_pending = false;
             return;
         }
+        // a thread told to exit must not go back to sleep.
+        if t.doomed.is_some() {
+            return;
+        }
         t.state = State::Blocked;
         if let Some(at) = deadline {
             g.sleepers.push((TaskId(cur), at));
@@ -1739,11 +1745,48 @@ pub fn count_users_of_root(root: usize) -> usize {
 }
 
 /// terminate task pid with status, from another task.
+/// threads marked to exit; lets the common path skip the scheduler lock.
+static DOOMED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// the status the current thread has been told to exit with, if a kill is pending.
+pub fn doomed_status() -> Option<i32> {
+    if DOOMED.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let cur = current_raw();
+    SCHED.lock().tasks.get(&TaskId(cur)).and_then(|t| t.doomed)
+}
+
+/// A thread that is live on a cpu cannot be removed: that cpu still saves into it and
+/// switches by its id. Mark it instead, and let it exit itself. False if it is not live.
+fn doom_if_live(id: TaskId, status: i32) -> bool {
+    {
+        let mut g = SCHED.lock();
+        let Some(t) = g.tasks.get_mut(&id) else {
+            return false;
+        };
+        // `Running` covers the gap between being dequeued and being switched to.
+        if t.on_cpu.is_none() && t.state != State::Running {
+            return false;
+        }
+        if t.doomed.is_none() {
+            t.doomed = Some(status);
+            DOOMED.fetch_add(1, Ordering::Release);
+        }
+    }
+    // interrupts a blocking syscall, or an idle wait, so it gets to its exit.
+    wake(id);
+    true
+}
+
 pub fn terminate(pid: usize, status: i32) {
     let id = TaskId(pid);
     let cur = current_raw();
     if cur == SCHEDULER_ID || cur == pid {
         return; // self-termination goes through exit_current
+    }
+    if doom_if_live(id, status) {
+        return;
     }
 
     purge_futex(id);
@@ -1774,6 +1817,9 @@ pub fn terminate(pid: usize, status: i32) {
         .unwrap_or((None, 0));
     // the target may still be executing on another cpu, on this very kstack
     if let Some(t) = g.tasks.remove(&id) {
+        if t.doomed.is_some() {
+            DOOMED.fetch_sub(1, Ordering::Release);
+        }
         core::mem::forget(t.kstack);
     }
     g.sleepers.retain(|(t, _)| *t != id);
@@ -1989,11 +2035,14 @@ pub fn clone_current(
         copy_brk(root, cr3);
     }
 
+    // the creator may itself share another task's table: record the table's real owner,
+    // not the creator, or threads started by threads get a table of their own.
+    let files_owner = fdtab_key(cur);
     let mut g = SCHED.lock();
     let id = g.alloc_id();
     if share_files {
         // only known once the scheduler has handed out an id.
-        FDTAB_KEYS.lock().insert(id.0, cur);
+        FDTAB_KEYS.lock().insert(id.0, files_owner);
     }
     let mut task = Task::new_forked(id, &name, cr3);
     // Thread-group membership: a CLONE_THREAD child is another thread of the creator's process
@@ -2068,6 +2117,8 @@ pub fn clone_current(
 struct FutexWaiter {
     task: TaskId,
     bitset: u32,
+    /// Waiter's address space, so a copy-on-write break can move its entry.
+    root: usize,
 }
 
 /// futex waiters, keyed by the word's physical address.
@@ -2088,6 +2139,7 @@ pub fn futex_wait(phys: u64, expected: u32, deadline: Option<u64>, bitset: u32) 
         return FutexWait::ValueChanged;
     }
     let cur = TaskId(cur_id);
+    let root = current_as_root().unwrap_or(0);
     let mut waits = FUTEX_WAITS.lock();
     let current =
         unsafe { (crate::memory::phys_to_virt(phys as usize) as *const u32).read_volatile() };
@@ -2097,20 +2149,23 @@ pub fn futex_wait(phys: u64, expected: u32, deadline: Option<u64>, bitset: u32) 
     waits
         .entry(phys)
         .or_default()
-        .push(FutexWaiter { task: cur, bitset });
+        .push(FutexWaiter {
+            task: cur,
+            bitset,
+            root,
+        });
     drop(waits);
     block_until(deadline);
-    // If the entry is still here, no waker removed it
+    // If the entry is still here, no waker removed it. Search every word: a requeue or a
+    // copy-on-write break may have moved it off `phys`.
     let still_waiting = {
         let mut g = FUTEX_WAITS.lock();
         let mut present = false;
-        if let Some(v) = g.get_mut(&phys) {
-            present = v.iter().any(|w| w.task == cur);
+        g.retain(|_, v| {
+            present |= v.iter().any(|w| w.task == cur);
             v.retain(|w| w.task != cur);
-            if v.is_empty() {
-                g.remove(&phys);
-            }
-        }
+            !v.is_empty()
+        });
         present
     };
     if still_waiting
@@ -2119,6 +2174,31 @@ pub fn futex_wait(phys: u64, expected: u32, deadline: Option<u64>, bitset: u32) 
         FutexWait::TimedOut
     } else {
         FutexWait::Woken
+    }
+}
+
+/// Address space `root` swapped frame `old` for a private copy `new` (copy-on-write).
+/// Its waiters must follow, or a later wake on the copy would never find them.
+pub fn futex_rekey(root: usize, old: u64, new: u64) {
+    let mut g = FUTEX_WAITS.lock();
+    let words: Vec<u64> = g.range(old..old + 4096).map(|(&k, _)| k).collect();
+    for word in words {
+        let Some(mut waiters) = g.remove(&word) else {
+            continue;
+        };
+        let mut moved = Vec::new();
+        waiters.retain(|w| {
+            if w.root == root {
+                moved.push(*w);
+            }
+            w.root != root
+        });
+        if !waiters.is_empty() {
+            g.insert(word, waiters);
+        }
+        if !moved.is_empty() {
+            g.entry(new + (word - old)).or_default().extend(moved);
+        }
     }
 }
 
@@ -2272,8 +2352,21 @@ pub fn exit_current(status: i32) -> ! {
     }
 
     // Process-wide resources
+    // Decided and recorded under one lock: threads of a killed process exit at the same
+    // time, and each counting the others would leave nobody to release what they share.
     let tgid = tgid_of(cur);
-    let last_in_group = thread_group(tgid).len() <= 1;
+    let root = as_root_of(cur);
+    let (last_in_group, last_on_root) = {
+        let mut g = SCHED.lock();
+        if let Some(t) = g.tasks.get_mut(&id) {
+            t.exiting = true;
+        }
+        let live = || g.tasks.values().filter(|t| !t.exiting);
+        (
+            !live().any(|t| t.tgid == tgid),
+            !live().any(|t| t.as_root == root),
+        )
+    };
     // per-task signal state and credential copy go away with every thread.
     crate::sig::drop_state(cur);
     let exit_uid = crate::cred::get(cur).uid;
@@ -2285,8 +2378,8 @@ pub fn exit_current(status: i32) -> ! {
     }
 
     // Tear down the user address space only when this is the last live task using it.
-    if let Some(root) = as_root_of(cur) {
-        if count_users_of_root(root) <= 1 {
+    if let Some(root) = root {
+        if last_on_root {
             crate::memory::user_map::destroy_user_as_deferred_root(root);
         }
     }
@@ -2301,6 +2394,9 @@ pub fn exit_current(status: i32) -> ! {
         .map(|t| (t.parent, t.pgid))
         .unwrap_or((None, 0));
     if let Some(t) = g.tasks.remove(&id) {
+        if t.doomed.is_some() {
+            DOOMED.fetch_sub(1, Ordering::Release);
+        }
         // we are still executing on this very stack; freeing it here would pull the floor out.
         core::mem::forget(t.kstack);
     }
@@ -2473,6 +2569,8 @@ pub fn fork_current_with_stack(child_stack: Option<usize>) -> Result<TaskId, i64
         copy_brk(root, cr3);
     }
 
+    // the child belongs to the whole process, so any of its threads can wait for it.
+    let parent = TaskId(tgid_of(cur));
     let mut g = SCHED.lock();
     let id = g.alloc_id();
     let mut task = Task::new_forked(id, &name, cr3);
@@ -2492,7 +2590,7 @@ pub fn fork_current_with_stack(child_stack: Option<usize>) -> Result<TaskId, i64
     task.pgid = pgid;
     task.sid = sid;
     task.session_leader = false;
-    task.parent = Some(TaskId(cur));
+    task.parent = Some(parent);
     task.endpoint = crate::ipc::create_endpoint(id, &name);
 
     // copy the live syscall frame so the child returns from fork with 0.
@@ -3109,6 +3207,7 @@ pub fn setpgid(target: usize, pgid: u32) -> bool {
     if cur == SCHEDULER_ID || target == SCHEDULER_ID {
         return false;
     }
+    let tgid = tgid_of(cur);
     let mut g = SCHED.lock();
     let (t_sid, t_pgid) = match g.tasks.get(&TaskId(target)) {
         Some(t) => (t.sid, t.pgid),
@@ -3119,7 +3218,7 @@ pub fn setpgid(target: usize, pgid: u32) -> bool {
         let parent = g
             .tasks
             .get(&TaskId(target))
-            .map(|p| p.parent == Some(TaskId(cur)))
+            .map(|p| p.parent == Some(TaskId(tgid)))
             .unwrap_or(false);
         if !parent {
             return false;

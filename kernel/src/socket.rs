@@ -97,7 +97,7 @@ pub mod shut {
 
 /// a descriptor in flight: the node, plus the status flags of the sender's open
 /// file. The receiver must get them too, or an `O_NONBLOCK` device turns blocking.
-pub type PassedFd = (VnodeRef, u32);
+pub type PassedFd = (VnodeRef, u32, Option<SocketHandle>);
 
 /// a set of descriptors the sender attached to one point in the stream, as `SCM_RIGHTS` does.
 struct Ancillary {
@@ -110,7 +110,7 @@ struct Ancillary {
 impl Drop for Ancillary {
     fn drop(&mut self) {
         // a set that never reaches a reader
-        for (node, _) in &self.fds {
+        for (node, ..) in &self.fds {
             node.on_close();
         }
     }
@@ -125,7 +125,7 @@ struct Packet {
 
 impl Drop for Packet {
     fn drop(&mut self) {
-        for (node, _) in &self.fds {
+        for (node, ..) in &self.fds {
             node.on_close();
         }
     }
@@ -265,7 +265,7 @@ impl Direction {
     /// attach `fds` to the next byte this direction sends.
     fn attach(&mut self, fds: Vec<PassedFd>) {
         // A descriptor queued on a socket is still open
-        for (node, _) in &fds {
+        for (node, ..) in &fds {
             node.on_open();
         }
         if self.seqpacket {

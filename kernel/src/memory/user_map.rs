@@ -1052,6 +1052,7 @@ fn cow_fault(addr: usize, error: u64) -> bool {
         aspace.remap_page(page, copy, new_flags);
     }
     vmm::invlpg(page);
+    crate::task::sched::futex_rekey(root, frame as u64, copy as u64);
     // This mapping no longer names the old frame.
     if cow_drop(frame) {
         pmm::free_frame(frame);

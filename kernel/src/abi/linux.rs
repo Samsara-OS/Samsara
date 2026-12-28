@@ -83,6 +83,8 @@ pub(super) fn dispatch(
         72 => linux_fcntl(a1, a2, a3),
         73 => linux_flock(a1, a2),
         74 => linux_fsync(a1),
+        // fdatasync: the same, since writes are already in the backing file
+        75 => linux_fsync(a1),
         77 => linux_ftruncate(a1, a2),
         79 => linux_getcwd(a1, a2),
         80 => linux_path_call(a1, |ptr, len| super::sys_chdir(ptr, len, 0, 0, 0, 0)),
@@ -1715,6 +1717,16 @@ fn linux_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) 
         Err(error) => return error,
     };
 
+    // Very large mappings are rare enough to log, and a looping one is worth seeing.
+    if rounded >= 512 * 1024 * 1024 {
+        crate::log::kinfo!(
+            "mmap: pid {} (\"{}\") asks for {} MiB",
+            task,
+            crate::task::sched::current_name(),
+            rounded / (1024 * 1024)
+        );
+    }
+
     let mut file_path: Option<String> = None;
     let node = if flags & MAP_ANONYMOUS == 0 {
         match crate::vfs::fdtab::node_of(task, fd as usize) {
@@ -2925,22 +2937,44 @@ fn linux_epoll_wait(epfd: u64, events: u64, maxevents: u64, timeout: u64) -> i64
         return errno::EFAULT;
     }
 
-    // Snapshot the registrations so the wait can park without the state lock.
-    let snapshot = state.snapshot();
-    let mut polls: alloc::vec::Vec<super::PollFd> =
-        alloc::vec::Vec::with_capacity(snapshot.len());
-    for entry in &snapshot {
-        polls.push(super::PollFd {
-            fd: entry.fd,
-            events: epoll_poll_interest(entry.events),
-            revents: 0,
-        });
-    }
+    let timeout = (timeout as i32) as i64;
+    let ms_per_tick = 1000 / crate::time::TIMER_HZ as i64;
+    let deadline = (timeout > 0).then(|| {
+        crate::time::ticks() as i64 + (timeout + ms_per_tick - 1) / ms_per_tick
+    });
 
-    let ret = super::wait_on_polls(task, &mut polls, (timeout as i32) as i64);
-    if ret <= 0 {
-        return ret;
-    }
+    // one round per registration change: `epoll_ctl` from another thread restarts it.
+    let (snapshot, polls) = loop {
+        let remaining = match deadline {
+            Some(at) => (at - crate::time::ticks() as i64).max(0) * ms_per_tick,
+            None => timeout,
+        };
+        state.watch(task);
+        let generation = state.generation();
+        // Snapshot the registrations so the wait can park without the state lock.
+        let snapshot = state.snapshot();
+        let mut polls: alloc::vec::Vec<super::PollFd> =
+            alloc::vec::Vec::with_capacity(snapshot.len());
+        for entry in &snapshot {
+            polls.push(super::PollFd {
+                fd: entry.fd,
+                events: epoll_poll_interest(entry.events),
+                revents: 0,
+            });
+        }
+
+        let ret = super::wait_on_polls_until(task, &mut polls, remaining, &|| {
+            state.generation() != generation
+        });
+        state.unwatch(task);
+        if ret == 0 && state.generation() != generation && remaining != 0 {
+            continue;
+        }
+        if ret <= 0 {
+            return ret;
+        }
+        break (snapshot, polls);
+    };
 
     let mem = match unsafe { super::user_bytes(events, size as u64) } {
         Some(mem) => mem,
@@ -2967,17 +3001,13 @@ fn linux_epoll_wait(epfd: u64, events: u64, maxevents: u64, timeout: u64) -> i64
         let off = written * EPOLL_EVENT_SIZE;
         mem[off..off + 4].copy_from_slice(&mask.to_ne_bytes());
         mem[off + 4..off + EPOLL_EVENT_SIZE].copy_from_slice(&snapshot[i].data.to_ne_bytes());
+        state.disarm(poll.fd);
         written += 1;
     }
 
-    if !invalid.is_empty() {
-        // A closed descriptor is implicitly removed from an epoll set.
-        let keep: alloc::vec::Vec<i32> = polls
-            .iter()
-            .map(|poll| poll.fd)
-            .filter(|fd| !invalid.contains(fd))
-            .collect();
-        state.retain_fds(&keep);
+    // A closed descriptor is implicitly removed from an epoll set.
+    for fd in invalid {
+        let _ = state.delete(fd);
     }
 
     written as i64

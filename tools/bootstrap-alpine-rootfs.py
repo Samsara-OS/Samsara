@@ -27,6 +27,24 @@ TESTING_REPOSITORY = "https://dl-cdn.alpinelinux.org/alpine/edge/testing"
 # Alpine 3.22 still ships gdk-pixbuf 2.42
 LEGACY_REPOSITORY = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main"
 
+# ENKI (tools/enki.py) writes these; respect them when present.
+ENKI_CONFIG_MK = ROOT / "target" / "enki-config.mk"
+ENKI_EXTRA_PACKAGES = ROOT / "target" / "enki-extra-packages.txt"
+
+
+def read_enki_config():
+    """Parse target/enki-config.mk into a dict of Make variables."""
+    if not ENKI_CONFIG_MK.is_file():
+        return {}
+    values = {}
+    for line in ENKI_CONFIG_MK.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or ":=" not in line:
+            continue
+        key, val = line.split(":=", 1)
+        values[key.strip()] = val.strip().strip('"').strip("'")
+    return values
+
 
 def die(message):
     print(f"bootstrap-alpine: {message}", file=sys.stderr)
@@ -445,6 +463,9 @@ def configure_test_profile():
         "SessionDir=/usr/share/wayland-sessions\n"
         "CompositorCommand=/usr/bin/weston --backend=drm-backend.so --use-pixman --shell=kiosk --log=/dev/console\n"
         "\n"
+        "[X11]\n"
+        "SessionDir=/usr/share/xsessions\n"
+        "\n"
         "[Users]\n"
         "MinimumUid=1000\n"
         "MaximumUid=60000\n",
@@ -482,6 +503,8 @@ def configure_test_profile():
     weston_session = STAGE / "usr" / "bin" / "samsara-test-weston"
     weston_session.write_text(
         "#!/bin/sh\n"
+        # image decoders otherwise run under bubblewrap, which needs namespaces
+        "export GLYCIN_DISABLE_SANDBOX=i-know-the-risks\n"
         "pipewire >/dev/console 2>&1 &\n"
         "i=0\n"
         "while [ ! -S \"$XDG_RUNTIME_DIR/pipewire-0\" ] && [ \"$i\" -lt 50 ]; do\n"
@@ -516,6 +539,11 @@ def configure_test_profile():
         "description=\"Release Plymouth display for SDDM test session\"\n"
         "depend() { need localmount; before sddm; }\n"
         "start() {\n"
+        # apk ran with --no-scripts, so GTK has no file type database and
+        # cannot tell that its icons are PNGs.
+        "    [ -f /usr/share/mime/mime.cache ] || update-mime-database /usr/share/mime\n"
+        # the boot unpacker makes every file root-owned
+        "    chown -R samsara:samsara /home/samsara\n"
         "    /usr/bin/plymouth quit 2>/dev/null || true\n"
         "    i=0\n"
         "    while /usr/bin/plymouth --ping 2>/dev/null && [ \"$i\" -lt 20 ]; do\n"
@@ -552,13 +580,83 @@ def configure_test_profile():
             link.unlink(missing_ok=True)
             link.symlink_to(f"../../init.d/{name}")
 
+    # --- Xfce X11 session (only meaningful if xfce4 is in the package set) ---
+    xfce_session = STAGE / "usr" / "share" / "xsessions"
+    xfce_session.mkdir(parents=True, exist_ok=True)
+    if (STAGE / "usr" / "bin" / "startxfce4").is_file():
+        (xfce_session / "xfce.desktop").write_text(
+            "[Desktop Entry]\n"
+            "Name=Xfce Session\n"
+            "Comment=Samsara Xfce desktop\n"
+            "Exec=/usr/bin/startxfce4\n"
+            "Type=Application\n"
+            "DesktopNames=XFCE\n",
+            encoding="utf-8",
+        )
+        # SDDM on X11 needs an explicit Xorg command with modesetting.
+        xorg_conf = etc / "X11" / "xorg.conf.d"
+        xorg_conf.mkdir(parents=True, exist_ok=True)
+        (xorg_conf / "10-samsara-modesetting.conf").write_text(
+            'Section "Device"\n'
+            '    Identifier "Samsara modesetting"\n'
+            '    Driver "modesetting"\n'
+            'EndSection\n',
+            encoding="utf-8",
+        )
+
+    # --- WebKitGTK 4.1 runtime hints (only if webkit2gtk-4.1 is installed) ---
+    if (STAGE / "usr" / "lib" / "libwebkit2gtk-4.1.so").exists() or \
+       any((STAGE / "usr" / "lib").glob("libwebkit2gtk-4.1.so*")):
+        webkit_env = etc / "profile.d" / "samsara-webkit.sh"
+        webkit_env.write_text(
+            "export WEBKIT_DISABLE_COMPOSITING_MODE=1\n"
+            "export WEBKIT_DISABLE_DMABUF_RENDERER=1\n",
+            encoding="utf-8",
+        )
+        webkit_env.chmod(0o644)
+
     firefox_env = etc / "profile.d" / "samsara-test-firefox.sh"
     firefox_env.parent.mkdir(parents=True, exist_ok=True)
     firefox_env.write_text(
-        "export MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_WEBRENDER=1\n",
+        "export MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_WEBRENDER=1\n"
+        "export GLYCIN_DISABLE_SANDBOX=i-know-the-risks\n",
         encoding="utf-8",
     )
     firefox_env.chmod(0o644)
+
+
+
+def configure_xfce():
+    """Register Xfce as an X11 session when the desktop stack is installed."""
+    if not (STAGE / "usr" / "bin" / "startxfce4").exists() and not (STAGE / "usr" / "bin" / "xfce4-session").exists():
+        return
+    xsessions = STAGE / "usr" / "share" / "xsessions"
+    xsessions.mkdir(parents=True, exist_ok=True)
+    (xsessions / "xfce.desktop").write_text(
+        "[Desktop Entry]\n"
+        "Name=Xfce Session\n"
+        "Comment=Use this session to run Xfce as your desktop environment\n"
+        "Exec=/usr/bin/startxfce4\n"
+        "TryExec=/usr/bin/startxfce4\n"
+        "Icon=org.xfce.session\n"
+        "Type=Application\n"
+        "DesktopNames=XFCE\n",
+        encoding="utf-8",
+    )
+    sddm_dir = STAGE / "etc" / "sddm.conf.d"
+    sddm_dir.mkdir(parents=True, exist_ok=True)
+    path = sddm_dir / "10-samsara-x11.conf"
+    path.write_text(
+        "[X11]\n"
+        "SessionDir=/usr/share/xsessions\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o644)
+    # Xfce's default session helpers expect a writable HOME and X11 bits.
+    xinitrc = STAGE / "etc" / "X11" / "xinit" / "xinitrc"
+    if xinitrc.parent.is_dir() and not xinitrc.exists():
+        xinitrc.write_text("#!/bin/sh\nexec /usr/bin/startxfce4\n", encoding="utf-8")
+        xinitrc.chmod(0o755)
 
 
 def configure_sudo():
@@ -909,6 +1007,19 @@ def main():
     parser.add_argument("--image-type", choices=("os", "installer"), default="installer",
                         help="os: standalone OS image with no installer; installer: installation medium")
     args = parser.parse_args()
+
+    # ENKI config overrides the CLI defaults unless the user was explicit.
+    enki = read_enki_config()
+    if enki:
+        if args.image_type == "installer" and enki.get("ENKI_IMAGE_TYPE") == "os":
+            args.image_type = "os"
+        if not args.test_profile and enki.get("ENKI_PROFILE") == "test":
+            args.test_profile = True
+        if not args.refresh and not args.extra_packages and enki.get("ENKI_EXTRA_PACKAGES_FILE"):
+            extra = ROOT / enki["ENKI_EXTRA_PACKAGES_FILE"]
+            if extra.is_file():
+                args.extra_packages = [str(extra)]
+
     global INSTALLER_MEDIUM
     INSTALLER_MEDIUM = args.image_type == "installer"
 
@@ -918,6 +1029,7 @@ def main():
         if not (STAGE / ".installed").is_file():
             die(f"{STAGE} has no .installed marker; run the package bootstrap first")
         configure_openrc()
+        configure_xfce()
         configure_sudo()
         install_plymouth()
         install_version(args.version)
@@ -998,6 +1110,7 @@ def main():
         with archive_path.open("rb") as archive:
             extract_rootfs(archive)
         configure_openrc()
+        configure_xfce()
         configure_sudo()
         install_plymouth()
         install_version(args.version)

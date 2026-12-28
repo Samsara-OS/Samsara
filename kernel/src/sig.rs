@@ -308,7 +308,7 @@ pub fn deliverable_set() -> u64 {
 }
 
 pub fn deliverable_now() -> bool {
-    deliverable_set() != 0
+    crate::task::sched::doomed_status().is_some() || deliverable_set() != 0
 }
 
 pub fn should_restart() -> bool {
@@ -944,6 +944,9 @@ pub unsafe extern "C" fn samsara_post_syscall(frame: *mut TrapFrame) -> i64 {
         Some(t) => t.0,
         None => return unsafe { (*frame).rax as i64 },
     };
+    if let Some(status) = crate::task::sched::doomed_status() {
+        crate::task::sched::exit_current(status)
+    }
     let mut st = STATES.lock().get(&cur).cloned().unwrap_or_else(default_state);
     // the interrupted (or completed) syscall is over
     st.deferred = 0;

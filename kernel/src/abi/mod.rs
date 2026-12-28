@@ -60,6 +60,7 @@ pub mod errno {
     /// posix EPROTOTYPE
     pub const EPROTOTYPE: i64 = -91;
     pub const EOPNOTSUPP: i64 = -95;
+    pub const ENOPROTOOPT: i64 = -92;
     pub const EPROTONOSUPPORT: i64 = -93;
     pub const EAFNOSUPPORT: i64 = -97;
     pub const EADDRINUSE: i64 = -98;
@@ -1501,6 +1502,39 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64, _a4: u64, _a5: u64, _a6: u64) -> i
     };
     // the libc prototype takes an int request
     let cmd = request as u32;
+    // Requests about the descriptor itself work on every file type, so they are answered
+    // here rather than by the vnode. Rust's `set_nonblocking` uses FIONBIO, not fcntl.
+    const FIONBIO: u32 = 0x5421;
+    const FIONCLEX: u32 = 0x5450;
+    const FIOCLEX: u32 = 0x5451;
+    match cmd {
+        FIONBIO => {
+            let Some(bytes) = (unsafe { user_bytes(arg, 4) }) else {
+                return errno::EFAULT;
+            };
+            let on = bytes.iter().any(|&b| b != 0);
+            let status = match crate::vfs::fdtab::fd_flags(task, fd as usize) {
+                Ok((_, status)) => status,
+                Err(e) => return e.into(),
+            };
+            let status = if on {
+                status | crate::vfs::O_NONBLOCK
+            } else {
+                status & !crate::vfs::O_NONBLOCK
+            };
+            return match crate::vfs::fdtab::set_fd_status(task, fd as usize, status) {
+                Ok(()) => 0,
+                Err(e) => e.into(),
+            };
+        }
+        FIOCLEX | FIONCLEX => {
+            return match crate::vfs::fdtab::set_fd_cloexec(task, fd as usize, cmd == FIOCLEX) {
+                Ok(()) => 0,
+                Err(e) => e.into(),
+            };
+        }
+        _ => {}
+    }
     let len = match ioctl_arg_len(cmd) {
         Some(len) => len,
         None => return errno::ENOTTY,
@@ -1667,6 +1701,16 @@ fn sys_poll(fds: u64, nfds: u64, timeout_ms: u64, _a4: u64, _a5: u64, _a6: u64) 
 }
 
 pub(crate) fn wait_on_polls(task: usize, polls: &mut alloc::vec::Vec<PollFd>, tmo: i64) -> i64 {
+    wait_on_polls_until(task, polls, tmo, &|| false)
+}
+
+/// `wait_on_polls`, also returning 0 early once `stale` says the set being polled changed.
+pub(crate) fn wait_on_polls_until(
+    task: usize,
+    polls: &mut alloc::vec::Vec<PollFd>,
+    tmo: i64,
+    stale: &dyn Fn() -> bool,
+) -> i64 {
     let n = polls.len();
     crate::task::sched::diag_note_poll(task, n, tmo);
 
@@ -1727,7 +1771,7 @@ pub(crate) fn wait_on_polls(task: usize, polls: &mut alloc::vec::Vec<PollFd>, tm
         if ready > 0 {
             return ready as i64;
         }
-        if tmo == 0 {
+        if tmo == 0 || stale() {
             return 0;
         }
         if let Some(dl) = deadline {
@@ -2975,6 +3019,12 @@ fn sys_clone(
         Ok(tid) => tid,
         Err(e) => return e,
     };
+    crate::log::kinfo!(
+        "clone: thread {} created by {} (\"{}\")",
+        tid.0,
+        crate::task::sched::current_task_id().map(|t| t.0).unwrap_or(0),
+        crate::task::sched::current_name()
+    );
 
     if flags & CLONE_PARENT_SETTID != 0 {
         if let Some(bytes) = unsafe { user_bytes(ptid, 4) } {
@@ -4626,7 +4676,9 @@ fn read_scm_rights(
                 if fd >= 0 {
                     let passed = crate::vfs::fdtab::node_of(task, fd as usize).and_then(|node| {
                         let (_, status) = crate::vfs::fdtab::fd_flags(task, fd as usize)?;
-                        Ok((node, status))
+                        // a passed socket has to stay a socket at the other end.
+                        let socket = crate::vfs::fdtab::socket_of(task, fd as usize).ok();
+                        Ok((node, status, socket))
                     });
                     match passed {
                         Ok(passed) => out.push(passed),
@@ -5150,14 +5202,23 @@ fn deliver_scm_rights(
     cloexec: bool,
 ) {
     let mut numbers: Vec<i32> = Vec::new();
-    for (node, status) in fds {
-        let fd = crate::vfs::fdtab::install_full_cloexec(
-            task,
-            node.clone(),
-            crate::vfs::O_RDWR,
-            status,
-            cloexec,
-        );
+    for (node, status, socket) in fds {
+        let fd = match socket {
+            Some(socket) => crate::vfs::fdtab::install_socket_cloexec(
+                task,
+                node.clone(),
+                status,
+                socket,
+                cloexec,
+            ),
+            None => crate::vfs::fdtab::install_full_cloexec(
+                task,
+                node.clone(),
+                crate::vfs::O_RDWR,
+                status,
+                cloexec,
+            ),
+        };
         // The installed descriptor holds its own reference
         node.on_close();
         numbers.push(fd as i32);
@@ -5362,6 +5423,7 @@ fn sys_setsockopt(fd: u64, level: u64, name: u64, val: u64, len: u64, _a6: u64) 
     };
     match crate::socket::setopt(&core, level as u32, name as u32, value) {
         Ok(()) => 0,
+        Err(crate::vfs::FsError::OperationNotSupported) => errno::ENOPROTOOPT,
         Err(e) => e.into(),
     }
 }
@@ -5407,6 +5469,9 @@ fn sys_getsockopt(fd: u64, level: u64, name: u64, val: u64, len: u64, _a6: u64) 
     let written = match crate::socket::getopt(&core, level as u32, name as u32, &mut buf[..want])
     {
         Ok(n) => n,
+        // An option we do not carry is ENOPROTOOPT, as on Linux. Callers probe for newer
+        // ones (zbus asks for SO_PEERPIDFD) and treat any other error as fatal.
+        Err(crate::vfs::FsError::OperationNotSupported) => return errno::ENOPROTOOPT,
         Err(e) => return e.into(),
     };
     let dst = match unsafe { user_bytes(val, written as u64) } {

@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::sync::Spinlock;
+use crate::task::TaskId;
 use driver_common::{FsError, NodeKind, Vnode, VnodeRef};
 
 /// one descriptor registered in an epoll instance.
@@ -25,6 +26,10 @@ pub struct Entry {
 /// the mutable half of an epoll instance.
 pub struct EpollState {
     entries: Spinlock<Vec<Entry>>,
+    /// bumped by every `epoll_ctl`, so a wait in progress knows its copy is stale.
+    generation: AtomicU64,
+    /// tasks currently waiting on this instance.
+    watchers: Spinlock<Vec<TaskId>>,
 }
 
 impl EpollState {
@@ -35,6 +40,8 @@ impl EpollState {
             return Err(FsError::Exists);
         }
         entries.push(entry);
+        drop(entries);
+        self.changed();
         Ok(())
     }
 
@@ -45,6 +52,8 @@ impl EpollState {
             Some(slot) => {
                 slot.events = entry.events;
                 slot.data = entry.data;
+                drop(entries);
+                self.changed();
                 Ok(())
             }
             None => Err(FsError::NotFound),
@@ -63,14 +72,51 @@ impl EpollState {
         }
     }
 
-    /// copy the current registrations out for a wait round.
+    /// copy the armed registrations out for a wait round.
     pub fn snapshot(&self) -> Vec<Entry> {
-        self.entries.lock().clone()
+        self.entries
+            .lock()
+            .iter()
+            .filter(|e| e.events & EPOLLONESHOT == 0 || e.events != EPOLLONESHOT)
+            .copied()
+            .collect()
     }
 
-    /// forget registrations whose descriptor is gone.
-    pub fn retain_fds(&self, keep: &[i32]) {
-        self.entries.lock().retain(|e| keep.contains(&e.fd));
+    /// an `EPOLLONESHOT` event was delivered: stay silent until the next `EPOLL_CTL_MOD`.
+    pub fn disarm(&self, fd: i32) {
+        if let Some(e) = self.entries.lock().iter_mut().find(|e| e.fd == fd) {
+            if e.events & EPOLLONESHOT != 0 {
+                e.events = EPOLLONESHOT;
+            }
+        }
+    }
+
+    /// current registration generation.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// have `task` woken when the registrations change.
+    pub fn watch(&self, task: usize) {
+        let mut watchers = self.watchers.lock();
+        if !watchers.contains(&TaskId(task)) {
+            watchers.push(TaskId(task));
+        }
+    }
+
+    /// stop waking `task`.
+    pub fn unwatch(&self, task: usize) {
+        self.watchers.lock().retain(|&t| t != TaskId(task));
+    }
+
+    /// Linux applies `epoll_ctl` to a wait already in progress (Rust's async-io relies on
+    /// it), so wake the waiters to take a fresh copy.
+    fn changed(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        let watchers = self.watchers.lock().clone();
+        for task in watchers {
+            crate::task::sched::wake(task);
+        }
     }
 }
 
@@ -83,6 +129,7 @@ struct EpollNode {
 const EPOLLIN: u32 = 0x001;
 const EPOLLPRI: u32 = 0x002;
 const EPOLLOUT: u32 = 0x004;
+const EPOLLONESHOT: u32 = 1 << 30;
 
 /// Translate one registration's interest into poll bits.
 fn entry_interest(entry: &Entry) -> u16 {
@@ -141,6 +188,8 @@ pub fn create() -> VnodeRef {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let state = Arc::new(EpollState {
         entries: Spinlock::new(Vec::new()),
+        generation: AtomicU64::new(0),
+        watchers: Spinlock::new(Vec::new()),
     });
     STATES.lock().insert(id, state.clone());
     Arc::new(EpollNode { id, state })
@@ -193,6 +242,8 @@ impl Vnode for EpollNode {
         if interest & driver_common::POLLIN == 0 {
             return false;
         }
+        // an epoll nested in poll/epoll must notice changes too.
+        self.state.watch(task);
         let entries = self.state.snapshot();
         let mut ready = false;
         for entry in &entries {
@@ -212,6 +263,7 @@ impl Vnode for EpollNode {
     }
 
     fn poll_cancel(&self, task: usize) {
+        self.state.unwatch(task);
         let entries = self.state.snapshot();
         for entry in &entries {
             if let Ok((node, _)) = crate::vfs::fdtab::get_with_access(task, entry.fd as usize) {

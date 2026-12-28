@@ -84,6 +84,11 @@ pub struct Task {
     /// clone(CLONE_CHILD_CLEARTID): user word cleared and woken on exit
     pub clear_child_tid: Option<usize>,
 
+    /// set by a kill that found this thread live: exit with this status at the next safe point.
+    pub doomed: Option<i32>,
+    /// inside `exit_current`, so it no longer counts as a user of shared resources.
+    pub exiting: bool,
+
     /// created by clone(2), not fork.
     pub is_thread: bool,
     /// ring-3 entry point and stack top, user threads only.
@@ -163,6 +168,8 @@ impl Task {
             brk_end: 0,
             user_stack: None,
             clear_child_tid: None,
+            doomed: None,
+            exiting: false,
             is_thread: false,
             user: None,
             endpoint: 0,
@@ -226,6 +233,8 @@ impl Task {
             brk_end: brk_start,
             user_stack: None,
             clear_child_tid: None,
+            doomed: None,
+            exiting: false,
             is_thread: false,
             user: Some(UserState {
                 entry,
@@ -284,6 +293,8 @@ impl Task {
             brk_end: 0,
             user_stack: None,
             clear_child_tid: None,
+            doomed: None,
+            exiting: false,
             is_thread: false,
             user: None,
             endpoint: 0,

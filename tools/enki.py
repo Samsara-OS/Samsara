@@ -115,6 +115,42 @@ OPTIONS: list[Option] = [
         section="Userspace components",
     ),
     Option(
+        key="ENKI_COMP_XFCE",
+        title="X11 / Xfce desktop",
+        help=(
+            "Include the X11 server and Xfce desktop so SDDM can offer an "
+            "Xfce session alongside Wayland."
+        ),
+        packages=[
+            "xorg-server",
+            "xf86-video-modesetting",
+            "xf86-input-libinput",
+            "dbus",
+            "dbus-x11",
+            "elogind",
+            "xfce4",
+            "xfce4-session",
+            "xfwm4",
+            "xfce4-panel",
+            "xfce4-settings",
+            "xfce4-appfinder",
+            "xfce4-terminal",
+            "thunar",
+            "xfdesktop",
+        ],
+        section="Userspace components",
+    ),
+    Option(
+        key="ENKI_COMP_WEBKITGTK",
+        title="WebKitGTK",
+        help="Include WebKitGTK 4.1 for X11/GTK browser and embedded web views.",
+        packages=[
+            "webkit2gtk-4.1",
+            "gdk-pixbuf",
+        ],
+        section="Userspace components",
+    ),
+    Option(
         key="ENKI_COMP_SDDM",
         title="SDDM display manager",
         help="Include the SDDM graphical login manager.",
