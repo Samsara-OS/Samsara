@@ -321,6 +321,7 @@ pub mod ioctl {
     /// lock/unlock the pty slave (linux).
     pub const TIOCSPTLCK: u32 = 0x40045431;
     pub const TIOCSCTTY: u32 = 0x540E;
+    pub const TIOCPKT: u32 = 0x5420;
 }
 
 impl PtyMaster {
@@ -340,6 +341,14 @@ impl PtyMaster {
         // what the terminal draws is what the program on the slave wrote.
         let mut output = self.output_buffer.lock();
         let mut n = 0;
+        // packet mode (vte turns it on): every read starts with a status byte, 0 for data
+        let header = usize::from(
+            self.packet_mode.load(Ordering::Acquire) && buf.len() > 1 && !output.is_empty(),
+        );
+        if header == 1 {
+            buf[0] = 0;
+            n = 1;
+        }
         while n < buf.len() {
             if let Some(byte) = output.pop_front() {
                 buf[n] = byte;
@@ -616,7 +625,9 @@ impl PtySlave {
                 tty_current_pgid(),
             )
         };
-        if !unsafe { tty_check_sctty(want) } {
+        // one session per terminal: another session's tty is not up for grabs
+        let owner = self.session.load(Ordering::Acquire);
+        if !unsafe { tty_check_sctty(want) } || (owner != 0 && owner != sid) {
             // eperm, not einval: posix specifies this and shells expect it.
             return Err(DriverError::PermissionDenied);
         }
@@ -778,6 +789,18 @@ impl CharDevice for PtyMasterDevice {
                 }
                 data[..4].copy_from_slice(&n.to_ne_bytes());
                 Ok(())
+            }
+            ioctl::TIOCPKT => {
+                let on = data.iter().any(|&b| b != 0);
+                self.master.packet_mode.store(on, Ordering::Release);
+                Ok(())
+            }
+            // the pair shares one termios, readable and writable from either end.
+            ioctl::TCGETS..=ioctl::TCSETSF => {
+                self.master.slave.ioctl(cmd, data).map_err(|e| match e {
+                    DriverError::InvalidArgument => FsError::Invalid,
+                    _ => FsError::NotSupported,
+                })
             }
             // linux gates the slave on an unlock via tiocsptlck; we accept it as a no-op.
             ioctl::TIOCSPTLCK => Ok(()),

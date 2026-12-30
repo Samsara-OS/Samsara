@@ -475,6 +475,10 @@ pub fn write(bytes: &[u8]) {
     }
     // every byte bound for the console reaches the serial line exactly once
     crate::io::uart::write(bytes);
+    // In KD_GRAPHICS the screen belongs to Xorg or a compositor, as on linux.
+    if crate::vt::graphics() {
+        return;
+    }
     let mut guard = CONSOLE.lock();
     if let Some(con) = guard.as_mut() {
         con.write(bytes);

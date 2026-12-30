@@ -3,6 +3,7 @@
 
 //! Linux virtual terminals, `/dev/tty0` ...
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use crate::sync::Spinlock;
 use alloc::sync::Arc;
 use driver_common::{CharDevice, FsError};
@@ -91,6 +92,19 @@ static STATE: Spinlock<State> = Spinlock::new(State {
     kd_mode: KD_TEXT,
     leds: 0,
 });
+
+/// Set while a display server owns the screen, so the console must not draw on it.
+static GRAPHICS: AtomicBool = AtomicBool::new(false);
+
+pub fn graphics() -> bool {
+    GRAPHICS.load(Ordering::Acquire)
+}
+
+/// The display server went away without restoring text mode.
+pub fn restore_text() {
+    STATE.lock().kd_mode = KD_TEXT;
+    GRAPHICS.store(false, Ordering::Release);
+}
 
 /// the currently active VT number.
 pub fn active() -> u32 {
@@ -250,6 +264,7 @@ impl CharDevice for VtDevice {
                     return Err(FsError::Invalid);
                 }
                 STATE.lock().kd_mode = mode;
+                GRAPHICS.store(mode == KD_GRAPHICS, Ordering::Release);
                 Ok(())
             }
             KDGKBMODE => write_u32(data, 0, STATE.lock().kb_mode),

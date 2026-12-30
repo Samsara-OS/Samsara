@@ -485,6 +485,7 @@ fn release_file(file: usize) {
         }
         if d.master == Some(file) {
             d.master = None;
+            crate::vt::restore_text();
         }
         Ok(())
     });
@@ -540,8 +541,8 @@ fn get_cap_arg(data: &mut [u8]) -> Result<(), FsError> {
         uapi::CAP_VBLANK_HIGH_CRTC => 0,
         uapi::CAP_CRTC_IN_VBLANK_EVENT => 1,
         uapi::CAP_ASYNC_PAGE_FLIP => 1,
-        // no hardware cursor plane exists behind this scanout
-        uapi::CAP_CURSOR_WIDTH | uapi::CAP_CURSOR_HEIGHT => 0,
+        // no hardware cursor, but linux still reports 64: xorg allocates a buffer this size
+        uapi::CAP_CURSOR_WIDTH | uapi::CAP_CURSOR_HEIGHT => 64,
         // no PRIME/dmabuf export, no format modifiers, no explicit sync
         uapi::CAP_PRIME => 0,
         uapi::CAP_ADDFB2_MODIFIERS => 0,
@@ -818,17 +819,21 @@ fn set_crtc(d: &mut Device, task: usize, v: &mut uapi::DrmModeCrtc) -> Result<()
     Ok(())
 }
 
+/// Same timings. Name, type and vrefresh are descriptive: xorg rebuilds them from its
+/// own mode list, and linux does not compare them either.
 fn modes_equal(a: &uapi::DrmModeModeInfo, b: &uapi::DrmModeModeInfo) -> bool {
-    let ab = unsafe {
-        core::slice::from_raw_parts(a as *const _ as *const u8, core::mem::size_of::<uapi::DrmModeModeInfo>())
+    let timings = |m: &uapi::DrmModeModeInfo| {
+        (
+            m.clock,
+            (m.hdisplay, m.hsync_start, m.hsync_end, m.htotal, m.hskew),
+            (m.vdisplay, m.vsync_start, m.vsync_end, m.vtotal, m.vscan),
+            // sync polarity, interlace and doublescan
+            m.flags & 0x3f,
+        )
     };
-    let bb = unsafe {
-        core::slice::from_raw_parts(b as *const _ as *const u8, core::mem::size_of::<uapi::DrmModeModeInfo>())
-    };
-    ab == bb
+    timings(a) == timings(b)
 }
 
-/// plane resources: the universal-planes view of the one primary plane.
 fn get_plane_resources(data: &mut [u8]) -> Result<(), FsError> {
     let mut v = read_arg::<uapi::DrmModeGetPlaneRes>(data)?;
     copy_ids(&mut v.count_planes, v.plane_id_ptr, [PLANE_ID].into_iter());
@@ -1622,13 +1627,9 @@ impl Vnode for CardNode {
                     crate::task::sched::current_name(),
                     d.master
                 );
-                match d.master {
-                    Some(t) if t != task => Err(FsError::AccessDenied),
-                    _ => {
-                        d.master = Some(task);
-                        Ok(())
-                    }
-                }
+                // there is no vt switch to make the greeter drop master, so hand it over
+                // as a modeset would. a file that already lost it cannot take it back.
+                d.acquire_master(task)
             }),
             uapi::IOCTL_DROP_MASTER => with_device(|d| {
                 crate::log::kinfo!(
