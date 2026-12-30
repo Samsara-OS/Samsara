@@ -37,6 +37,7 @@ pub mod memory;
 pub mod multiboot2;
 pub mod netlink;
 pub mod panic_screen;
+pub mod pidfd;
 pub mod pipe;
 pub mod rtc;
 pub mod sig;

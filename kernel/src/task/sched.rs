@@ -1871,7 +1871,8 @@ pub fn terminate(pid: usize, status: i32) {
     }
     drop(g);
 
-    // finally tell the parent, after the scheduler lock is gone
+    // wake pidfd pollers and tell the parent, after the scheduler lock is gone
+    crate::pidfd::notify_exit(pid);
     if let Some(p) = parent {
         crate::sig::child_exit(p.0, pid);
     }
@@ -2468,7 +2469,8 @@ pub fn exit_current(status: i32) -> ! {
     };
     drop(g);
 
-    // tell the parent after the scheduler lock is gone
+    // wake pidfd pollers and tell the parent after the scheduler lock is gone
+    crate::pidfd::notify_exit(cur);
     if let Some(p) = parent {
         crate::sig::child_exit(p.0, cur);
     }

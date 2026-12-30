@@ -192,6 +192,8 @@ pub(super) fn dispatch(
         436 => linux_close_range(a1, a2, a3),
         437 => linux_openat2(a1, a2, a3, a4),
         439 => linux_faccessat(a1, a2, a3, a4),
+        424 => linux_pidfd_send_signal(a1, a2, a3, a4),
+        434 => linux_pidfd_open(a1, a2),
         41 => super::sys_socket(a1, a2, a3, 0, 0, 0),
         42 => super::sys_connect(a1, a2, a3, 0, 0, 0),
         43 => super::sys_accept(a1, a2, a3, 0, 0, 0),
@@ -445,11 +447,22 @@ fn linux_waitid(which: u64, id: u64, infop: u64, options: u64) -> i64 {
             id as usize
         }
         P_PIDFD => {
-            // pidfds are not implemented; a descriptor that is not a pidfd is EBADF.
-            return errno::EBADF;
+            if id < 0 {
+                return errno::EBADF;
+            }
+            let task = match super::current_task() {
+                Ok(task) => task,
+                Err(error) => return error,
+            };
+            match crate::pidfd::lookup_fd(task, id as usize) {
+                Ok((target, _)) => target,
+                Err(error) => return i64::from(error),
+            }
         }
         _ => return errno::EINVAL,
     };
+    // A pidfd selects one child, just like P_PID with that descriptor's process.
+    let wait_which = if which == P_PIDFD { P_PID as u64 } else { which as u64 };
     if infop != 0 {
         match unsafe { super::user_ptr_bytes(infop, 128) } {
             Some(bytes) => bytes.fill(0),
@@ -464,7 +477,7 @@ fn linux_waitid(which: u64, id: u64, infop: u64, options: u64) -> i64 {
                 return errno::EINTR;
             }
         }
-        match crate::task::sched::waitid(which as u64, resolved, options) {
+        match crate::task::sched::waitid(wait_which, resolved, options) {
             crate::task::sched::WaitIdResult::Event { pid, uid, status } => {
                 if infop != 0 {
                     let bytes = match unsafe { super::user_ptr_bytes(infop, 128) } {
@@ -491,6 +504,71 @@ fn linux_waitid(which: u64, id: u64, infop: u64, options: u64) -> i64 {
             crate::task::sched::WaitIdResult::Err(e) => return e,
         }
     }
+}
+
+fn linux_pidfd_open(pid: u64, flags: u64) -> i64 {
+    // The only flag currently defined is PIDFD_NONBLOCK (== O_NONBLOCK).
+    const PIDFD_NONBLOCK: u64 = 0x800;
+    if flags & !PIDFD_NONBLOCK != 0 {
+        return errno::EINVAL;
+    }
+    let pid = pid as u32 as i32;
+    if pid <= 0 {
+        return errno::EINVAL;
+    }
+    let target = pid as usize;
+    let task = match super::current_task() {
+        Ok(task) => task,
+        Err(error) => return error,
+    };
+    let zombie = crate::task::sched::is_zombie(target);
+    let alive = crate::task::sched::task_alive(target)
+        || !crate::task::sched::thread_group(target).is_empty();
+    if !alive && !zombie {
+        return errno::ESRCH;
+    }
+    let node = crate::pidfd::create(target, zombie);
+    let status = if flags & PIDFD_NONBLOCK != 0 {
+        crate::vfs::O_NONBLOCK
+    } else {
+        0
+    };
+    let fd = crate::vfs::fdtab::install_full_cloexec(
+        task,
+        node,
+        crate::vfs::O_RDONLY,
+        status,
+        true,
+    );
+    // The target may have exited between the check above and registration.
+    if !crate::task::sched::task_alive(target)
+        && crate::task::sched::thread_group(target).is_empty()
+    {
+        crate::pidfd::notify_exit(target);
+    }
+    fd as i64
+}
+
+fn linux_pidfd_send_signal(fd: u64, sig: u64, info: u64, flags: u64) -> i64 {
+    // Linux reserves both `info` and `flags` for future extensions.
+    if info != 0 || flags != 0 {
+        return errno::EINVAL;
+    }
+    if sig > crate::sig::SIG_MAX as u64 {
+        return errno::EINVAL;
+    }
+    let task = match super::current_task() {
+        Ok(task) => task,
+        Err(error) => return error,
+    };
+    let (target, exited) = match crate::pidfd::lookup_fd(task, fd as i32 as usize) {
+        Ok(pair) => pair,
+        Err(error) => return i64::from(error),
+    };
+    if exited {
+        return errno::ESRCH;
+    }
+    crate::sig::kill(target as u64, sig as u32)
 }
 
 fn linux_fchmodat(dirfd: u64, path: u64, mode: u64, flags: u64) -> i64 {
