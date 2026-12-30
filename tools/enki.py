@@ -137,6 +137,8 @@ OPTIONS: list[Option] = [
             "xfce4-terminal",
             "thunar",
             "xfdesktop",
+            "xfce4-notifyd",
+            "librsvg",
         ],
         section="Userspace components",
     ),
@@ -166,9 +168,9 @@ OPTIONS: list[Option] = [
     ),
     Option(
         key="ENKI_COMP_BROWSER",
-        title="Firefox browser",
-        help="Include Firefox in the live/test image (large download).",
-        packages=["firefox"],
+        title="Luakit browser",
+        help="Include Luakit, a small WebKitGTK browser, in the live/test image.",
+        packages=["luakit"],
         section="Userspace components",
     ),
     Option(

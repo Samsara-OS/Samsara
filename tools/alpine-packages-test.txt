@@ -19,3 +19,8 @@ wireplumber
 alsa-utils
 firefox
 sudo
+luakit
+xfce4-notifyd
+librsvg
+fastfetch
+xfce4-terminal

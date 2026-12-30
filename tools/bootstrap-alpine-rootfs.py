@@ -64,6 +64,41 @@ def read_packages(path, allow_empty=False):
     return packages
 
 
+def installed_packages():
+    """Names (and provided names) in the staged apk database; None if there is none."""
+    database = STAGE / "lib" / "apk" / "db" / "installed"
+    if not database.is_file():
+        database = STAGE / "usr" / "lib" / "apk" / "db" / "installed"
+    if not database.is_file():
+        return None
+    names = set()
+    for line in database.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith("P:"):
+            names.add(line[2:])
+        elif line.startswith("p:"):
+            names.update(entry.split("=")[0] for entry in line[2:].split())
+    return names
+
+
+def add_missing(podman, image, missing, repositories):
+    """Install only `missing` into the existing rootfs, leaving the rest alone."""
+    options = [part for repository in repositories for part in ("--repository", repository)]
+    script = (
+        'apk --root /rootfs --keys-dir /etc/apk/keys "$@"; '
+        # --no-scripts skips triggers: register SVG loader, MIME types and
+        # GSettings schemas (Xfce dies in g_settings_new without the latter)
+        "chroot /rootfs /usr/bin/gdk-pixbuf-query-loaders --update-cache || true; "
+        "chroot /rootfs /usr/bin/update-mime-database /usr/share/mime || true; "
+        "chroot /rootfs /usr/bin/glib-compile-schemas /usr/share/glib-2.0/schemas || true"
+    )
+    subprocess.run(
+        [podman, "run", "--rm", "--pull=missing", "--security-opt", "label=disable",
+         "-v", f"{STAGE}:/rootfs", image, "sh", "-eu", "-c", script, "sh",
+         *options, "add", "--no-cache", "--no-scripts", "--", *missing],
+        check=True,
+    )
+
+
 def extract_rootfs(stream):
     seen_symlinks = set()
     with tarfile.open(fileobj=stream, mode="r:") as archive:
@@ -588,7 +623,7 @@ def configure_test_profile():
             "[Desktop Entry]\n"
             "Name=Xfce Session\n"
             "Comment=Samsara Xfce desktop\n"
-            "Exec=/usr/bin/startxfce4\n"
+            "Exec=/usr/bin/dbus-run-session -- /usr/bin/startxfce4\n"
             "Type=Application\n"
             "DesktopNames=XFCE\n",
             encoding="utf-8",
@@ -626,6 +661,18 @@ def configure_test_profile():
 
 
 
+def refresh_caches():
+    """Re-run package triggers skipped because APK ran with --no-scripts."""
+    schemas = STAGE / "usr" / "share" / "glib-2.0" / "schemas"
+    compiler = shutil.which("glib-compile-schemas")
+    if compiler and schemas.is_dir():
+        subprocess.run([compiler, str(schemas)], check=False)
+    mime = STAGE / "usr" / "share" / "mime"
+    updater = shutil.which("update-mime-database")
+    if updater and mime.is_dir():
+        subprocess.run([updater, str(mime)], check=False)
+
+
 def configure_xfce():
     """Register Xfce as an X11 session when the desktop stack is installed."""
     if not (STAGE / "usr" / "bin" / "startxfce4").exists() and not (STAGE / "usr" / "bin" / "xfce4-session").exists():
@@ -636,7 +683,7 @@ def configure_xfce():
         "[Desktop Entry]\n"
         "Name=Xfce Session\n"
         "Comment=Use this session to run Xfce as your desktop environment\n"
-        "Exec=/usr/bin/startxfce4\n"
+        "Exec=/usr/bin/dbus-run-session -- /usr/bin/startxfce4\n"
         "TryExec=/usr/bin/startxfce4\n"
         "Icon=org.xfce.session\n"
         "Type=Application\n"
@@ -994,6 +1041,8 @@ def main():
                         help="additional package list; may be supplied more than once")
     parser.add_argument("--stage", default=str(STAGE),
                         help="rootfs staging directory (default: target/alpine-rootfs)")
+    parser.add_argument("--reinstall", action="store_true",
+                        help="delete the staged rootfs and install every package again")
     parser.add_argument("--version", default="0.1.0",
                         help="Samsara version written into /etc/samsara-version")
     parser.add_argument("--refresh", action="store_true",
@@ -1028,6 +1077,7 @@ def main():
     if args.refresh:
         if not (STAGE / ".installed").is_file():
             die(f"{STAGE} has no .installed marker; run the package bootstrap first")
+        refresh_caches()
         configure_openrc()
         configure_xfce()
         configure_sudo()
@@ -1065,6 +1115,18 @@ def main():
         f"--repository {repository}" for repository in extra_repositories
     )
     repository_lines = " ".join(extra_repositories)
+    have = installed_packages()
+    if have is not None and not args.reinstall:
+        missing = [p for p in packages if p.split("=")[0] not in have]
+        if missing:
+            print(f"bootstrap-alpine: adding {' '.join(missing)}")
+            add_missing(podman, args.image, missing, extra_repositories)
+        else:
+            print("bootstrap-alpine: every package is already installed")
+        # newer than the package lists, so make does not come back here
+        (STAGE / ".installed").touch()
+        return
+
     STAGE.parent.mkdir(parents=True, exist_ok=True)
     if STAGE.exists():
         shutil.rmtree(STAGE)
@@ -1088,6 +1150,9 @@ def main():
             + " >/dev/stderr; "
             # apk was told --no-scripts so a package trigger could not run
             "chroot /tmp/rootfs /bin/busybox --install -s; "
+            "chroot /tmp/rootfs /usr/bin/gdk-pixbuf-query-loaders --update-cache || true; "
+            "chroot /tmp/rootfs /usr/bin/update-mime-database /usr/share/mime || true; "
+            "chroot /tmp/rootfs /usr/bin/glib-compile-schemas /usr/share/glib-2.0/schemas || true; "
             "cp /etc/apk/repositories /tmp/rootfs/etc/apk/repositories; "
             "printf '%s\\n' " + repository_lines
             + " >> /tmp/rootfs/etc/apk/repositories; "
