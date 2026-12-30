@@ -12,7 +12,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 /// the task whose descriptor table task uses.
-fn key(task: usize) -> usize {
+pub(crate) fn key(task: usize) -> usize {
     crate::task::sched::fdtab_key(task)
 }
 
@@ -31,6 +31,9 @@ fn split_entry_path(path: &str) -> Option<(&str, &str)> {
 
 /// Emit `IN_CLOSE_WRITE` for a descriptor that was open for writing and is now closed.
 fn notify_close_write(handle: &FileHandle) {
+    if let Some(task) = crate::task::sched::current_task_id() {
+        super::locks::closed(&handle.node, key(task.0));
+    }
     if handle.access == super::O_RDONLY {
         return;
     }

@@ -62,6 +62,10 @@ const AT_PHNUM: u64 = 5;
 const AT_PAGESZ: u64 = 6;
 const AT_BASE: u64 = 7;
 const AT_ENTRY: u64 = 9;
+const AT_UID: u64 = 11;
+const AT_EUID: u64 = 12;
+const AT_GID: u64 = 13;
+const AT_EGID: u64 = 14;
 const AT_PLATFORM: u64 = 15;
 const AT_HWCAP: u64 = 16;
 const AT_SECURE: u64 = 23;
@@ -556,11 +560,12 @@ fn write_entry_stack(
     tcb: usize,
     args: &[String],
     env: &[String],
+    [uid, euid, gid, egid]: [u32; 4],
 ) -> usize {
     let execfn: &str = args.first().map(|s| s.as_str()).unwrap_or("");
     // linux x86_64 flag bits: fpu, sse, sse2
     let hwcap: u64 = (1 << 0) | (1 << 25) | (1 << 26);
-    let auxv: [(u64, u64); 13] = [
+    let auxv: [(u64, u64); 17] = [
         (AT_PHDR, phdr_vaddr as u64),
         (AT_PHENT, phent as u64),
         (AT_PHNUM, phnum as u64),
@@ -568,12 +573,17 @@ fn write_entry_stack(
         (AT_BASE, interp_base as u64),
         (AT_ENTRY, entry as u64),
         (AT_TCB, tcb as u64),
-        (AT_SECURE, 0),
+        (AT_SECURE, (uid != euid || gid != egid) as u64),
         (AT_HWCAP, hwcap),
         (AT_HWCAP2, 0),
         (AT_PLATFORM, 0),
         (AT_RANDOM, 0),
         (AT_EXECFN, 0),
+        // musl treats a process as setuid unless all four of these are present.
+        (AT_UID, uid as u64),
+        (AT_EUID, euid as u64),
+        (AT_GID, gid as u64),
+        (AT_EGID, egid as u64),
     ];
     // one byte at a time downward, so strings need no alignment care.
     let mut cur = stack_end;
@@ -785,6 +795,7 @@ pub fn load(
     args: &[String],
     env: &[String],
     image_name: &str,
+    ids: [u32; 4],
 ) -> Result<Loaded, i64> {
     let h = parse_header(img).ok_or(ENOEXEC)?;
     let mut phdrs = parse_phdrs(img, &h).ok_or(ENOEXEC)?;
@@ -964,7 +975,9 @@ pub fn load(
 
     // user stack: read/write, non-executable.
     let stack_pages = (stack_end - stack_base) / PAGE;
-    for i in 0..stack_pages {
+    // only the top holds argv and the environment; the rest faults in as the stack grows.
+    let lazy_pages = stack_pages.saturating_sub(64);
+    for i in lazy_pages..stack_pages {
         let phys = match pmm::alloc_frame() {
             Some(p) => p,
             None => {
@@ -1014,6 +1027,7 @@ pub fn load(
         fs_base,
         args,
         env,
+        ids,
     );
     let brk_start = if interp_path.is_some() {
         align_up(
@@ -1035,6 +1049,7 @@ pub fn load(
         interp_entry,
         aspace.root()
     );
+    crate::memory::user_map::reserve_lazy_in(aspace.root() as u64, stack_base, lazy_pages);
     Ok(Loaded {
         cr3: aspace.root(),
         entry: interp_entry,

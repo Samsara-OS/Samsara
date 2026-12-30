@@ -384,6 +384,12 @@ impl Vnode for ProcTaskDir {
                 }
                 out
             }),
+            "maps" => Box::new(move || {
+                crate::task::sched::as_root_of(task)
+                    .map(crate::memory::user_map::maps_text)
+                    .unwrap_or_default()
+                    .into_bytes()
+            }),
             "mountinfo" => Box::new(mountinfo_text),
             "mounts" => Box::new(mounts_text),
             _ => return Err(FsError::NotFound),
@@ -399,6 +405,7 @@ impl Vnode for ProcTaskDir {
             (String::from("exe"), NodeKind::Symlink),
             (String::from("fd"), NodeKind::Dir),
             (String::from("fdinfo"), NodeKind::Dir),
+            (String::from("maps"), NodeKind::File),
             (String::from("mountinfo"), NodeKind::File),
             (String::from("mounts"), NodeKind::File),
             (String::from("stat"), NodeKind::File),
@@ -429,6 +436,38 @@ pub fn add_file(name: &str, gen: Generator) {
         }
         None => crate::log::kwarn!("procfs: not mounted"),
     }
+}
+
+fn cpuinfo_text() -> Vec<u8> {
+    use core::arch::x86_64::__cpuid;
+    let text = |registers: &[u32]| {
+        let bytes: Vec<u8> = registers.iter().flat_map(|r| r.to_le_bytes()).collect();
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        String::from(core::str::from_utf8(&bytes[..end]).unwrap_or("").trim())
+    };
+    // SAFETY: cpuid is unprivileged and every x86_64 cpu has it
+    #[allow(unused_unsafe)]
+    let (id, extended) = unsafe { (__cpuid(0), __cpuid(0x8000_0000).eax) };
+    let vendor = text(&[id.ebx, id.edx, id.ecx]);
+    let mut brand = [0u32; 12];
+    if extended >= 0x8000_0004 {
+        for leaf in 0..3u32 {
+            // SAFETY: the leaf was just reported as supported
+            #[allow(unused_unsafe)]
+            let r = unsafe { __cpuid(0x8000_0002 + leaf) };
+            brand[leaf as usize * 4..][..4].copy_from_slice(&[r.eax, r.ebx, r.ecx, r.edx]);
+        }
+    }
+    let model = text(&brand);
+    let cpus = crate::smp::cpu_count();
+    let mut out = String::new();
+    for cpu in 0..cpus {
+        out.push_str(&alloc::format!(
+            "processor\t: {cpu}\nvendor_id\t: {vendor}\nmodel name\t: {model}\n\
+             physical id\t: 0\nsiblings\t: {cpus}\ncpu cores\t: {cpus}\nflags\t\t: fpu sse sse2\n\n"
+        ));
+    }
+    out.into_bytes()
 }
 
 // Standard kernel-provided files
@@ -487,6 +526,21 @@ pub fn register_defaults() {
             heap_kib = crate::memory::HEAP_SIZE >> 10,
         )
         .into_bytes()
+    }));
+
+    // libgtop (xfce4-about, task managers) aborts without cpuinfo
+    add_file("cpuinfo", Box::new(cpuinfo_text));
+    add_file("loadavg", Box::new(|| b"0.00 0.00 0.00 1/1 1\n".to_vec()));
+    add_file("stat", Box::new(|| {
+        // per-cpu times are not accounted yet, so everything reads as idle
+        let ticks = crate::time::millis() / 10;
+        let cpus = crate::smp::cpu_count() as u64;
+        let mut out = alloc::format!("cpu  0 0 0 {} 0 0 0 0 0 0\n", ticks * cpus);
+        for cpu in 0..cpus {
+            out.push_str(&alloc::format!("cpu{cpu} 0 0 0 {ticks} 0 0 0 0 0 0\n"));
+        }
+        out.push_str("btime 0\nprocesses 1\nprocs_running 1\nprocs_blocked 0\n");
+        out.into_bytes()
     }));
 
     add_file("tasks", Box::new(|| {

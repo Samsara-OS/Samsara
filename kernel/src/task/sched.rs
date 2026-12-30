@@ -1753,8 +1753,18 @@ pub fn doomed_status() -> Option<i32> {
     if DOOMED.load(Ordering::Acquire) == 0 {
         return None;
     }
-    let cur = current_raw();
-    SCHED.lock().tasks.get(&TaskId(cur)).and_then(|t| t.doomed)
+    // Not SCHED: signal checks run with that lock already held.
+    DOOMED_STATUS.lock().get(&current_raw()).copied()
+}
+
+/// pending kill statuses by task id. Lock order: SCHED, then this.
+static DOOMED_STATUS: Spinlock<alloc::collections::BTreeMap<usize, i32>> =
+    Spinlock::new(alloc::collections::BTreeMap::new());
+
+/// forget a removed task's pending kill.
+fn forget_doomed(id: usize) {
+    DOOMED_STATUS.lock().remove(&id);
+    DOOMED.fetch_sub(1, Ordering::Release);
 }
 
 /// A thread that is live on a cpu cannot be removed: that cpu still saves into it and
@@ -1771,6 +1781,7 @@ fn doom_if_live(id: TaskId, status: i32) -> bool {
         }
         if t.doomed.is_none() {
             t.doomed = Some(status);
+            DOOMED_STATUS.lock().insert(id.0, status);
             DOOMED.fetch_add(1, Ordering::Release);
         }
     }
@@ -1818,7 +1829,7 @@ pub fn terminate(pid: usize, status: i32) {
     // the target may still be executing on another cpu, on this very kstack
     if let Some(t) = g.tasks.remove(&id) {
         if t.doomed.is_some() {
-            DOOMED.fetch_sub(1, Ordering::Release);
+            forget_doomed(t.id.0);
         }
         core::mem::forget(t.kstack);
     }
@@ -2395,7 +2406,7 @@ pub fn exit_current(status: i32) -> ! {
         .unwrap_or((None, 0));
     if let Some(t) = g.tasks.remove(&id) {
         if t.doomed.is_some() {
-            DOOMED.fetch_sub(1, Ordering::Release);
+            forget_doomed(t.id.0);
         }
         // we are still executing on this very stack; freeing it here would pull the floor out.
         core::mem::forget(t.kstack);
@@ -2888,7 +2899,10 @@ pub fn exec_path(image: Vec<u8>, args: Vec<String>, name: &str) -> Result<(), i6
     } else {
         env
     };
-    let loaded = crate::user::build_image_bytes(&image, name, &args, &env)?;
+    let loaded = {
+        let c = crate::cred::current();
+        crate::user::build_image_bytes(&image, name, &args, &env, [c.uid, c.euid, c.gid, c.egid])?
+    };
     exec_finish(cur, loaded, args, env, name, name, None)
 }
 
@@ -2912,7 +2926,14 @@ pub fn exec_path_with_env(
     } else {
         env
     };
-    let loaded = crate::user::build_image_bytes(&image, name, &args, &env)?;
+    let loaded = {
+        // the auxv is built before the switch, so apply the file's set-id bits to a copy.
+        let mut c = crate::cred::current();
+        if let Some((uid, gid, mode)) = setid {
+            c.exec_setid(uid, gid, mode & driver_common::S_ISUID != 0, mode & driver_common::S_ISGID != 0);
+        }
+        crate::user::build_image_bytes(&image, name, &args, &env, [c.uid, c.euid, c.gid, c.egid])?
+    };
     exec_finish(cur, loaded, args, env, name, exe, setid)
 }
 

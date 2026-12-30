@@ -62,8 +62,8 @@ pub(super) fn dispatch(
         59 => linux_execve(a1, a2, a3),
         60 => super::sys_exit_thread(a1, 0, 0, 0, 0, 0),
         231 => super::sys_exit_group(a1, 0, 0, 0, 0, 0),
-        61 => super::sys_waitpid(a1, a2, a3, 0, 0, 0),
-        62 => super::sys_kill(a1, a2, 0, 0, 0, 0),
+        61 => super::sys_waitpid(sign_int(a1), a2, a3, 0, 0, 0),
+        62 => super::sys_kill(sign_int(a1), a2, 0, 0, 0, 0),
         247 => linux_waitid(a1, a2, a3, a4),
         157 => linux_prctl(a1, a2, a3, a4, a5),
         133 => linux_mknodat(AT_FDCWD as u64, a1, a2, a3, 0),
@@ -71,6 +71,9 @@ pub(super) fn dispatch(
         137 => linux_path_call(a1, |path, _len| linux_statfs(path, a2)),
         138 => linux_fstatfs(a1, a2),
         82 => linux_rename(a1, a2),
+        // creat(2) is open(O_CREAT | O_WRONLY | O_TRUNC)
+        85 => linux_openat(AT_FDCWD as u64, a1, 0o1101, a2),
+        201 => linux_time(a1),
         83 => linux_path_call(a1, |path, len| super::sys_mkdir(path, len, a2, 0, 0, 0)),
         63 => linux_uname(a1),
         87 => linux_path_call(a1, |path, len| {
@@ -84,6 +87,8 @@ pub(super) fn dispatch(
         73 => linux_flock(a1, a2),
         74 => linux_fsync(a1),
         // fdatasync: the same, since writes are already in the backing file
+        34 => linux_pause(),
+        230 => linux_clock_nanosleep(a1, a2, a3, a4),
         75 => linux_fsync(a1),
         77 => linux_ftruncate(a1, a2),
         79 => linux_getcwd(a1, a2),
@@ -264,6 +269,9 @@ fn linux_fcntl(fd: u64, request: u64, arg: u64) -> i64 {
             Ok(new_fd) => new_fd as i64,
             Err(error) => error.into(),
         };
+    }
+    if matches!(request, 5..=7) {
+        return linux_record_lock(fd, request, arg);
     }
     if request == F_ADD_SEALS || request == F_GET_SEALS {
         let task = match super::current_task() {
@@ -1455,9 +1463,87 @@ fn linux_renameat2(
     linux_renameat(old_dirfd, old_path, new_dirfd, new_path)
 }
 
+/// F_GETLK (5), F_SETLK (6) and F_SETLKW (7) on a `struct flock`.
+fn linux_record_lock(fd: u64, request: u64, arg: u64) -> i64 {
+    use crate::vfs::{fdtab, locks};
+    let task = match super::current_task() {
+        Ok(task) => task,
+        Err(error) => return error,
+    };
+    let fd = fd as usize;
+    let node = match fdtab::node_of(task, fd) {
+        Ok(node) => node,
+        Err(error) => return error.into(),
+    };
+    let Some(flock) = (unsafe { super::user_bytes_mut(arg, 32) }) else {
+        return errno::EFAULT;
+    };
+    let kind = i16::from_le_bytes([flock[0], flock[1]]);
+    let whence = i16::from_le_bytes([flock[2], flock[3]]);
+    let mut raw = [0u8; 8];
+    raw.copy_from_slice(&flock[8..16]);
+    let mut start = i64::from_le_bytes(raw);
+    raw.copy_from_slice(&flock[16..24]);
+    let len = i64::from_le_bytes(raw);
+    if !(locks::F_RDLCK..=locks::F_UNLCK).contains(&kind) || !(0..=2).contains(&whence) {
+        return errno::EINVAL;
+    }
+    if whence != 0 {
+        let Ok(position) = fdtab::seek(task, fd, 0, 1) else {
+            return errno::EINVAL;
+        };
+        let mut base = position;
+        if whence == 2 {
+            let Ok(end) = fdtab::seek(task, fd, 0, 2) else {
+                return errno::EINVAL;
+            };
+            base = end;
+            let _ = fdtab::seek(task, fd, position as i64, 0);
+        }
+        start = start.saturating_add(base as i64);
+    }
+    let (start, end) = match len {
+        0 => (start, i64::MAX),
+        l if l > 0 => (start, start.saturating_add(l)),
+        l => (start.saturating_add(l), start),
+    };
+    if start < 0 {
+        return errno::EINVAL;
+    }
+    let start = start as u64;
+    let end = if end == i64::MAX { u64::MAX } else { end as u64 };
+    let owner = fdtab::key(task);
+
+    if request == 5 {
+        match locks::conflict(&node, owner, kind, start, end) {
+            None => flock[0..2].copy_from_slice(&locks::F_UNLCK.to_le_bytes()),
+            Some(held) => {
+                let len = if held.end == u64::MAX { 0 } else { held.end - held.start };
+                flock[0..2].copy_from_slice(&held.kind.to_le_bytes());
+                flock[2..4].copy_from_slice(&0i16.to_le_bytes());
+                flock[8..16].copy_from_slice(&held.start.to_le_bytes());
+                flock[16..24].copy_from_slice(&len.to_le_bytes());
+                flock[24..28].copy_from_slice(&(held.owner as u32).to_le_bytes());
+            }
+        }
+        return 0;
+    }
+    while !locks::set(&node, owner, kind, start, end) {
+        if request == 6 {
+            return errno::EAGAIN;
+        }
+        if crate::task::sched::sleep_ticks_interruptible(1) {
+            return errno::EINTR;
+        }
+    }
+    0
+}
+
 fn linux_close_range(first: u64, last: u64, flags: u64) -> i64 {
-    const CLOSE_RANGE_CLOEXEC: u64 = 1 << 1;
-    if first > last || first > i32::MAX as u64 || last > i32::MAX as u64 {
+    // bit 1 is CLOSE_RANGE_UNSHARE; the arguments are unsigned int, and ~0U means "all"
+    const CLOSE_RANGE_CLOEXEC: u64 = 1 << 2;
+    let (first, last) = (first as u32 as u64, last as u32 as u64);
+    if first > last {
         return errno::EINVAL;
     }
     if flags & !CLOSE_RANGE_CLOEXEC != 0 {
@@ -1689,6 +1775,7 @@ fn linux_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) 
         | 0x4000 // MAP_NORESERVE
         | 0x8000 // MAP_POPULATE
         | 0x20000 // MAP_STACK
+        | 0x800 // MAP_DENYWRITE, ignored as on linux (glibc passes it)
         | MAP_FIXED_NOREPLACE;
     if len == 0 || prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 || flags & !MAP_ALLOWED != 0 {
         return errno::EINVAL;
@@ -1807,6 +1894,29 @@ fn linux_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) 
             return error;
         }
     }
+    // regular files are paged in on demand: copying every library into every process
+    // up front ran the machine out of memory.
+    if let Some(file) = node.as_ref().filter(|n| n.kind() == crate::vfs::NodeKind::File) {
+        if let Err(error) = crate::memory::user_map::map_file_lazy(
+            rounded / PAGE,
+            base,
+            prot as u32,
+            file.clone(),
+            offset,
+        ) {
+            return error;
+        }
+        if let Some(root) = crate::task::sched::current_as_root() {
+            crate::memory::user_map::record_file_region(
+                root,
+                base,
+                base + rounded,
+                offset,
+                file_path.as_deref().unwrap_or("file"),
+            );
+        }
+        return base as i64;
+    }
     let has_node = node.is_some();
     let mapped = if has_node {
         // File-backed private mappings are still populated eagerly
@@ -1922,6 +2032,59 @@ fn linux_mremap(addr: u64, old_size: u64, new_size: u64, flags: u64) -> i64 {
     }
 }
 
+/// `pause(2)`: sleep until a signal arrives.
+fn linux_pause() -> i64 {
+    while !crate::task::sched::sleep_ticks_interruptible(100) {}
+    errno::EINTR
+}
+
+/// A c `int` argument such as a pid: the upper half of the register is undefined.
+fn sign_int(value: u64) -> u64 {
+    value as i32 as i64 as u64
+}
+
+/// `clock_nanosleep(2)`: relative or absolute sleep on the realtime or monotonic clocks.
+fn linux_clock_nanosleep(clock: u64, flags: u64, req: u64, rem: u64) -> i64 {
+    const TIMER_ABSTIME: u64 = 1;
+    // realtime, monotonic and boottime
+    if flags & !TIMER_ABSTIME != 0 || !matches!(clock, 0 | 1 | 7) {
+        return errno::EINVAL;
+    }
+    let Some(bytes) = (unsafe { super::user_ptr_bytes(req, 16) }) else {
+        return errno::EFAULT;
+    };
+    let sec = i64::from_le_bytes(bytes[0..8].try_into().unwrap());
+    let nsec = i64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+        return errno::EINVAL;
+    }
+    let absolute = flags & TIMER_ABSTIME != 0;
+    let now = if clock == 0 {
+        crate::rtc::epoch_millis().max(0) as i128 * 1_000_000
+    } else {
+        crate::time::millis() as i128 * 1_000_000
+    };
+    let target = sec as i128 * 1_000_000_000 + nsec as i128 + if absolute { 0 } else { now };
+    let tick_ns = 1_000_000_000 / crate::time::TIMER_HZ as i128;
+    let left = target - now;
+    if left <= 0 {
+        return 0;
+    }
+    let ticks = ((left + tick_ns - 1) / tick_ns).min(u32::MAX as i128) as u64;
+    if crate::task::sched::sleep_ticks_interruptible(ticks) {
+        if !absolute && rem != 0 {
+            let used = if clock == 0 {
+                crate::rtc::epoch_millis().max(0) as i128 * 1_000_000
+            } else {
+                crate::time::millis() as i128 * 1_000_000
+            };
+            write_timespec(rem, (target - used).max(0) as u64);
+        }
+        return errno::EINTR;
+    }
+    0
+}
+
 fn linux_munmap(addr: u64, len: u64) -> i64 {
     match crate::memory::user_map::unmap_range(addr as usize, len as usize) {
         Ok(()) => 0,
@@ -1943,7 +2106,11 @@ fn linux_brk(requested: u64) -> i64 {
     let old_page = current.div_ceil(PAGE) * PAGE;
     let new_page = requested.div_ceil(PAGE) * PAGE;
     if new_page > old_page {
-        if crate::memory::user_map::map_anon_at_lazy((new_page - old_page) / PAGE, old_page).is_err()
+        // Growing must never replace a mapping that already sits above the heap: the
+        // loader's TLS block or a library can be there. Linux refuses; so do we.
+        if !range_is_free(old_page, new_page - old_page)
+            || crate::memory::user_map::map_anon_at_lazy((new_page - old_page) / PAGE, old_page)
+                .is_err()
         {
             return current as i64;
         }
@@ -2435,6 +2602,17 @@ fn linux_fadvise64(fd: u64, offset: u64, len: u64, advice: u64) -> i64 {
     }
 }
 
+fn linux_time(out: u64) -> i64 {
+    let secs = crate::rtc::epoch_millis().max(0) / 1000;
+    if out != 0 {
+        match unsafe { super::user_bytes_mut(out, 8) } {
+            Some(bytes) => bytes.copy_from_slice(&secs.to_le_bytes()),
+            None => return errno::EFAULT,
+        }
+    }
+    secs
+}
+
 fn linux_clock_gettime(clock: u64, out: u64) -> i64 {
     const CLOCK_REALTIME: u64 = 0;
     const CLOCK_MONOTONIC: u64 = 1;
@@ -2674,7 +2852,7 @@ fn linux_signalfd4(fd: u64, mask: u64, size: u64, flags: u64) -> i64 {
         Err(error) => return error,
     };
 
-    if fd as i64 == -1 {
+    if fd as i32 == -1 {
         let node = crate::signalfd::create(value);
         let status = if flags & crate::vfs::O_NONBLOCK as u64 != 0 {
             crate::vfs::O_NONBLOCK

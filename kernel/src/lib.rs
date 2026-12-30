@@ -300,6 +300,11 @@ pub extern "Rust" fn tty_check_sctty(want: u64) -> bool {
         Some(info) => info,
         None => return false,
     };
+    // On linux the argument is an int "steal" flag, not a pointer, and the rule is only that
+    // the caller leads its session. vte passes 0 right after setsid().
+    if crate::task::sched::current_uses_linux_abi() {
+        return leader;
+    }
     // sid 0 means the caller passed null: any of its own session will do.
     if want != 0 {
         // the pointer is only dereferenced here, after the null check.

@@ -5,6 +5,7 @@
 
 pub mod devfs;
 pub mod fdtab;
+pub mod locks;
 pub mod memfd;
 pub mod nic;
 pub mod procfs;

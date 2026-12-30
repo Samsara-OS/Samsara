@@ -685,7 +685,12 @@ fn task_abs_path(path: &str) -> alloc::string::String {
 pub(super) fn dirfd_abs_path(task: usize, dirfd: u64, path: &str) -> Result<String, i64> {
     const AT_FDCWD: i64 = -100;
     let root = crate::task::sched::task_root(task);
-    let fd = dirfd as i64;
+    // an absolute path ignores the directory argument altogether
+    if path.starts_with('/') {
+        return Ok(join_clamped(&root, "/", path));
+    }
+    // the argument is a c `int`: only the low 32 bits count, and glibc leaves the rest zero
+    let fd = dirfd as i32 as i64;
     if fd == AT_FDCWD {
         if path.is_empty() {
             return Ok(root);
@@ -1413,6 +1418,7 @@ fn ioctl_arg_len(cmd: u32) -> Option<usize> {
         TIOCGPGRP | TIOCSPGRP | TIOCGSID | FIONREAD | TCXONC | TCFLSH | TIOCGPTN => Some(4),
         // tiocsptlck unlocks the pty slave.
         TIOCSPTLCK => Some(4),
+        0x5420 => Some(4), // TIOCPKT
         TCSBRK => Some(4),
         // tiocsctty: the one request whose arg is a pointer, not a value.
         TIOCSCTTY => Some(0),
@@ -1545,12 +1551,19 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64, _a4: u64, _a5: u64, _a6: u64) -> i
     }
     // stash the raw arg for tiocsctty, the pointer-valued request.
     IOCTL_ARG.store(arg, core::sync::atomic::Ordering::Relaxed);
-    let user = match unsafe { user_bytes(arg, len as u64) } {
+    // Linux's TCGETS/TCSETS* carry the 36-byte kernel termios. Ours is longer (it adds
+    // the speeds), and writing all of it overruns the caller's buffer.
+    let user_len = match cmd {
+        0x5401..=0x5404 if crate::task::sched::current_uses_linux_abi() => 36,
+        _ => len,
+    };
+    let user = match unsafe { user_bytes(arg, user_len as u64) } {
         Some(user) => user,
         None => return errno::EINVAL,
     };
     // drivers see only a bounded kernel-side copy, never a user pointer.
-    let mut data = alloc::vec::Vec::from(&*user);
+    let mut data = alloc::vec![0u8; len];
+    data[..user_len].copy_from_slice(user);
     let node = match crate::vfs::fdtab::get(task, fd as usize) {
         Ok(node) => node,
         Err(e) => return e.into(),
@@ -1559,9 +1572,9 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64, _a4: u64, _a5: u64, _a6: u64) -> i
         Ok(()) => {
             // copy back only what the driver changed. Input-only requests often pass a
             // `static const` struct in read-only memory (elogind's VT_SETMODE does).
-            if data[..] != user[..] {
-                match unsafe { user_bytes_mut(arg, len as u64) } {
-                    Some(out) => out.copy_from_slice(&data),
+            if data[..user_len] != user[..] {
+                match unsafe { user_bytes_mut(arg, user_len as u64) } {
+                    Some(out) => out.copy_from_slice(&data[..user_len]),
                     None => return errno::EFAULT,
                 }
             }
@@ -5253,10 +5266,12 @@ fn sys_getrlimit(resource: u64, rlim: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u6
     // linux's resource numbers.
     const RLIMIT_NOFILE: u64 = 7;
     const RLIM_INFINITY: u64 = u64::MAX;
-    let v = if resource == RLIMIT_NOFILE {
-        RLIMIT_NOFILE_CEILING
-    } else {
-        RLIM_INFINITY
+    const RLIMIT_STACK: u64 = 3;
+    // glibc sizes the main thread's stack from this; "unlimited" gives it nonsense bounds
+    let v = match resource {
+        RLIMIT_NOFILE => RLIMIT_NOFILE_CEILING,
+        RLIMIT_STACK => crate::user::USER_STACK_SIZE as u64,
+        _ => RLIM_INFINITY,
     };
     // struct rlimit is two 64-bit words on this ABI.
     let bytes = match unsafe { user_bytes(rlim, 16) } {
@@ -5636,7 +5651,7 @@ fn sys_link(
         Err(e) => return e,
     };
     const AT_FDCWD: i64 = -100;
-    for f in [oldfd as i64, newfd as i64] {
+    for f in [oldfd as i32 as i64, newfd as i32 as i64] {
         if f != AT_FDCWD && f < 0 {
             return errno::EBADF;
         }

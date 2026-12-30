@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 /// high end of the user stack region (mapped downward from here).
 pub const USER_STACK_END: usize = 0x0000_0080_0000_0000;
 /// size of the user stack region.
-pub const USER_STACK_SIZE: usize = 1 * 1024 * 1024;
+pub const USER_STACK_SIZE: usize = 8 * 1024 * 1024;
 
 /// index into [`BOOT_PROGRAMS`] of the console server, which owns the master of pty pair 0.
 pub(crate) const BOOT_CONSOLED: usize = 0;
@@ -113,7 +113,7 @@ pub(crate) fn build_boot_image(
         .get(index)
         .ok_or(crate::abi::errno::ENOENT as i64)?;
     let image = read_program_image(p.path)?;
-    build_image_bytes(&image, p.path, args, env)
+    build_image_bytes(&image, p.path, args, env, [0; 4])
 }
 
 /// build a fresh address space for an elf image held in memory.
@@ -122,9 +122,10 @@ pub(crate) fn build_image_bytes(
     name: &str,
     args: &[String],
     env: &[String],
+    ids: [u32; 4],
 ) -> Result<crate::elf::Loaded, i64> {
     let stack_base = USER_STACK_END - USER_STACK_SIZE;
-    let loaded = crate::elf::load(image, stack_base, USER_STACK_END, args, env, name)?;
+    let loaded = crate::elf::load(image, stack_base, USER_STACK_END, args, env, name, ids)?;
     crate::log::kdebug!(
         "user: staged \"{}\" ({} bytes) at {:#x}, cr3={:#x}, fs={:#x}",
         name,
