@@ -67,10 +67,16 @@ Alpine repositories rather than being baked into the live ISO.
 ### Screenshots
 
 <img src="screenshots/Weston.png" width="600" height="500" alt="Samsara Weston">
+
 Weston running in Samsara
 
-<img src="screenshots/SDDM.png" width="600" height="500" alt="Samsara Weston">
+<img src="screenshots/SDDM.png" width="600" height="500" alt="Samsara SDDM">
+
 SDDM greeter running graphically in Samsara
+
+<img src="screenshots/About-xfce.png" width="600" height="500" alt="Samsara Xfce">
+
+Xfce About dialog running in Samsara
 
 ### Audio and input
 
