@@ -83,18 +83,11 @@ def installed_packages():
 def add_missing(podman, image, missing, repositories):
     """Install only `missing` into the existing rootfs, leaving the rest alone."""
     options = [part for repository in repositories for part in ("--repository", repository)]
-    script = (
-        'apk --root /rootfs --keys-dir /etc/apk/keys "$@"; '
-        # --no-scripts skips triggers: register SVG loader, MIME types and
-        # GSettings schemas (Xfce dies in g_settings_new without the latter)
-        "chroot /rootfs /usr/bin/gdk-pixbuf-query-loaders --update-cache || true; "
-        "chroot /rootfs /usr/bin/update-mime-database /usr/share/mime || true; "
-        "chroot /rootfs /usr/bin/glib-compile-schemas /usr/share/glib-2.0/schemas || true"
-    )
+    script = 'apk --root /rootfs --keys-dir /etc/apk/keys "$@"'
     subprocess.run(
         [podman, "run", "--rm", "--pull=missing", "--security-opt", "label=disable",
          "-v", f"{STAGE}:/rootfs", image, "sh", "-eu", "-c", script, "sh",
-         *options, "add", "--no-cache", "--no-scripts", "--", *missing],
+         *options, "add", "--no-cache", "--", *missing],
         check=True,
     )
 
@@ -172,7 +165,7 @@ def ensure_system_group(name):
 
 def ensure_system_user(name, home="/dev/null", shell="/sbin/nologin",
                        gecos="", groups=()):
-    """Ensure a system user exists; APK was run with --no-scripts."""
+    """Ensure a system user exists (idempotent fallback for staged rootfs scripts)."""
     etc = STAGE / "etc"
     passwd = etc / "passwd"
     shadow = etc / "shadow"
@@ -220,7 +213,7 @@ def configure_openrc():
     if not (STAGE / "bin" / "bash").is_file():
         die("the Alpine package set did not install bash")
 
-    # APK runs with --no-scripts, so busybox's post-install klogd account is ours
+    # Keep the klogd account as a fallback in case busybox's post-install skipped.
     ensure_system_user("klogd", gecos="klogd")
 
     # D-Bus refuses to start a bus without a machine id
@@ -418,9 +411,9 @@ def configure_test_profile():
     default = etc / "runlevels" / "default"
     initd = etc / "init.d"
 
-    # APK's pre/post-install scripts create these accounts and groups. The
-    # bootstrap disables scripts, so dbus/sddm/weston/pipewire would otherwise
-    # fail on missing users (dbus: "checkpath: owner 'root:messagebus' not found").
+    # APK's pre/post-install scripts create these accounts and groups. Keep
+    # idempotent fallbacks in case a package script could not run in the staged
+    # rootfs (dbus otherwise fails: "checkpath: owner 'root:messagebus' not found").
     ensure_system_user("messagebus", gecos="messagebus")
     ensure_system_user("sddm", home="/var/lib/sddm", groups=("video",))
     ensure_system_group("weston-launch")
@@ -574,8 +567,8 @@ def configure_test_profile():
         "description=\"Release Plymouth display for SDDM test session\"\n"
         "depend() { need localmount; before sddm; }\n"
         "start() {\n"
-        # apk ran with --no-scripts, so GTK has no file type database and
-        # cannot tell that its icons are PNGs.
+        # Fallback if the MIME trigger could not populate the cache: without it
+        # GTK cannot tell that its icons are PNGs.
         "    [ -f /usr/share/mime/mime.cache ] || update-mime-database /usr/share/mime\n"
         # the boot unpacker makes every file root-owned
         "    chown -R samsara:samsara /home/samsara\n"
@@ -662,7 +655,7 @@ def configure_test_profile():
 
 
 def refresh_caches():
-    """Re-run package triggers skipped because APK ran with --no-scripts."""
+    """Refresh generated caches in an existing staged rootfs (e.g. after upgrade)."""
     schemas = STAGE / "usr" / "share" / "glib-2.0" / "schemas"
     compiler = shutil.which("glib-compile-schemas")
     if compiler and schemas.is_dir():
@@ -1144,15 +1137,12 @@ def main():
             "mkdir -p /tmp/rootfs/etc/apk; "
             "apk --root /tmp/rootfs --initdb "
             "--repositories-file /etc/apk/repositories "
-            "--keys-dir /etc/apk/keys add --no-cache --no-scripts "
+            "--keys-dir /etc/apk/keys add --no-cache "
             f"{repository_options} -- "
             + " ".join(packages)
             + " >/dev/stderr; "
-            # apk was told --no-scripts so a package trigger could not run
+            # make sure busybox applets exist even if its install script did not run
             "chroot /tmp/rootfs /bin/busybox --install -s; "
-            "chroot /tmp/rootfs /usr/bin/gdk-pixbuf-query-loaders --update-cache || true; "
-            "chroot /tmp/rootfs /usr/bin/update-mime-database /usr/share/mime || true; "
-            "chroot /tmp/rootfs /usr/bin/glib-compile-schemas /usr/share/glib-2.0/schemas || true; "
             "cp /etc/apk/repositories /tmp/rootfs/etc/apk/repositories; "
             "printf '%s\\n' " + repository_lines
             + " >> /tmp/rootfs/etc/apk/repositories; "

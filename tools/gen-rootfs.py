@@ -121,11 +121,11 @@ def ensure_dirs(entries, relative):
 
 
 def add_busybox_applets(entries):
-    """Recreate the applet links busybox's post-install trigger would make.
+    """Recreate any applet links busybox's post-install trigger would make.
 
-    The package set is installed with --no-scripts, so only the explicit
-    /bin/sh link exists. Alpine ships the authoritative applet list in
-    /etc/busybox-paths.d/busybox.
+    Alpine ships the authoritative applet list in
+    /etc/busybox-paths.d/busybox. This is an idempotent fallback for staged
+    rootfs trees where the busybox install script did not populate them.
     """
     paths_file = ALPINE_ROOT / "etc" / "busybox-paths.d" / "busybox"
     if not paths_file.is_file():

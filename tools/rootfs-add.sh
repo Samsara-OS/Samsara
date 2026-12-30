@@ -19,7 +19,7 @@ podman run --rm --pull=missing --security-opt label=disable \
     -v "$PWD/$STAGE:/rootfs" "$IMAGE" \
     apk --root /rootfs --keys-dir /etc/apk/keys \
     --repository http://dl-cdn.alpinelinux.org/alpine/v3.22/main \
-    add --no-cache --no-scripts "$@"
+    add --no-cache "$@"
 
 # Record the packages so a future full bootstrap includes them too.
 for package in "$@"; do
