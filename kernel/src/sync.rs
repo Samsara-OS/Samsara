@@ -65,6 +65,10 @@ impl<T> Spinlock<T> {
         {
             core::hint::spin_loop();
             spins = spins.wrapping_add(1);
+            // interrupts are off here: answer a pending tlb flush or its sender waits on us
+            if spins & 0x3F == 0 {
+                crate::smp::ipi::poll_flush();
+            }
             if spins & 0x00FF_FFFF == 0 {
                 if let Some(now) = crate::time::monotonic_millis() {
                     let start = *wait_start.get_or_insert(now);

@@ -82,15 +82,6 @@ static JOBS: [Job; crate::smp::MAX_CPUS] = [
     },
 ];
 
-// shootdown mailbox
-
-/// shared one-slot mailbox: the shootdown posts the page then fires the ipi.
-static PAGE: AtomicU64 = AtomicU64::new(0);
-static ACKS: AtomicUsize = AtomicUsize::new(0);
-
-/// Serialise shootdowns so one target's ack cannot be mistaken for another request's
-static SHOOTDOWN_LOCK: crate::sync::Spinlock<()> = crate::sync::Spinlock::new(());
-
 /// posted-job shape: one word arg, no return; completion comes via the ack counter
 pub type JobFn = unsafe extern "C" fn(usize);
 
@@ -128,36 +119,68 @@ pub fn post_job(index: usize, f: JobFn, arg: usize) -> bool {
     ok
 }
 
-/// ask every online ap to invlpg one page; false if some never ack.
-pub fn tlb_shootdown(page: usize) -> bool {
-    let _serial = SHOOTDOWN_LOCK.lock();
-    let mut all = true;
+/// ask every other cpu to drop its translation of one page; false if some never ack.
+pub fn tlb_shootdown(_page: usize) -> bool {
+    flush_all_cpus()
+}
+
+// whole-TLB flush across cpus
+//
+// A thread's siblings run on other cpus with the same page tables. Before a frame that was
+// unmapped or replaced can be reused, every cpu has to drop its cached translations. The request
+// is a generation number so a cpu spinning on a lock with interrupts off can still answer it.
+
+static FLUSH_GEN: AtomicU64 = AtomicU64::new(0);
+static FLUSH_SEEN: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+
+/// Flush this cpu's TLB if someone asked since the last time.
+pub fn poll_flush() {
+    let wanted = FLUSH_GEN.load(Ordering::SeqCst);
+    if wanted == 0 {
+        return;
+    }
     let me = crate::smp::this_cpu();
-    for idx in 0..crate::smp::cpu_count() {
-        // The caller has already done its own invlpg
-        if idx == me || !crate::smp::online(idx) {
-            continue;
-        }
-        let before = ACKS.load(Ordering::Acquire);
-        PAGE.store(page as u64, Ordering::Release);
-        crate::interrupts::apic::send_ipi(crate::smp::apic_id(idx), SHOOTDOWN_VECTOR as u32);
-        let mut waited = false;
-        let deadline =
-            crate::io::tsc::rdtsc() + 100 * (crate::io::tsc::hz() / 1000).max(1);
-        while crate::io::tsc::rdtsc() < deadline {
-            if ACKS.load(Ordering::Acquire) != before {
-                waited = true;
-                break;
-            }
-            core::hint::spin_loop();
-        }
-        if !waited {
-            crate::log::kwarn!("smp: shootdown to ap {} unacked", idx);
-            all = false;
+    if me >= FLUSH_SEEN.len() || FLUSH_SEEN[me].load(Ordering::SeqCst) >= wanted {
+        return;
+    }
+    // SAFETY: rewriting cr3 with its own value only drops non-global translations
+    unsafe {
+        asm!("mov {0}, cr3", "mov cr3, {0}", out(reg) _, options(nostack, preserves_flags));
+    }
+    FLUSH_SEEN[me].store(wanted, Ordering::SeqCst);
+}
+
+/// Flush every online cpu's TLB and wait until they all have.
+pub fn flush_all_cpus() -> bool {
+    let me = crate::smp::this_cpu();
+    let count = crate::smp::cpu_count().min(FLUSH_SEEN.len());
+    if count < 2 {
+        return true;
+    }
+    let wanted = FLUSH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    poll_flush();
+    for idx in 0..count {
+        if idx != me && crate::smp::online(idx) {
+            crate::interrupts::apic::send_ipi(crate::smp::apic_id(idx), SHOOTDOWN_VECTOR as u32);
         }
     }
-    PAGE.store(0, Ordering::Release);
-    all
+    // Giving up means reusing a frame that cpu can still reach. Syscalls run with interrupts
+    // off, and a vcpu can be descheduled by its host, so allow far longer than an ipi takes.
+    let deadline = crate::io::tsc::rdtsc() + 2000 * (crate::io::tsc::hz() / 1000).max(1);
+    for idx in 0..count {
+        while idx != me
+            && crate::smp::online(idx)
+            && FLUSH_SEEN[idx].load(Ordering::SeqCst) < wanted
+        {
+            if crate::io::tsc::rdtsc() > deadline {
+                crate::log::kwarn!("smp: tlb flush on cpu {} unacked", idx);
+                return false;
+            }
+            poll_flush();
+            core::hint::spin_loop();
+        }
+    }
+    true
 }
 
 // handlers, registered by `idt::init`
@@ -184,19 +207,12 @@ pub extern "x86-interrupt" fn resched_ipi(_frame: InterruptFrame) {
     crate::interrupts::apic::end_of_interrupt();
 }
 
-/// shootdown handler: invlpg the posted page if any, ack, eoi.
+/// shootdown handler: flush if asked, eoi.
 pub extern "x86-interrupt" fn shootdown_ipi(_frame: InterruptFrame) {
     if crate::panic_screen::halt_if_background() {
         crate::panic_screen::park_this_cpu();
     }
-    let page = PAGE.swap(0, Ordering::Acquire);
-    if page != 0 {
-        let va = page as usize;
-        unsafe {
-            asm!("invlpg [{0}]", in(reg) va, options(nomem, nostack));
-        }
-        ACKS.fetch_add(1, Ordering::AcqRel);
-    }
+    poll_flush();
     crate::interrupts::apic::end_of_interrupt();
 }
 

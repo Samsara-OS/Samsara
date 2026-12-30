@@ -121,6 +121,9 @@ _start:
     shl eax, 21                         ; frame base = i * 2 MiB
     or  eax, 0x83                       ; present | writable | 2MiB page
     mov [(pd_phys0) + ecx*8], eax
+    mov eax, ecx
+    shr eax, 11                         ; bits 32.. of i * 2 MiB, or >4 GiB aliases low memory
+    mov [(pd_phys0) + ecx*8 + 4], eax
     inc ecx
     cmp ecx, PHYS_DIRS * 512
     jl .fill_pd_phys

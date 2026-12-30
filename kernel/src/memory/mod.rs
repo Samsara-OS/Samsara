@@ -40,7 +40,7 @@ pub fn map_device_mmio(phys: usize, size: usize) -> usize {
     virt + offset
 }
 
-pub const MAX_MANAGED_PHYS: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB: the physmap window
+pub const MAX_MANAGED_PHYS: u64 = 64 * 1024 * 1024 * 1024; // the physmap boot.s builds (PHYS_DIRS)
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegionKind {

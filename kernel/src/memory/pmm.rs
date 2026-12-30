@@ -13,6 +13,8 @@ struct FrameAllocator {
     total_frames: usize,
     used_frames: usize,
     hint: usize,
+    /// frames below `total_frames` that are not ram, such as the pci hole under 4 GiB
+    holes: usize,
 }
 
 impl FrameAllocator {
@@ -207,6 +209,12 @@ pub fn init(regions: &[MemRegion], kernel_start: usize, kernel_end: usize) {
         // Start with every frame reserved, then free only the ranges firmware called Usable.
         used_frames: total_frames,
         hint: 0,
+        holes: total_frames.saturating_sub(
+            usable[..usable_count]
+                .iter()
+                .map(|&(start, end)| (end - start) as usize / FRAME_SIZE)
+                .sum(),
+        ),
     };
 
     if PMM.set(Spinlock::new(fa)).is_err() {
@@ -301,7 +309,8 @@ pub fn release_range(start: usize, size: usize) {
 
 pub fn stats() -> (usize, usize) {
     let g = lock();
-    (g.total_frames, g.used_frames)
+    // holes sit permanently "used" in the bitmap; they are neither total nor used ram
+    (g.total_frames - g.holes, g.used_frames.saturating_sub(g.holes))
 }
 
 pub fn alloc_dma_pages(pages: usize) -> Option<u64> {

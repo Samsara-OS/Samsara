@@ -46,6 +46,57 @@ pub struct Mapping {
     prot: u32,
     /// the range is reserved but its anonymous pages are populated on fault.
     lazy: bool,
+    /// backing file of a lazy private mapping: `(FILES index, file offset - va)`, wrapping,
+    /// so that splitting a grant needs no adjustment. `None` means zero pages.
+    file: Option<(usize, u64)>,
+}
+
+/// vnodes behind lazy file mappings, one entry per distinct file, kept for good.
+static FILES: Spinlock<Vec<crate::vfs::VnodeRef>> = Spinlock::new(Vec::new());
+
+/// Whether this mapping keeps a shared-memory region alive across descriptor close.
+fn holds_region_ref(m: &Mapping) -> bool {
+    m.kind == GrantKind::Shared || (m.kind == GrantKind::Anon && m.file.is_some() && m.handle != 0)
+}
+
+/// Privately map a file at `va`, reading each page on first touch.
+pub fn map_file_lazy(
+    frames: usize,
+    va: usize,
+    prot: u32,
+    node: crate::vfs::VnodeRef,
+    offset: u64,
+) -> Result<usize, i64> {
+    let region_handle = node.shared_handle();
+    map_anon_at_lazy_prot(frames, va, prot)?;
+    let id = {
+        let mut files = FILES.lock();
+        match files.iter().position(|f| alloc::sync::Arc::ptr_eq(f, &node)) {
+            Some(id) => id,
+            None => {
+                files.push(node);
+                files.len() - 1
+            }
+        }
+    };
+    let mut retain = None;
+    if let Some(m) = MAPPINGS.lock().get_mut(&(cur_id(), va)) {
+        m.file = Some((id, offset.wrapping_sub(va as u64)));
+        if let Some(handle) = region_handle {
+            // a private lazy mapping still reads the backing file after the descriptor closes
+            m.handle = handle;
+            retain = Some(handle);
+        }
+    }
+    if let Some(handle) = retain {
+        shm_retain(handle);
+    }
+    Ok(va)
+}
+
+/// Reserve zero-filled lazy pages in an address space that is still being built.
+pub fn reserve_lazy_in(owner: u64, va: usize, frames: usize) {
+    record_full(va, 0, frames, GrantKind::Anon, owner, 0, PROT_READ | PROT_WRITE, true, None);
 }
 
 fn cur_id() -> u64 {
@@ -158,6 +209,42 @@ fn clear_file_regions(owner: u64) {
 }
 
 /// Human-readable attribution of a user virtual address for fault logging.
+pub fn maps_text(root: usize) -> alloc::string::String {
+    use core::fmt::Write;
+    let owner = root as u64;
+    // start -> (end, permissions, file offset, name), in address order as readers expect
+    let mut all: BTreeMap<usize, (usize, &str, u64, alloc::string::String)> = BTreeMap::new();
+    {
+        let g = MAPPINGS.lock();
+        for (&(o, start), m) in g.iter() {
+            if o == owner {
+                let end = start + m.frames * FRAME_SIZE;
+                all.insert(start, (end, "rw-p", 0, alloc::string::String::new()));
+            }
+        }
+    }
+    {
+        let g = FILE_REGIONS.lock();
+        for (_, r) in g.range((owner, 0)..=(owner, usize::MAX)) {
+            let name = core::str::from_utf8(&r.name[..r.name_len as usize]).unwrap_or("?");
+            all.insert(r.start, (r.end, "r-xp", r.file_offset, name.into()));
+        }
+    }
+    let stack = crate::user::USER_STACK_END - crate::user::USER_STACK_SIZE;
+    all.insert(stack, (crate::user::USER_STACK_END, "rw-p", 0, "[stack]".into()));
+    let mut out = alloc::string::String::new();
+    let mut floor = 0;
+    for (start, (end, perms, offset, name)) in all {
+        // a file mapped inside a larger reservation splits it, so entries never overlap
+        let start = start.max(floor);
+        if start < end {
+            let _ = writeln!(out, "{start:x}-{end:x} {perms} {offset:08x} 00:00 0 {name}");
+            floor = end;
+        }
+    }
+    out
+}
+
 pub fn describe_va(va: usize) -> alloc::string::String {
     let Some(root) = crate::task::sched::current_as_root() else {
         return alloc::format!("va={:#x} (no address space)", va);
@@ -353,6 +440,17 @@ fn reserve_above(end: usize) {
     }
 }
 
+/// Free frames that were just unmapped, once no cpu can still reach them.
+fn free_after_flush(frames: Vec<usize>) {
+    if frames.is_empty() {
+        return;
+    }
+    crate::smp::ipi::flush_all_cpus();
+    for frame in frames {
+        pmm::free_frame(frame);
+    }
+}
+
 fn discard_range(va: usize, frames: usize) -> Result<(), i64> {
     let end = va + frames * FRAME_SIZE;
     let as_root = crate::task::sched::current_as_root().ok_or(crate::abi::errno::EPERM)?;
@@ -377,6 +475,7 @@ fn discard_range(va: usize, frames: usize) -> Result<(), i64> {
     let mut aspace = vmm::AddressSpace::from_root(as_root);
 
     let mut release: Vec<u64> = Vec::new();
+    let mut retired: Vec<usize> = Vec::new();
     let mut retain: Vec<u64> = Vec::new();
     for (gva, m) in overlapping {
         let gend = gva + m.frames * FRAME_SIZE;
@@ -402,7 +501,7 @@ fn discard_range(va: usize, frames: usize) -> Result<(), i64> {
                     vmm::invlpg(a);
                     if let Some(p) = phys {
                         if cow_drop(p) {
-                            pmm::free_frame(p);
+                            retired.push(p);
                         }
                     }
                 }
@@ -417,7 +516,7 @@ fn discard_range(va: usize, frames: usize) -> Result<(), i64> {
                     if m.kind == GrantKind::Anon {
                         if let Some(p) = phys {
                             if cow_drop(p) {
-                                pmm::free_frame(p);
+                                retired.push(p);
                             }
                         }
                     }
@@ -430,7 +529,7 @@ fn discard_range(va: usize, frames: usize) -> Result<(), i64> {
         // survivors become their own grants
         let left = cut_lo > gva;
         let right = cut_hi < gend;
-        if m.kind == GrantKind::Shared {
+        if holds_region_ref(&m) {
             if !left && !right {
                 // the alias is gone: drop one mapping reference
                 release.push(m.handle);
@@ -450,7 +549,7 @@ fn discard_range(va: usize, frames: usize) -> Result<(), i64> {
         if left {
             let kept = (cut_lo - gva) / FRAME_SIZE;
             record_full(
-                gva, base_at(0), kept, m.kind, m.owner, m.handle, m.prot, m.lazy,
+                gva, base_at(0), kept, m.kind, m.owner, m.handle, m.prot, m.lazy, m.file,
             );
         }
         if right {
@@ -464,9 +563,11 @@ fn discard_range(va: usize, frames: usize) -> Result<(), i64> {
                 m.handle,
                 m.prot,
                 m.lazy,
+                m.file,
             );
         }
     }
+    free_after_flush(retired);
     for h in retain {
         shm_retain(h);
     }
@@ -476,6 +577,7 @@ fn discard_range(va: usize, frames: usize) -> Result<(), i64> {
 
     // whatever is still present in the range was never a grant
     let mut present: Vec<usize> = Vec::new();
+    let mut stray = false;
     aspace.for_each_user_leaf_in(va, end, &mut |a: usize, _phys: usize, _flags: u64| {
         present.push(a);
     });
@@ -485,6 +587,10 @@ fn discard_range(va: usize, frames: usize) -> Result<(), i64> {
             aspace.unmap_page(a);
             vmm::invlpg(a);
         }
+        stray = true;
+    }
+    if stray {
+        crate::smp::ipi::flush_all_cpus();
     }
     Ok(())
 }
@@ -524,7 +630,7 @@ fn map_anon_at_mode(frames: usize, va: usize, lazy: bool, prot: u32) -> Result<u
     let owner = cur_id();
     if lazy {
         record_full(
-            va, 0, frames, GrantKind::Anon, owner, 0, prot, true,
+            va, 0, frames, GrantKind::Anon, owner, 0, prot, true, None,
         );
         crate::log::kdebug!("umem: anon {} frames lazily at {:#x}", frames, va);
         return Ok(va);
@@ -572,7 +678,7 @@ fn map_anon_at_mode(frames: usize, va: usize, lazy: bool, prot: u32) -> Result<u
         }
         vmm::invlpg(addr);
     }
-    record_full(va, 0, frames, GrantKind::Anon, owner, 0, prot, false);
+    record_full(va, 0, frames, GrantKind::Anon, owner, 0, prot, false, None);
     crate::log::kdebug!("umem: anon {} frames fixed at {:#x}", frames, va);
     Ok(va)
 }
@@ -608,6 +714,7 @@ fn record(va: usize, phys: usize, frames: usize, kind: GrantKind, owner: u64, ha
         handle,
         PROT_READ | PROT_WRITE,
         false,
+        None,
     );
 }
 
@@ -621,6 +728,7 @@ fn record_full(
     handle: u64,
     prot: u32,
     lazy: bool,
+    file: Option<(usize, u64)>,
 ) {
     MAPPINGS.lock().insert(
         (owner, va),
@@ -632,6 +740,7 @@ fn record_full(
             handle,
             prot,
             lazy,
+            file,
         },
     );
 }
@@ -716,6 +825,7 @@ pub fn unmap_anon(va: usize, size: usize) -> Result<usize, i64> {
         None => return Err(crate::abi::errno::EPERM),
     };
     let mut aspace = vmm::AddressSpace::from_root(as_root);
+    let mut retired: Vec<usize> = Vec::new();
     for i in 0..m.frames {
         let a = va + i * FRAME_SIZE;
         // SAFETY: these are the frames this process mapped and is now giving back
@@ -725,12 +835,17 @@ pub fn unmap_anon(va: usize, size: usize) -> Result<usize, i64> {
             // recycle only after unreachable
             if let Some(p) = phys {
                 if cow_drop(p) {
-                    pmm::free_frame(p);
+                    retired.push(p);
                 }
             }
         }
     }
-    take(va);
+    free_after_flush(retired);
+    if let Some(m) = take(va) {
+        if holds_region_ref(&m) {
+            shm_release_n(m.handle, 1);
+        }
+    }
     Ok(m.frames)
 }
 
@@ -764,6 +879,7 @@ pub fn protect_anon(va: usize, size: usize, prot: u32) -> Result<(), i64> {
 /// Split lazy grants at a changed protection range.
 fn protect_lazy_metadata(owner: u64, va: usize, end: usize, prot: u32) {
     let mut g = MAPPINGS.lock();
+    let mut retain = Vec::new();
     let overlapping: Vec<(usize, Mapping)> = g
         .iter()
         .filter(|(&(o, gva), m)| {
@@ -791,10 +907,12 @@ fn protect_lazy_metadata(owner: u64, va: usize, end: usize, prot: u32) {
             phys_base: 0,
             frames: (stop - start) / FRAME_SIZE,
             owner,
-            handle: 0,
+            handle: m.handle,
             prot: bits,
             lazy: true,
+            file: m.file,
         };
+        let pieces = 1 + usize::from(cut_lo > gva) + usize::from(cut_hi < gend);
         if cut_lo > gva {
             g.insert((owner, gva), piece(gva, cut_lo, m.prot));
         }
@@ -802,6 +920,15 @@ fn protect_lazy_metadata(owner: u64, va: usize, end: usize, prot: u32) {
         if cut_hi < gend {
             g.insert((owner, cut_hi), piece(cut_hi, gend, m.prot));
         }
+        if holds_region_ref(&m) {
+            for _ in 1..pieces {
+                retain.push(m.handle);
+            }
+        }
+    }
+    drop(g);
+    for handle in retain {
+        shm_retain(handle);
     }
 }
 
@@ -870,27 +997,24 @@ pub fn protect_range(va: usize, size: usize, prot: u32) -> Result<(), i64> {
         }
         page += FRAME_SIZE;
     }
+    crate::smp::ipi::flush_all_cpus();
     Ok(())
 }
 
-/// Populate one lazily reserved page. The grant lock is held across the allocation and page-table write
+/// Populate one lazily reserved page. File contents are read before the grant lock is taken
+/// for the page-table write, and the grant is checked again under it.
 fn populate_page(owner: u64, page: usize, write: bool, execute: bool) -> bool {
-    let g = MAPPINGS.lock();
-    let Some((_start, m)) = lookup_containing_locked(&g, owner, page) else {
-        return false;
+    let allowed = |m: &Mapping| {
+        m.kind == GrantKind::Anon
+            && m.lazy
+            && !(write && m.prot & PROT_WRITE == 0)
+            && !(execute && m.prot & PROT_EXEC == 0)
+            && (write || execute || m.prot & (PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
     };
-    if m.kind != GrantKind::Anon || !m.lazy {
-        return false;
-    }
-    if write && m.prot & PROT_WRITE == 0 {
-        return false;
-    }
-    if execute && m.prot & PROT_EXEC == 0 {
-        return false;
-    }
-    if !write && !execute && m.prot & (PROT_READ | PROT_WRITE | PROT_EXEC) == 0 {
-        return false;
-    }
+    let file = match lookup_containing_locked(&MAPPINGS.lock(), owner, page) {
+        Some((_, m)) if allowed(&m) => m.file,
+        _ => return false,
+    };
 
     let Some(phys) = pmm::alloc_frame() else {
         return false;
@@ -898,6 +1022,36 @@ fn populate_page(owner: u64, page: usize, write: bool, execute: bool) -> bool {
     // zero before the page becomes reachable
     unsafe {
         core::ptr::write_bytes(phys_to_virt(phys) as *mut u8, 0, FRAME_SIZE);
+    }
+    if let Some((id, delta)) = file {
+        let node = FILES.lock()[id].clone();
+        let offset = delta.wrapping_add(page as u64);
+        // SAFETY: the frame is ours alone until it is mapped below.
+        let buf = unsafe {
+            core::slice::from_raw_parts_mut(phys_to_virt(phys) as *mut u8, FRAME_SIZE)
+        };
+        let mut done = 0;
+        // past the end of the file stays zero
+        while done < FRAME_SIZE {
+            match node.read_at(offset + done as u64, &mut buf[done..]) {
+                Ok(0) => break,
+                Ok(n) => done += n,
+                Err(_) => {
+                    pmm::free_frame(phys);
+                    return false;
+                }
+            }
+        }
+    }
+
+    let g = MAPPINGS.lock();
+    let Some((_, m)) = lookup_containing_locked(&g, owner, page) else {
+        pmm::free_frame(phys);
+        return false;
+    };
+    if !allowed(&m) || m.file != file {
+        pmm::free_frame(phys);
+        return false;
     }
     let mut aspace = vmm::AddressSpace::from_root(owner as usize);
     let mapped = unsafe { aspace.try_map_page(page, phys, pte_flags(m.prot)) };
@@ -1052,6 +1206,8 @@ fn cow_fault(addr: usize, error: u64) -> bool {
         aspace.remap_page(page, copy, new_flags);
     }
     vmm::invlpg(page);
+    // siblings must stop reading the old frame before anyone writes the copy
+    crate::smp::ipi::flush_all_cpus();
     crate::task::sched::futex_rekey(root, frame as u64, copy as u64);
     // This mapping no longer names the old frame.
     if cow_drop(frame) {
@@ -1078,27 +1234,40 @@ pub fn madvise_dontneed(va: usize, size: usize) -> Result<(), i64> {
     let mut aspace = vmm::AddressSpace::from_root(root);
     let g = MAPPINGS.lock();
     let mut page = va;
+    let mut retired: Vec<usize> = Vec::new();
+    // Grant by grant and only over pages that exist: callers discard multi-GB reservations, and
+    // visiting every page with MAPPINGS held stalls the other cpus for seconds.
     while page < end {
-        let m = lookup_containing_locked(&g, owner, page).map(|(_, m)| m);
-        if m.is_none() && aspace.translate(page).is_none() {
-            return Err(crate::abi::errno::ENOMEM);
-        }
-        if let Some(m) = m {
-            if m.kind == GrantKind::Anon && m.lazy {
+        let Some((start, m)) = lookup_containing_locked(&g, owner, page) else {
+            if aspace.translate(page).is_none() {
+                return Err(crate::abi::errno::ENOMEM);
+            }
+            page += FRAME_SIZE;
+            continue;
+        };
+        let stop = end.min(start + m.frames * FRAME_SIZE);
+        if m.kind == GrantKind::Anon && m.lazy {
+            let mut present = Vec::new();
+            aspace.for_each_user_leaf_in(page, stop, &mut |a: usize, _phys: usize, _flags: u64| {
+                present.push(a);
+            });
+            for a in present {
                 // SAFETY: the page belongs to this address space's grant; the grant record stays
                 unsafe {
-                    let phys = aspace.unmap_page(page);
-                    vmm::invlpg(page);
+                    let phys = aspace.unmap_page(a);
+                    vmm::invlpg(a);
                     if let Some(p) = phys {
                         if cow_drop(p) {
-                            pmm::free_frame(p);
+                            retired.push(p);
                         }
                     }
                 }
             }
         }
-        page += FRAME_SIZE;
+        page = stop;
     }
+    // under MAPPINGS, so no fault can repopulate a page a sibling still sees the old copy of
+    free_after_flush(retired);
     Ok(())
 }
 
@@ -1315,6 +1484,7 @@ fn shm_map_pages(handle: u64, phys: &[usize]) -> Option<usize> {
         handle,
         PROT_READ | PROT_WRITE,
         false,
+        None,
     );
     Some(va)
 }
@@ -1349,6 +1519,7 @@ fn shm_unmap_own(handle: u64) -> Result<usize, i64> {
         }
         take(*va);
     }
+    crate::smp::ipi::flush_all_cpus();
     Ok(vms.len())
 }
 
@@ -1769,6 +1940,7 @@ fn map_shared_pages(handle: u64, phys: &[usize], prot: u32) -> Option<usize> {
         handle,
         prot,
         false,
+        None,
     );
     Some(va)
 }
@@ -2093,9 +2265,9 @@ pub fn clone_user_as(parent_root: usize) -> Result<usize, i64> {
         }
     }
 
-    // One region reference per inherited shared alias
+    // One region reference per inherited shared alias or file-backed lazy mapping
     for (_, m) in &parent_maps {
-        if m.kind == GrantKind::Shared {
+        if holds_region_ref(m) {
             shm_retain(m.handle);
         }
     }
@@ -2168,7 +2340,7 @@ fn teardown_user_space(root: usize, drop_root: bool) {
         .map(|(_, &m)| m)
         .collect();
     for m in maps {
-        if m.kind == GrantKind::Shared {
+        if holds_region_ref(&m) {
             *sets.entry(m.handle).or_insert(0) += 1;
         }
     }
